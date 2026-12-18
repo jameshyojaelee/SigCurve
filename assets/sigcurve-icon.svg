@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="sigcurve-title sigcurve-desc">
+  <title id="sigcurve-title">SigCurve</title>
+  <desc id="sigcurve-desc">A blue to teal sigmoid on a porcelain badge. Crosshairs meet at an amber EC50 marker.</desc>
+  <defs>
+    <linearGradient id="porcelain" x1="0" y1="0" x2=".35" y2="1">
+      <stop stop-color="#FEFEFC"/>
+      <stop offset="1" stop-color="#EBF2F6"/>
+    </linearGradient>
+    <linearGradient id="response" gradientUnits="userSpaceOnUse" x1="112" y1="380" x2="400" y2="132">
+      <stop stop-color="#1D4ED8"/>
+      <stop offset=".48" stop-color="#126BA1"/>
+      <stop offset="1" stop-color="#078477"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#porcelain)" stroke="#CFDDE6" stroke-width="4"
+        d="M180 10H332C404 10 438 18 466 46S502 108 502 180V332C502 404 494 438 466 466S404 502 332 502H180C108 502 74 494 46 466S10 404 10 332V180C10 108 18 74 46 46S108 10 180 10Z"/>
+  <g fill="none" stroke-linecap="round">
+    <path stroke="#7394AC" stroke-width="12" d="M104 256H408M256 104V408"/>
+    <path stroke="url(#response)" stroke-width="44" d="M84 384C208 384 220 346 256 256S304 128 428 128"/>
+  </g>
+  <circle cx="256" cy="256" r="48" fill="#173652" stroke="#FFFFFF" stroke-width="12"/>
+  <circle cx="256" cy="256" r="27" fill="#FFBF47"/>
+</svg>

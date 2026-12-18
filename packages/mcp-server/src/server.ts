@@ -1,0 +1,4013 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import {
+  applyAllSafeIntegrityFixes,
+  applyPlotPatch,
+  auditStudyIntegrity,
+  autoAnalyzeTable,
+  buildLayoutScene,
+  buildPlotScene,
+  compareModels,
+  countActiveExclusions,
+  createDefaultLayoutSpec,
+  createDefaultPlotSpec,
+  createEmptyWorkspace,
+  evaluateAnalysisNode,
+  evaluateWorkspace,
+  fitNonlinear,
+  generateWorkspaceMethodsSection,
+  interpolateUnknowns,
+  listEquations,
+  proposeFigureCritique,
+  runScientificSelfTest,
+  type AnalysisNode,
+  type AnalysisResult,
+  type AnalysisSpec,
+  type AutoAnalyzeOptions,
+  type CellExclusion,
+  type CellRef,
+  type ColumnRepresentation,
+  type ColumnTable,
+  type ConfidenceIntervalMethod,
+  type DataTable,
+  type EquationId,
+  type ErrorBarStyle,
+  type JournalPresetId,
+  type LayoutPanel,
+  type LayoutSpec,
+  type NonlinearRegressionResult,
+  type NonlinearRegressionSpec,
+  type PaletteId,
+  type PlotKind,
+  type PlotSpec,
+  type PostHocSpec,
+  type RobustLossMode,
+  type SceneDocument,
+  type SigCurveWorkspace,
+  type StudyIntegrityAudit,
+  type TableKind,
+  type TransformNode,
+  type TransformStep,
+  type WeightingMode,
+  type XYTable,
+} from '@sigcurve/stat-core';
+import {
+  applyAiPatchToWorkspace,
+  autoDetectTidyMapping,
+  buildNotionDatabaseRowPayload,
+  createDoseResponseWorkspace,
+  dataTableToXlsxSheet,
+  deserializeWorkspace,
+  detectInstrumentFormat,
+  ejectToPythonScript,
+  ejectToRScript,
+  exportElnPackage,
+  exportNotionMarkdown,
+  exportReproducibleCodeBundle,
+  exportSceneToEps,
+  exportSceneToPdf,
+  exportSceneToPng,
+  exportSceneToSvg,
+  exportSceneToTiff,
+  exportWorkspaceToXlsx,
+  getFixtureWorkspace,
+  getJournalPreset,
+  importFromNotionTable,
+  importPlateOrQpcr,
+  importXlsxToWorkspace,
+  parseAiPatchResponse,
+  parseCsvGrid,
+  parseLocaleNumber,
+  pivotTidyCsvToPrismTable,
+  publishNotionDatabaseRow,
+  publishWorkspaceToNotion,
+  readPrismArchive,
+  readPzfx,
+  serializeCsvGrid,
+  serializeWorkspace,
+  writePrismArchive,
+  writePzfx,
+  type ElnExportOptions,
+  type ElnFormat,
+  type NotionPlotAttachment,
+  type TidyColumnMapping,
+  type TidyTargetKind,
+} from '@sigcurve/stat-data';
+import { getMcpPrompt, listMcpPrompts } from './prompts.js';
+import { listMcpResources, readMcpResource } from './resources.js';
+import {
+  resolveCanonicalPath,
+  resolveSafeWorkspacePath,
+  writeFileAtomicSafe,
+} from './security.js';
+import type { WsBridgeBroadcaster, WsBridgeEventType } from './ws-bridge.js';
+
+export const MCP_PROTOCOL_VERSION = '2025-03-26';
+export const SERVER_NAME = 'sigcurve-mcp';
+export const SERVER_VERSION = '0.1.0';
+
+export interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+export interface McpToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+export type SigCurveToolName =
+  | 'workspace_info'
+  | 'create_table'
+  | 'update_cells'
+  | 'import_file'
+  | 'export_file'
+  | 'toggle_exclusion'
+  | 'apply_transform'
+  | 'run_descriptive'
+  | 'check_assumptions'
+  | 'detect_outliers'
+  | 'run_hypothesis_test'
+  | 'run_anova_reml'
+  | 'run_survival'
+  | 'run_roc'
+  | 'run_correlation_pca'
+  | 'fit_curve'
+  | 'compare_models'
+  | 'interpolate_unknowns'
+  | 'configure_plot'
+  | 'compose_layout'
+  | 'render_plot'
+  | 'export_figure'
+  | 'eject_code'
+  | 'generate_methods'
+  | 'run_self_test'
+  | 'notion_publish'
+  | 'auto_analyze_study'
+  | 'audit_peer_review'
+  | 'critique_and_fix_figure'
+  | 'eln_export'
+  | 'notion_publish_database_row'
+  | 'notion_import'
+  | 'copy_graph_style'
+  | 'clone_family_template'
+  | 'pivot_tidy_csv'
+  | 'export_repro_bundle'
+  | 'apply_ai_patch';
+
+export interface McpToolDefinition {
+  name: SigCurveToolName;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: McpToolAnnotations;
+}
+
+export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+  // --- Workspace & I/O (6) ---
+  {
+    name: 'workspace_info',
+    description:
+      'Inspect active SigCurve workspace metadata, tables, transforms, analyses, plots, layouts, exclusions, and diagnostics.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeResults: { type: 'boolean', description: 'Include computed analysis summary (default false)' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'create_table',
+    description:
+      'Create any of the 8 Prism-compatible DataTable archetypes (xy, column, grouped, nested, contingency, survival, parts_of_whole, multiple_variables) in the active workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        table: {
+          type: 'object',
+          description: 'Full canonical DataTable object (see docs/FORMAT_SPEC.md).',
+        },
+        kind: {
+          type: 'string',
+          enum: ['xy', 'column', 'grouped', 'nested', 'contingency', 'survival', 'parts_of_whole', 'multiple_variables'],
+          description: 'Table archetype when creating from shorthand arguments.',
+        },
+        id: { type: 'string', description: 'Optional stable table ID' },
+        name: { type: 'string', description: 'Human-readable table title' },
+        xValues: { type: 'array', items: { type: ['number', 'null'] } },
+        series: { type: 'array', description: 'XY series array' },
+        columns: { type: 'array', description: 'Column / Contingency / MultipleVariables columns array' },
+        groups: { type: 'array', description: 'Grouped or Nested groups array' },
+        rowLabels: { type: 'array', items: { type: 'string' } },
+        arms: { type: 'array', description: 'Survival arms array' },
+        slices: { type: 'array', description: 'Parts-of-whole slices array' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'update_cells',
+    description:
+      'Batch-update numeric or string cells in an existing DataTable and re-evaluate the reactive DAG.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableId: { type: 'string', description: 'Target DataTable ID' },
+        updates: {
+          type: 'array',
+          description: 'List of cell updates',
+          items: {
+            type: 'object',
+            properties: {
+              columnId: { type: 'string' },
+              subcolumnIndex: { type: 'integer', minimum: 0 },
+              rowIndex: { type: 'integer', minimum: 0 },
+              value: { type: ['number', 'string', 'null'] },
+            },
+            required: ['columnId', 'rowIndex', 'value'],
+          },
+        },
+      },
+      required: ['tableId', 'updates'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'import_file',
+    description:
+      'Import a .sigcurve.json, .sigcurve, GraphPad Prism .pzfx / .prism, Excel .xlsx, CSV/TSV, FlowCyto .pzfx, or plate-reader/qPCR file (or a built-in fixtureId) into the active workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Workspace-contained path to file to import' },
+        fixtureId: { type: 'string', description: 'Optional built-in biomedical fixture ID (e.g., dose-response-ic50, nested-superplot)' },
+        tableKind: {
+          type: 'string',
+          enum: ['xy', 'column', 'grouped', 'nested', 'contingency', 'survival', 'parts_of_whole', 'multiple_variables'],
+          description: 'Optional table archetype hint for CSV/TSV/XLSX imports',
+        },
+        merge: { type: 'boolean', description: 'Append imported tables into active workspace instead of replacing (default false)' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'export_file',
+    description:
+      'Export or convert the active workspace (or a single table) atomically to .sigcurve.json, .pzfx, .prism, .xlsx, .csv, or .tsv inside the workspace root.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Workspace-contained destination path' },
+        format: {
+          type: 'string',
+          enum: ['sigcurve', 'pzfx', 'prism', 'xlsx', 'csv', 'tsv'],
+          description: 'Output format (auto-inferred from filePath extension if omitted)',
+        },
+        tableId: { type: 'string', description: 'Specific table ID for single-table CSV/TSV export' },
+        stripComputedSnapshot: { type: 'boolean', description: 'Strip cached DAG snapshot for clean Git diffs (default false)' },
+      },
+      required: ['filePath'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'toggle_exclusion',
+    description:
+      'Non-destructively exclude or restore a cell observation with recorded audit rationale and source (manual, rout, grubbs). Raw values are never deleted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableId: { type: 'string' },
+        columnId: { type: 'string' },
+        subcolumnIndex: { type: 'integer', minimum: 0 },
+        rowIndex: { type: 'integer', minimum: 0 },
+        active: { type: 'boolean', description: 'Explicit active state; toggles existing state if omitted' },
+        source: { type: 'string', enum: ['manual', 'rout', 'grubbs'] },
+        reason: { type: 'string' },
+        ruleDetail: { type: 'string' },
+      },
+      required: ['tableId', 'columnId', 'rowIndex'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+
+  // --- Transforms & Statistics (9) ---
+  {
+    name: 'apply_transform',
+    description:
+      'Add and evaluate a reactive TransformNode (log10, ln, normalize_0_100, baseline_subtract, fold_change, ddCt, prune_rows, formula_col) chained from a table or upstream transform.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        sourceId: { type: 'string', description: 'Upstream table or transform ID (defaults to first table)' },
+        steps: { type: 'array', items: { type: 'object' }, description: 'Ordered TransformStep[] list' },
+      },
+      required: ['steps'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'run_descriptive',
+    description:
+      'Compute descriptive statistics (mean, SD, SEM, median, IQR, 95% CI, geometric mean/SD factor, CV%, skewness, kurtosis) on a table.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        columnIds: { type: 'array', items: { type: 'string' } },
+        alpha: { type: 'number' },
+        ciLevel: { type: 'number' },
+        saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default false)' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'check_assumptions',
+    description:
+      'Run normality (Shapiro-Wilk AS R94, D-Agostino-Pearson K², Anderson-Darling A², lognormality AICc) and homoscedasticity (Brown-Forsythe, Levene, Bartlett) diagnostics.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        columnIds: { type: 'array', items: { type: 'string' } },
+        alpha: { type: 'number' },
+        tests: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['shapiro_wilk', 'dagostino_pearson', 'anderson_darling', 'lognormality', 'brown_forsythe', 'levene', 'bartlett'],
+          },
+        },
+        saveAnalysis: { type: 'boolean' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'detect_outliers',
+    description:
+      'Detect outliers via Motulsky-Brown ROUT (Q% FDR) or Grubbs ESD, optionally recording non-destructive exclusions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        method: { type: 'string', enum: ['rout', 'grubbs'] },
+        qPercent: { type: 'number', description: 'ROUT Q% threshold (default 1.0)' },
+        alpha: { type: 'number', description: 'Grubbs alpha (default 0.05)' },
+        columnIds: { type: 'array', items: { type: 'string' } },
+        autoExclude: { type: 'boolean', description: 'Record flagged outliers as non-destructive CellExclusion entries (default false)' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_hypothesis_test',
+    description:
+      'Run 1-sample (one_sample_t, wilcoxon_signed_rank), 2-sample (student_t, welch_t, paired_t, ratio_paired_t, mann_whitney, wilcoxon_signed_rank), or contingency (fisher_exact, chi_square, chi_square_trend with Baptista-Pike exact OR CI) hypothesis tests.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        kind: { type: 'string', enum: ['one_sample_test', 'two_sample_test', 'contingency'] },
+        method: { type: 'string' },
+        groupAId: { type: 'string' },
+        groupBId: { type: 'string' },
+        hypotheticalMean: { type: 'number' },
+        tail: { type: 'string', enum: ['two_sided', 'greater', 'less'] },
+        alpha: { type: 'number' },
+        ciMethod: { type: 'string', enum: ['baptista_pike', 'woolf'] },
+        yatesCorrection: { type: 'boolean' },
+        saveAnalysis: { type: 'boolean' },
+      },
+      required: ['kind', 'method'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_anova_reml',
+    description:
+      'Run 1-way ANOVA (ordinary, welch, brown_forsythe, rm_one_way, kruskal_wallis, friedman), Type III 2-way ANOVA, REML mixed-effects for missing RM cells (Satterthwaite df), or Nested t-test / Nested 1-way ANOVA with any of the 9 post-hoc methods.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        kind: { type: 'string', enum: ['one_way_anova', 'two_way_anova', 'reml_mixed', 'nested_model'] },
+        method: { type: 'string' },
+        design: { type: 'string', enum: ['one_way_rm', 'two_way_rm_row', 'two_way_rm_column', 'two_way_rm_both'] },
+        sphericityCorrection: { type: 'string', enum: ['none', 'geisser_greenhouse', 'huynh_feldt'] },
+        dfMethod: { type: 'string', enum: ['satterthwaite', 'geisser_greenhouse'] },
+        postHoc: { type: 'object', description: 'Optional PostHocSpec (method, family, controlGroupId, alpha, fdrQ)' },
+        alpha: { type: 'number' },
+        saveAnalysis: { type: 'boolean' },
+      },
+      required: ['kind'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_survival',
+    description:
+      'Run Kaplan-Meier survival analysis with Greenwood SE, asymmetric log-log 95% CIs, Brookmeyer-Crowley median CI, risk table, Log-rank / Gehan-Breslow-Wilcoxon comparison, and Mantel-Haenszel & Log-rank Hazard Ratios.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        comparisonTest: { type: 'string', enum: ['log_rank', 'gehan_breslow_wilcoxon', 'log_rank_trend'] },
+        ciType: { type: 'string', enum: ['log_log', 'asymptotic'] },
+        alpha: { type: 'number' },
+        riskTableTimes: { type: 'array', items: { type: 'number' } },
+        saveAnalysis: { type: 'boolean' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_roc',
+    description:
+      'Compute ROC curve, trapezoidal AUC, exact DeLong or Hanley-McNeil SE & 2-curve AUC comparison, Wilson sensitivity/specificity CIs, and Youden J optimal cutoff.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        controlColumnId: { type: 'string' },
+        caseColumnId: { type: 'string' },
+        seMethod: { type: 'string', enum: ['delong', 'hanley_mcneil'] },
+        direction: { type: 'string', enum: ['higher_is_positive', 'lower_is_positive', 'auto'] },
+        alpha: { type: 'number' },
+        saveAnalysis: { type: 'boolean' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_correlation_pca',
+    description:
+      'Compute Pearson / Spearman / Kendall correlation matrices (with optional BH-FDR) or SVD PCA eigenvalues, scores, and loadings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        kind: { type: 'string', enum: ['correlation', 'pca'] },
+        method: { type: 'string', enum: ['pearson', 'spearman', 'kendall'] },
+        columnIds: { type: 'array', items: { type: 'string' } },
+        fdrAdjust: { type: 'boolean' },
+        standardize: { type: 'boolean' },
+        maxComponents: { type: 'integer', minimum: 1 },
+        groupColumnId: { type: 'string' },
+        alpha: { type: 'number' },
+        saveAnalysis: { type: 'boolean' },
+      },
+      required: ['kind'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+
+  // --- Nonlinear Regression (3) ---
+  {
+    name: 'fit_curve',
+    description:
+      'Fit a nonlinear regression curve (4PL, 5PL, Michaelis-Menten, binding, decay, growth, Deming, or safe AST custom expression) using QR-scaled multi-start Levenberg-Marquardt with asymmetric profile-likelihood 95% CIs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional AnalysisNode ID' },
+        name: { type: 'string' },
+        sourceId: { type: 'string', description: 'Target XY table or transform ID' },
+        equationId: { type: 'string', description: 'Equation ID (e.g., log_inhibitor_4pl, log_agonist_4pl, asymmetric_5pl, michaelis_menten, one_phase_decay, custom)' },
+        customExpression: { type: 'string', description: 'Safe AST expression when equationId="custom"' },
+        seriesIds: { type: 'array', items: { type: 'string' } },
+        constraints: { type: 'object', description: 'Map of parameter name -> ParameterConstraint' },
+        weighting: { type: 'string', enum: ['none', '1/Y', '1/Y2', '1/X', '1/X2', '1/SD2'] },
+        robustLoss: { type: 'string', enum: ['none', 'lorentzian', 'huber', 'tukey'] },
+        routQPercent: { type: 'number' },
+        ciMethod: { type: 'string', enum: ['profile_likelihood', 'asymptotic'] },
+        alpha: { type: 'number' },
+        saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true)' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'compare_models',
+    description:
+      'Compare two nonlinear models (e.g., 3PL vs 4PL, or shared vs separate IC50) via exact extra sum-of-squares F-test and AICc Akaike weights.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        nullEquationId: { type: 'string', description: 'Simpler / null equation ID (e.g., log_inhibitor_3pl)' },
+        altEquationId: { type: 'string', description: 'Alternative equation ID (e.g., log_inhibitor_4pl)' },
+        seriesId: { type: 'string' },
+        method: { type: 'string', enum: ['extra_ss_f', 'aicc'] },
+        alpha: { type: 'number' },
+      },
+      required: ['nullEquationId', 'altEquationId'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'interpolate_unknowns',
+    description:
+      'Interpolate unknown X from observed Y (or Y from X) with confidence intervals using a fitted nonlinear regression analysis.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        analysisId: { type: 'string', description: 'Existing nonlinear_regression AnalysisNode ID (defaults to first NLReg analysis)' },
+        seriesId: { type: 'string' },
+        direction: { type: 'string', enum: ['x_from_y', 'y_from_x'] },
+        values: { type: 'array', items: { type: 'number' } },
+      },
+      required: ['direction', 'values'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+
+  // --- Figures & Multimodal Vision (4) ---
+  {
+    name: 'configure_plot',
+    description:
+      'Create or update a publication PlotSpec (representation defaults to points_mean_sd, physical mm size, colorblind-safe Okabe-Ito palette, axes, brackets, SuperPlot/Survival options).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        title: { type: 'string' },
+        sourceId: { type: 'string' },
+        kind: {
+          type: 'string',
+          enum: ['xy', 'column', 'grouped', 'superplot', 'survival', 'roc', 'contingency', 'parts_of_whole', 'heatmap', 'pca_biplot', 'qq'],
+        },
+        analysisIds: { type: 'array', items: { type: 'string' } },
+        representation: {
+          type: 'string',
+          enum: ['points_mean_sd', 'points_mean_sem', 'points_median_iqr', 'bar_points_sd', 'bar_points_sem', 'bar_only', 'box_points', 'violin_points', 'raincloud', 'superplot', 'before_after'],
+        },
+        errorBar: { type: 'string', enum: ['sd', 'sem', 'ci95', 'iqr', 'range', 'none'] },
+        palette: {
+          type: 'string',
+          enum: ['okabe_ito', 'viridis', 'nature_npg', 'science_aaas', 'lancet', 'prism_classic', 'tol_bright', 'grayscale', 'custom'],
+        },
+        journalPreset: { type: 'string' },
+        widthMm: { type: 'number' },
+        heightMm: { type: 'number' },
+        xTitle: { type: 'string' },
+        yTitle: { type: 'string' },
+        xScale: { type: 'string', enum: ['linear', 'log10', 'log2', 'ln'] },
+        yScale: { type: 'string', enum: ['linear', 'log10', 'log2', 'ln'] },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'compose_layout',
+    description:
+      'Create or update a Multi-Panel Figure Composer LayoutSpec artboard referencing live workspace PlotSpecs with exact physical-mm journal presets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        journalPreset: { type: 'string', description: 'e.g. nature-2col, cell-2col, science-2col, pnas-2col, elife-2col' },
+        widthMm: { type: 'number' },
+        heightMm: { type: 'number' },
+        plotIds: { type: 'array', items: { type: 'string' }, description: 'Convenience auto-grid panel placement for plot IDs' },
+        panels: { type: 'array', items: { type: 'object' }, description: 'Explicit LayoutPanel[] placements' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'render_plot',
+    description:
+      'Render a PlotSpec or multi-panel LayoutSpec using the pure-TS headless software rasterizer and return a native multimodal image/png content block for visual AI inspection (zero Chromium dependency).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plotId: { type: 'string', description: 'PlotSpec ID (defaults to first plot; auto-creates default plot if workspace has none)' },
+        layoutId: { type: 'string', description: 'Optional LayoutSpec ID to render a multi-panel figure' },
+        dpi: { type: 'number', description: 'Raster DPI (72..600, default 150 for fast crisp AI vision)' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'export_figure',
+    description:
+      'Export a PlotSpec or LayoutSpec atomically to Illustrator-clean Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, or 300/600 DPI PNG/TIFF inside the workspace root.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Workspace-contained output path' },
+        format: { type: 'string', enum: ['svg', 'pdf', 'eps', 'png', 'tiff'] },
+        plotId: { type: 'string' },
+        layoutId: { type: 'string' },
+        dpi: { type: 'number', description: 'Raster DPI for PNG/TIFF (default 300)' },
+      },
+      required: ['filePath'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+
+  // --- Reproducibility & Notion ELN (4) ---
+  {
+    name: 'eject_code',
+    description:
+      'Compile the active workspace table, analysis, and figure into a standalone reproducible R (ggplot2 + ggprism + drc/emmeans/survival) or Python (matplotlib + scipy/statsmodels/lifelines) script.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        language: { type: 'string', enum: ['r', 'python', 'both'] },
+        tableId: { type: 'string' },
+        analysisId: { type: 'string' },
+        plotId: { type: 'string' },
+      },
+      required: ['language'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'generate_methods',
+    description:
+      'Generate accurate, journal-ready statistical Methods prose citing exact test specifications, alpha, multiplicity adjustments, exclusions, and n.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        analysisId: { type: 'string', description: 'Optional specific analysis ID' },
+        softwareVersion: { type: 'string' },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'run_self_test',
+    description:
+      'Run SigCurve deterministic NIST StRD + R/SciPy golden numerical verification battery directly on the active engine.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        categories: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['nist_strd', 'nlreg_pharma', 'math_distributions', 'biostatistics'],
+          },
+          description: 'Optional subset of self-test categories to filter',
+        },
+        includeExtendedStats: {
+          type: 'boolean',
+          description: 'Include extended biostatistics checks (default true)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'notion_publish',
+    description:
+      'Export Notion Markdown/LaTeX locally (mode="export") or publish a rich Notion ELN page + multipart PNG figures to https://api.notion.com using NOTION_TOKEN or SIGCURVE_NOTION_TOKEN env vars (mode="publish").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['export', 'publish'], description: 'Default "export" (offline-safe) unless target page/database is supplied' },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        embedUrl: { type: 'string' },
+        parentPageId: { type: 'string' },
+        databaseId: { type: 'string' },
+        appendToPageId: { type: 'string' },
+        includePlots: { type: 'boolean', description: 'Render and attach PNG plots when publishing (default true)' },
+        tokenEnvVar: {
+          type: 'string',
+          enum: ['NOTION_TOKEN', 'SIGCURVE_NOTION_TOKEN'],
+          description: 'Environment variable storing Notion integration token (never pass raw secret in arguments)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+
+  // --- Agentic Science & Multi-ELN (6) ---
+  {
+    name: 'auto_analyze_study',
+    description:
+      'Run deterministic assumption-aware autoAnalyzeTable() on a table to select the optimal statistical test or nonlinear curve fit and publication plot, optionally applying it atomically to the workspace and broadcasting a live :47841 update.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableId: { type: 'string', description: 'Target table ID (defaults to first table in workspace)' },
+        apply: {
+          type: 'boolean',
+          description: 'Apply chosen analysis & optimal publication plot to active workspace and broadcast live WS update (default true)',
+        },
+        alpha: { type: 'number', description: 'Significance threshold alpha (default 0.05)' },
+        preferNonparametric: { type: 'boolean', description: 'Prefer rank-based nonparametric inference when applicable' },
+        intent: {
+          type: 'string',
+          enum: ['auto', 'roc', 'dose_response', 'regression', 'pca', 'correlation'],
+          description: 'Optional analytical intent hint (default "auto")',
+        },
+        routQPercent: { type: 'number', description: 'ROUT outlier Q% screening threshold (default 1.0)' },
+        journalPreset: { type: 'string', description: 'Optional journal figure preset (e.g. nature-1col, nature-2col, cell-1col)' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'audit_peer_review',
+    description:
+      'Run Reviewer #2 pre-submission study integrity audit (auditStudyIntegrity: 0-100 score, Grade A-F across 10 journal criteria) and optionally apply all safe automated fixes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        applySafeFixes: {
+          type: 'boolean',
+          description: 'Automatically apply safe Reviewer #2 fixes (bar-only upgrade, colorblind palette, mismatched test fixes) and re-evaluate workspace (default false)',
+        },
+        minScore: {
+          type: 'number',
+          description: 'Target minimum score threshold for pass/fail gate reporting (default 80)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'critique_and_fix_figure',
+    description:
+      'Run programmatic figure layout critique (proposeFigureCritique) on a PlotSpec SceneDocument, optionally apply plotPatch fixes, and return native multimodal before/after image/png visual confirmation blocks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plotId: { type: 'string', description: 'Target PlotSpec ID (defaults to first workspace plot)' },
+        applyFixes: {
+          type: 'boolean',
+          description: 'Apply proposed plotPatch fixes to the workspace PlotSpec and push live WS update (default false)',
+        },
+        issueIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of critique issue IDs to apply when applyFixes=true (applies all if omitted)',
+        },
+        includeVisualConfirmation: {
+          type: 'boolean',
+          description: 'Include rendered before (and after when applyFixes=true) image/png blocks for AI visual QA (default true)',
+        },
+        dpi: { type: 'number', description: 'Raster DPI for visual confirmation PNGs (72..300, default 120)' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'eln_export',
+    description:
+      'Export the active workspace to Notion, Obsidian Vault, Benchling, eLabFTW, open-standard RO-Crate 1.1 .eln ZIP archive, Quarto (.qmd), Jupyter (.ipynb), or Overleaf LaTeX (.tex), either returning structured payload or writing safely inside the workspace root.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: {
+          type: 'string',
+          enum: ['notion', 'obsidian', 'benchling', 'elabftw', 'ro-crate-eln', 'ro-crate', 'quarto', 'jupyter', 'latex'],
+          description: 'Target ELN / reproducible publishing format',
+        },
+        outPath: {
+          type: 'string',
+          description: 'Optional workspace-contained output file path; returns structured payload in memory when omitted',
+        },
+        writeAttachments: {
+          type: 'boolean',
+          description: 'When outPath is set, also write sidecar bundle attachments (SVG/PNG/JSON) safely next to outPath (default true)',
+        },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        author: { type: 'string' },
+        plotId: { type: 'string' },
+        layoutId: { type: 'string' },
+        quartoEngine: { type: 'string', enum: ['r', 'python', 'both'] },
+        embedUrl: { type: 'string' },
+        notionDatabaseId: { type: 'string' },
+        includePng: { type: 'boolean' },
+        pngDpi: { type: 'number' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['format'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'notion_publish_database_row',
+    description:
+      'Publish a structured experiment row (Assay Type, Headline Metric, Primary p-value, Sample Size, Integrity/Assumptions) + statistical tables + Methods + collapsible R/Python code + multipart PNG figures directly to a Notion Database using $NOTION_TOKEN.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        databaseId: { type: 'string', description: '32-hex Notion Database UUID' },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        embedUrl: { type: 'string' },
+        titlePropertyName: { type: 'string', description: 'Database title property name (default "Name")' },
+        includePlots: { type: 'boolean', description: 'Render and multipart-upload PNG figures (default true)' },
+        includeCodeToggles: { type: 'boolean', description: 'Include collapsible R and Python code toggles (default true)' },
+        dryRun: {
+          type: 'boolean',
+          description: 'Build and validate the Notion Database Row payload locally without network requests or NOTION_TOKEN (default false)',
+        },
+        tokenEnvVar: {
+          type: 'string',
+          enum: ['NOTION_TOKEN', 'SIGCURVE_NOTION_TOKEN'],
+          description: 'Environment variable storing Notion integration token (never pass raw secret in arguments)',
+        },
+      },
+      required: ['databaseId'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: 'notion_import',
+    description:
+      'Import a Notion Markdown pipe-table or Notion Database Query JSON (inline string/object or workspace-contained filePath) directly into the active SigCurve workspace as a schema-valid DataTable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        input: {
+          type: ['string', 'object'],
+          description: 'Raw Notion Markdown pipe-table string or Notion Database Query JSON string/object',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Optional workspace-contained .md or .json file containing Notion table data',
+        },
+        tableName: { type: 'string', description: 'Override imported DataTable name' },
+        tableId: { type: 'string', description: 'Override imported DataTable ID' },
+        preferredKind: {
+          type: 'string',
+          enum: ['auto', 'xy', 'column', 'multiple_variables'],
+          description: 'Optional target DataTable archetype (default "auto")',
+        },
+        replaceWorkspace: {
+          type: 'boolean',
+          description: 'Replace active workspace with a fresh workspace containing only the imported table (default false)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+
+  // --- Prism Magic, Tidy R/Python Pivot, Repro Bundle & AI Subscriptions (5) ---
+  {
+    name: 'copy_graph_style',
+    description:
+      'Prism "Magic" — copy visual style attributes (palette, representation, error bars, journal dimensions, typography, legend, axis grid/ticks, bracket & series styles) from a source plotId onto a target plotId or "all" workspace plots.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourcePlotId: {
+          type: 'string',
+          description: 'Source PlotSpec ID to copy style from (defaults to first plot in workspace)',
+        },
+        plotId: {
+          type: 'string',
+          description: 'Alias for sourcePlotId when copying from a specific plot',
+        },
+        targetPlotId: {
+          type: 'string',
+          description: 'Target PlotSpec ID or "all" to apply copied style across all other plots (default "all")',
+        },
+        includeDimensions: {
+          type: 'boolean',
+          description: 'Copy widthMm, heightMm, and journalPreset (default true)',
+        },
+        includeAxisFormatting: {
+          type: 'boolean',
+          description: 'Copy axis grid, minor ticks, and tick format while keeping target axis titles/scales (default true)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'clone_family_template',
+    description:
+      'Duplicate a Prism DataTable and its entire linked family (chained transforms, linked analyses, and linked plots with remapped IDs) onto a new table template, optionally clearing cell values for a fresh plate.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableId: {
+          type: 'string',
+          description: 'Source DataTable ID to clone (defaults to first table in workspace)',
+        },
+        newTableName: {
+          type: 'string',
+          description: 'Optional display name for the cloned table (defaults to "<source> (Copy)")',
+        },
+        clearData: {
+          type: 'boolean',
+          description: 'Clear cell measurement values in the cloned table while preserving table headers/structure for a new plate (default false)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'pivot_tidy_csv',
+    description:
+      'Auto-detect and pivot a tidy long-format R/pandas CSV (inline csvText or workspace-contained filePath) into a Prism xy, column, grouped, or nested (SuperPlot) DataTable in the active workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        csvText: {
+          type: 'string',
+          description: 'Inline tidy long-format CSV/TSV text',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Workspace-contained path to a tidy CSV/TSV file',
+        },
+        targetKind: {
+          type: 'string',
+          enum: ['xy', 'column', 'grouped', 'nested'],
+          description: 'Override auto-detected Prism DataTable archetype',
+        },
+        valueColumn: { type: 'string', description: 'Override numeric response/value column header' },
+        groupColumn: { type: 'string', description: 'Override group/treatment/series column header' },
+        xOrRowColumn: { type: 'string', description: 'Override numeric X (xy) or row factor (grouped) column header' },
+        batchOrReplicateColumn: {
+          type: 'string',
+          description: 'Override donor/batch/replicate column header (for nested SuperPlots or replicates)',
+        },
+        tableName: { type: 'string', description: 'Optional display name for the pivoted table' },
+        tableId: { type: 'string', description: 'Optional stable table ID override' },
+        replaceWorkspace: {
+          type: 'boolean',
+          description: 'Replace active workspace with a fresh workspace containing the pivoted table (default false)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'export_repro_bundle',
+    description:
+      'Export a self-contained reproducible .zip archive (data.csv, analysis.R, analysis.py, figure.svg, methods.txt, run_batch.sh, README_REPRODUCE.md, workspace.sigcurve.json) safely inside workspace root or as base64.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outPath: {
+          type: 'string',
+          description: 'Optional workspace-contained output .zip path (returns base64 archive when omitted)',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Alias for outPath',
+        },
+        tableId: { type: 'string' },
+        analysisId: { type: 'string' },
+        plotId: { type: 'string' },
+        layoutId: { type: 'string' },
+        title: { type: 'string' },
+        author: { type: 'string' },
+        includeWorkspaceJson: {
+          type: 'boolean',
+          description: 'Include canonical workspace.sigcurve.json template inside the bundle (default true)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'apply_ai_patch',
+    description:
+      'Validate and apply a structured AI JSON patch (sigcurve-patch-v1 from Claude.ai, ChatGPT, Gemini, or local Ollama) to the active workspace using strict allow-list validation and live :47841 canvas sync.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rawText: {
+          type: 'string',
+          description: 'Raw AI reply text containing a fenced JSON patch or raw JSON string',
+        },
+        patch: {
+          type: 'object',
+          description: 'Structured sigcurve-patch-v1 JSON object (alternative to rawText)',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+] as const;
+
+export const ALL_SIGCURVE_TOOL_NAMES: readonly SigCurveToolName[] = SIGCURVE_TOOL_DEFINITIONS.map(
+  (t) => t.name,
+);
+
+// ---------------------------------------------------------------------------
+// Shared Workspace File I/O & Scene Compilation Helpers
+// ---------------------------------------------------------------------------
+
+export function inferDefaultPlotKind(table: DataTable): PlotKind {
+  switch (table.kind) {
+    case 'xy':
+      return 'xy';
+    case 'grouped':
+      return 'grouped';
+    case 'nested':
+      return 'superplot';
+    case 'survival':
+      return 'survival';
+    case 'contingency':
+      return 'contingency';
+    case 'parts_of_whole':
+      return 'parts_of_whole';
+    case 'multiple_variables':
+      return 'pca_biplot';
+    default:
+      return 'column';
+  }
+}
+
+export function importCsvTextToWorkspace(
+  text: string,
+  options: { name?: string; tableKind?: TableKind; now?: string } = {},
+): SigCurveWorkspace {
+  const now = options.now ?? new Date().toISOString();
+  const grid = parseCsvGrid(text);
+  const ws = createEmptyWorkspace({
+    id: `ws-csv-${crypto.randomBytes(3).toString('hex')}`,
+    name: options.name ?? 'CSV Import',
+    now,
+  });
+
+  if (grid.headers.length === 0) return ws;
+
+  const colCount = grid.headers.length;
+  const colNumeric = Array.from({ length: colCount }, (_, c) => {
+    let parsed = 0;
+    let nonEmpty = 0;
+    for (const row of grid.rows) {
+      const cell = (row[c] ?? '').trim();
+      if (!cell) continue;
+      nonEmpty++;
+      if (parseLocaleNumber(cell, grid.decimalSeparator) !== null) parsed++;
+    }
+    return nonEmpty > 0 && parsed === nonEmpty;
+  });
+
+  const hasTextCol = colNumeric.some((isNum) => !isNum);
+  const targetKind: TableKind =
+    options.tableKind ??
+    (hasTextCol
+      ? 'multiple_variables'
+      : colCount >= 2 && /^(x|conc|dose|log|time)/i.test(grid.headers[0] ?? '')
+        ? 'xy'
+        : 'column');
+
+  if (targetKind === 'xy' && colCount >= 2) {
+    const xy: XYTable = {
+      id: 'tbl-csv-1',
+      name: options.name ?? 'Imported XY Data',
+      kind: 'xy',
+      xTitle: grid.headers[0],
+      xFormat: 'numbers',
+      xValues: grid.rows.map((r) => parseLocaleNumber(r[0] ?? '', grid.decimalSeparator)),
+      subcolumnFormat: 'replicates',
+      subcolumnCount: 1,
+      series: grid.headers.slice(1).map((h, idx) => ({
+        id: `ser-${idx + 1}`,
+        name: h,
+        subcolumns: [grid.rows.map((r) => parseLocaleNumber(r[idx + 1] ?? '', grid.decimalSeparator))],
+      })),
+      exclusions: [],
+    };
+    ws.tables.push(xy);
+  } else if (targetKind === 'multiple_variables') {
+    ws.tables.push({
+      id: 'tbl-csv-1',
+      name: options.name ?? 'Imported Table',
+      kind: 'multiple_variables',
+      columns: grid.headers.map((h, idx) => ({
+        id: `col-${idx + 1}`,
+        name: h,
+        kind: colNumeric[idx] ? 'numeric' : 'categorical',
+        values: grid.rows.map((r) => {
+          const raw = (r[idx] ?? '').trim();
+          if (!raw) return null;
+          return colNumeric[idx] ? parseLocaleNumber(raw, grid.decimalSeparator) : raw;
+        }),
+      })),
+      exclusions: [],
+    });
+  } else {
+    const colTbl: ColumnTable = {
+      id: 'tbl-csv-1',
+      name: options.name ?? 'Imported Column Data',
+      kind: 'column',
+      columns: grid.headers.map((h, idx) => ({
+        id: `col-${idx + 1}`,
+        name: h,
+        values: grid.rows.map((r) => parseLocaleNumber(r[idx] ?? '', grid.decimalSeparator)),
+      })),
+      exclusions: [],
+    };
+    ws.tables.push(colTbl);
+  }
+
+  return ws;
+}
+
+export function loadWorkspaceFromPath(
+  filePath: string,
+  options: { tableKind?: TableKind } = {},
+): { workspace: SigCurveWorkspace; detectedFormat: string; warnings: string[] } {
+  const lower = filePath.toLowerCase();
+  const baseName = path.basename(filePath, path.extname(filePath));
+
+  if (lower.endsWith('.sigcurve.json') || lower.endsWith('.sigcurve') || lower.endsWith('.json')) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    return { workspace: deserializeWorkspace(text), detectedFormat: 'sigcurve', warnings: [] };
+  }
+  if (lower.endsWith('.pzfx')) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    const res = readPzfx(text, { workspaceName: baseName });
+    return { workspace: res.workspace, detectedFormat: 'pzfx', warnings: res.warnings };
+  }
+  if (lower.endsWith('.prism')) {
+    const bytes = new Uint8Array(fs.readFileSync(filePath));
+    const res = readPrismArchive(bytes, { workspaceName: baseName });
+    return { workspace: res.workspace, detectedFormat: 'prism', warnings: res.warnings };
+  }
+  if (lower.endsWith('.xlsx')) {
+    const bytes = new Uint8Array(fs.readFileSync(filePath));
+    const ws = importXlsxToWorkspace(bytes, {
+      tableKind: options.tableKind,
+      workspaceName: baseName,
+    });
+    return { workspace: ws, detectedFormat: 'xlsx', warnings: [] };
+  }
+
+  // Text-based files: check instrument plate-reader / QuantStudio signatures before generic CSV/TSV
+  const text = fs.readFileSync(filePath, 'utf8');
+  const instrument = detectInstrumentFormat(text);
+  if (instrument !== 'unknown') {
+    const imported = importPlateOrQpcr(text);
+    const ws = createEmptyWorkspace({
+      id: `ws-${instrument}`,
+      name: baseName,
+    });
+    ws.tables.push(...imported.tables);
+    return {
+      workspace: ws,
+      detectedFormat: instrument,
+      warnings: imported.warnings,
+    };
+  }
+
+  return {
+    workspace: importCsvTextToWorkspace(text, {
+      name: baseName,
+      tableKind: options.tableKind,
+    }),
+    detectedFormat: lower.endsWith('.tsv') ? 'tsv' : 'csv',
+    warnings: [],
+  };
+}
+
+export function serializeTableToCsvText(table: DataTable, delimiter: ',' | '\t' = ','): string {
+  const sheet = dataTableToXlsxSheet(table);
+  if (sheet.rows.length === 0) return '';
+  const headers = sheet.rows[0].map((v) => (v === null ? '' : String(v)));
+  const rows = sheet.rows.slice(1).map((r) => r.map((v) => (v === null ? '' : String(v))));
+  return serializeCsvGrid(headers, rows, { delimiter });
+}
+
+export function saveWorkspaceToPath(
+  workspace: SigCurveWorkspace,
+  filePath: string,
+  options: {
+    format?: 'sigcurve' | 'pzfx' | 'prism' | 'xlsx' | 'csv' | 'tsv';
+    tableId?: string;
+    stripComputedSnapshot?: boolean;
+  } = {},
+): { format: string; bytesWritten: number } {
+  const lower = filePath.toLowerCase();
+  const fmt =
+    options.format ??
+    (lower.endsWith('.pzfx')
+      ? 'pzfx'
+      : lower.endsWith('.prism')
+        ? 'prism'
+        : lower.endsWith('.xlsx')
+          ? 'xlsx'
+          : lower.endsWith('.tsv')
+            ? 'tsv'
+            : lower.endsWith('.csv')
+              ? 'csv'
+              : 'sigcurve');
+
+  let out: Uint8Array | string;
+  switch (fmt) {
+    case 'sigcurve':
+      out = serializeWorkspace(workspace, {
+        pretty: true,
+        stripComputedSnapshot: options.stripComputedSnapshot ?? false,
+      });
+      break;
+    case 'pzfx':
+      out = writePzfx(workspace);
+      break;
+    case 'prism':
+      out = writePrismArchive(workspace);
+      break;
+    case 'xlsx':
+      out = exportWorkspaceToXlsx(workspace);
+      break;
+    case 'csv':
+    case 'tsv': {
+      const tbl =
+        (options.tableId ? workspace.tables.find((t) => t.id === options.tableId) : undefined) ??
+        workspace.tables[0];
+      if (!tbl) throw new Error('Workspace contains no tables to export as CSV/TSV');
+      out = serializeTableToCsvText(tbl, fmt === 'tsv' ? '\t' : ',');
+      break;
+    }
+  }
+
+  writeFileAtomicSafe(filePath, out);
+  const bytesWritten = typeof out === 'string' ? Buffer.byteLength(out, 'utf8') : out.byteLength;
+  return { format: fmt, bytesWritten };
+}
+
+export function buildSceneForWorkspace(
+  workspace: SigCurveWorkspace,
+  options: { plotId?: string; layoutId?: string; journalPreset?: JournalPresetId } = {},
+): { scene: SceneDocument; targetType: 'plot' | 'layout'; targetId: string } {
+  const evaluated = workspace.computedSnapshot
+    ? workspace
+    : { ...workspace, computedSnapshot: evaluateWorkspace(workspace).snapshot };
+
+  if (options.layoutId) {
+    const layout = evaluated.layouts.find((l) => l.id === options.layoutId);
+    if (!layout) throw new Error(`Layout "${options.layoutId}" not found in workspace`);
+    return {
+      scene: buildLayoutScene(layout, evaluated),
+      targetType: 'layout',
+      targetId: layout.id,
+    };
+  }
+
+  let plot = options.plotId
+    ? evaluated.plots.find((p) => p.id === options.plotId)
+    : evaluated.plots[0];
+
+  if (!plot) {
+    const tbl = evaluated.tables[0];
+    if (!tbl) throw new Error('Workspace contains no plots or tables to render');
+    plot = createDefaultPlotSpec({
+      id: `plot-auto-${tbl.id}`,
+      name: tbl.name,
+      title: tbl.name,
+      sourceId: tbl.id,
+      kind: inferDefaultPlotKind(tbl),
+      analysisIds: evaluated.analyses.filter((a) => a.sourceId === tbl.id).map((a) => a.id),
+      journalPreset: options.journalPreset,
+    });
+  }
+
+  if (options.journalPreset) {
+    const preset = getJournalPreset(options.journalPreset);
+    plot = {
+      ...plot,
+      journalPreset: preset.id,
+      widthMm: preset.widthMm,
+      heightMm: preset.defaultHeightMm,
+    };
+  }
+
+  const resolvedTable =
+    evaluated.computedSnapshot?.derivedTables?.[plot.sourceId] ??
+    evaluated.tables.find((t) => t.id === plot.sourceId) ??
+    evaluated.tables[0];
+  if (!resolvedTable) {
+    throw new Error(`Source table "${plot.sourceId}" not found for plot "${plot.id}"`);
+  }
+
+  const linkedResults: AnalysisResult[] = [];
+  for (const aid of plot.analysisIds) {
+    const res = evaluated.computedSnapshot?.results?.[aid];
+    if (res) linkedResults.push(res);
+  }
+  if (linkedResults.length === 0 && evaluated.computedSnapshot?.results) {
+    for (const a of evaluated.analyses) {
+      if (a.sourceId === plot.sourceId && evaluated.computedSnapshot.results[a.id]) {
+        linkedResults.push(evaluated.computedSnapshot.results[a.id]!);
+      }
+    }
+  }
+
+  return {
+    scene: buildPlotScene(plot, resolvedTable, linkedResults),
+    targetType: 'plot',
+    targetId: plot.id,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// SigCurve MCP Engine
+// ---------------------------------------------------------------------------
+
+export interface McpServerOptions {
+  workspaceRoot?: string;
+  wsBridge?: WsBridgeBroadcaster;
+  preloadStarterFixture?: boolean;
+  notionFetch?: typeof fetch;
+}
+
+export class SigCurveMcpEngine {
+  readonly workspaceRoot: string;
+  private workspace: SigCurveWorkspace;
+  private readonly wsBridge?: WsBridgeBroadcaster;
+  private readonly notionFetch?: typeof fetch;
+
+  constructor(options: McpServerOptions = {}) {
+    this.workspaceRoot = resolveCanonicalPath(options.workspaceRoot ?? process.cwd());
+    this.wsBridge = options.wsBridge;
+    this.notionFetch = options.notionFetch;
+    this.workspace =
+      options.preloadStarterFixture === false
+        ? createEmptyWorkspace({ id: 'ws-session', name: 'SigCurve Session' })
+        : createDoseResponseWorkspace();
+    this.recompute();
+  }
+
+  getWorkspace(): SigCurveWorkspace {
+    return this.workspace;
+  }
+
+  setWorkspace(ws: SigCurveWorkspace): void {
+    this.workspace = ws;
+    this.recompute();
+  }
+
+  private recompute(): ReturnType<typeof evaluateWorkspace> {
+    const evalRes = evaluateWorkspace(this.workspace);
+    this.workspace = {
+      ...this.workspace,
+      updatedAt: new Date().toISOString(),
+      computedSnapshot: evalRes.snapshot,
+    };
+    return evalRes;
+  }
+
+  private emitBridge(type: WsBridgeEventType, payload: unknown): void {
+    this.wsBridge?.broadcast({
+      type,
+      timestamp: new Date().toISOString(),
+      payload,
+    });
+  }
+
+  private emitAgentActivity(
+    tool: SigCurveToolName,
+    summary: string,
+    extra: { tableId?: string; plotId?: string } = {},
+  ): void {
+    const timestamp = new Date().toISOString();
+    this.wsBridge?.broadcast({
+      type: 'agent_activity',
+      timestamp,
+      payload: {
+        tool,
+        summary,
+        timestamp,
+        ...(extra.tableId ? { tableId: extra.tableId } : {}),
+        ...(extra.plotId ? { plotId: extra.plotId } : {}),
+      },
+    });
+  }
+
+  private appendProvenance(action: string, summary: string, targetId?: string): void {
+    this.workspace.provenance.push({
+      id: `prov-${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      actor: 'agent',
+      action,
+      ...(targetId ? { targetId } : {}),
+      summary,
+    });
+  }
+
+  private resolveSourceTable(sourceId?: string): DataTable {
+    const id = sourceId ?? this.workspace.tables[0]?.id;
+    if (!id) throw new Error('Workspace contains no tables');
+    const derived = this.workspace.computedSnapshot?.derivedTables?.[id];
+    const table = derived ?? this.workspace.tables.find((t) => t.id === id);
+    if (!table) throw new Error(`Source table or transform "${id}" not found`);
+    return table;
+  }
+
+  async handleRequestAsync(rawReq: unknown): Promise<JsonRpcResponse | null> {
+    if (!rawReq || typeof rawReq !== 'object' || Array.isArray(rawReq)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: expected JSON-RPC 2.0 object' },
+      };
+    }
+
+    const req = rawReq as JsonRpcRequest;
+    const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id') || req.id === undefined;
+    if (
+      !isNotification &&
+      req.id !== null &&
+      typeof req.id !== 'string' &&
+      (typeof req.id !== 'number' || !Number.isFinite(req.id))
+    ) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: id must be string, finite number, or null' },
+      };
+    }
+    const id = req.id ?? null;
+
+    if (req.jsonrpc !== '2.0' || typeof req.method !== 'string' || req.method.length === 0) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: missing jsonrpc="2.0" or method' },
+      };
+    }
+
+    if (
+      req.params !== undefined &&
+      (req.params === null || typeof req.params !== 'object' || Array.isArray(req.params))
+    ) {
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'Invalid params: expected JSON object' },
+      };
+    }
+
+    try {
+      let result: unknown;
+      switch (req.method) {
+        case 'initialize':
+          result = {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
+            },
+            serverInfo: {
+              name: SERVER_NAME,
+              version: SERVER_VERSION,
+            },
+          };
+          break;
+
+        case 'notifications/initialized':
+          return null;
+
+        case 'ping':
+          result = {};
+          break;
+
+        case 'tools/list':
+          result = { tools: SIGCURVE_TOOL_DEFINITIONS };
+          break;
+
+        case 'tools/call': {
+          const params = req.params ?? {};
+          if (typeof params.name !== 'string' || params.name.length === 0) {
+            if (isNotification) return null;
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: tools/call requires string "name"' },
+            };
+          }
+          if (
+            params.arguments !== undefined &&
+            (params.arguments === null ||
+              typeof params.arguments !== 'object' ||
+              Array.isArray(params.arguments))
+          ) {
+            if (isNotification) return null;
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: tools/call "arguments" must be an object' },
+            };
+          }
+          const toolName = params.name as SigCurveToolName;
+          const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
+          result = await this.executeTool(toolName, toolArgs);
+          break;
+        }
+
+        case 'resources/list':
+          result = { resources: listMcpResources() };
+          break;
+
+        case 'resources/read': {
+          const uri = req.params?.uri;
+          if (typeof uri !== 'string' || uri.length === 0) {
+            if (isNotification) return null;
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: resources/read requires string "uri"' },
+            };
+          }
+          result = readMcpResource(uri, this.workspace);
+          break;
+        }
+
+        case 'prompts/list':
+          result = { prompts: listMcpPrompts() };
+          break;
+
+        case 'prompts/get': {
+          const promptName = req.params?.name;
+          if (typeof promptName !== 'string' || promptName.length === 0) {
+            if (isNotification) return null;
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: prompts/get requires string "name"' },
+            };
+          }
+          const rawPromptArgs = req.params?.arguments;
+          if (
+            rawPromptArgs !== undefined &&
+            (rawPromptArgs === null ||
+              typeof rawPromptArgs !== 'object' ||
+              Array.isArray(rawPromptArgs))
+          ) {
+            if (isNotification) return null;
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid params: prompts/get "arguments" must be an object' },
+            };
+          }
+          const promptArgs = (rawPromptArgs ?? {}) as Record<string, string | undefined>;
+          result = getMcpPrompt(promptName, promptArgs);
+          break;
+        }
+
+        default:
+          if (isNotification) return null;
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `Method not found: ${req.method}` },
+          };
+      }
+
+      if (isNotification) return null;
+      return { jsonrpc: '2.0', id, result };
+    } catch (err) {
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32000,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  async executeTool(
+    name: SigCurveToolName,
+    args: Record<string, unknown> = {},
+  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
+    try {
+      const res = await this.dispatchTool(name, args);
+      if (
+        res &&
+        typeof res === 'object' &&
+        'content' in res &&
+        Array.isArray((res as { content: unknown }).content)
+      ) {
+        return res as { content: Array<Record<string, unknown>> };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              error: err instanceof Error ? err.message : String(err),
+              tool: name,
+            }),
+          },
+        ],
+      };
+    }
+  }
+
+  private async dispatchTool(
+    name: SigCurveToolName,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    switch (name) {
+      case 'workspace_info': {
+        const includeResults = Boolean(args.includeResults);
+        return {
+          schemaVersion: this.workspace.schemaVersion,
+          id: this.workspace.id,
+          name: this.workspace.name,
+          workspaceRoot: this.workspaceRoot,
+          tables: this.workspace.tables.map((t) => ({
+            id: t.id,
+            name: t.name,
+            kind: t.kind,
+            activeExclusions: countActiveExclusions(t),
+          })),
+          transforms: this.workspace.transforms.map((tr) => ({
+            id: tr.id,
+            name: tr.name,
+            sourceId: tr.sourceId,
+            steps: tr.steps.length,
+          })),
+          analyses: this.workspace.analyses.map((a) => ({
+            id: a.id,
+            name: a.name,
+            sourceId: a.sourceId,
+            kind: a.spec.kind,
+          })),
+          plots: this.workspace.plots.map((p) => ({
+            id: p.id,
+            name: p.name,
+            kind: p.kind,
+            representation: p.representation,
+            widthMm: p.widthMm,
+            heightMm: p.heightMm,
+          })),
+          layouts: this.workspace.layouts.map((l) => ({
+            id: l.id,
+            name: l.name,
+            journalPreset: l.journalPreset,
+            panels: l.panels.length,
+          })),
+          diagnosticsCount: this.workspace.computedSnapshot?.diagnostics.length ?? 0,
+          ...(includeResults ? { results: this.workspace.computedSnapshot?.results ?? {} } : {}),
+        };
+      }
+
+      case 'create_table': {
+        let table: DataTable;
+        if (args.table && typeof args.table === 'object') {
+          table = args.table as DataTable;
+          if (!Array.isArray(table.exclusions)) {
+            table = { ...table, exclusions: [] };
+          }
+        } else {
+          const kind = (args.kind as TableKind | undefined) ?? 'column';
+          const id = (args.id as string | undefined) ?? `tbl-${crypto.randomBytes(3).toString('hex')}`;
+          const tableName = (args.name as string | undefined) ?? `Table ${this.workspace.tables.length + 1}`;
+          table = buildTableFromShorthand(kind, id, tableName, args);
+        }
+        const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
+        if (idx >= 0) this.workspace.tables[idx] = table;
+        else this.workspace.tables.push(table);
+        const summary = `Created ${table.kind} table "${table.name}"`;
+        this.appendProvenance('create_table', summary, table.id);
+        this.recompute();
+        this.emitBridge('table:update', {
+          agentAction: 'create_table',
+          summary,
+          tableId: table.id,
+          kind: table.kind,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('create_table', summary, { tableId: table.id });
+        return { ok: true, tableId: table.id, name: table.name, kind: table.kind };
+      }
+
+      case 'update_cells': {
+        const tableId = String(args.tableId ?? '');
+        const updates = Array.isArray(args.updates)
+          ? (args.updates as Array<{
+              columnId: string;
+              subcolumnIndex?: number;
+              rowIndex: number;
+              value: number | string | null;
+            }>)
+          : [];
+        const table = this.workspace.tables.find((t) => t.id === tableId);
+        if (!table) throw new Error(`Table "${tableId}" not found`);
+        let updatedCount = 0;
+        for (const u of updates) {
+          applyCellUpdate(table, u.columnId, u.subcolumnIndex ?? 0, u.rowIndex, u.value);
+          updatedCount++;
+        }
+        const summary = `Updated ${updatedCount} cell(s) in "${table.name}"`;
+        this.appendProvenance('update_cells', summary, table.id);
+        this.recompute();
+        this.emitBridge('table:update', {
+          agentAction: 'update_cells',
+          summary,
+          tableId: table.id,
+          updatedCount,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('update_cells', summary, { tableId: table.id });
+        return { ok: true, tableId: table.id, updatedCount };
+      }
+
+      case 'import_file': {
+        const merge = Boolean(args.merge);
+        let importedWs: SigCurveWorkspace;
+        let detectedFormat = 'fixture';
+        let warnings: string[] = [];
+
+        if (typeof args.fixtureId === 'string' && args.fixtureId.trim().length > 0) {
+          const fx = getFixtureWorkspace(args.fixtureId.trim());
+          if (!fx) throw new Error(`Unknown fixtureId "${args.fixtureId}"`);
+          importedWs = fx;
+        } else if (typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
+          const loaded = loadWorkspaceFromPath(safePath, {
+            tableKind: args.tableKind as TableKind | undefined,
+          });
+          importedWs = loaded.workspace;
+          detectedFormat = loaded.detectedFormat;
+          warnings = loaded.warnings;
+        } else {
+          throw new Error('import_file requires either filePath or fixtureId');
+        }
+
+        if (merge) {
+          this.workspace.tables.push(...importedWs.tables);
+          this.workspace.transforms.push(...importedWs.transforms);
+          this.workspace.analyses.push(...importedWs.analyses);
+          this.workspace.plots.push(...importedWs.plots);
+          this.workspace.layouts.push(...importedWs.layouts);
+        } else {
+          this.workspace = importedWs;
+        }
+        const summary = `Imported ${importedWs.tables.length} table(s) (${detectedFormat})`;
+        this.appendProvenance('import_file', summary);
+        this.recompute();
+        this.emitBridge('workspace:update', {
+          agentAction: 'import_file',
+          summary,
+          workspaceId: this.workspace.id,
+          tables: this.workspace.tables.length,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('import_file', summary, { tableId: importedWs.tables[0]?.id });
+        return {
+          ok: true,
+          detectedFormat,
+          workspaceId: this.workspace.id,
+          tableIds: importedWs.tables.map((t) => t.id),
+          warnings,
+        };
+      }
+
+      case 'export_file': {
+        const rawPath = String(args.filePath ?? '');
+        const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+        const saved = saveWorkspaceToPath(this.workspace, safePath, {
+          format: args.format as 'sigcurve' | 'pzfx' | 'prism' | 'xlsx' | 'csv' | 'tsv' | undefined,
+          tableId: args.tableId as string | undefined,
+          stripComputedSnapshot: Boolean(args.stripComputedSnapshot),
+        });
+        return { ok: true, path: safePath, format: saved.format, bytesWritten: saved.bytesWritten };
+      }
+
+      case 'toggle_exclusion': {
+        const tableId = String(args.tableId ?? '');
+        const table = this.workspace.tables.find((t) => t.id === tableId);
+        if (!table) throw new Error(`Table "${tableId}" not found`);
+        const ref: CellRef = {
+          columnId: String(args.columnId ?? ''),
+          subcolumnIndex: Number(args.subcolumnIndex ?? 0),
+          rowIndex: Number(args.rowIndex ?? 0),
+        };
+        const existing = table.exclusions.find(
+          (e) =>
+            e.cellRef.columnId === ref.columnId &&
+            e.cellRef.subcolumnIndex === ref.subcolumnIndex &&
+            e.cellRef.rowIndex === ref.rowIndex,
+        );
+        const desiredActive =
+          typeof args.active === 'boolean' ? args.active : existing ? !existing.active : true;
+        const entry: CellExclusion = {
+          id: existing?.id ?? `excl-${crypto.randomBytes(3).toString('hex')}`,
+          cellRef: ref,
+          active: desiredActive,
+          source: (args.source as CellExclusion['source'] | undefined) ?? existing?.source ?? 'manual',
+          reason:
+            (args.reason as string | undefined) ??
+            existing?.reason ??
+            (desiredActive ? 'Excluded via MCP agent' : 'Restored via MCP agent'),
+          ...(args.ruleDetail !== undefined ? { ruleDetail: String(args.ruleDetail) } : {}),
+          timestamp: new Date().toISOString(),
+        };
+        if (existing) {
+          Object.assign(existing, entry);
+        } else {
+          table.exclusions.push(entry);
+        }
+        const summary = `${desiredActive ? 'Excluded' : 'Restored'} cell (${ref.columnId}, sub ${ref.subcolumnIndex}, row ${ref.rowIndex})`;
+        this.appendProvenance('toggle_exclusion', summary, table.id);
+        this.recompute();
+        this.emitBridge('exclusion:toggle', {
+          agentAction: 'toggle_exclusion',
+          summary,
+          tableId: table.id,
+          exclusion: entry,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('toggle_exclusion', summary, { tableId: table.id });
+        return {
+          ok: true,
+          tableId: table.id,
+          exclusion: entry,
+          activeExclusions: countActiveExclusions(table),
+        };
+      }
+
+      case 'apply_transform': {
+        const sourceId = (args.sourceId as string | undefined) ?? this.workspace.tables[0]?.id;
+        if (!sourceId) throw new Error('No source table available for transform');
+        const id = (args.id as string | undefined) ?? `tr-${crypto.randomBytes(3).toString('hex')}`;
+        const trName = (args.name as string | undefined) ?? `Transform (${id})`;
+        const steps = (args.steps as TransformStep[]) ?? [];
+        const node: TransformNode = { id, name: trName, sourceId, steps, enabled: true };
+        const idx = this.workspace.transforms.findIndex((t) => t.id === id);
+        if (idx >= 0) this.workspace.transforms[idx] = node;
+        else this.workspace.transforms.push(node);
+        const evalRes = this.recompute();
+        if (evalRes.errors[id]) throw new Error(evalRes.errors[id]);
+        const summary = `Applied transform "${trName}" on ${sourceId}`;
+        this.appendProvenance('apply_transform', summary, id);
+        this.emitBridge('workspace:update', {
+          agentAction: 'apply_transform',
+          summary,
+          transformId: id,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('apply_transform', summary, { tableId: sourceId });
+        return {
+          ok: true,
+          transformId: id,
+          derivedTable: evalRes.snapshot.derivedTables[id],
+        };
+      }
+
+      case 'run_descriptive':
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          {
+            kind: 'descriptive',
+            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(typeof args.ciLevel === 'number' ? { ciLevel: args.ciLevel } : {}),
+          },
+          'Descriptive Statistics',
+          Boolean(args.saveAnalysis),
+        );
+
+      case 'check_assumptions':
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          {
+            kind: 'assumptions',
+            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(args.tests ? { tests: args.tests as never } : {}),
+          },
+          'Normality & Homoscedasticity Assumptions',
+          Boolean(args.saveAnalysis),
+        );
+
+      case 'detect_outliers': {
+        const table = this.resolveSourceTable(args.sourceId as string | undefined);
+        const method = (args.method as 'rout' | 'grubbs' | undefined) ?? 'rout';
+        const qPercent = typeof args.qPercent === 'number' ? args.qPercent : 1.0;
+        const alpha = typeof args.alpha === 'number' ? args.alpha : 0.05;
+        const node: AnalysisNode = {
+          id: 'adhoc-outliers',
+          name: `Outliers (${method.toUpperCase()})`,
+          sourceId: table.id,
+          enabled: true,
+          spec: {
+            kind: 'outliers',
+            method,
+            qPercent,
+            alpha,
+            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
+            autoExclude: Boolean(args.autoExclude),
+          },
+        };
+        const result = evaluateAnalysisNode(node, table);
+        let excludedCount = 0;
+        if (Boolean(args.autoExclude) && result.kind === 'outliers') {
+          const rawTable = this.workspace.tables.find((t) => t.id === table.id);
+          if (rawTable) {
+            for (const grp of result.perGroup) {
+              for (const det of grp.detected) {
+                if (!det.flagged) continue;
+                rawTable.exclusions.push({
+                  id: `excl-out-${crypto.randomBytes(3).toString('hex')}`,
+                  cellRef: {
+                    columnId: grp.groupId,
+                    subcolumnIndex: det.subcolumnIndex,
+                    rowIndex: det.rowIndex,
+                  },
+                  active: true,
+                  source: method,
+                  ruleDetail: `${method.toUpperCase()} (${method === 'rout' ? `Q = ${qPercent}%` : `alpha = ${alpha}`}, score = ${det.score.toFixed(2)})`,
+                  reason: `Flagged by ${method.toUpperCase()} outlier detection`,
+                  timestamp: new Date().toISOString(),
+                });
+                excludedCount++;
+              }
+            }
+            if (excludedCount > 0) {
+              const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${rawTable.name}"`;
+              this.recompute();
+              this.emitBridge('exclusion:toggle', {
+                agentAction: 'detect_outliers',
+                summary,
+                tableId: rawTable.id,
+                excludedCount,
+                workspace: this.workspace,
+              });
+              this.emitAgentActivity('detect_outliers', summary, { tableId: rawTable.id });
+            }
+          }
+        }
+        return { result, autoExcludedCount: excludedCount };
+      }
+
+      case 'run_hypothesis_test': {
+        const kind = String(args.kind ?? 'two_sample_test');
+        let spec: AnalysisSpec;
+        if (kind === 'one_sample_test') {
+          spec = {
+            kind: 'one_sample_test',
+            method: (args.method as 'one_sample_t' | 'wilcoxon_signed_rank') ?? 'one_sample_t',
+            hypotheticalMean: typeof args.hypotheticalMean === 'number' ? args.hypotheticalMean : 0,
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(args.tail ? { tail: args.tail as 'two_sided' | 'greater' | 'less' } : {}),
+          };
+        } else if (kind === 'contingency') {
+          spec = {
+            kind: 'contingency',
+            method: (args.method as 'fisher_exact' | 'chi_square' | 'chi_square_trend') ?? 'fisher_exact',
+            ...(typeof args.yatesCorrection === 'boolean' ? { yatesCorrection: args.yatesCorrection } : {}),
+            ...(args.ciMethod ? { ciMethod: args.ciMethod as 'baptista_pike' | 'woolf' } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          };
+        } else {
+          spec = {
+            kind: 'two_sample_test',
+            method: (args.method as never) ?? 'welch_t',
+            ...(args.groupAId ? { groupAId: String(args.groupAId) } : {}),
+            ...(args.groupBId ? { groupBId: String(args.groupBId) } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(args.tail ? { tail: args.tail as 'two_sided' | 'greater' | 'less' } : {}),
+          };
+        }
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
+          `Hypothesis Test (${String(args.method ?? kind)})`,
+          Boolean(args.saveAnalysis),
+        );
+      }
+
+      case 'run_anova_reml': {
+        const kind = String(args.kind ?? 'one_way_anova');
+        const postHoc = args.postHoc as PostHocSpec | undefined;
+        let spec: AnalysisSpec;
+        if (kind === 'two_way_anova') {
+          spec = {
+            kind: 'two_way_anova',
+            method: (args.method as never) ?? 'ordinary_type3',
+            ...(args.sphericityCorrection ? { sphericityCorrection: args.sphericityCorrection as never } : {}),
+            ...(postHoc ? { postHoc } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          };
+        } else if (kind === 'reml_mixed') {
+          spec = {
+            kind: 'reml_mixed',
+            design: (args.design as never) ?? 'two_way_rm_row',
+            ...(args.dfMethod ? { dfMethod: args.dfMethod as 'satterthwaite' | 'geisser_greenhouse' } : {}),
+            ...(postHoc ? { postHoc } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          };
+        } else if (kind === 'nested_model') {
+          spec = {
+            kind: 'nested_model',
+            method: (args.method as 'nested_t' | 'nested_one_way_anova') ?? 'nested_one_way_anova',
+            ...(postHoc ? { postHoc } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          };
+        } else {
+          spec = {
+            kind: 'one_way_anova',
+            method: (args.method as never) ?? 'ordinary',
+            ...(args.sphericityCorrection ? { sphericityCorrection: args.sphericityCorrection as never } : {}),
+            ...(postHoc ? { postHoc } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          };
+        }
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
+          `ANOVA / REML (${kind})`,
+          Boolean(args.saveAnalysis),
+        );
+      }
+
+      case 'run_survival':
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          {
+            kind: 'survival',
+            ...(args.comparisonTest ? { comparisonTest: args.comparisonTest as never } : {}),
+            ...(args.ciType ? { ciType: args.ciType as 'log_log' | 'asymptotic' } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(args.riskTableTimes ? { riskTableTimes: args.riskTableTimes as number[] } : {}),
+          },
+          'Kaplan-Meier Survival Analysis',
+          Boolean(args.saveAnalysis),
+        );
+
+      case 'run_roc':
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          {
+            kind: 'roc',
+            ...(args.controlColumnId ? { controlColumnId: String(args.controlColumnId) } : {}),
+            ...(args.caseColumnId ? { caseColumnId: String(args.caseColumnId) } : {}),
+            ...(args.seMethod ? { seMethod: args.seMethod as 'delong' | 'hanley_mcneil' } : {}),
+            ...(args.direction ? { direction: args.direction as never } : {}),
+            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          },
+          'ROC Curve Analysis',
+          Boolean(args.saveAnalysis),
+        );
+
+      case 'run_correlation_pca': {
+        const kind = String(args.kind ?? 'correlation');
+        const spec: AnalysisSpec =
+          kind === 'pca'
+            ? {
+                kind: 'pca',
+                ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
+                ...(typeof args.standardize === 'boolean' ? { standardize: args.standardize } : {}),
+                ...(typeof args.maxComponents === 'number' ? { maxComponents: args.maxComponents } : {}),
+                ...(args.groupColumnId ? { groupColumnId: String(args.groupColumnId) } : {}),
+              }
+            : {
+                kind: 'correlation',
+                method: (args.method as 'pearson' | 'spearman' | 'kendall') ?? 'pearson',
+                ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
+                ...(typeof args.fdrAdjust === 'boolean' ? { fdrAdjust: args.fdrAdjust } : {}),
+                ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+              };
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
+          kind === 'pca' ? 'Principal Component Analysis' : 'Correlation Matrix',
+          Boolean(args.saveAnalysis),
+        );
+      }
+
+      case 'fit_curve': {
+        const table = this.resolveSourceTable(args.sourceId as string | undefined);
+        const equationId = (args.equationId as EquationId | undefined) ?? 'log_inhibitor_4pl';
+        const spec: NonlinearRegressionSpec = {
+          kind: 'nonlinear_regression',
+          equationId,
+          ...(args.customExpression ? { customExpression: String(args.customExpression) } : {}),
+          ...(args.seriesIds ? { seriesIds: args.seriesIds as string[] } : {}),
+          ...(args.constraints ? { constraints: args.constraints as never } : {}),
+          ...(args.weighting ? { weighting: args.weighting as WeightingMode } : {}),
+          ...(args.robustLoss ? { robustLoss: args.robustLoss as RobustLossMode } : {}),
+          ...(typeof args.routQPercent === 'number' ? { routQPercent: args.routQPercent } : {}),
+          ciMethod: (args.ciMethod as ConfidenceIntervalMethod | undefined) ?? 'profile_likelihood',
+          alpha: typeof args.alpha === 'number' ? args.alpha : 0.05,
+        };
+        const save = args.saveAnalysis !== false;
+        const id = (args.id as string | undefined) ?? `an-fit-${equationId}`;
+        const label = (args.name as string | undefined) ?? `Nonlinear Fit (${equationId})`;
+        const out = this.runAdHocOrSavedAnalysis(table.id, spec, label, save, id, 'fit_curve');
+        if (save) {
+          const summary = `Fitted ${equationId} on "${table.name}"`;
+          this.emitBridge('curve:fit', {
+            agentAction: 'fit_curve',
+            summary,
+            analysisId: id,
+            equationId,
+            sourceId: table.id,
+            workspace: this.workspace,
+          });
+        }
+        return out;
+      }
+
+      case 'compare_models': {
+        const table = this.resolveSourceTable(args.sourceId as string | undefined);
+        if (table.kind !== 'xy') {
+          throw new Error(`compare_models requires an XY table, got "${table.kind}"`);
+        }
+        const nullEq = String(args.nullEquationId ?? 'log_inhibitor_3pl') as EquationId;
+        const altEq = String(args.altEquationId ?? 'log_inhibitor_4pl') as EquationId;
+        const series =
+          (args.seriesId ? table.series.find((s) => s.id === args.seriesId) : undefined) ??
+          table.series[0];
+        if (!series) throw new Error('XY table contains no Y series to compare');
+
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (let r = 0; r < table.xValues.length; r++) {
+          const x = table.xValues[r];
+          if (typeof x !== 'number' || !Number.isFinite(x)) continue;
+          for (let sc = 0; sc < series.subcolumns.length; sc++) {
+            const y = series.subcolumns[sc]?.[r];
+            if (typeof y === 'number' && Number.isFinite(y)) {
+              xs.push(x);
+              ys.push(y);
+            }
+          }
+        }
+        const fitNull = fitNonlinear(xs, ys, nullEq);
+        const fitAlt = fitNonlinear(xs, ys, altEq);
+        const cmp = compareModels({
+          nullModel: {
+            id: nullEq,
+            name: nullEq,
+            n: fitNull.n,
+            nFreeParams: fitNull.nFreeParams,
+            ssWeighted: fitNull.ssWeighted,
+            df: fitNull.df,
+          },
+          altModel: {
+            id: altEq,
+            name: altEq,
+            n: fitAlt.n,
+            nFreeParams: fitAlt.nFreeParams,
+            ssWeighted: fitAlt.ssWeighted,
+            df: fitAlt.df,
+          },
+          method: args.method as 'extra_ss_f' | 'aicc' | undefined,
+          alpha: typeof args.alpha === 'number' ? args.alpha : 0.05,
+        });
+        return { comparison: cmp, nullFit: { equation: nullEq, rSquared: fitNull.rSquared, aicc: fitNull.aicc }, altFit: { equation: altEq, rSquared: fitAlt.rSquared, aicc: fitAlt.aicc } };
+      }
+
+      case 'interpolate_unknowns': {
+        const direction = (args.direction as 'x_from_y' | 'y_from_x') ?? 'x_from_y';
+        const values = Array.isArray(args.values) ? (args.values as number[]) : [];
+        const analysisNode =
+          (args.analysisId
+            ? this.workspace.analyses.find((a) => a.id === args.analysisId)
+            : undefined) ??
+          this.workspace.analyses.find((a) => a.spec.kind === 'nonlinear_regression');
+        if (!analysisNode || analysisNode.spec.kind !== 'nonlinear_regression') {
+          throw new Error('No nonlinear_regression analysis found in workspace');
+        }
+        const table = this.resolveSourceTable(analysisNode.sourceId);
+        if (table.kind !== 'xy') throw new Error('Interpolation requires an XY source table');
+        const series =
+          (args.seriesId ? table.series.find((s) => s.id === args.seriesId) : undefined) ??
+          table.series[0];
+        if (!series) throw new Error('Source XY table contains no series');
+
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (let r = 0; r < table.xValues.length; r++) {
+          const x = table.xValues[r];
+          if (typeof x !== 'number' || !Number.isFinite(x)) continue;
+          for (let sc = 0; sc < series.subcolumns.length; sc++) {
+            const y = series.subcolumns[sc]?.[r];
+            if (typeof y === 'number' && Number.isFinite(y)) {
+              xs.push(x);
+              ys.push(y);
+            }
+          }
+        }
+        const fit = fitNonlinear(xs, ys, analysisNode.spec.equationId);
+        const xRange: [number, number] = [Math.min(...xs), Math.max(...xs)];
+        const points = interpolateUnknowns({
+          direction,
+          values,
+          equation: analysisNode.spec.equationId,
+          fit,
+          dataXRange: xRange,
+        });
+        return { analysisId: analysisNode.id, seriesId: series.id, direction, interpolated: points };
+      }
+
+      case 'configure_plot': {
+        const sourceId = (args.sourceId as string | undefined) ?? this.workspace.tables[0]?.id;
+        if (!sourceId) throw new Error('No source table available for plot');
+        const table = this.resolveSourceTable(sourceId);
+        const existing = args.id ? this.workspace.plots.find((p) => p.id === args.id) : undefined;
+        const preset = args.journalPreset ? getJournalPreset(String(args.journalPreset)) : undefined;
+
+        const base =
+          existing ??
+          createDefaultPlotSpec({
+            id: (args.id as string | undefined) ?? `plot-${crypto.randomBytes(3).toString('hex')}`,
+            name: (args.name as string | undefined) ?? table.name,
+            title: (args.title as string | undefined) ?? table.name,
+            sourceId,
+            kind: (args.kind as PlotKind | undefined) ?? inferDefaultPlotKind(table),
+            analysisIds:
+              (args.analysisIds as string[] | undefined) ??
+              this.workspace.analyses.filter((a) => a.sourceId === sourceId).map((a) => a.id),
+            representation: args.representation as ColumnRepresentation | undefined,
+            errorBar: args.errorBar as ErrorBarStyle | undefined,
+            palette: args.palette as PaletteId | undefined,
+            journalPreset: preset?.id,
+            widthMm: typeof args.widthMm === 'number' ? args.widthMm : preset?.widthMm,
+            heightMm: typeof args.heightMm === 'number' ? args.heightMm : preset?.defaultHeightMm,
+            xTitle: args.xTitle as string | undefined,
+            yTitle: args.yTitle as string | undefined,
+          });
+
+        const updated: PlotSpec = {
+          ...base,
+          ...(args.name ? { name: String(args.name) } : {}),
+          ...(args.title !== undefined ? { title: String(args.title) } : {}),
+          ...(args.kind ? { kind: args.kind as PlotKind } : {}),
+          ...(args.analysisIds ? { analysisIds: args.analysisIds as string[] } : {}),
+          ...(args.representation ? { representation: args.representation as ColumnRepresentation } : {}),
+          ...(args.errorBar ? { errorBar: args.errorBar as ErrorBarStyle } : {}),
+          ...(args.palette ? { palette: args.palette as PaletteId } : {}),
+          ...(preset ? { journalPreset: preset.id, widthMm: preset.widthMm, heightMm: preset.defaultHeightMm } : {}),
+          ...(typeof args.widthMm === 'number' ? { widthMm: args.widthMm } : {}),
+          ...(typeof args.heightMm === 'number' ? { heightMm: args.heightMm } : {}),
+          xAxis: {
+            ...base.xAxis,
+            ...(args.xTitle !== undefined ? { title: String(args.xTitle) } : {}),
+            ...(args.xScale ? { scale: args.xScale as PlotSpec['xAxis']['scale'] } : {}),
+          },
+          yAxis: {
+            ...base.yAxis,
+            ...(args.yTitle !== undefined ? { title: String(args.yTitle) } : {}),
+            ...(args.yScale ? { scale: args.yScale as PlotSpec['yAxis']['scale'] } : {}),
+          },
+        };
+
+        const idx = this.workspace.plots.findIndex((p) => p.id === updated.id);
+        if (idx >= 0) this.workspace.plots[idx] = updated;
+        else this.workspace.plots.push(updated);
+        const summary = `Configured plot "${updated.name}" (${updated.kind})`;
+        this.appendProvenance('configure_plot', summary, updated.id);
+        this.recompute();
+        this.emitBridge('plot:update', {
+          agentAction: 'configure_plot',
+          summary,
+          plotId: updated.id,
+          plot: updated,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('configure_plot', summary, {
+          tableId: sourceId,
+          plotId: updated.id,
+        });
+        return { ok: true, plot: updated };
+      }
+
+      case 'compose_layout': {
+        const presetId = (args.journalPreset as JournalPresetId | undefined) ?? 'nature-2col';
+        const id = (args.id as string | undefined) ?? `layout-${crypto.randomBytes(3).toString('hex')}`;
+        const name = (args.name as string | undefined) ?? 'Figure 1';
+        const base = createDefaultLayoutSpec({
+          id,
+          name,
+          journalPreset: presetId,
+          widthMm: typeof args.widthMm === 'number' ? args.widthMm : undefined,
+          heightMm: typeof args.heightMm === 'number' ? args.heightMm : undefined,
+        });
+
+        let panels: LayoutPanel[] = [];
+        if (Array.isArray(args.panels)) {
+          panels = args.panels as LayoutPanel[];
+        } else {
+          const plotIds = Array.isArray(args.plotIds)
+            ? (args.plotIds as string[])
+            : this.workspace.plots.map((p) => p.id);
+          const cols = Math.max(1, Math.min(2, plotIds.length));
+          const rows = Math.max(1, Math.ceil(plotIds.length / cols));
+          const gutter = 4;
+          const usableW = base.widthMm - base.marginMm.left - base.marginMm.right - gutter * (cols - 1);
+          const usableH = base.heightMm - base.marginMm.top - base.marginMm.bottom - gutter * (rows - 1);
+          const cellW = usableW / cols;
+          const cellH = usableH / rows;
+          panels = plotIds.map((pid, idx) => ({
+            id: `panel-${idx + 1}`,
+            plotId: pid,
+            xMm: base.marginMm.left + (idx % cols) * (cellW + gutter),
+            yMm: base.marginMm.top + Math.floor(idx / cols) * (cellH + gutter),
+            widthMm: cellW,
+            heightMm: cellH,
+          }));
+        }
+
+        const layout: LayoutSpec = { ...base, panels };
+        const idx = this.workspace.layouts.findIndex((l) => l.id === layout.id);
+        if (idx >= 0) this.workspace.layouts[idx] = layout;
+        else this.workspace.layouts.push(layout);
+        const summary = `Composed layout "${layout.name}" (${panels.length} panels)`;
+        this.appendProvenance('compose_layout', summary, layout.id);
+        this.emitBridge('layout:update', {
+          agentAction: 'compose_layout',
+          summary,
+          layoutId: layout.id,
+          layout,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('compose_layout', summary);
+        return { ok: true, layout };
+      }
+
+      case 'render_plot': {
+        const dpi = Math.max(72, Math.min(600, Number(args.dpi ?? 150)));
+        const { scene, targetType, targetId } = buildSceneForWorkspace(this.workspace, {
+          plotId: args.plotId as string | undefined,
+          layoutId: args.layoutId as string | undefined,
+        });
+        const pngBytes = exportSceneToPng(scene, { dpi });
+        const base64Png = Buffer.from(pngBytes).toString('base64');
+        const widthPx = Math.round((scene.widthMm * dpi) / 25.4);
+        const heightPx = Math.round((scene.heightMm * dpi) / 25.4);
+        return {
+          content: [
+            {
+              type: 'image',
+              data: base64Png,
+              mimeType: 'image/png',
+            },
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  targetType,
+                  targetId,
+                  widthMm: scene.widthMm,
+                  heightMm: scene.heightMm,
+                  dpi,
+                  widthPx,
+                  heightPx,
+                  byteLength: pngBytes.byteLength,
+                  layers: scene.layers.map((l) => ({ id: l.id, nodeCount: l.nodes.length })),
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      case 'export_figure': {
+        const rawPath = String(args.filePath ?? '');
+        const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+        const lower = safePath.toLowerCase();
+        const format =
+          (args.format as 'svg' | 'pdf' | 'eps' | 'png' | 'tiff' | undefined) ??
+          (lower.endsWith('.pdf')
+            ? 'pdf'
+            : lower.endsWith('.eps')
+              ? 'eps'
+              : lower.endsWith('.png')
+                ? 'png'
+                : lower.endsWith('.tif') || lower.endsWith('.tiff')
+                  ? 'tiff'
+                  : 'svg');
+        const dpi = Math.max(72, Math.min(1200, Number(args.dpi ?? 300)));
+        const { scene, targetType, targetId } = buildSceneForWorkspace(this.workspace, {
+          plotId: args.plotId as string | undefined,
+          layoutId: args.layoutId as string | undefined,
+        });
+
+        let payload: Uint8Array | string;
+        switch (format) {
+          case 'svg':
+            payload = exportSceneToSvg(scene);
+            break;
+          case 'pdf':
+            payload = exportSceneToPdf(scene);
+            break;
+          case 'eps':
+            payload = exportSceneToEps(scene);
+            break;
+          case 'png':
+            payload = exportSceneToPng(scene, { dpi });
+            break;
+          case 'tiff':
+            payload = exportSceneToTiff(scene, { dpi });
+            break;
+        }
+        writeFileAtomicSafe(safePath, payload);
+        const bytesWritten =
+          typeof payload === 'string' ? Buffer.byteLength(payload, 'utf8') : payload.byteLength;
+        return {
+          ok: true,
+          path: safePath,
+          format,
+          targetType,
+          targetId,
+          widthMm: scene.widthMm,
+          heightMm: scene.heightMm,
+          bytesWritten,
+        };
+      }
+
+      case 'eject_code': {
+        const lang = String(args.language ?? 'r').toLowerCase();
+        const opts = {
+          tableId: args.tableId as string | undefined,
+          analysisId: args.analysisId as string | undefined,
+          plotId: args.plotId as string | undefined,
+        };
+        if (lang === 'both') {
+          return {
+            r: ejectToRScript(this.workspace, opts),
+            python: ejectToPythonScript(this.workspace, opts),
+          };
+        }
+        if (lang === 'python' || lang === 'py') {
+          return { language: 'python', code: ejectToPythonScript(this.workspace, opts) };
+        }
+        return { language: 'r', code: ejectToRScript(this.workspace, opts) };
+      }
+
+      case 'generate_methods': {
+        const evalRes = evaluateWorkspace(this.workspace);
+        const methods = generateWorkspaceMethodsSection(
+          this.workspace,
+          evalRes.snapshot.results,
+          evalRes.resolvedTables,
+          { softwareVersion: (args.softwareVersion as string | undefined) ?? SERVER_VERSION },
+        );
+        if (typeof args.analysisId === 'string' && args.analysisId.length > 0) {
+          const single = methods.perAnalysis[args.analysisId];
+          if (!single) throw new Error(`No computed methods paragraph for analysis "${args.analysisId}"`);
+          return { analysisId: args.analysisId, paragraph: single };
+        }
+        return methods;
+      }
+
+      case 'run_self_test': {
+        const report = runScientificSelfTest({
+          engineVersion: SERVER_VERSION,
+          ...(typeof args.includeExtendedStats === 'boolean'
+            ? { includeExtendedStats: args.includeExtendedStats }
+            : {}),
+        });
+        if (Array.isArray(args.categories) && args.categories.length > 0) {
+          const allowed = new Set(args.categories.map((c) => String(c)));
+          const checks = report.checks.filter((c) => allowed.has(c.category));
+          const passedChecks = checks.filter((c) => c.passed).length;
+          const failedChecks = checks.length - passedChecks;
+          return {
+            ...report,
+            checks,
+            totalChecks: checks.length,
+            passedChecks,
+            failedChecks,
+            passed: failedChecks === 0 && checks.length > 0,
+          };
+        }
+        return report;
+      }
+
+      case 'notion_publish': {
+        const hasTarget = Boolean(args.parentPageId || args.databaseId || args.appendToPageId);
+        const mode = (args.mode as 'export' | 'publish' | undefined) ?? (hasTarget ? 'publish' : 'export');
+        const evalRes = evaluateWorkspace(this.workspace);
+        const methods = generateWorkspaceMethodsSection(
+          this.workspace,
+          evalRes.snapshot.results,
+          evalRes.resolvedTables,
+        );
+        const reportInput = {
+          workspace: this.workspace,
+          title: (args.title as string | undefined) ?? this.workspace.name,
+          notes: args.notes as string | undefined,
+          embedUrl: args.embedUrl as string | undefined,
+          methodsParagraph: methods.fullText,
+        };
+
+        if (mode === 'export') {
+          return {
+            ok: true,
+            mode: 'export',
+            markdown: exportNotionMarkdown(reportInput),
+          };
+        }
+
+        const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
+        if (envVar !== 'NOTION_TOKEN' && envVar !== 'SIGCURVE_NOTION_TOKEN') {
+          throw new Error('tokenEnvVar must be NOTION_TOKEN or SIGCURVE_NOTION_TOKEN');
+        }
+        const token = process.env[envVar] ?? process.env.SIGCURVE_NOTION_TOKEN ?? process.env.NOTION_TOKEN;
+        if (!token || token.trim().length === 0) {
+          throw new Error(
+            `Missing Notion API secret in environment variable ${envVar}. Export ${envVar} before publishing.`,
+          );
+        }
+
+        const plots: NotionPlotAttachment[] = [];
+        if (args.includePlots !== false && this.workspace.plots.length > 0) {
+          for (const p of this.workspace.plots.slice(0, 4)) {
+            const { scene } = buildSceneForWorkspace(this.workspace, { plotId: p.id });
+            plots.push({
+              filename: `${p.id}.png`,
+              caption: p.title ?? p.name,
+              pngBytes: exportSceneToPng(scene, { dpi: 150 }),
+            });
+          }
+        }
+
+        const published = await publishWorkspaceToNotion(reportInput, {
+          token,
+          parentPageId: args.parentPageId as string | undefined,
+          databaseId: args.databaseId as string | undefined,
+          appendToPageId: args.appendToPageId as string | undefined,
+          plots,
+          fetchImpl: this.notionFetch,
+        });
+        return { ok: true, mode: 'publish', ...published };
+      }
+
+      case 'auto_analyze_study': {
+        const tableId =
+          (typeof args.tableId === 'string' && args.tableId.trim().length > 0
+            ? args.tableId.trim()
+            : this.workspace.tables[0]?.id) ?? '';
+        if (!tableId) {
+          throw new Error('Workspace contains no tables to auto-analyze');
+        }
+        const apply = args.apply !== false;
+        const autoOpts: AutoAnalyzeOptions = {
+          ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          ...(typeof args.preferNonparametric === 'boolean'
+            ? { preferNonparametric: args.preferNonparametric }
+            : {}),
+          ...(typeof args.intent === 'string'
+            ? { intent: args.intent as AutoAnalyzeOptions['intent'] }
+            : {}),
+          ...(typeof args.routQPercent === 'number' ? { routQPercent: args.routQPercent } : {}),
+          ...(typeof args.journalPreset === 'string'
+            ? { journalPreset: args.journalPreset as JournalPresetId }
+            : {}),
+        };
+
+        const analysis = autoAnalyzeTable(this.workspace, tableId, autoOpts);
+        if (apply) {
+          this.workspace = analysis.applyToWorkspace(this.workspace);
+          const summary = `Auto-analyzed "${tableId}" -> ${analysis.analysisName}: ${analysis.headlineSummary}`;
+          this.appendProvenance('auto_analyze_study', summary, analysis.analysisNode.id);
+          this.recompute();
+          this.emitBridge('workspace:update', {
+            agentAction: 'auto_analyze_study',
+            summary,
+            tableId: analysis.tableId,
+            analysisId: analysis.analysisNode.id,
+            plotId: analysis.optimalPlotSpec.id,
+            workspace: this.workspace,
+          });
+          this.emitAgentActivity('auto_analyze_study', summary, {
+            tableId: analysis.tableId,
+            plotId: analysis.optimalPlotSpec.id,
+          });
+        }
+
+        const { applyToWorkspace: _applyFn, ...serializable } = analysis;
+        return {
+          ok: true,
+          applied: apply,
+          ...serializable,
+        };
+      }
+
+      case 'audit_peer_review': {
+        const applySafeFixes = Boolean(args.applySafeFixes);
+        const minScore = typeof args.minScore === 'number' && Number.isFinite(args.minScore)
+          ? args.minScore
+          : 80;
+
+        if (applySafeFixes) {
+          const fixRes = applyAllSafeIntegrityFixes(this.workspace);
+          this.workspace = fixRes.workspace;
+          const summary =
+            fixRes.appliedFixIds.length > 0
+              ? `Reviewer #2 applied ${fixRes.appliedFixIds.length} safe fix(es): score ${fixRes.beforeScore} (${fixRes.beforeGrade}) -> ${fixRes.afterScore} (${fixRes.afterGrade})`
+              : `Reviewer #2 audit: score ${fixRes.afterScore} (${fixRes.afterGrade}), no safe auto-fixes needed`;
+          if (fixRes.appliedFixIds.length > 0) {
+            this.appendProvenance('audit_peer_review', summary);
+            this.recompute();
+            this.emitBridge('workspace:update', {
+              agentAction: 'audit_peer_review',
+              summary,
+              beforeScore: fixRes.beforeScore,
+              afterScore: fixRes.afterScore,
+              appliedFixIds: fixRes.appliedFixIds,
+              workspace: this.workspace,
+            });
+            this.emitAgentActivity('audit_peer_review', summary);
+          }
+          const auditAfter = serializeStudyIntegrityAudit(fixRes.auditAfter);
+          return {
+            ok: true,
+            appliedSafeFixes: true,
+            beforeScore: fixRes.beforeScore,
+            afterScore: fixRes.afterScore,
+            beforeGrade: fixRes.beforeGrade,
+            afterGrade: fixRes.afterGrade,
+            appliedFixIds: fixRes.appliedFixIds,
+            appliedFixLabels: fixRes.appliedFixLabels,
+            minScore,
+            passesGate: auditAfter.criticalCount === 0 && auditAfter.score >= minScore,
+            audit: auditAfter,
+          };
+        }
+
+        const audit = serializeStudyIntegrityAudit(auditStudyIntegrity(this.workspace));
+        return {
+          ok: true,
+          appliedSafeFixes: false,
+          minScore,
+          passesGate: audit.criticalCount === 0 && audit.score >= minScore,
+          audit,
+        };
+      }
+
+      case 'critique_and_fix_figure': {
+        const applyFixes = Boolean(args.applyFixes);
+        const includeVisual = args.includeVisualConfirmation !== false;
+        const dpi = Math.max(72, Math.min(300, Number(args.dpi ?? 120)));
+
+        const requestedPlotId =
+          typeof args.plotId === 'string' && args.plotId.trim().length > 0
+            ? args.plotId.trim()
+            : undefined;
+        let plot = requestedPlotId
+          ? this.workspace.plots.find((p) => p.id === requestedPlotId)
+          : this.workspace.plots[0];
+
+        if (!plot) {
+          if (requestedPlotId) {
+            throw new Error(`Plot "${requestedPlotId}" not found in workspace`);
+          }
+          const tbl = this.workspace.tables[0];
+          if (!tbl) throw new Error('Workspace contains no plots or tables to critique');
+          plot = createDefaultPlotSpec({
+            id: `plot-auto-${tbl.id}`,
+            name: tbl.name,
+            title: tbl.name,
+            sourceId: tbl.id,
+            kind: inferDefaultPlotKind(tbl),
+            analysisIds: this.workspace.analyses.filter((a) => a.sourceId === tbl.id).map((a) => a.id),
+          });
+        }
+
+        if (!this.workspace.computedSnapshot) {
+          this.recompute();
+        }
+        const linkedResults = collectLinkedResultsForPlot(this.workspace, plot);
+        const beforeBuilt = buildSceneForWorkspace(this.workspace, { plotId: plot.id });
+        const beforeCritique = proposeFigureCritique(plot, beforeBuilt.scene, linkedResults);
+
+        const content: Array<Record<string, unknown>> = [];
+        if (includeVisual) {
+          const beforePng = exportSceneToPng(beforeBuilt.scene, { dpi });
+          content.push({
+            type: 'image',
+            data: Buffer.from(beforePng).toString('base64'),
+            mimeType: 'image/png',
+          });
+        }
+
+        if (applyFixes) {
+          const requestedIds = Array.isArray(args.issueIds)
+            ? new Set(args.issueIds.map((x) => String(x)))
+            : null;
+          let updatedPlot = plot;
+          const appliedIssueIds: string[] = [];
+
+          if (requestedIds && requestedIds.size > 0) {
+            for (const issue of beforeCritique.issues) {
+              if (requestedIds.has(issue.id)) {
+                updatedPlot = applyPlotPatch(updatedPlot, issue.plotPatch);
+                appliedIssueIds.push(issue.id);
+              }
+            }
+          } else {
+            updatedPlot = beforeCritique.applyCritiqueFixes(plot);
+            appliedIssueIds.push(...beforeCritique.issues.map((i) => i.id));
+          }
+
+          const pIdx = this.workspace.plots.findIndex((p) => p.id === updatedPlot.id);
+          if (pIdx >= 0) this.workspace.plots[pIdx] = updatedPlot;
+          else this.workspace.plots.push(updatedPlot);
+
+          this.recompute();
+          const afterBuilt = buildSceneForWorkspace(this.workspace, { plotId: updatedPlot.id });
+          const afterCritique = proposeFigureCritique(
+            updatedPlot,
+            afterBuilt.scene,
+            collectLinkedResultsForPlot(this.workspace, updatedPlot),
+          );
+
+          const summary = `Critiqued & fixed figure "${updatedPlot.name}" (${appliedIssueIds.length} patch(es): score ${beforeCritique.score} -> ${afterCritique.score})`;
+          this.appendProvenance('critique_and_fix_figure', summary, updatedPlot.id);
+          this.emitBridge('plot:update', {
+            agentAction: 'critique_and_fix_figure',
+            summary,
+            plotId: updatedPlot.id,
+            plot: updatedPlot,
+            beforeScore: beforeCritique.score,
+            afterScore: afterCritique.score,
+            workspace: this.workspace,
+          });
+          this.emitAgentActivity('critique_and_fix_figure', summary, {
+            tableId: updatedPlot.sourceId,
+            plotId: updatedPlot.id,
+          });
+
+          if (includeVisual) {
+            const afterPng = exportSceneToPng(afterBuilt.scene, { dpi });
+            content.push({
+              type: 'image',
+              data: Buffer.from(afterPng).toString('base64'),
+              mimeType: 'image/png',
+            });
+          }
+
+          content.push({
+            type: 'text',
+            text: JSON.stringify(
+              {
+                ok: true,
+                plotId: updatedPlot.id,
+                appliedFixes: true,
+                appliedIssueIds,
+                beforeScore: beforeCritique.score,
+                beforeGrade: beforeCritique.grade,
+                afterScore: afterCritique.score,
+                afterGrade: afterCritique.grade,
+                beforeSummary: beforeCritique.summary,
+                afterSummary: afterCritique.summary,
+                beforeIssues: beforeCritique.issues,
+                afterIssues: afterCritique.issues,
+                updatedPlot,
+                visualImages: includeVisual ? ['before', 'after'] : [],
+              },
+              null,
+              2,
+            ),
+          });
+          return { content };
+        }
+
+        content.push({
+          type: 'text',
+          text: JSON.stringify(
+            {
+              ok: true,
+              plotId: plot.id,
+              appliedFixes: false,
+              score: beforeCritique.score,
+              grade: beforeCritique.grade,
+              passedChecks: beforeCritique.passedChecks,
+              summary: beforeCritique.summary,
+              issues: beforeCritique.issues,
+              visualImages: includeVisual ? ['before'] : [],
+            },
+            null,
+            2,
+          ),
+        });
+        return { content };
+      }
+
+      case 'eln_export': {
+        const format = String(args.format ?? '').trim() as ElnFormat;
+        if (!format) {
+          throw new Error(
+            'eln_export requires "format" (notion|obsidian|benchling|elabftw|ro-crate-eln|quarto|jupyter|latex)',
+          );
+        }
+        const evalRes = evaluateWorkspace(this.workspace);
+        const evaluatedWs: SigCurveWorkspace = { ...this.workspace, computedSnapshot: evalRes.snapshot };
+        const methods = generateWorkspaceMethodsSection(
+          evaluatedWs,
+          evalRes.snapshot.results,
+          evalRes.resolvedTables,
+          { softwareVersion: SERVER_VERSION },
+        );
+
+        const elnOpts: ElnExportOptions = {
+          title: typeof args.title === 'string' ? args.title : undefined,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          author: typeof args.author === 'string' ? args.author : undefined,
+          plotId: typeof args.plotId === 'string' ? args.plotId : undefined,
+          layoutId: typeof args.layoutId === 'string' ? args.layoutId : undefined,
+          methodsParagraph: methods.fullText,
+          quartoEngine:
+            typeof args.quartoEngine === 'string'
+              ? (args.quartoEngine as 'r' | 'python' | 'both')
+              : undefined,
+          embedUrl: typeof args.embedUrl === 'string' ? args.embedUrl : undefined,
+          notionDatabaseId:
+            typeof args.notionDatabaseId === 'string' ? args.notionDatabaseId : undefined,
+          includePng: typeof args.includePng === 'boolean' ? args.includePng : undefined,
+          pngDpi: typeof args.pngDpi === 'number' ? args.pngDpi : undefined,
+          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+        };
+
+        const pkg = exportElnPackage(evaluatedWs, format, elnOpts);
+
+        if (typeof args.outPath === 'string' && args.outPath.trim().length > 0) {
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.outPath);
+          const primaryPayload: Uint8Array | string = pkg.bytes ?? pkg.text ?? '';
+          writeFileAtomicSafe(safePath, primaryPayload);
+          const bytesWritten =
+            typeof primaryPayload === 'string'
+              ? Buffer.byteLength(primaryPayload, 'utf8')
+              : primaryPayload.byteLength;
+
+          const attachmentPaths: string[] = [];
+          if (pkg.attachments && args.writeAttachments !== false) {
+            const outDir = path.dirname(safePath);
+            for (const [attName, attVal] of Object.entries(pkg.attachments)) {
+              const safeBase = path.basename(attName);
+              if (!safeBase || safeBase === '.' || safeBase === '..' || safeBase !== attName) {
+                continue;
+              }
+              const attPath = resolveSafeWorkspacePath(this.workspaceRoot, path.join(outDir, safeBase));
+              writeFileAtomicSafe(attPath, attVal);
+              attachmentPaths.push(attPath);
+            }
+          }
+
+          return {
+            ok: true,
+            format: pkg.format,
+            filename: pkg.filename,
+            mimeType: pkg.mimeType,
+            path: safePath,
+            bytesWritten,
+            attachmentPaths,
+          };
+        }
+
+        const serializedAttachments: Record<string, { type: 'text' | 'base64'; value: string; byteLength: number }> = {};
+        if (pkg.attachments) {
+          for (const [attName, attVal] of Object.entries(pkg.attachments)) {
+            if (typeof attVal === 'string') {
+              serializedAttachments[attName] = {
+                type: 'text',
+                value: attVal,
+                byteLength: Buffer.byteLength(attVal, 'utf8'),
+              };
+            } else {
+              serializedAttachments[attName] = {
+                type: 'base64',
+                value: Buffer.from(attVal).toString('base64'),
+                byteLength: attVal.byteLength,
+              };
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          format: pkg.format,
+          filename: pkg.filename,
+          mimeType: pkg.mimeType,
+          ...(pkg.bytes
+            ? {
+                byteLength: pkg.bytes.byteLength,
+                bytesBase64: Buffer.from(pkg.bytes).toString('base64'),
+              }
+            : {}),
+          ...(pkg.text !== undefined ? { text: pkg.text } : {}),
+          ...(Object.keys(serializedAttachments).length > 0
+            ? { attachments: serializedAttachments }
+            : {}),
+        };
+      }
+
+      case 'notion_publish_database_row': {
+        const databaseId = typeof args.databaseId === 'string' ? args.databaseId.trim() : '';
+        if (!databaseId) {
+          throw new Error('notion_publish_database_row requires "databaseId"');
+        }
+        const evalRes = evaluateWorkspace(this.workspace);
+        const evaluatedWs: SigCurveWorkspace = { ...this.workspace, computedSnapshot: evalRes.snapshot };
+        const methods = generateWorkspaceMethodsSection(
+          evaluatedWs,
+          evalRes.snapshot.results,
+          evalRes.resolvedTables,
+          { softwareVersion: SERVER_VERSION },
+        );
+
+        const commonOpts = {
+          databaseId,
+          title: typeof args.title === 'string' ? args.title : evaluatedWs.name,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          embedUrl: typeof args.embedUrl === 'string' ? args.embedUrl : undefined,
+          titlePropertyName:
+            typeof args.titlePropertyName === 'string' ? args.titlePropertyName : undefined,
+          includeCodeToggles:
+            typeof args.includeCodeToggles === 'boolean' ? args.includeCodeToggles : true,
+          methodsParagraph: methods.fullText,
+        };
+
+        if (Boolean(args.dryRun)) {
+          const built = buildNotionDatabaseRowPayload(evaluatedWs, commonOpts);
+          return {
+            ok: true,
+            dryRun: true,
+            databaseId,
+            propertiesPreview: built.propertiesPreview,
+            totalBlocks: built.totalBlocks,
+            imagePlaceholders: built.imagePlaceholders,
+            payload: built.payload,
+          };
+        }
+
+        const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
+        if (envVar !== 'NOTION_TOKEN' && envVar !== 'SIGCURVE_NOTION_TOKEN') {
+          throw new Error('tokenEnvVar must be NOTION_TOKEN or SIGCURVE_NOTION_TOKEN');
+        }
+        const token =
+          process.env[envVar] ?? process.env.SIGCURVE_NOTION_TOKEN ?? process.env.NOTION_TOKEN;
+        if (!token || token.trim().length === 0) {
+          throw new Error(
+            `Missing Notion API secret in environment variable ${envVar}. Export ${envVar} before publishing.`,
+          );
+        }
+
+        const plots: NotionPlotAttachment[] = [];
+        if (args.includePlots !== false && evaluatedWs.plots.length > 0) {
+          for (const p of evaluatedWs.plots.slice(0, 4)) {
+            const { scene } = buildSceneForWorkspace(evaluatedWs, { plotId: p.id });
+            plots.push({
+              filename: `${p.id}.png`,
+              caption: p.title ?? p.name,
+              pngBytes: exportSceneToPng(scene, { dpi: 150 }),
+            });
+          }
+        }
+
+        const published = await publishNotionDatabaseRow(evaluatedWs, {
+          ...commonOpts,
+          token,
+          plots,
+          fetchImpl: this.notionFetch,
+        });
+        return { ok: true, ...published };
+      }
+
+      case 'notion_import': {
+        let rawInput: string | Record<string, unknown>;
+        if (typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
+          rawInput = fs.readFileSync(safePath, 'utf8');
+        } else if (
+          typeof args.input === 'string' ||
+          (args.input && typeof args.input === 'object' && !Array.isArray(args.input))
+        ) {
+          rawInput = args.input as string | Record<string, unknown>;
+        } else {
+          throw new Error('notion_import requires either "input" (Markdown/JSON) or "filePath"');
+        }
+
+        const table = importFromNotionTable(rawInput, {
+          tableName: typeof args.tableName === 'string' ? args.tableName : undefined,
+          tableId: typeof args.tableId === 'string' ? args.tableId : undefined,
+          preferredKind:
+            typeof args.preferredKind === 'string'
+              ? (args.preferredKind as 'auto' | 'xy' | 'column' | 'multiple_variables')
+              : undefined,
+        });
+
+        if (Boolean(args.replaceWorkspace)) {
+          const fresh = createEmptyWorkspace({
+            id: `ws-notion-${crypto.randomBytes(3).toString('hex')}`,
+            name: table.name,
+          });
+          fresh.tables.push(table);
+          this.workspace = fresh;
+        } else {
+          const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
+          if (idx >= 0) this.workspace.tables[idx] = table;
+          else this.workspace.tables.push(table);
+        }
+
+        const summary = `Imported Notion ${table.kind} table "${table.name}"`;
+        this.appendProvenance('notion_import', summary, table.id);
+        this.recompute();
+        this.emitBridge('table:update', {
+          agentAction: 'notion_import',
+          summary,
+          tableId: table.id,
+          kind: table.kind,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('notion_import', summary, { tableId: table.id });
+
+        return {
+          ok: true,
+          tableId: table.id,
+          name: table.name,
+          kind: table.kind,
+          table,
+        };
+      }
+
+      case 'copy_graph_style': {
+        const sourceId =
+          (typeof args.sourcePlotId === 'string' && args.sourcePlotId.trim().length > 0
+            ? args.sourcePlotId.trim()
+            : typeof args.plotId === 'string' && args.plotId.trim().length > 0
+              ? args.plotId.trim()
+              : this.workspace.plots[0]?.id) ?? '';
+        const sourcePlot = this.workspace.plots.find((p) => p.id === sourceId);
+        if (!sourcePlot) {
+          throw new Error(
+            sourceId
+              ? `Source plot "${sourceId}" not found in workspace`
+              : 'Workspace contains no plots to copy style from',
+          );
+        }
+
+        const targetRaw =
+          typeof args.targetPlotId === 'string' && args.targetPlotId.trim().length > 0
+            ? args.targetPlotId.trim()
+            : 'all';
+        const includeDimensions = args.includeDimensions !== false;
+        const includeAxisFormatting = args.includeAxisFormatting !== false;
+
+        let targetPlots: PlotSpec[];
+        if (targetRaw === 'all') {
+          targetPlots = this.workspace.plots.filter((p) => p.id !== sourcePlot.id);
+        } else {
+          const found = this.workspace.plots.find((p) => p.id === targetRaw);
+          if (!found) {
+            throw new Error(`Target plot "${targetRaw}" not found in workspace`);
+          }
+          targetPlots = [found];
+        }
+
+        const updatedPlotIds: string[] = [];
+        const targetIdSet = new Set(targetPlots.map((p) => p.id));
+        this.workspace.plots = this.workspace.plots.map((plot) => {
+          if (!targetIdSet.has(plot.id)) return plot;
+          const patched = applyPrismMagicPlotStyle(plot, sourcePlot, {
+            includeDimensions,
+            includeAxisFormatting,
+          });
+          updatedPlotIds.push(patched.id);
+          return patched;
+        });
+
+        const summary = `Copied Prism Magic graph style from "${sourcePlot.name}" to ${
+          targetRaw === 'all' ? `${updatedPlotIds.length} plot(s)` : `"${targetPlots[0]?.name ?? targetRaw}"`
+        }`;
+        this.appendProvenance('copy_graph_style', summary, sourcePlot.id);
+        this.recompute();
+        this.emitBridge('plot:update', {
+          agentAction: 'copy_graph_style',
+          summary,
+          sourcePlotId: sourcePlot.id,
+          targetPlotId: targetRaw,
+          updatedPlotIds,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('copy_graph_style', summary, {
+          plotId: updatedPlotIds[0] ?? sourcePlot.id,
+        });
+
+        return {
+          ok: true,
+          sourcePlotId: sourcePlot.id,
+          target: targetRaw,
+          updatedPlotIds,
+          updatedCount: updatedPlotIds.length,
+          updatedPlots: this.workspace.plots.filter((p) => targetIdSet.has(p.id)),
+        };
+      }
+
+      case 'clone_family_template': {
+        const sourceTableId =
+          (typeof args.tableId === 'string' && args.tableId.trim().length > 0
+            ? args.tableId.trim()
+            : this.workspace.tables[0]?.id) ?? '';
+        const srcTable = this.workspace.tables.find((t) => t.id === sourceTableId);
+        if (!srcTable) {
+          throw new Error(
+            sourceTableId
+              ? `Table "${sourceTableId}" not found in workspace`
+              : 'Workspace contains no tables to clone',
+          );
+        }
+
+        const clearData = Boolean(args.clearData);
+        const newTableName =
+          typeof args.newTableName === 'string' && args.newTableName.trim().length > 0
+            ? args.newTableName.trim()
+            : `${srcTable.name} (Copy)`;
+
+        const cloned = cloneFamilyTemplateForWorkspace(this.workspace, srcTable.id, {
+          newTableName,
+          clearData,
+        });
+        this.workspace = cloned.workspace;
+
+        const summary = `Cloned family template from "${srcTable.name}" -> "${cloned.newTableName}" (${cloned.clonedAnalysisIds.length} analysis, ${cloned.clonedPlotIds.length} plot${clearData ? ', data cleared' : ''})`;
+        this.appendProvenance('clone_family_template', summary, cloned.newTableId);
+        this.recompute();
+        this.emitBridge('workspace:update', {
+          agentAction: 'clone_family_template',
+          summary,
+          sourceTableId: srcTable.id,
+          newTableId: cloned.newTableId,
+          clonedTransformIds: cloned.clonedTransformIds,
+          clonedAnalysisIds: cloned.clonedAnalysisIds,
+          clonedPlotIds: cloned.clonedPlotIds,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('clone_family_template', summary, {
+          tableId: cloned.newTableId,
+          plotId: cloned.clonedPlotIds[0],
+        });
+
+        return {
+          ok: true,
+          sourceTableId: srcTable.id,
+          newTableId: cloned.newTableId,
+          newTableName: cloned.newTableName,
+          clearedData: clearData,
+          clonedTransformIds: cloned.clonedTransformIds,
+          clonedAnalysisIds: cloned.clonedAnalysisIds,
+          clonedPlotIds: cloned.clonedPlotIds,
+        };
+      }
+
+      case 'pivot_tidy_csv': {
+        let csvText: string;
+        let inferredName = 'Pivoted Tidy Table';
+        if (typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
+          csvText = fs.readFileSync(safePath, 'utf8');
+          inferredName = path.basename(safePath, path.extname(safePath));
+        } else if (typeof args.csvText === 'string' && args.csvText.trim().length > 0) {
+          csvText = args.csvText;
+        } else {
+          throw new Error('pivot_tidy_csv requires either "csvText" or "filePath"');
+        }
+
+        const detected = autoDetectTidyMapping(csvText);
+        const mappingOverride: Partial<TidyColumnMapping> = {
+          ...detected.mapping,
+          ...(typeof args.targetKind === 'string'
+            ? { targetKind: args.targetKind as TidyTargetKind }
+            : {}),
+          ...(typeof args.valueColumn === 'string' && args.valueColumn.trim().length > 0
+            ? { valueColumn: args.valueColumn.trim() }
+            : {}),
+          ...(typeof args.groupColumn === 'string' && args.groupColumn.trim().length > 0
+            ? { groupColumn: args.groupColumn.trim() }
+            : {}),
+          ...(typeof args.xOrRowColumn === 'string' && args.xOrRowColumn.trim().length > 0
+            ? { xOrRowColumn: args.xOrRowColumn.trim() }
+            : {}),
+          ...(typeof args.batchOrReplicateColumn === 'string' &&
+          args.batchOrReplicateColumn.trim().length > 0
+            ? { batchOrReplicateColumn: args.batchOrReplicateColumn.trim() }
+            : {}),
+          tableName:
+            typeof args.tableName === 'string' && args.tableName.trim().length > 0
+              ? args.tableName.trim()
+              : inferredName,
+          ...(typeof args.tableId === 'string' && args.tableId.trim().length > 0
+            ? { tableId: args.tableId.trim() }
+            : {}),
+        };
+
+        const table = pivotTidyCsvToPrismTable(csvText, mappingOverride);
+        if (Boolean(args.replaceWorkspace)) {
+          const fresh = createEmptyWorkspace({
+            id: `ws-tidy-${crypto.randomBytes(3).toString('hex')}`,
+            name: table.name,
+          });
+          fresh.tables.push(table);
+          this.workspace = fresh;
+        } else {
+          const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
+          if (idx >= 0) this.workspace.tables[idx] = table;
+          else this.workspace.tables.push(table);
+        }
+
+        const summary = `Pivoted tidy CSV (${detected.rowCount} rows) into ${table.kind} table "${table.name}"`;
+        this.appendProvenance('pivot_tidy_csv', summary, table.id);
+        this.recompute();
+        this.emitBridge('table:update', {
+          agentAction: 'pivot_tidy_csv',
+          summary,
+          tableId: table.id,
+          kind: table.kind,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('pivot_tidy_csv', summary, { tableId: table.id });
+
+        return {
+          ok: true,
+          tableId: table.id,
+          name: table.name,
+          kind: table.kind,
+          detected: {
+            isTidyLongFormat: detected.isTidyLongFormat,
+            confidence: detected.confidence,
+            recommendedKind: detected.recommendedKind,
+            rowCount: detected.rowCount,
+            headers: detected.headers,
+            rationale: detected.rationale,
+          },
+          mappingUsed: mappingOverride,
+          table,
+        };
+      }
+
+      case 'export_repro_bundle': {
+        const bundle = exportReproducibleCodeBundle(this.workspace, {
+          tableId: typeof args.tableId === 'string' ? args.tableId : undefined,
+          analysisId: typeof args.analysisId === 'string' ? args.analysisId : undefined,
+          plotId: typeof args.plotId === 'string' ? args.plotId : undefined,
+          layoutId: typeof args.layoutId === 'string' ? args.layoutId : undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          author: typeof args.author === 'string' ? args.author : undefined,
+          includeWorkspaceJson:
+            typeof args.includeWorkspaceJson === 'boolean' ? args.includeWorkspaceJson : true,
+        });
+
+        const rawPath =
+          typeof args.outPath === 'string' && args.outPath.trim().length > 0
+            ? args.outPath.trim()
+            : typeof args.filePath === 'string' && args.filePath.trim().length > 0
+              ? args.filePath.trim()
+              : undefined;
+
+        if (rawPath) {
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+          writeFileAtomicSafe(safePath, bundle.bytes);
+          const summary = `Exported reproducible .zip bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes) -> ${path.basename(safePath)}`;
+          this.appendProvenance('export_repro_bundle', summary);
+          this.emitAgentActivity('export_repro_bundle', summary, {
+            tableId: typeof args.tableId === 'string' ? args.tableId : this.workspace.tables[0]?.id,
+            plotId: typeof args.plotId === 'string' ? args.plotId : this.workspace.plots[0]?.id,
+          });
+          return {
+            ok: true,
+            filename: bundle.filename,
+            mimeType: bundle.mimeType,
+            path: safePath,
+            bytesWritten: bundle.bytes.byteLength,
+            files: bundle.files,
+            summary: bundle.summary,
+          };
+        }
+
+        const summary = `Generated reproducible .zip bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes)`;
+        this.emitAgentActivity('export_repro_bundle', summary, {
+          tableId: typeof args.tableId === 'string' ? args.tableId : this.workspace.tables[0]?.id,
+          plotId: typeof args.plotId === 'string' ? args.plotId : this.workspace.plots[0]?.id,
+        });
+        return {
+          ok: true,
+          filename: bundle.filename,
+          mimeType: bundle.mimeType,
+          byteLength: bundle.bytes.byteLength,
+          bytesBase64: Buffer.from(bundle.bytes).toString('base64'),
+          files: bundle.files,
+          summary: bundle.summary,
+        };
+      }
+
+      case 'apply_ai_patch': {
+        let rawPatchText: string;
+        if (typeof args.rawText === 'string' && args.rawText.trim().length > 0) {
+          rawPatchText = args.rawText;
+        } else if (
+          args.patch &&
+          typeof args.patch === 'object' &&
+          !Array.isArray(args.patch)
+        ) {
+          rawPatchText = JSON.stringify(args.patch);
+        } else {
+          throw new Error('apply_ai_patch requires either "rawText" (string) or "patch" (object)');
+        }
+
+        const parsedPatch = parseAiPatchResponse(rawPatchText);
+        const applied = applyAiPatchToWorkspace(this.workspace, parsedPatch);
+        this.workspace = applied.workspace;
+        const summary = applied.summary;
+        this.appendProvenance('apply_ai_patch', summary);
+        this.recompute();
+        this.emitBridge('workspace:update', {
+          agentAction: 'apply_ai_patch',
+          summary,
+          appliedActions: applied.appliedActions,
+          workspace: this.workspace,
+        });
+        this.emitAgentActivity('apply_ai_patch', summary, {
+          tableId: this.workspace.tables[0]?.id,
+          plotId: this.workspace.plots[0]?.id,
+        });
+
+        return {
+          ok: true,
+          summary,
+          appliedActions: applied.appliedActions,
+          actionCount: applied.appliedActions.length,
+          workspaceId: this.workspace.id,
+        };
+      }
+
+      default:
+        throw new Error(`Unknown tool: "${String(name)}"`);
+    }
+  }
+
+  private runAdHocOrSavedAnalysis(
+    sourceId: string | undefined,
+    spec: AnalysisSpec,
+    defaultName: string,
+    save: boolean,
+    explicitId?: string,
+    toolName?: SigCurveToolName,
+  ): { analysisId?: string; sourceId: string; result: AnalysisResult } {
+    const table = this.resolveSourceTable(sourceId);
+    const id = explicitId ?? `an-${spec.kind}-${crypto.randomBytes(3).toString('hex')}`;
+    const node: AnalysisNode = {
+      id,
+      name: defaultName,
+      sourceId: table.id,
+      spec,
+      enabled: true,
+    };
+
+    if (save) {
+      const idx = this.workspace.analyses.findIndex((a) => a.id === id);
+      if (idx >= 0) this.workspace.analyses[idx] = node;
+      else this.workspace.analyses.push(node);
+      const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}"`;
+      this.appendProvenance('run_analysis', summary, id);
+      const evalRes = this.recompute();
+      const result = evalRes.snapshot.results[id];
+      if (!result) {
+        throw new Error(evalRes.errors[id] ?? `Analysis "${id}" produced no result`);
+      }
+      const actorTool: SigCurveToolName = toolName ?? inferAnalysisToolName(spec.kind);
+      this.emitBridge('analysis:complete', {
+        agentAction: actorTool,
+        summary,
+        analysisId: id,
+        kind: spec.kind,
+        sourceId: table.id,
+        workspace: this.workspace,
+      });
+      this.emitAgentActivity(actorTool, summary, { tableId: table.id });
+      return { analysisId: id, sourceId: table.id, result };
+    }
+
+    const result = evaluateAnalysisNode(node, table);
+    return { sourceId: table.id, result };
+  }
+}
+
+function inferAnalysisToolName(kind: AnalysisSpec['kind']): SigCurveToolName {
+  switch (kind) {
+    case 'descriptive':
+      return 'run_descriptive';
+    case 'assumptions':
+      return 'check_assumptions';
+    case 'outliers':
+      return 'detect_outliers';
+    case 'one_sample_test':
+    case 'two_sample_test':
+    case 'contingency':
+      return 'run_hypothesis_test';
+    case 'one_way_anova':
+    case 'two_way_anova':
+    case 'reml_mixed':
+    case 'nested_model':
+      return 'run_anova_reml';
+    case 'survival':
+      return 'run_survival';
+    case 'roc':
+      return 'run_roc';
+    case 'correlation':
+    case 'pca':
+      return 'run_correlation_pca';
+    case 'nonlinear_regression':
+      return 'fit_curve';
+  }
+}
+
+function serializeStudyIntegrityAudit(audit: StudyIntegrityAudit) {
+  return {
+    score: audit.score,
+    grade: audit.grade,
+    criticalCount: audit.criticalCount,
+    warningCount: audit.warningCount,
+    infoCount: audit.infoCount,
+    passedChecks: audit.passedChecks,
+    criteria: audit.criteria,
+    issues: audit.issues.map(({ applyFix, ...rest }) => ({
+      ...rest,
+      hasAutoFix: typeof applyFix === 'function',
+    })),
+    summaryMarkdown: audit.summaryMarkdown,
+  };
+}
+
+function collectLinkedResultsForPlot(
+  workspace: SigCurveWorkspace,
+  plot: PlotSpec,
+): AnalysisResult[] {
+  const results = workspace.computedSnapshot?.results ?? {};
+  const linked: AnalysisResult[] = [];
+  for (const aid of plot.analysisIds) {
+    const res = results[aid];
+    if (res) linked.push(res);
+  }
+  if (linked.length === 0) {
+    for (const an of workspace.analyses) {
+      if (an.sourceId === plot.sourceId && results[an.id]) {
+        linked.push(results[an.id]!);
+      }
+    }
+  }
+  return linked;
+}
+
+function deepCloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function applyPrismMagicPlotStyle(
+  target: PlotSpec,
+  source: PlotSpec,
+  options: { includeDimensions: boolean; includeAxisFormatting: boolean },
+): PlotSpec {
+  const nextRep =
+    target.kind === 'superplot' && source.representation !== 'superplot'
+      ? target.representation
+      : source.representation === 'superplot' && target.kind !== 'superplot'
+        ? target.representation
+        : source.representation;
+
+  const templateBracket = source.brackets[0];
+  const nextBrackets = templateBracket
+    ? target.brackets.map((b) => ({
+        ...b,
+        labelMode: templateBracket.labelMode,
+        tipHeightMm: templateBracket.tipHeightMm ?? b.tipHeightMm,
+      }))
+    : target.brackets;
+
+  const nextSeriesStyles =
+    source.seriesStyles.length > 0 && target.seriesStyles.length > 0
+      ? target.seriesStyles.map((ss, idx) => {
+          const src = source.seriesStyles[idx] ?? source.seriesStyles[0]!;
+          return {
+            ...ss,
+            lineStyle: src.lineStyle ?? ss.lineStyle,
+            lineWidthPt: src.lineWidthPt ?? ss.lineWidthPt,
+            symbolSizePt: src.symbolSizePt ?? ss.symbolSizePt,
+            fillOpacity: src.fillOpacity ?? ss.fillOpacity,
+          };
+        })
+      : target.seriesStyles;
+
+  return {
+    ...target,
+    representation: nextRep,
+    errorBar: source.errorBar,
+    palette: source.palette,
+    ...(source.customColors && source.customColors.length > 0
+      ? { customColors: [...source.customColors] }
+      : {}),
+    ...(options.includeDimensions
+      ? {
+          widthMm: source.widthMm,
+          heightMm: source.heightMm,
+          journalPreset: source.journalPreset ?? target.journalPreset,
+        }
+      : {}),
+    ...(source.fontFamily !== undefined ? { fontFamily: source.fontFamily } : {}),
+    ...(source.fontSizePt !== undefined ? { fontSizePt: source.fontSizePt } : {}),
+    ...(source.showExcludedPoints !== undefined
+      ? { showExcludedPoints: source.showExcludedPoints }
+      : {}),
+    ...(source.showConfidenceBands !== undefined
+      ? { showConfidenceBands: source.showConfidenceBands }
+      : {}),
+    ...(source.autoBrackets !== undefined ? { autoBrackets: source.autoBrackets } : {}),
+    legend: {
+      ...target.legend,
+      visible: source.legend.visible,
+      position: source.legend.position,
+      frame: source.legend.frame,
+      fontSizePt: source.legend.fontSizePt,
+      ...(source.legend.position === 'custom' && source.legend.offsetMm
+        ? { offsetMm: { ...source.legend.offsetMm } }
+        : {}),
+    },
+    ...(options.includeAxisFormatting
+      ? {
+          xAxis: {
+            ...target.xAxis,
+            showGrid: source.xAxis.showGrid,
+            showMinorTicks: source.xAxis.showMinorTicks,
+            tickFormat: source.xAxis.tickFormat,
+          },
+          yAxis: {
+            ...target.yAxis,
+            showGrid: source.yAxis.showGrid,
+            showMinorTicks: source.yAxis.showMinorTicks,
+            tickFormat: source.yAxis.tickFormat,
+          },
+        }
+      : {}),
+    seriesStyles: nextSeriesStyles,
+    brackets: nextBrackets,
+    ...(target.kind === 'superplot' && source.superplot
+      ? { superplot: { ...source.superplot } }
+      : {}),
+    ...(target.kind === 'survival' && source.survival
+      ? { survival: { ...source.survival } }
+      : {}),
+  };
+}
+
+function clearTableMeasurementValues(table: DataTable): DataTable {
+  switch (table.kind) {
+    case 'xy':
+      return {
+        ...table,
+        series: table.series.map((s) => ({
+          ...s,
+          subcolumns: s.subcolumns.map((sc) => sc.map(() => null)),
+        })),
+      };
+    case 'column':
+      return {
+        ...table,
+        columns: table.columns.map((c) => ({
+          ...c,
+          values: c.values.map(() => null),
+        })),
+      };
+    case 'grouped':
+      return {
+        ...table,
+        groups: table.groups.map((g) => ({
+          ...g,
+          subcolumns: g.subcolumns.map((sc) => sc.map(() => null)),
+        })),
+      };
+    case 'nested':
+      return {
+        ...table,
+        groups: table.groups.map((g) => ({
+          ...g,
+          replicates: g.replicates.map((r) => ({
+            ...r,
+            values: r.values.map(() => null),
+          })),
+        })),
+      };
+    case 'contingency':
+      return {
+        ...table,
+        columns: table.columns.map((c) => ({
+          ...c,
+          counts: c.counts.map(() => null),
+        })),
+      };
+    case 'survival':
+      return {
+        ...table,
+        arms: table.arms.map((a) => ({
+          ...a,
+          times: a.times.map(() => null),
+          status: a.status.map(() => null),
+        })),
+      };
+    case 'parts_of_whole':
+      return {
+        ...table,
+        slices: table.slices.map((s) => ({ ...s, value: null })),
+      };
+    case 'multiple_variables':
+      return {
+        ...table,
+        columns: table.columns.map((c) => ({
+          ...c,
+          values: c.values.map(() => null),
+        })),
+      };
+  }
+}
+
+function cloneFamilyTemplateForWorkspace(
+  workspace: SigCurveWorkspace,
+  tableId: string,
+  options: { newTableName: string; clearData: boolean },
+): {
+  workspace: SigCurveWorkspace;
+  newTableId: string;
+  newTableName: string;
+  clonedTransformIds: string[];
+  clonedAnalysisIds: string[];
+  clonedPlotIds: string[];
+} {
+  const srcTable = workspace.tables.find((t) => t.id === tableId);
+  if (!srcTable) {
+    throw new Error(`Table "${tableId}" not found in workspace`);
+  }
+
+  const suffix = crypto.randomBytes(3).toString('hex');
+  const idMap = new Map<string, string>();
+  const newTableId = `${srcTable.id}-clone-${suffix}`;
+  idMap.set(srcTable.id, newTableId);
+
+  let clonedTable: DataTable = {
+    ...deepCloneJson(srcTable),
+    id: newTableId,
+    name: options.newTableName,
+    exclusions: [],
+  };
+  if (options.clearData) {
+    clonedTable = clearTableMeasurementValues(clonedTable);
+  }
+
+  const linkedTransforms: TransformNode[] = [];
+  const sourceSet = new Set<string>([srcTable.id]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const tr of workspace.transforms) {
+      if (sourceSet.has(tr.sourceId) && !sourceSet.has(tr.id)) {
+        sourceSet.add(tr.id);
+        linkedTransforms.push(tr);
+        added = true;
+      }
+    }
+  }
+
+  const clonedTransforms: TransformNode[] = linkedTransforms.map((tr, idx) => {
+    const nextId = `${tr.id}-clone-${suffix}-${idx + 1}`;
+    idMap.set(tr.id, nextId);
+    return {
+      ...deepCloneJson(tr),
+      id: nextId,
+      name: `${tr.name} (Copy)`,
+      sourceId: idMap.get(tr.sourceId) ?? newTableId,
+    };
+  });
+
+  const linkedAnalyses = workspace.analyses.filter((a) => sourceSet.has(a.sourceId));
+  const clonedAnalyses: AnalysisNode[] = linkedAnalyses.map((an, idx) => {
+    const nextId = `${an.id}-clone-${suffix}-${idx + 1}`;
+    idMap.set(an.id, nextId);
+    return {
+      ...deepCloneJson(an),
+      id: nextId,
+      name: `${an.name} (Copy)`,
+      sourceId: idMap.get(an.sourceId) ?? newTableId,
+    };
+  });
+
+  const linkedPlots = workspace.plots.filter((p) => sourceSet.has(p.sourceId));
+  const clonedPlots: PlotSpec[] = linkedPlots.map((pl, idx) => {
+    const nextId = `${pl.id}-clone-${suffix}-${idx + 1}`;
+    idMap.set(pl.id, nextId);
+    const cloned = deepCloneJson(pl);
+    return {
+      ...cloned,
+      id: nextId,
+      name: `${pl.name} (Copy)`,
+      ...(pl.title ? { title: `${pl.title} (Copy)` } : {}),
+      sourceId: idMap.get(pl.sourceId) ?? newTableId,
+      analysisIds: pl.analysisIds.map((aid) => idMap.get(aid) ?? aid),
+      brackets: cloned.brackets.map((b) => ({
+        ...b,
+        id: `${b.id}-c${idx + 1}`,
+        ...(b.sourceAnalysisId
+          ? { sourceAnalysisId: idMap.get(b.sourceAnalysisId) ?? b.sourceAnalysisId }
+          : {}),
+      })),
+      annotations: cloned.annotations.map((ann) => ({
+        ...ann,
+        id: `${ann.id}-c${idx + 1}`,
+        ...(ann.sourceAnalysisId
+          ? { sourceAnalysisId: idMap.get(ann.sourceAnalysisId) ?? ann.sourceAnalysisId }
+          : {}),
+      })),
+    };
+  });
+
+  return {
+    workspace: {
+      ...workspace,
+      tables: [...workspace.tables, clonedTable],
+      transforms: [...workspace.transforms, ...clonedTransforms],
+      analyses: [...workspace.analyses, ...clonedAnalyses],
+      plots: [...workspace.plots, ...clonedPlots],
+    },
+    newTableId,
+    newTableName: options.newTableName,
+    clonedTransformIds: clonedTransforms.map((t) => t.id),
+    clonedAnalysisIds: clonedAnalyses.map((a) => a.id),
+    clonedPlotIds: clonedPlots.map((p) => p.id),
+  };
+}
+
+function buildTableFromShorthand(
+  kind: TableKind,
+  id: string,
+  name: string,
+  args: Record<string, unknown>,
+): DataTable {
+  switch (kind) {
+    case 'xy': {
+      const series = (args.series as XYTable['series'] | undefined) ?? [];
+      const maxSub = Math.max(1, ...series.map((s) => s.subcolumns.length));
+      return {
+        id,
+        name,
+        kind: 'xy',
+        xFormat: 'numbers',
+        xValues: (args.xValues as (number | null)[] | undefined) ?? [],
+        subcolumnFormat: 'replicates',
+        subcolumnCount: maxSub,
+        series,
+        exclusions: [],
+      };
+    }
+    case 'column':
+      return {
+        id,
+        name,
+        kind: 'column',
+        columns: (args.columns as ColumnTable['columns'] | undefined) ?? [],
+        exclusions: [],
+      };
+    case 'grouped': {
+      const groups = (args.groups as Array<{ id: string; name: string; subcolumns: (number | null)[][] }> | undefined) ?? [];
+      const maxSub = Math.max(1, ...groups.map((g) => g.subcolumns.length));
+      return {
+        id,
+        name,
+        kind: 'grouped',
+        rowLabels: (args.rowLabels as string[] | undefined) ?? [],
+        subcolumnFormat: 'replicates',
+        subcolumnCount: maxSub,
+        groups,
+        exclusions: [],
+      };
+    }
+    case 'nested':
+      return {
+        id,
+        name,
+        kind: 'nested',
+        groups: (args.groups as never) ?? [],
+        exclusions: [],
+      };
+    case 'contingency':
+      return {
+        id,
+        name,
+        kind: 'contingency',
+        rowLabels: (args.rowLabels as string[] | undefined) ?? [],
+        columns: (args.columns as never) ?? [],
+        exclusions: [],
+      };
+    case 'survival': {
+      const rawArms = Array.isArray(args.arms) ? (args.arms as Array<Record<string, unknown>>) : [];
+      const arms = rawArms.map((a, idx) => {
+        const armId = typeof a.id === 'string' && a.id.length > 0 ? a.id : `arm-${idx + 1}`;
+        const armName = typeof a.name === 'string' && a.name.length > 0 ? a.name : `Arm ${idx + 1}`;
+        if (Array.isArray(a.times) && Array.isArray(a.status)) {
+          return {
+            id: armId,
+            name: armName,
+            times: a.times as (number | null)[],
+            status: a.status as (0 | 1 | null)[],
+            ...(typeof a.color === 'string' ? { color: a.color } : {}),
+          };
+        }
+        const obs = Array.isArray(a.observations)
+          ? (a.observations as Array<{ time?: number | null; event?: 0 | 1 | null; status?: 0 | 1 | null }>)
+          : [];
+        return {
+          id: armId,
+          name: armName,
+          times: obs.map((o) => (typeof o.time === 'number' && Number.isFinite(o.time) ? o.time : null)),
+          status: obs.map((o) => {
+            const st = o.status ?? o.event;
+            return st === 0 || st === 1 ? st : null;
+          }),
+          ...(typeof a.color === 'string' ? { color: a.color } : {}),
+        };
+      });
+      return {
+        id,
+        name,
+        kind: 'survival',
+        arms,
+        exclusions: [],
+      };
+    }
+    case 'parts_of_whole':
+      return {
+        id,
+        name,
+        kind: 'parts_of_whole',
+        slices: (args.slices as never) ?? [],
+        exclusions: [],
+      };
+    case 'multiple_variables':
+      return {
+        id,
+        name,
+        kind: 'multiple_variables',
+        columns: (args.columns as never) ?? [],
+        exclusions: [],
+      };
+  }
+}
+
+function applyCellUpdate(
+  table: DataTable,
+  columnId: string,
+  subcolumnIndex: number,
+  rowIndex: number,
+  value: number | string | null,
+): void {
+  const numVal: number | null = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  switch (table.kind) {
+    case 'xy': {
+      if (columnId === '__x__') {
+        table.xValues[rowIndex] = numVal;
+        return;
+      }
+      const ser = table.series.find((s) => s.id === columnId);
+      if (!ser) throw new Error(`XY series "${columnId}" not found`);
+      while (ser.subcolumns.length <= subcolumnIndex) ser.subcolumns.push([]);
+      ser.subcolumns[subcolumnIndex][rowIndex] = numVal;
+      return;
+    }
+    case 'column': {
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col) throw new Error(`Column "${columnId}" not found`);
+      col.values[rowIndex] = numVal;
+      return;
+    }
+    case 'grouped': {
+      const grp = table.groups.find((g) => g.id === columnId);
+      if (!grp) throw new Error(`Group "${columnId}" not found`);
+      while (grp.subcolumns.length <= subcolumnIndex) grp.subcolumns.push([]);
+      grp.subcolumns[subcolumnIndex][rowIndex] = numVal;
+      return;
+    }
+    case 'nested': {
+      const grp = table.groups.find((g) => g.id === columnId);
+      if (!grp || !grp.replicates[subcolumnIndex]) {
+        throw new Error(`Nested replicate (${columnId}, ${subcolumnIndex}) not found`);
+      }
+      grp.replicates[subcolumnIndex].values[rowIndex] = numVal;
+      return;
+    }
+    case 'contingency': {
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col) throw new Error(`Contingency column "${columnId}" not found`);
+      col.counts[rowIndex] = numVal;
+      return;
+    }
+    case 'survival': {
+      const arm = table.arms.find((a) => a.id === columnId);
+      if (!arm) throw new Error(`Survival arm "${columnId}" not found`);
+      if (subcolumnIndex === 1) {
+        arm.status[rowIndex] = numVal === 0 || numVal === 1 ? numVal : null;
+      } else {
+        arm.times[rowIndex] = numVal;
+      }
+      return;
+    }
+    case 'parts_of_whole': {
+      const slice = table.slices.find((s) => s.id === columnId) ?? table.slices[rowIndex];
+      if (!slice) throw new Error(`Slice "${columnId}" not found`);
+      slice.value = numVal;
+      return;
+    }
+    case 'multiple_variables': {
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col) throw new Error(`Column "${columnId}" not found`);
+      col.values[rowIndex] = value;
+      return;
+    }
+  }
+}
+
+/**
+ * Start line-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
+ */
+export function startStdioMcpServer(
+  options: McpServerOptions & {
+    input?: NodeJS.ReadableStream;
+    output?: NodeJS.WritableStream;
+    onClose?: () => void | Promise<void>;
+  } = {},
+): SigCurveMcpEngine {
+  const engine = new SigCurveMcpEngine(options);
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const rl = readline.createInterface({
+    input,
+    crlfDelay: Infinity,
+  });
+
+  let queue = Promise.resolve();
+
+  rl.on('line', (line) => {
+    queue = queue.then(async () => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let req: unknown;
+      try {
+        req = JSON.parse(trimmed);
+      } catch {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error: invalid JSON' },
+        };
+        output.write(JSON.stringify(errResp) + '\n');
+        return;
+      }
+      const resp = await engine.handleRequestAsync(req);
+      if (resp) {
+        output.write(JSON.stringify(resp) + '\n');
+      }
+    });
+  });
+
+  rl.on('close', () => {
+    void queue.finally(async () => {
+      await options.onClose?.();
+    });
+  });
+
+  return engine;
+}
+
+export { listEquations };
+export type { NonlinearRegressionResult };

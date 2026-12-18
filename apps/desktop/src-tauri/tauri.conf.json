@@ -1,0 +1,129 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SigCurve",
+  "version": "0.1.0",
+  "identifier": "org.sigcurve.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../.. run dev:web",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm --prefix ../.. run build && npm --prefix ../.. run build:desktop-resources",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "SigCurve",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1200,
+        "minHeight": 760,
+        "resizable": true,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:47841 ws://localhost:47841 http://127.0.0.1:47842 http://localhost:47842 ipc: http://ipc.localhost; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none';"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Medical",
+    "shortDescription": "Open-source, local-first, AI-native biostatistics, nonlinear regression, and publication graphing workbench",
+    "longDescription": "SigCurve is a local-first, cross-platform scientific workbench for biostatistics, REML mixed-effects modeling, nonlinear curve fitting, survival and ROC analysis, publication-ready vector graphing, Notion ELN publishing, and AI-native CLI/MCP workflows.",
+    "resources": [
+      "resources/cli/index.mjs",
+      "resources/mcp/index.mjs"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["sigcurve"],
+        "name": "SigCurve Workspace",
+        "description": "SigCurve JSON biostatistics and publication graphing workspace",
+        "mimeType": "application/vnd.sigcurve.workspace+json",
+        "role": "Editor"
+      },
+      {
+        "ext": ["pzfx"],
+        "name": "GraphPad Prism XML Project",
+        "description": "GraphPad Prism 5-9 XML biostatistics project file",
+        "mimeType": "application/xml",
+        "role": "Editor"
+      },
+      {
+        "ext": ["prism"],
+        "name": "GraphPad Prism 10 Project",
+        "description": "GraphPad Prism 10+ archive project file",
+        "mimeType": "application/zip",
+        "role": "Editor"
+      },
+      {
+        "ext": ["csv"],
+        "name": "Comma-Separated Values",
+        "description": "CSV tabular scientific data file",
+        "mimeType": "text/csv",
+        "role": "Editor"
+      },
+      {
+        "ext": ["tsv"],
+        "name": "Tab-Separated Values",
+        "description": "TSV tabular scientific data file",
+        "mimeType": "text/tab-separated-values",
+        "role": "Editor"
+      },
+      {
+        "ext": ["xlsx"],
+        "name": "Excel Workbook",
+        "description": "Microsoft Excel OpenXML spreadsheet workbook",
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "role": "Editor"
+      }
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        }
+      }
+    },
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1"
+        ],
+        "section": "science",
+        "priority": "optional"
+      },
+      "rpm": {
+        "epoch": 0,
+        "release": "1"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

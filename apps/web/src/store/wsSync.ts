@@ -1,0 +1,204 @@
+/**
+ * Localhost Live Canvas WebSocket Client (`ws://127.0.0.1:47841`).
+ *
+ * Connects to the SigCurve Desktop Rust WS bridge or MCP server WS relay
+ * so AI agent mutations (`sigcurve-mcp` / `sigcurve` CLI) appear live on the
+ * open studio canvas in real time with zero polling.
+ */
+
+import { safeParseWorkspace, type SigCurveWorkspace } from '@sigcurve/stat-core';
+
+export const DEFAULT_WS_BRIDGE_URL = 'ws://127.0.0.1:47841';
+
+export type WsSyncState = 'disconnected' | 'connecting' | 'connected';
+
+export interface WsSyncLogEntry {
+  id: string;
+  timestamp: string;
+  direction: 'in' | 'out' | 'system';
+  eventType: string;
+  summary: string;
+}
+
+export interface WsSyncCallbacks {
+  onStatusChange: (state: WsSyncState) => void;
+  onWorkspaceReceived: (workspace: SigCurveWorkspace, source: string) => void;
+  onSelectNode?: (target: { section?: string; id?: string }) => void;
+  onLog?: (entry: WsSyncLogEntry) => void;
+}
+
+export class SigCurveWsSyncClient {
+  private ws: WebSocket | null = null;
+  private reconnectTimer: number | null = null;
+  private backoffMs = 1500;
+  private disposed = false;
+  private seq = 0;
+
+  constructor(
+    private readonly url: string,
+    private readonly callbacks: WsSyncCallbacks,
+  ) {}
+
+  private log(direction: WsSyncLogEntry['direction'], eventType: string, summary: string): void {
+    this.callbacks.onLog?.({
+      id: `ws-${Date.now()}-${this.seq++}`,
+      timestamp: new Date().toISOString(),
+      direction,
+      eventType,
+      summary,
+    });
+  }
+
+  connect(): void {
+    if (this.disposed || typeof WebSocket === 'undefined') return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    this.callbacks.onStatusChange('connecting');
+    try {
+      const ws = new WebSocket(this.url);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.backoffMs = 1500;
+        this.callbacks.onStatusChange('connected');
+        this.log('system', 'connected', `Live canvas bridge online at ${this.url}`);
+        this.send({ type: 'hello', client: 'sigcurve-web-studio', version: '0.1.0' });
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        this.handleMessage(ev.data);
+      };
+
+      ws.onerror = () => {
+        // Silence noisy console errors when desktop/MCP bridge is not running
+      };
+
+      ws.onclose = () => {
+        this.ws = null;
+        this.callbacks.onStatusChange('disconnected');
+        if (!this.disposed) {
+          this.scheduleReconnect();
+        }
+      };
+    } catch {
+      this.callbacks.onStatusChange('disconnected');
+      if (!this.disposed) {
+        this.scheduleReconnect();
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null || this.disposed) return;
+    const wait = this.backoffMs;
+    this.backoffMs = Math.min(15_000, Math.round(this.backoffMs * 1.6));
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, wait);
+  }
+
+  private handleMessage(raw: string): void {
+    let parsed: Record<string, unknown>;
+    try {
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== 'object') return;
+      parsed = obj as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const type = String(parsed.type ?? 'message');
+    if (type === 'ack' || type === 'pong' || type === 'hello') {
+      return;
+    }
+
+    if (type === 'ping') {
+      this.send({ type: 'pong', timestamp: new Date().toISOString() });
+      return;
+    }
+
+    // Handle full workspace push from MCP server or CLI `--sync`
+    const maybeWs =
+      parsed.workspace ??
+      (parsed.payload && typeof parsed.payload === 'object'
+        ? (parsed.payload as Record<string, unknown>).workspace
+        : undefined);
+
+    if (maybeWs && typeof maybeWs === 'object') {
+      const checked = safeParseWorkspace(maybeWs);
+      if (checked.success) {
+        const source = String(parsed.source ?? parsed.client ?? 'mcp-agent');
+        this.log(
+          'in',
+          type,
+          `Received workspace "${checked.data.name}" (${checked.data.tables.length} tables, ${checked.data.analyses.length} analyses)`,
+        );
+        this.callbacks.onWorkspaceReceived(checked.data, source);
+        return;
+      }
+    }
+
+    if (type === 'select' || type === 'select_node') {
+      const section = typeof parsed.section === 'string' ? parsed.section : undefined;
+      const id = typeof parsed.id === 'string' ? parsed.id : undefined;
+      this.log('in', type, `Focus ${section ?? 'node'} ${id ?? ''}`);
+      this.callbacks.onSelectNode?.({ section, id });
+      return;
+    }
+
+    this.log('in', type, `Event: ${type}`);
+  }
+
+  send(payload: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  broadcastWorkspace(workspace: SigCurveWorkspace): boolean {
+    const ok = this.send({
+      type: 'workspace_sync',
+      source: 'sigcurve-web-studio',
+      timestamp: new Date().toISOString(),
+      workspace,
+    });
+    if (ok) {
+      this.log('out', 'workspace_sync', `Synced "${workspace.name}" to :47841`);
+    }
+    return ok;
+  }
+
+  reconnectNow(): void {
+    this.backoffMs = 1500;
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    this.connect();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+}

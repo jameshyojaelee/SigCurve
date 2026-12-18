@@ -1,0 +1,835 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import net from 'node:net';
+import {
+  hasDuplicateHostHeader,
+  hasDuplicateOriginHeader,
+  isAllowedHost,
+  isAllowedOrigin,
+} from './security.js';
+
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+export const DEFAULT_SIGCURVE_WS_HOST = '127.0.0.1';
+export const DEFAULT_SIGCURVE_WS_PORT = 47841;
+
+export type WsBridgeEventType =
+  | 'workspace:update'
+  | 'table:update'
+  | 'analysis:complete'
+  | 'curve:fit'
+  | 'exclusion:toggle'
+  | 'plot:update'
+  | 'layout:update'
+  | 'agent_activity'
+  | 'ping'
+  | 'ack'
+  | 'error';
+
+export interface AgentActivityPayload {
+  tool: string;
+  summary: string;
+  timestamp: string;
+  tableId?: string;
+  plotId?: string;
+  agentAction?: string;
+}
+
+export interface WsBridgeMessage {
+  type: WsBridgeEventType;
+  id?: string;
+  event?: string;
+  status?: string;
+  timestamp?: string;
+  payload?: unknown;
+}
+
+export interface WsBridgeBroadcaster {
+  broadcast(msg: WsBridgeMessage, excludeClientId?: string): number;
+  flush?: () => Promise<void>;
+  stop?: () => Promise<void>;
+}
+
+export interface WsBridgeEndpoint {
+  host: string;
+  port: number;
+  url: string;
+}
+
+function normalizeLoopbackHost(rawHost: string): string {
+  const unbracketed = rawHost.trim().replace(/^\[|\]$/g, '');
+  if (unbracketed.includes(':')) {
+    try {
+      const u = new URL(`http://[${unbracketed}]`);
+      return u.hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      return unbracketed;
+    }
+  }
+  return unbracketed;
+}
+
+function formatHostForAuthority(host: string): string {
+  const clean = host.replace(/^\[|\]$/g, '');
+  return clean.includes(':') ? `[${clean}]` : clean;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const lower = normalizeLoopbackHost(host).toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1';
+}
+
+/**
+ * Resolve the SigCurve WS bridge endpoint from explicit options, `SIGCURVE_WS_URL`,
+ * and `SIGCURVE_WS_PORT` environment variables (defaulting to `ws://127.0.0.1:47841`).
+ */
+export function resolveWsBridgeEndpoint(
+  options: { host?: string; port?: number; wsUrl?: string; env?: NodeJS.ProcessEnv } = {},
+): WsBridgeEndpoint {
+  const env = options.env ?? process.env;
+  let host = DEFAULT_SIGCURVE_WS_HOST;
+  let port = DEFAULT_SIGCURVE_WS_PORT;
+
+  const rawUrl = options.wsUrl ?? env.SIGCURVE_WS_URL;
+  if (rawUrl && rawUrl.trim().length > 0) {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.hostname) {
+        host = normalizeLoopbackHost(parsed.hostname);
+      }
+      if (parsed.port) {
+        const parsedPort = Number.parseInt(parsed.port, 10);
+        if (Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535) {
+          port = parsedPort;
+        }
+      }
+    } catch {
+      // Ignore malformed SIGCURVE_WS_URL and fall back to SIGCURVE_WS_PORT / defaults
+    }
+  }
+
+  if (env.SIGCURVE_WS_PORT && !options.wsUrl && !env.SIGCURVE_WS_URL) {
+    const envPort = Number.parseInt(env.SIGCURVE_WS_PORT, 10);
+    if (Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535) {
+      port = envPort;
+    }
+  } else if (env.SIGCURVE_WS_PORT && options.port === undefined) {
+    const raw = (options.wsUrl ?? env.SIGCURVE_WS_URL ?? '').trim();
+    let urlHadPort = false;
+    try {
+      urlHadPort = raw.length > 0 && new URL(raw).port !== '';
+    } catch {
+      urlHadPort = false;
+    }
+    if (!urlHadPort) {
+      const envPort = Number.parseInt(env.SIGCURVE_WS_PORT, 10);
+      if (Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535) {
+        port = envPort;
+      }
+    }
+  }
+
+  if (options.host !== undefined && options.host.trim().length > 0) {
+    host = normalizeLoopbackHost(options.host);
+  }
+  if (
+    options.port !== undefined &&
+    Number.isInteger(options.port) &&
+    options.port >= 0 &&
+    options.port <= 65535
+  ) {
+    port = options.port;
+  }
+
+  if (!isLoopbackHost(host)) {
+    throw new Error(`Refusing non-loopback WS bridge host: "${host}"`);
+  }
+
+  return { host, port, url: `ws://${formatHostForAuthority(host)}:${port}` };
+}
+
+export interface CanvasWsBridgeOptions {
+  port?: number;
+  host?: string;
+  wsUrl?: string;
+  maxPayloadBytes?: number;
+  maxClients?: number;
+  onMessage?: (msg: WsBridgeMessage) => void;
+}
+
+interface WsClient {
+  id: string;
+  socket: net.Socket;
+  rxChunks: Buffer[];
+  rxBytes: number;
+  closed: boolean;
+  fragmentOpcode: number | null;
+  fragmentChunks: Buffer[];
+  fragmentBytes: number;
+}
+
+const MAX_FRAGMENT_FRAMES = 256;
+
+function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  const maskKey = crypto.randomBytes(4);
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = payload[i] ^ maskKey[i & 3];
+  }
+  return Buffer.concat([header, maskKey, masked]);
+}
+
+function encodeCloseFrame(code: number, reason = ''): Buffer {
+  const reasonBuf = Buffer.from(reason, 'utf8');
+  const payload = Buffer.alloc(2 + reasonBuf.length);
+  payload.writeUInt16BE(code, 0);
+  reasonBuf.copy(payload, 2);
+  return encodeServerFrame(0x8, payload);
+}
+
+/**
+ * Localhost RFC 6455 WebSocket bridge (`127.0.0.1:47841`) connecting SigCurve CLI (`--sync`),
+ * MCP server, and Desktop/Web Studio with strict Origin/Host enforcement and payload limits.
+ */
+export class CanvasWsBridge implements WsBridgeBroadcaster {
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly maxPayloadBytes: number;
+  private readonly maxClients: number;
+  private readonly onMessage?: (msg: WsBridgeMessage) => void;
+  private server: http.Server | null = null;
+  private clients = new Set<WsClient>();
+  private actualPort = 0;
+
+  constructor(options: CanvasWsBridgeOptions = {}) {
+    const endpoint = resolveWsBridgeEndpoint({
+      host: options.host,
+      port: options.port,
+      wsUrl: options.wsUrl,
+    });
+    this.host = endpoint.host;
+    this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
+    this.maxPayloadBytes = options.maxPayloadBytes ?? 2 * 1024 * 1024; // 2 MiB
+    this.maxClients = options.maxClients ?? 16;
+    this.onMessage = options.onMessage;
+  }
+
+  get port(): number {
+    return this.actualPort;
+  }
+
+  get clientCount(): number {
+    return this.clients.size;
+  }
+
+  async start(): Promise<number> {
+    if (this.server) return this.actualPort;
+
+    const server = http.createServer((req, res) => {
+      if (
+        hasDuplicateOriginHeader(req.rawHeaders) ||
+        hasDuplicateHostHeader(req.rawHeaders) ||
+        !isAllowedOrigin(req.headers.origin) ||
+        !isAllowedHost(req.headers.host, this.actualPort || undefined)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden Origin or Host');
+        return;
+      }
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            bridge: 'sigcurve-ws-bridge',
+            port: this.actualPort,
+            clients: this.clients.size,
+          }),
+        );
+        return;
+      }
+      res.writeHead(426, { 'Content-Type': 'text/plain' });
+      res.end('Upgrade Required: connect via WebSocket');
+    });
+    server.headersTimeout = 5000;
+    server.requestTimeout = 10000;
+
+    server.on('upgrade', (req, socket: net.Socket, head) => {
+      if (
+        hasDuplicateOriginHeader(req.rawHeaders) ||
+        hasDuplicateHostHeader(req.rawHeaders) ||
+        !isAllowedOrigin(req.headers.origin) ||
+        !isAllowedHost(req.headers.host, this.actualPort || undefined)
+      ) {
+        socket.write(
+          'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden Origin or Host',
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (this.clients.size >= this.maxClients) {
+        socket.write(
+          'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo many WS bridge clients',
+        );
+        socket.destroy();
+        return;
+      }
+
+      const key = req.headers['sec-websocket-key'];
+      const upgrade = (req.headers.upgrade ?? '').toLowerCase();
+      if (!key || upgrade !== 'websocket') {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nBad WebSocket Upgrade');
+        socket.destroy();
+        return;
+      }
+
+      const accept = crypto
+        .createHash('sha1')
+        .update(key + WS_MAGIC_GUID)
+        .digest('base64');
+
+      socket.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+          '\r\n',
+        ].join('\r\n'),
+      );
+
+      const initialHead = head && head.length > 0 ? Buffer.from(head) : null;
+      const client: WsClient = {
+        id: crypto.randomUUID(),
+        socket,
+        rxChunks: initialHead ? [initialHead] : [],
+        rxBytes: initialHead ? initialHead.length : 0,
+        closed: false,
+        fragmentOpcode: null,
+        fragmentChunks: [],
+        fragmentBytes: 0,
+      };
+      this.clients.add(client);
+
+      socket.setTimeout(300_000, () => {
+        this.closeClient(client, 1001, 'Idle timeout');
+      });
+
+      socket.on('data', (chunk: Buffer) => {
+        if (client.closed) return;
+        client.rxChunks.push(chunk);
+        client.rxBytes += chunk.length;
+        this.drainClientFrames(client);
+        if (!client.closed && client.rxBytes > this.maxPayloadBytes + 64) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+        }
+      });
+
+      const cleanup = () => {
+        client.closed = true;
+        client.rxChunks = [];
+        client.rxBytes = 0;
+        this.clients.delete(client);
+      };
+      socket.on('close', cleanup);
+      socket.on('error', cleanup);
+
+      if (client.rxBytes > 0) {
+        this.drainClientFrames(client);
+        if (!client.closed && client.rxBytes > this.maxPayloadBytes + 64) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+        }
+      }
+    });
+
+    this.server = server;
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(this.requestedPort, this.host.replace(/^\[|\]$/g, ''), () => {
+        server.off('error', reject);
+        const addr = server.address();
+        this.actualPort = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
+        resolve();
+      });
+    });
+
+    return this.actualPort;
+  }
+
+  private peekBytes(client: WsClient, count: number): Buffer {
+    if (client.rxChunks.length === 1) return client.rxChunks[0];
+    const combined = Buffer.concat(client.rxChunks, client.rxBytes);
+    client.rxChunks = [combined];
+    return combined.subarray(0, Math.min(count, combined.length));
+  }
+
+  private consumeBytes(client: WsClient, count: number): Buffer {
+    const combined =
+      client.rxChunks.length === 1
+        ? client.rxChunks[0]
+        : Buffer.concat(client.rxChunks, client.rxBytes);
+    const slice = combined.subarray(0, count);
+    const rest = combined.subarray(count);
+    client.rxChunks = rest.length > 0 ? [rest] : [];
+    client.rxBytes = rest.length;
+    return slice;
+  }
+
+  private drainClientFrames(client: WsClient): void {
+    while (!client.closed && client.rxBytes >= 2) {
+      const headerProbe = this.peekBytes(client, 10);
+      const b0 = headerProbe[0];
+      const b1 = headerProbe[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      if (!masked) {
+        this.closeClient(client, 1002, 'Client frames must be masked');
+        return;
+      }
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (client.rxBytes < 4) return;
+        payloadLen = headerProbe.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (client.rxBytes < 10) return;
+        const bigLen = headerProbe.readBigUInt64BE(2);
+        if (bigLen > BigInt(this.maxPayloadBytes)) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+
+      if (payloadLen > this.maxPayloadBytes) {
+        this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+        return;
+      }
+
+      const maskLen = 4;
+      const totalFrameLen = offset + maskLen + payloadLen;
+      if (client.rxBytes < totalFrameLen) {
+        return;
+      }
+
+      const frame = this.consumeBytes(client, totalFrameLen);
+      const maskKey = frame.subarray(offset, offset + 4);
+      const payloadStart = offset + maskLen;
+      const payload = Buffer.from(frame.subarray(payloadStart, totalFrameLen));
+      for (let i = 0; i < payload.length; i++) {
+        payload[i] ^= maskKey[i & 3];
+      }
+
+      if (opcode === 0x8) {
+        this.closeClient(client, 1000, 'Normal closure');
+        return;
+      }
+      if (opcode === 0x9) {
+        if (!client.closed) client.socket.write(encodeServerFrame(0xa, payload));
+        continue;
+      }
+      if (opcode === 0xa) {
+        continue;
+      }
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (client.fragmentOpcode !== null) {
+          this.closeClient(client, 1002, 'Unexpected data frame during fragmented message');
+          return;
+        }
+        if (fin) {
+          if (opcode === 0x1) {
+            this.handleTextMessage(client, payload.toString('utf8'));
+          }
+        } else {
+          client.fragmentOpcode = opcode;
+          client.fragmentChunks = [payload];
+          client.fragmentBytes = payload.length;
+        }
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        if (client.fragmentOpcode === null) {
+          this.closeClient(client, 1002, 'Unexpected continuation frame');
+          return;
+        }
+        if (
+          client.fragmentChunks.length >= MAX_FRAGMENT_FRAMES ||
+          client.fragmentBytes + payload.length > this.maxPayloadBytes
+        ) {
+          client.fragmentOpcode = null;
+          client.fragmentChunks = [];
+          client.fragmentBytes = 0;
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+          return;
+        }
+        client.fragmentChunks.push(payload);
+        client.fragmentBytes += payload.length;
+        if (fin) {
+          const full = Buffer.concat(client.fragmentChunks, client.fragmentBytes);
+          const originalOpcode = client.fragmentOpcode;
+          client.fragmentOpcode = null;
+          client.fragmentChunks = [];
+          client.fragmentBytes = 0;
+          if (originalOpcode === 0x1) {
+            this.handleTextMessage(client, full.toString('utf8'));
+          }
+        }
+      }
+    }
+  }
+
+  private handleTextMessage(sender: WsClient, text: string): void {
+    let msg: WsBridgeMessage;
+    try {
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+        throw new Error('Missing message type');
+      }
+      msg = parsed as WsBridgeMessage;
+    } catch {
+      this.sendToClient(sender, {
+        type: 'error',
+        payload: { message: 'Invalid JSON bridge message' },
+      });
+      return;
+    }
+
+    if (msg.type === 'ping') {
+      this.sendToClient(sender, {
+        type: 'ack',
+        event: 'ping',
+        status: 'ok',
+        id: msg.id,
+        timestamp: new Date().toISOString(),
+        payload: { pong: true },
+      });
+      return;
+    }
+
+    const enriched: WsBridgeMessage = {
+      ...msg,
+      id: msg.id ?? crypto.randomUUID(),
+      timestamp: msg.timestamp ?? new Date().toISOString(),
+    };
+
+    const notified = this.broadcast(enriched, sender.id);
+    this.onMessage?.(enriched);
+    this.sendToClient(sender, {
+      type: 'ack',
+      event: enriched.type,
+      status: 'ok',
+      id: enriched.id,
+      timestamp: new Date().toISOString(),
+      payload: { accepted: true, clientsNotified: notified },
+    });
+  }
+
+  private sendToClient(client: WsClient, msg: WsBridgeMessage): void {
+    if (client.closed || client.socket.destroyed) return;
+    const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8'));
+    client.socket.write(frame);
+  }
+
+  private closeClient(client: WsClient, code: number, reason: string): void {
+    if (client.closed) return;
+    client.closed = true;
+    this.clients.delete(client);
+    if (!client.socket.destroyed) {
+      client.socket.write(encodeCloseFrame(code, reason));
+      client.socket.end();
+    }
+  }
+
+  broadcast(msg: WsBridgeMessage, excludeClientId?: string): number {
+    const enriched: WsBridgeMessage = {
+      ...msg,
+      id: msg.id ?? crypto.randomUUID(),
+      timestamp: msg.timestamp ?? new Date().toISOString(),
+    };
+    const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(enriched), 'utf8'));
+    let count = 0;
+    for (const c of this.clients) {
+      if (excludeClientId && c.id === excludeClientId) continue;
+      if (c.closed || c.socket.destroyed) continue;
+      c.socket.write(frame);
+      count++;
+    }
+    return count;
+  }
+
+  async stop(): Promise<void> {
+    for (const c of [...this.clients]) {
+      this.closeClient(c, 1001, 'Server shutting down');
+    }
+    this.clients.clear();
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }
+}
+
+/**
+ * Pure-Node RFC 6455 client helper to push a single event to `ws://127.0.0.1:47841`
+ * and wait for the server's `ack` frame (used by CLI `--sync` and MCP client relay).
+ */
+export async function pushWsBridgeEvent(
+  event: WsBridgeMessage,
+  options: { host?: string; port?: number; wsUrl?: string; origin?: string; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
+  const endpoint = resolveWsBridgeEndpoint({
+    host: options.host,
+    port: options.port,
+    wsUrl: options.wsUrl,
+  });
+  const host = endpoint.host.replace(/^\[|\]$/g, '');
+  const hostHeader = formatHostForAuthority(host);
+  const port = endpoint.port;
+  const timeoutMs = options.timeoutMs ?? 2000;
+
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    let upgraded = false;
+    let rxBuf = Buffer.alloc(0);
+
+    const done = (result: {
+      ok: boolean;
+      statusCode?: number;
+      ack?: WsBridgeMessage;
+      error?: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => done({ ok: false, error: 'WebSocket bridge timeout' }), timeoutMs);
+
+    socket.on('error', (err) => done({ ok: false, error: err.message }));
+
+    socket.on('connect', () => {
+      const key = crypto.randomBytes(16).toString('base64');
+      const headers = [
+        'GET / HTTP/1.1',
+        `Host: ${hostHeader}:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (options.origin !== undefined) {
+        headers.push(`Origin: ${options.origin}`);
+      }
+      socket.write(headers.join('\r\n') + '\r\n\r\n');
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      if (!upgraded) {
+        const headerEnd = rxBuf.indexOf('\r\n\r\n');
+        if (headerEnd < 0) return;
+        const headerStr = rxBuf.subarray(0, headerEnd).toString('utf8');
+        const statusLine = headerStr.split('\r\n')[0] ?? '';
+        const statusMatch = /^HTTP\/1\.1\s+(\d+)/.exec(statusLine);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+        if (statusCode !== 101) {
+          done({ ok: false, statusCode, error: statusLine });
+          return;
+        }
+        upgraded = true;
+        rxBuf = rxBuf.subarray(headerEnd + 4);
+        const payload = Buffer.from(JSON.stringify(event), 'utf8');
+        socket.write(encodeClientFrame(0x1, payload));
+      }
+
+      while (upgraded && rxBuf.length >= 2) {
+        const opcode = rxBuf[0] & 0x0f;
+        const masked = (rxBuf[1] & 0x80) !== 0;
+        let len = rxBuf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (rxBuf.length < 4) break;
+          len = rxBuf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (rxBuf.length < 10) break;
+          len = Number(rxBuf.readBigUInt64BE(2));
+          off = 10;
+        }
+        if (!Number.isSafeInteger(len) || len < 0) {
+          done({ ok: false, error: 'Invalid WebSocket frame length' });
+          return;
+        }
+        const maskBytes = masked ? 4 : 0;
+        if (rxBuf.length < off + maskBytes + len) break;
+        const body = Buffer.from(rxBuf.subarray(off + maskBytes, off + maskBytes + len));
+        if (masked) {
+          const maskKey = rxBuf.subarray(off, off + 4);
+          for (let i = 0; i < body.length; i++) {
+            body[i] ^= maskKey[i & 3];
+          }
+        }
+        rxBuf = rxBuf.subarray(off + maskBytes + len);
+
+        if (opcode === 0x8) {
+          const code = body.length >= 2 ? body.readUInt16BE(0) : 1000;
+          done({ ok: false, statusCode: code, error: `Closed with code ${code}` });
+          return;
+        }
+        if (opcode === 0x9) {
+          if (!socket.destroyed) {
+            socket.write(encodeClientFrame(0xa, body));
+          }
+          continue;
+        }
+        if (opcode === 0xa) {
+          continue;
+        }
+        if (opcode === 0x1) {
+          let parsedMsg: WsBridgeMessage | undefined;
+          try {
+            parsedMsg = JSON.parse(body.toString('utf8')) as WsBridgeMessage;
+          } catch {
+            continue;
+          }
+          if (parsedMsg && parsedMsg.type === 'ack') {
+            done({ ok: true, statusCode: 101, ack: parsedMsg });
+            return;
+          }
+        }
+      }
+    });
+  });
+}
+
+/**
+ * Client-mode relay used when `:47841` is already hosted by SigCurve Desktop.
+ * Forwards every `broadcast()` directly into the running WS bridge.
+ */
+export class WsBridgeClientRelay implements WsBridgeBroadcaster {
+  readonly host: string;
+  readonly port: number;
+  private readonly timeoutMs: number;
+  private readonly pending = new Set<Promise<void>>();
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
+    const endpoint = resolveWsBridgeEndpoint(options);
+    this.host = endpoint.host;
+    this.port = endpoint.port;
+    this.timeoutMs = options.timeoutMs ?? 2000;
+  }
+
+  broadcast(msg: WsBridgeMessage): number {
+    const enriched: WsBridgeMessage = {
+      ...msg,
+      id: msg.id ?? crypto.randomUUID(),
+      timestamp: msg.timestamp ?? new Date().toISOString(),
+    };
+    const p = this.queue.then(() =>
+      pushWsBridgeEvent(enriched, {
+        host: this.host,
+        port: this.port,
+        timeoutMs: this.timeoutMs,
+      })
+        .then(() => undefined)
+        .catch(() => undefined),
+    );
+    this.queue = p;
+    this.pending.add(p);
+    void p.finally(() => {
+      this.pending.delete(p);
+    });
+    return 1;
+  }
+
+  async flush(): Promise<void> {
+    await this.queue;
+    if (this.pending.size === 0) return;
+    await Promise.all([...this.pending]);
+  }
+
+  async stop(): Promise<void> {
+    await this.flush();
+  }
+}
+
+/**
+ * Start a local WS bridge server on `host:port`; if the port is already bound
+ * (`EADDRINUSE`, e.g., by SigCurve Desktop), automatically fall back to a
+ * `WsBridgeClientRelay` pointing at the existing bridge.
+ */
+export async function createWsBridgeOrRelay(
+  options: CanvasWsBridgeOptions = {},
+): Promise<{ mode: 'server' | 'relay'; host: string; port: number; bridge: WsBridgeBroadcaster }> {
+  const endpoint = resolveWsBridgeEndpoint({
+    host: options.host,
+    port: options.port,
+    wsUrl: options.wsUrl,
+  });
+  const server = new CanvasWsBridge(options);
+  try {
+    const boundPort = await server.start();
+    return { mode: 'server', host: endpoint.host, port: boundPort, bridge: server };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' && endpoint.port > 0) {
+      const relay = new WsBridgeClientRelay({
+        host: endpoint.host,
+        port: endpoint.port,
+      });
+      return { mode: 'relay', host: endpoint.host, port: endpoint.port, bridge: relay };
+    }
+    throw err;
+  }
+}

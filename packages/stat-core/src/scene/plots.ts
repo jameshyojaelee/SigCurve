@@ -1,0 +1,2952 @@
+/**
+ * Unified Headless Scientific Plot SceneGraph Builders for SigCurve.
+ *
+ * Pure TypeScript (zero DOM, zero Node builtins).
+ * Powers Desktop, Web Studio, Headless CLI, and AI MCP from one deterministic engine.
+ *
+ * Plot coverage:
+ * - XY Scatter / Mean±Error + Nonlinear Fit Curves + 95% Confidence Bands + EC50 Callouts
+ * - Column & Grouped Plots (DEFAULT = `points_mean_sd`: individual points overlaid on Mean ± SD,
+ *   plus `points_mean_sem`, `points_median_iqr`, `bar_points_sd`, `bar_points_sem`, `bar_only`,
+ *   `box_points`, `violin_points`, `raincloud`, `before_after`, and `superplot`)
+ * - Kaplan-Meier Survival + Aligned Number-at-Risk Table
+ * - ROC Diagnostic Curves (w/ Youden J cutoff & DeLong callout)
+ * - Correlation Heatmap (diverging color scale + colorbar + r/stars labels)
+ * - PCA Scree Plot & PC1/PC2 Score+Loading Biplot
+ * - Contingency Grouped Bars, Parts-of-Whole Donut/Bar, and Normal Q–Q Plots
+ * - Schema-driven `buildPlotScene(PlotSpec, DataTable, AnalysisResult[])` & `buildLayoutScene(LayoutSpec, Workspace)`
+ */
+
+import {
+  DEFAULT_COLUMN_REPRESENTATION,
+  getEffectiveCellValue,
+  getEffectiveNumericValues,
+  isCellExcluded,
+  type AnalysisResult,
+  type AssumptionsAnalysisResult,
+  type AxisSpec as SchemaAxisSpec,
+  type ColumnRepresentation,
+  type ColumnTable,
+  type ContingencyTable,
+  type CorrelationAnalysisResult,
+  type CvdSimulationMode,
+  type DataTable,
+  type ErrorBarStyle,
+  type GroupedTable,
+  type LayoutSpec,
+  type LegendSpec,
+  type NestedTable,
+  type NonlinearRegressionResult,
+  type PaletteId,
+  type PartsOfWholeTable,
+  type PcaAnalysisResult,
+  type PlotAnnotation,
+  type PlotSpec,
+  type PostHocComparison,
+  type ReferenceLineSpec,
+  type RocAnalysisResult,
+  type SigCurveWorkspace,
+  type SignificanceBracketOverride,
+  type SurvivalAnalysisResult,
+  type SurvivalTable,
+  type TwoSampleTestResult,
+  type XYTable,
+} from '../schema/index.js';
+import {
+  DEFAULT_TYPOGRAPHY,
+  computeBeeswarmOffsetsMm,
+  createAxisMapper,
+  estimateTextWidthMm,
+  formatExactPValue,
+  formatPValueLabel,
+  layoutSignificanceBrackets,
+  registerPlotClip,
+  renderAxesToScene,
+  renderLegendToScene,
+  renderSignificanceBracketsToScene,
+  type AxisMapper,
+  type LegendItem,
+  type PlotBoxMm,
+  type SceneAxisSpec,
+  type SignificanceBracketInput,
+  type TypographySpec,
+} from './layout.js';
+import {
+  BUILTIN_JOURNAL_ARTBOARDS,
+  composeMultiPanelFigure,
+  type MultiPanelPlacement,
+} from './multi-panel.js';
+import {
+  buildSuperPlotScene,
+  type SuperPlotCondition,
+} from './superplot.js';
+import {
+  buildSurvivalPlotScene,
+  type SurvivalArmRenderData,
+  type SurvivalCurveStep,
+} from './survival-plot.js';
+import {
+  PT_TO_MM,
+  createEmptySceneDocument,
+  createMarkerNode,
+  getOrCreateLayer,
+  type MarkerShape,
+  type PathCommand,
+  type SceneDocument,
+} from './types.js';
+
+// ---------------------------------------------------------------------------
+// Palette & Color Helpers (Strictly synced to docs/VISUAL_DESIGN_SPEC.md §4)
+// ---------------------------------------------------------------------------
+
+const SCENE_PALETTES: Readonly<Record<Exclude<PaletteId, 'custom'>, readonly string[]>> = {
+  okabe_ito: ['#000000', '#E69F00', '#56B4E9', '#009E73', '#F0E442', '#0072B2', '#D55E00', '#CC79A7'],
+  viridis: ['#440154', '#472D7B', '#3B528B', '#2C728E', '#21918C', '#28AE80', '#5EC962', '#ADDC30', '#FDE725'],
+  nature_npg: ['#E64B35', '#4DBBD5', '#00A087', '#3C5488', '#F39B7F', '#8491B4', '#91D1C2', '#DC0000', '#7E6148', '#B09C85'],
+  science_aaas: ['#3B4992', '#EE0000', '#008B45', '#631879', '#008280', '#BB0021', '#5F559B', '#A20056', '#808180', '#1B1919'],
+  lancet: ['#00468B', '#ED0000', '#42B540', '#0099B4', '#925E9F', '#FDAF91', '#AD002A', '#ADB6B6', '#1B1919'],
+  prism_classic: [
+    '#0000FF', '#FF0000', '#00C000', '#AD07E3', '#FF8000', '#000000', '#94641F', '#000080',
+    '#610051', '#A00000', '#056943', '#F2B77C', '#00FF00', '#90BFF9', '#C0C0FF', '#606060',
+    '#FFFF00', '#C06000', '#D4D4D4', '#C0C000',
+  ],
+  tol_bright: ['#4477AA', '#EE6677', '#228833', '#CCBB44', '#66CCEE', '#AA3377', '#BBBBBB'],
+  grayscale: ['#111114', '#52525B', '#8A8A93', '#27272A', '#A1A1AA', '#3F3F46'],
+};
+
+const MARKER_SHAPES: readonly MarkerShape[] = [
+  'circle',
+  'square',
+  'triangle',
+  'diamond',
+  'triangle-down',
+  'plus',
+  'cross',
+];
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const c = hex.trim().replace(/^#/, '');
+  if (c.length === 3) {
+    return [
+      Number.parseInt(c[0] + c[0], 16),
+      Number.parseInt(c[1] + c[1], 16),
+      Number.parseInt(c[2] + c[2], 16),
+    ];
+  }
+  if (c.length >= 6) {
+    const r = Number.parseInt(c.slice(0, 2), 16);
+    const g = Number.parseInt(c.slice(2, 4), 16);
+    const b = Number.parseInt(c.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }
+  return [17, 17, 20];
+}
+
+function toHexRgb(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
+function applyCvdHex(hex: string, mode?: CvdSimulationMode): string {
+  if (!mode || mode === 'none') return hex;
+  const [r8, g8, b8] = parseHexRgb(hex);
+  const s2l = (c: number) => {
+    const x = c / 255;
+    return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+  };
+  const l2s = (x: number) => {
+    const cl = Math.max(0, Math.min(1, x));
+    return (cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055) * 255;
+  };
+  const r = s2l(r8);
+  const g = s2l(g8);
+  const b = s2l(b8);
+  let nr = r;
+  let ng = g;
+  let nb = b;
+  if (mode === 'protanopia') {
+    nr = 0.152286 * r + 1.052583 * g - 0.204868 * b;
+    ng = 0.114503 * r + 0.786281 * g + 0.099216 * b;
+    nb = -0.003882 * r - 0.048116 * g + 1.051998 * b;
+  } else if (mode === 'deuteranopia') {
+    nr = 0.367322 * r + 0.860646 * g - 0.227968 * b;
+    ng = 0.280085 * r + 0.672501 * g + 0.047413 * b;
+    nb = -0.01182 * r + 0.04294 * g + 0.968881 * b;
+  } else if (mode === 'tritanopia') {
+    nr = 1.255528 * r - 0.076749 * g - 0.178779 * b;
+    ng = -0.078411 * r + 0.930809 * g + 0.147602 * b;
+    nb = 0.004733 * r + 0.691367 * g + 0.3039 * b;
+  } else if (mode === 'achromatopsia') {
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    nr = lum;
+    ng = lum;
+    nb = lum;
+  }
+  return toHexRgb(l2s(nr), l2s(ng), l2s(nb));
+}
+
+function resolvePaletteColors(
+  paletteId: PaletteId | undefined,
+  customColors: readonly string[] | undefined,
+  cvd: CvdSimulationMode | undefined,
+): string[] {
+  const base =
+    paletteId === 'custom' && customColors && customColors.length > 0
+      ? customColors
+      : (SCENE_PALETTES[(paletteId && paletteId !== 'custom' ? paletteId : 'okabe_ito')] ??
+          SCENE_PALETTES.okabe_ito);
+  return base.map((c) => applyCvdHex(c, cvd));
+}
+
+function sampleDivergingHex(v: number): string {
+  const t = Math.max(-1, Math.min(1, Number.isFinite(v) ? v : 0));
+  if (t >= 0) {
+    return toHexRgb(255 + t * (185 - 255), 255 + t * (28 - 255), 255 + t * (28 - 255));
+  }
+  const u = -t;
+  return toHexRgb(255 + u * (29 - 255), 255 + u * (78 - 255), 255 + u * (216 - 255));
+}
+
+function isDarkHex(hex: string): boolean {
+  const [r, g, b] = parseHexRgb(hex);
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum < 0.54;
+}
+
+// ---------------------------------------------------------------------------
+// Basic Pure Statistical Summary Helpers for Plotting
+// ---------------------------------------------------------------------------
+
+interface GroupDistSummary {
+  n: number;
+  mean: number;
+  sd: number;
+  sem: number;
+  ci95: number;
+  median: number;
+  q1: number;
+  q3: number;
+  iqr: number;
+  whiskerLow: number;
+  whiskerHigh: number;
+  min: number;
+  max: number;
+}
+
+function quantileSorted(sorted: readonly number[], p: number): number {
+  const n = sorted.length;
+  if (n === 0) return Number.NaN;
+  if (n === 1) return sorted[0];
+  const idx = p * (n - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+function summarizeValues(values: readonly number[]): GroupDistSummary {
+  const finite = values.filter(Number.isFinite);
+  const n = finite.length;
+  if (n === 0) {
+    return {
+      n: 0,
+      mean: Number.NaN,
+      sd: 0,
+      sem: 0,
+      ci95: 0,
+      median: Number.NaN,
+      q1: Number.NaN,
+      q3: Number.NaN,
+      iqr: 0,
+      whiskerLow: Number.NaN,
+      whiskerHigh: Number.NaN,
+      min: Number.NaN,
+      max: Number.NaN,
+    };
+  }
+  const sorted = [...finite].sort((a, b) => a - b);
+  const mean = finite.reduce((a, b) => a + b, 0) / n;
+  let ss = 0;
+  for (const v of finite) ss += (v - mean) * (v - mean);
+  const sd = n > 1 ? Math.sqrt(ss / (n - 1)) : 0;
+  const sem = n > 1 ? sd / Math.sqrt(n) : 0;
+  // Approximate t_{0.975, n-1} for plotting error bars without circular dependency
+  const tCrit =
+    n <= 1 ? 0 : n === 2 ? 12.706 : n === 3 ? 4.303 : n === 4 ? 3.182 : n === 5 ? 2.776 :
+    n <= 7 ? 2.447 : n <= 10 ? 2.262 : n <= 15 ? 2.145 : n <= 25 ? 2.064 : n <= 40 ? 2.021 : 1.96;
+  const ci95 = sem * tCrit;
+  const median = quantileSorted(sorted, 0.5);
+  const q1 = quantileSorted(sorted, 0.25);
+  const q3 = quantileSorted(sorted, 0.75);
+  const iqr = q3 - q1;
+  const lowFence = q1 - 1.5 * iqr;
+  const highFence = q3 + 1.5 * iqr;
+  const whiskerLow = sorted.find((v) => v >= lowFence) ?? sorted[0];
+  let whiskerHigh = sorted[n - 1];
+  for (let i = n - 1; i >= 0; i--) {
+    if (sorted[i] <= highFence) {
+      whiskerHigh = sorted[i];
+      break;
+    }
+  }
+  return {
+    n,
+    mean,
+    sd,
+    sem,
+    ci95,
+    median,
+    q1,
+    q3,
+    iqr,
+    whiskerLow,
+    whiskerHigh,
+    min: sorted[0],
+    max: sorted[n - 1],
+  };
+}
+
+/** Gaussian KDE for smooth violin / raincloud contours (Silverman bandwidth). */
+function computeGaussianKde(
+  values: readonly number[],
+  nGrid = 48,
+): Array<{ y: number; density: number }> {
+  const finite = values.filter(Number.isFinite);
+  if (finite.length < 2) return [];
+  const s = summarizeValues(finite);
+  const sigma = s.sd > 1e-12 ? s.sd : Math.max(1e-6, (s.max - s.min) * 0.25);
+  const iqrScale = s.iqr > 1e-12 ? s.iqr / 1.34 : sigma;
+  const bw = Math.max(1e-6, 0.9 * Math.min(sigma, iqrScale) * Math.pow(finite.length, -0.2));
+  const yMin = s.min - bw * 1.4;
+  const yMax = s.max + bw * 1.4;
+  const inv2BwSq = 1 / (2 * bw * bw);
+  const out: Array<{ y: number; density: number }> = [];
+  let maxD = 0;
+  for (let i = 0; i < nGrid; i++) {
+    const y = yMin + (i / (nGrid - 1)) * (yMax - yMin);
+    let sum = 0;
+    for (const v of finite) {
+      const d = y - v;
+      sum += Math.exp(-d * d * inv2BwSq);
+    }
+    const dens = sum / (finite.length * bw * Math.sqrt(2 * Math.PI));
+    if (dens > maxD) maxD = dens;
+    out.push({ y, density: dens });
+  }
+  if (maxD > 0) {
+    for (const pt of out) pt.density /= maxD;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Schema -> Scene Translation Helpers
+// ---------------------------------------------------------------------------
+
+function toSceneAxisSpec(axis?: SchemaAxisSpec, fallbackLabel?: string): SceneAxisSpec {
+  if (!axis) return { label: fallbackLabel };
+  return {
+    label: axis.title || fallbackLabel,
+    scale: axis.scale,
+    min: axis.min ?? undefined,
+    max: axis.max ?? undefined,
+    showGrid: axis.showGrid,
+    showMinorTicks: axis.showMinorTicks,
+    tickFormat: axis.tickFormat,
+    reverse: axis.reverse,
+    axisBreak: axis.axisBreak
+      ? { start: axis.axisBreak.start, end: axis.axisBreak.end, gapMm: axis.axisBreak.gapMm }
+      : undefined,
+  };
+}
+
+function mapLegendPosition(
+  pos: LegendSpec['position'] | undefined,
+): 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left' | 'right' | 'top' {
+  switch (pos) {
+    case 'top_left':
+      return 'top-left';
+    case 'bottom_right':
+      return 'bottom-right';
+    case 'bottom_left':
+      return 'bottom-left';
+    case 'outside_right':
+      return 'right';
+    case 'outside_top':
+      return 'top';
+    default:
+      return 'top-right';
+  }
+}
+
+function typographyFromPlotSpec(spec?: Partial<PlotSpec>): TypographySpec {
+  const fontSizePt = spec?.fontSizePt ?? DEFAULT_TYPOGRAPHY.tickLabelSizePt;
+  return {
+    ...DEFAULT_TYPOGRAPHY,
+    fontFamily: spec?.fontFamily ?? DEFAULT_TYPOGRAPHY.fontFamily,
+    tickLabelSizePt: fontSizePt,
+    legendSizePt: spec?.legend?.fontSizePt ?? fontSizePt,
+    annotationSizePt: fontSizePt,
+    axisTitleSizePt: Math.max(fontSizePt + 1, DEFAULT_TYPOGRAPHY.axisTitleSizePt),
+    titleSizePt: Math.max(fontSizePt + 2, DEFAULT_TYPOGRAPHY.titleSizePt),
+  };
+}
+
+function renderTitle(doc: SceneDocument, title: string | undefined, box: PlotBoxMm, typo: TypographySpec): void {
+  if (!title) return;
+  getOrCreateLayer(doc, 'annotations').nodes.push({
+    kind: 'text',
+    id: 'plot-title',
+    x: box.x + box.width / 2,
+    y: 4.4,
+    text: title,
+    fontFamily: typo.fontFamily,
+    fontSizePt: typo.titleSizePt,
+    fontWeight: 'bold',
+    fill: typo.inkColor,
+    textAnchor: 'middle',
+    dataAttr: { role: 'plot-title' },
+  });
+}
+
+function renderReferenceLines(
+  doc: SceneDocument,
+  refLines: readonly ReferenceLineSpec[] | undefined,
+  box: PlotBoxMm,
+  xAxis: AxisMapper | null,
+  yAxis: AxisMapper,
+  typo: TypographySpec,
+): void {
+  if (!refLines || refLines.length === 0) return;
+  const layer = getOrCreateLayer(doc, 'grid');
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+  for (const rl of refLines) {
+    const stroke = rl.color ?? typo.mutedColor;
+    const strokeWidth = (rl.strokeWidthPt ?? 0.6) * PT_TO_MM;
+    const dash = rl.dashArray
+      ? rl.dashArray
+          .split(/[\s,]+/)
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : [1.2, 1.0];
+
+    if (rl.axis === 'y') {
+      const y = yAxis.toMm(rl.value);
+      if (y >= box.y - 0.5 && y <= box.y + box.height + 0.5) {
+        layer.nodes.push({
+          kind: 'line',
+          id: `refline-${rl.id}`,
+          x1: box.x,
+          y1: y,
+          x2: box.x + box.width,
+          y2: y,
+          stroke,
+          strokeWidth,
+          strokeDasharray: dash,
+          dataAttr: { role: 'reference-line', axis: 'y' },
+        });
+        if (rl.label) {
+          annLayer.nodes.push({
+            kind: 'text',
+            x: box.x + box.width - 1.0,
+            y: y - 1.0,
+            text: rl.label,
+            fontFamily: typo.fontFamily,
+            fontSizePt: Math.max(5.5, typo.annotationSizePt - 0.5),
+            fill: stroke,
+            textAnchor: 'end',
+          });
+        }
+      }
+    } else if (rl.axis === 'x' && xAxis) {
+      const x = xAxis.toMm(rl.value);
+      if (x >= box.x - 0.5 && x <= box.x + box.width + 0.5) {
+        layer.nodes.push({
+          kind: 'line',
+          id: `refline-${rl.id}`,
+          x1: x,
+          y1: box.y,
+          x2: x,
+          y2: box.y + box.height,
+          stroke,
+          strokeWidth,
+          strokeDasharray: dash,
+          dataAttr: { role: 'reference-line', axis: 'x' },
+        });
+        if (rl.label) {
+          annLayer.nodes.push({
+            kind: 'text',
+            x: x + 1.0,
+            y: box.y + 3.0,
+            text: rl.label,
+            fontFamily: typo.fontFamily,
+            fontSizePt: Math.max(5.5, typo.annotationSizePt - 0.5),
+            fill: stroke,
+            textAnchor: 'start',
+          });
+        }
+      }
+    }
+  }
+}
+
+function renderPlotAnnotations(
+  doc: SceneDocument,
+  annotations: readonly PlotAnnotation[] | undefined,
+  xAxis: AxisMapper | null,
+  yAxis: AxisMapper | null,
+  typo: TypographySpec,
+): void {
+  if (!annotations || annotations.length === 0) return;
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+  for (const ann of annotations) {
+    const xMm =
+      ann.anchorSpace === 'data' && ann.xData !== undefined && xAxis
+        ? xAxis.toMm(ann.xData)
+        : ann.xMm;
+    const yMm =
+      ann.anchorSpace === 'data' && ann.yData !== undefined && yAxis
+        ? yAxis.toMm(ann.yData)
+        : ann.yMm;
+    const fontSizePt = ann.fontSizePt ?? typo.annotationSizePt;
+    const fill = ann.color ?? typo.inkColor;
+
+    if ((ann.kind === 'callout' || ann.kind === 'arrow') && ann.targetXMm !== undefined && ann.targetYMm !== undefined) {
+      annLayer.nodes.push({
+        kind: 'line',
+        id: `ann-leader-${ann.id}`,
+        x1: xMm,
+        y1: yMm,
+        x2: ann.targetXMm,
+        y2: ann.targetYMm,
+        stroke: fill,
+        strokeWidth: 0.22,
+        dataAttr: { role: 'annotation-leader', annotationId: ann.id },
+      });
+    }
+
+    if (ann.boxFill || ann.boxStroke) {
+      const lines = ann.text.split('\n');
+      const maxW = Math.max(8, ...lines.map((l) => estimateTextWidthMm(l, fontSizePt, ann.bold)));
+      const lineH = fontSizePt * PT_TO_MM * 1.3;
+      const boxH = lines.length * lineH + 2.0;
+      annLayer.nodes.push({
+        kind: 'rect',
+        id: `ann-box-${ann.id}`,
+        x: xMm - 1.4,
+        y: yMm - fontSizePt * PT_TO_MM - 0.8,
+        width: maxW + 2.8,
+        height: boxH,
+        rx: 0.7,
+        fill: ann.boxFill ?? '#FFFFFF',
+        fillOpacity: 0.92,
+        stroke: ann.boxStroke ?? typo.gridColor,
+        strokeWidth: 0.2,
+      });
+    }
+
+    const lines = ann.text.split('\n');
+    const lineH = fontSizePt * PT_TO_MM * 1.3;
+    for (let i = 0; i < lines.length; i++) {
+      annLayer.nodes.push({
+        kind: 'text',
+        id: i === 0 ? `ann-${ann.id}` : undefined,
+        x: xMm,
+        y: yMm + i * lineH,
+        text: lines[i],
+        fontFamily: typo.fontFamily,
+        fontSizePt,
+        fontWeight: ann.bold ? 'bold' : 'normal',
+        fill,
+        textAnchor: 'start',
+        dataAttr: { role: 'annotation', annotationId: ann.id },
+      });
+    }
+  }
+}
+
+function collectAutoBracketsFromAnalyses(
+  analyses: readonly AnalysisResult[] | undefined,
+  overrides: readonly SignificanceBracketOverride[] | undefined,
+  autoBrackets: boolean,
+): Array<{
+  id: string;
+  groupAId: string;
+  groupBId: string;
+  pValue?: number;
+  label?: string;
+  labelStyle: 'stars' | 'exact' | 'exact_p' | 'both';
+  overrideYMm?: number;
+  overrideLabelOffsetXMm?: number;
+  tipLengthMm?: number;
+}> {
+  const out: Array<{
+    id: string;
+    groupAId: string;
+    groupBId: string;
+    pValue?: number;
+    label?: string;
+    labelStyle: 'stars' | 'exact' | 'exact_p' | 'both';
+    overrideYMm?: number;
+    overrideLabelOffsetXMm?: number;
+    tipLengthMm?: number;
+  }> = [];
+
+  const overrideMap = new Map<string, SignificanceBracketOverride>();
+  for (const ov of overrides ?? []) {
+    overrideMap.set(ov.comparisonId ?? ov.id, ov);
+  }
+
+  const seenIds = new Set<string>();
+
+  if (autoBrackets && analyses) {
+    const pushPostHoc = (comparisons: readonly PostHocComparison[] | undefined) => {
+      for (const cmp of comparisons ?? []) {
+        const ov = overrideMap.get(cmp.id);
+        if (ov && !ov.visible) continue;
+        if (!ov && !cmp.significant) continue;
+        seenIds.add(cmp.id);
+        const mode = ov?.labelMode ?? 'exact_p';
+        out.push({
+          id: ov?.id ?? cmp.id,
+          groupAId: cmp.groupAId,
+          groupBId: cmp.groupBId,
+          pValue: ov?.pValue ?? cmp.adjustedPValue,
+          label: mode === 'custom' ? ov?.customLabel : undefined,
+          labelStyle: mode === 'custom' ? 'exact' : mode,
+          overrideYMm: ov?.yMmOffset,
+          overrideLabelOffsetXMm: ov?.xShiftMm,
+          tipLengthMm: ov?.tipHeightMm,
+        });
+      }
+    };
+
+    for (const res of analyses) {
+      if (res.kind === 'two_sample_test') {
+        const two = res as TwoSampleTestResult;
+        const id = `two-${two.groupAId}-${two.groupBId}`;
+        const ov = overrideMap.get(id);
+        if (ov && !ov.visible) continue;
+        seenIds.add(id);
+        const mode = ov?.labelMode ?? 'exact_p';
+        out.push({
+          id: ov?.id ?? id,
+          groupAId: two.groupAId,
+          groupBId: two.groupBId,
+          pValue: ov?.pValue ?? two.pValue,
+          label: mode === 'custom' ? ov?.customLabel : undefined,
+          labelStyle: mode === 'custom' ? 'exact' : mode,
+          overrideYMm: ov?.yMmOffset,
+          overrideLabelOffsetXMm: ov?.xShiftMm,
+          tipLengthMm: ov?.tipHeightMm,
+        });
+      } else if (
+        res.kind === 'one_way_anova' ||
+        res.kind === 'two_way_anova' ||
+        res.kind === 'reml_mixed' ||
+        res.kind === 'nested_model'
+      ) {
+        pushPostHoc(res.postHoc?.comparisons);
+      }
+    }
+  }
+
+  // Add explicit user-authored brackets not already matched to an analysis comparison
+  for (const ov of overrides ?? []) {
+    if (!ov.visible) continue;
+    const key = ov.comparisonId ?? ov.id;
+    if (seenIds.has(key)) continue;
+    const mode = ov.labelMode;
+    out.push({
+      id: ov.id,
+      groupAId: ov.groupAId,
+      groupBId: ov.groupBId,
+      pValue: ov.pValue,
+      label: mode === 'custom' ? ov.customLabel : undefined,
+      labelStyle: mode === 'custom' ? 'exact' : mode,
+      overrideYMm: ov.yMmOffset,
+      overrideLabelOffsetXMm: ov.xShiftMm,
+      tipLengthMm: ov.tipHeightMm,
+    });
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 1. XY Plot + Nonlinear Fit Curves + Confidence Bands + EC50 Callouts
+// ---------------------------------------------------------------------------
+
+export interface XyPlotRenderInput {
+  table: XYTable;
+  spec?: Partial<PlotSpec>;
+  fits?: readonly NonlinearRegressionResult[];
+  showEc50Callout?: boolean;
+  typography?: Partial<TypographySpec>;
+}
+
+export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const table = input.table;
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+  const errorMode: ErrorBarStyle = spec?.errorBar ?? 'sd';
+  const showBands = spec?.showConfidenceBands !== false;
+  const showExcluded = spec?.showExcludedPoints !== false;
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: {
+      title: spec?.title ?? table.name,
+      journalPreset: spec?.journalPreset,
+      paletteId: spec?.palette ?? 'okabe_ito',
+    },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  // Collect domain bounds across data points and fitted curves
+  const xVals: number[] = [];
+  const yVals: number[] = [];
+
+  for (let r = 0; r < table.xValues.length; r++) {
+    const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+    if (typeof xv === 'number' && Number.isFinite(xv)) {
+      xVals.push(xv);
+      for (const s of table.series) {
+        if (table.subcolumnFormat === 'replicates') {
+          for (let sc = 0; sc < s.subcolumns.length; sc++) {
+            const yv = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
+            if (typeof yv === 'number' && Number.isFinite(yv)) yVals.push(yv);
+          }
+        } else {
+          const mean = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+          const err = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
+          if (typeof mean === 'number' && Number.isFinite(mean)) {
+            yVals.push(mean);
+            if (typeof err === 'number' && Number.isFinite(err)) {
+              yVals.push(mean - err, mean + err);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const nl of input.fits ?? []) {
+    for (const fit of nl.fits) {
+      for (const pt of fit.curvePoints) {
+        if (Number.isFinite(pt.x)) xVals.push(pt.x);
+        if (Number.isFinite(pt.y)) yVals.push(pt.y);
+        if (pt.ciLower !== undefined && Number.isFinite(pt.ciLower)) yVals.push(pt.ciLower);
+        if (pt.ciUpper !== undefined && Number.isFinite(pt.ciUpper)) yVals.push(pt.ciUpper);
+      }
+    }
+  }
+
+  const xMin = xVals.length > 0 ? Math.min(...xVals) : 0;
+  const xMax = xVals.length > 0 ? Math.max(...xVals) : 10;
+  const yMin = yVals.length > 0 ? Math.min(...yVals) : 0;
+  const yMax = yVals.length > 0 ? Math.max(...yVals) : 100;
+  const yPad = Math.max(1e-6, (yMax - yMin) * 0.08);
+  const xPad = spec?.xAxis?.scale === 'log10' || spec?.xAxis?.scale === 'log2' ? 0 : Math.max(1e-6, (xMax - xMin) * 0.05);
+
+  const legendOutsideRight = spec?.legend?.visible !== false && spec?.legend?.position === 'outside_right';
+  const marginLeft = (spec?.yAxis?.title || table.yTitle) ? 16.0 : 12.0;
+  const marginRight = legendOutsideRight ? 24.0 : 5.0;
+  const marginTop = spec?.title ? 8.5 : 5.0;
+  const marginBottom = (spec?.xAxis?.title || table.xTitle) ? 14.0 : 10.0;
+
+  const box: PlotBoxMm = {
+    x: marginLeft,
+    y: marginTop,
+    width: Math.max(22, widthMm - marginLeft - marginRight),
+    height: Math.max(20, heightMm - marginTop - marginBottom),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const xAxisSpec = toSceneAxisSpec(spec?.xAxis, table.xTitle ? (table.xUnits ? `${table.xTitle} (${table.xUnits})` : table.xTitle) : 'X');
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Y');
+
+  const xAxis = createAxisMapper(xMin - xPad, xMax + xPad, box.x, box.x + box.width, xAxisSpec, 5);
+  const yAxis = createAxisMapper(yMin - yPad, yMax + yPad, box.y + box.height, box.y, yAxisSpec, 5);
+
+  renderAxesToScene(doc, box, xAxis, yAxis, xAxisSpec, yAxisSpec, typo);
+  renderTitle(doc, spec?.title, box, typo);
+  renderReferenceLines(doc, spec?.referenceLines, box, xAxis, yAxis, typo);
+
+  const clipId = registerPlotClip(doc, 'xy-plot-clip', {
+    x: box.x,
+    y: box.y - 0.5,
+    width: box.width + 0.5,
+    height: box.height + 1.0,
+  });
+
+  const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
+  const curveLayer = getOrCreateLayer(doc, 'fit-curves');
+  const errorLayer = getOrCreateLayer(doc, 'error-bars');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+
+  const seriesColorMap = new Map<string, string>();
+  const seriesShapeMap = new Map<string, MarkerShape>();
+  const legendItems: LegendItem[] = [];
+
+  for (let si = 0; si < table.series.length; si++) {
+    const s = table.series[si];
+    const override = spec?.seriesStyles?.find((st) => st.seriesId === s.id);
+    if (override?.visible === false) continue;
+
+    const color = applyCvdHex(override?.color ?? s.color ?? palette[si % palette.length], spec?.cvdSimulation);
+    const shape = override?.symbol ?? MARKER_SHAPES[si % MARKER_SHAPES.length];
+    const radiusMm = override?.symbolSizePt ? override.symbolSizePt * 0.5 * PT_TO_MM : typo.markerRadiusMm;
+    seriesColorMap.set(s.id, color);
+    seriesShapeMap.set(s.id, shape);
+
+    const hasFit = (input.fits ?? []).some((nl) => nl.fits.some((f) => f.seriesId === s.id && f.curvePoints.length > 1));
+    legendItems.push({
+      label: override?.label ?? s.name,
+      color,
+      swatch: hasFit ? 'line-circle' : 'circle',
+    });
+
+    for (let r = 0; r < table.xValues.length; r++) {
+      const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+      if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
+      const px = xAxis.toMm(xv);
+
+      if (table.subcolumnFormat === 'replicates') {
+        const includedY: number[] = [];
+        const excludedY: number[] = [];
+        for (let sc = 0; sc < s.subcolumns.length; sc++) {
+          const raw = s.subcolumns[sc]?.[r];
+          if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+          if (isCellExcluded(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r })) {
+            excludedY.push(raw);
+          } else {
+            includedY.push(raw);
+          }
+        }
+
+        // Draw excluded points as muted hollow crosses
+        if (showExcluded) {
+          for (const ey of excludedY) {
+            pointsLayer.nodes.push(
+              createMarkerNode('cross', px, yAxis.toMm(ey), radiusMm * 0.95, {
+                stroke: typo.mutedColor,
+                strokeWidth: 0.22,
+                strokeOpacity: 0.7,
+                clipId,
+                dataAttr: { role: 'excluded-point', seriesId: s.id },
+              }),
+            );
+          }
+        }
+
+        if (includedY.length === 0) continue;
+
+        if (includedY.length === 1 || errorMode === 'none') {
+          for (const iy of includedY) {
+            pointsLayer.nodes.push(
+              createMarkerNode(shape, px, yAxis.toMm(iy), radiusMm, {
+                fill: color,
+                fillOpacity: override?.fillOpacity ?? 0.85,
+                stroke: '#FFFFFF',
+                strokeWidth: 0.16,
+                clipId,
+                dataAttr: { role: 'data-point', seriesId: s.id },
+              }),
+            );
+          }
+        } else {
+          const sum = summarizeValues(includedY);
+          const halfErr =
+            errorMode === 'sem'
+              ? sum.sem
+              : errorMode === 'ci95'
+                ? sum.ci95
+                : errorMode === 'iqr'
+                  ? sum.iqr / 2
+                  : errorMode === 'range'
+                    ? (sum.max - sum.min) / 2
+                    : sum.sd;
+          const centerY = errorMode === 'iqr' ? sum.median : sum.mean;
+          const py = yAxis.toMm(centerY);
+          const topY = yAxis.toMm(centerY + halfErr);
+          const botY = yAxis.toMm(centerY - halfErr);
+          const capW = Math.max(0.8, radiusMm * 1.15);
+
+          if (halfErr > 0) {
+            errorLayer.nodes.push(
+              { kind: 'line', x1: px, y1: topY, x2: px, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+              { kind: 'line', x1: px - capW, y1: topY, x2: px + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+              { kind: 'line', x1: px - capW, y1: botY, x2: px + capW, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+            );
+          }
+
+          pointsLayer.nodes.push(
+            createMarkerNode(shape, px, py, radiusMm, {
+              fill: color,
+              fillOpacity: override?.fillOpacity ?? 0.9,
+              stroke: '#FFFFFF',
+              strokeWidth: 0.18,
+              clipId,
+              dataAttr: { role: 'data-point', seriesId: s.id },
+            }),
+          );
+        }
+      } else {
+        // Pre-summarized Mean / Error / N subcolumns
+        const mean = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+        const err = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
+        if (typeof mean !== 'number' || !Number.isFinite(mean)) continue;
+        const py = yAxis.toMm(mean);
+        if (typeof err === 'number' && Number.isFinite(err) && err > 0 && errorMode !== 'none') {
+          const topY = yAxis.toMm(mean + err);
+          const botY = yAxis.toMm(mean - err);
+          const capW = Math.max(0.8, radiusMm * 1.15);
+          errorLayer.nodes.push(
+            { kind: 'line', x1: px, y1: topY, x2: px, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+            { kind: 'line', x1: px - capW, y1: topY, x2: px + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+            { kind: 'line', x1: px - capW, y1: botY, x2: px + capW, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+          );
+        }
+        pointsLayer.nodes.push(
+          createMarkerNode(shape, px, py, radiusMm, {
+            fill: color,
+            fillOpacity: override?.fillOpacity ?? 0.9,
+            stroke: '#FFFFFF',
+            strokeWidth: 0.18,
+            clipId,
+            dataAttr: { role: 'data-point', seriesId: s.id },
+          }),
+        );
+      }
+    }
+  }
+
+  // Render nonlinear regression curves, 95% confidence bands & EC50/IC50 callout nodes
+  for (const nl of input.fits ?? []) {
+    for (let fi = 0; fi < nl.fits.length; fi++) {
+      const fit = nl.fits[fi];
+      if (fit.curvePoints.length < 2) continue;
+      const color = seriesColorMap.get(fit.seriesId) ?? palette[fi % palette.length];
+      const override = spec?.seriesStyles?.find((st) => st.seriesId === fit.seriesId);
+      const lineW = override?.lineWidthPt ? override.lineWidthPt * PT_TO_MM : typo.dataLineWidthMm;
+      const dash =
+        override?.lineStyle === 'dashed'
+          ? [1.5, 1.0]
+          : override?.lineStyle === 'dotted'
+            ? [0.4, 0.7]
+            : undefined;
+
+      // Translucent 95% confidence band (14% opacity per VISUAL_DESIGN_SPEC §3)
+      if (showBands && fit.curvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined)) {
+        const upper: Array<[number, number]> = [];
+        const lower: Array<[number, number]> = [];
+        for (const p of fit.curvePoints) {
+          if (!Number.isFinite(p.x)) continue;
+          const hi = p.ciUpper ?? p.y;
+          const lo = p.ciLower ?? p.y;
+          if (!Number.isFinite(hi) || !Number.isFinite(lo)) continue;
+          upper.push([xAxis.toMm(p.x), yAxis.toMm(hi)]);
+          lower.push([xAxis.toMm(p.x), yAxis.toMm(lo)]);
+        }
+        if (upper.length >= 2) {
+          bandLayer.nodes.push({
+            kind: 'polygon',
+            points: [...upper, ...lower.reverse()],
+            fill: color,
+            fillOpacity: 0.14,
+            stroke: 'none',
+            clipId,
+            dataAttr: { role: 'confidence-band', seriesId: fit.seriesId },
+          });
+        }
+      }
+
+      // Smooth curve polyline (round joins per VISUAL_DESIGN_SPEC §3)
+      const curvePts: Array<[number, number]> = [];
+      for (const p of fit.curvePoints) {
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          curvePts.push([xAxis.toMm(p.x), yAxis.toMm(p.y)]);
+        }
+      }
+      if (curvePts.length >= 2) {
+        curveLayer.nodes.push({
+          kind: 'polyline',
+          id: `fit-curve-${fit.seriesId}`,
+          points: curvePts,
+          fill: 'none',
+          stroke: color,
+          strokeWidth: lineW,
+          strokeLinejoin: 'round',
+          strokeLinecap: 'round',
+          strokeDasharray: dash,
+          clipId,
+          dataAttr: { role: 'fit-curve', seriesId: fit.seriesId, equation: nl.equationId },
+        });
+      }
+
+      // Finite EC50 / IC50 dashed 2/2 pt guide + 4.5 pt open node (only for symmetric log/linear dose-response)
+      if (
+        input.showEc50Callout !== false &&
+        (nl.equationId.includes('4pl') || nl.equationId.includes('3pl'))
+      ) {
+        const ecParam = fit.parameters.find((p) =>
+          /^(log)?(ec50|ic50)$/i.test(p.name),
+        );
+        const topParam = fit.parameters.find((p) => p.name.toLowerCase() === 'top');
+        const botParam = fit.parameters.find((p) => p.name.toLowerCase() === 'bottom');
+        if (ecParam && Number.isFinite(ecParam.value) && ecParam.ciStatus !== 'unbounded') {
+          const ecX = ecParam.value;
+          const midYVal =
+            topParam && botParam ? (topParam.value + botParam.value) / 2 : (yMin + yMax) / 2;
+          const exMm = xAxis.toMm(ecX);
+          const eyMm = yAxis.toMm(midYVal);
+          if (exMm >= box.x && exMm <= box.x + box.width && eyMm >= box.y && eyMm <= box.y + box.height) {
+            const guideDash = [2 * PT_TO_MM, 2 * PT_TO_MM];
+            curveLayer.nodes.push(
+              {
+                kind: 'line',
+                x1: exMm,
+                y1: eyMm,
+                x2: exMm,
+                y2: box.y + box.height,
+                stroke: color,
+                strokeWidth: 0.5 * PT_TO_MM,
+                strokeDasharray: guideDash,
+                strokeOpacity: 0.65,
+                clipId,
+              },
+              {
+                kind: 'line',
+                x1: box.x,
+                y1: eyMm,
+                x2: exMm,
+                y2: eyMm,
+                stroke: color,
+                strokeWidth: 0.5 * PT_TO_MM,
+                strokeDasharray: guideDash,
+                strokeOpacity: 0.65,
+                clipId,
+              },
+            );
+            pointsLayer.nodes.push({
+              kind: 'circle',
+              cx: exMm,
+              cy: eyMm,
+              r: 2.25 * PT_TO_MM, // 4.5 pt diameter open node
+              fill: '#FFFFFF',
+              stroke: color,
+              strokeWidth: 0.9 * PT_TO_MM,
+              clipId,
+              dataAttr: { role: 'ec50-node', seriesId: fit.seriesId },
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Legend
+  if (spec?.legend?.visible !== false && legendItems.length > 0) {
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: mapLegendPosition(spec?.legend?.position),
+      overrideXMm: spec?.legend?.offsetMm?.x,
+      overrideYMm: spec?.legend?.offsetMm?.y,
+      frame: spec?.legend?.frame ?? false,
+    });
+  }
+
+  renderPlotAnnotations(doc, spec?.annotations, xAxis, yAxis, typo);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Column Plot (DEFAULT = `points_mean_sd` — Individual Points + Mean ± SD)
+// ---------------------------------------------------------------------------
+
+export interface ColumnPlotRenderInput {
+  table: ColumnTable;
+  spec?: Partial<PlotSpec>;
+  analyses?: readonly AnalysisResult[];
+  typography?: Partial<TypographySpec>;
+}
+
+/** Draw one vertical distribution group at `centerX` according to `representation`. */
+function renderDistributionGroup(
+  doc: SceneDocument,
+  centerX: number,
+  slotW: number,
+  values: readonly number[],
+  excludedValues: readonly number[],
+  color: string,
+  shape: MarkerShape,
+  representation: ColumnRepresentation,
+  errorMode: ErrorBarStyle,
+  yAxis: AxisMapper,
+  box: PlotBoxMm,
+  typo: TypographySpec,
+  meta: { groupId: string; groupLabel: string; showExcluded: boolean },
+): { topYMm: number; pointCoords: Array<{ x: number; y: number }> } {
+  const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
+  const errorLayer = getOrCreateLayer(doc, 'error-bars');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+
+  const s = summarizeValues(values);
+  let topYMm = box.y + box.height;
+  const pointCoords: Array<{ x: number; y: number }> = [];
+
+  const baselineVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
+  const baselineY = yAxis.toMm(baselineVal);
+  const pointR = typo.markerRadiusMm;
+  const swarmHalfW = Math.min(slotW * 0.18, 5.5);
+
+  const halfErrorFor = (mode: ErrorBarStyle): number => {
+    if (mode === 'none' || s.n <= 1) return 0;
+    if (mode === 'sem') return s.sem;
+    if (mode === 'ci95') return s.ci95;
+    if (mode === 'iqr') return s.iqr / 2;
+    if (mode === 'range') return (s.max - s.min) / 2;
+    return s.sd;
+  };
+
+  // Effective error mode based on representation shorthand
+  const effError: ErrorBarStyle =
+    representation === 'points_mean_sem' || representation === 'bar_points_sem'
+      ? 'sem'
+      : representation === 'points_median_iqr'
+        ? 'iqr'
+        : representation === 'points_mean_sd' || representation === 'bar_points_sd'
+          ? 'sd'
+          : errorMode;
+
+  // 1. Bars (`bar_points_sd`, `bar_points_sem`, `bar_only`)
+  if (
+    (representation === 'bar_points_sd' ||
+      representation === 'bar_points_sem' ||
+      representation === 'bar_only') &&
+    s.n > 0
+  ) {
+    const barW = Math.min(slotW * 0.56, 12.0);
+    const meanY = yAxis.toMm(s.mean);
+    const rectTop = Math.min(meanY, baselineY);
+    const rectH = Math.abs(baselineY - meanY);
+    if (rectTop < topYMm) topYMm = rectTop;
+
+    bandLayer.nodes.push({
+      kind: 'rect',
+      x: centerX - barW / 2,
+      y: rectTop,
+      width: barW,
+      height: rectH,
+      fill: color,
+      fillOpacity: representation === 'bar_only' ? 0.85 : 0.25,
+      stroke: color,
+      strokeWidth: 0.75 * PT_TO_MM,
+      dataAttr: { role: 'bar', groupId: meta.groupId },
+    });
+
+    const err = halfErrorFor(effError);
+    if (err > 0) {
+      const eTop = yAxis.toMm(s.mean + err);
+      const eBot = yAxis.toMm(s.mean - err);
+      const capW = Math.min(barW * 0.3, 2.2);
+      if (eTop < topYMm) topYMm = eTop;
+      errorLayer.nodes.push(
+        { kind: 'line', x1: centerX, y1: eTop, x2: centerX, y2: representation === 'bar_only' ? meanY : eBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+        { kind: 'line', x1: centerX - capW, y1: eTop, x2: centerX + capW, y2: eTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+      );
+      if (representation !== 'bar_only') {
+        errorLayer.nodes.push({ kind: 'line', x1: centerX - capW, y1: eBot, x2: centerX + capW, y2: eBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM });
+      }
+    }
+  }
+
+  // 2. Violin / Raincloud KDE density polygon
+  if ((representation === 'violin_points' || representation === 'raincloud') && s.n >= 2) {
+    const kde = computeGaussianKde(values, 44);
+    if (kde.length >= 2) {
+      const maxHalfW = Math.min(slotW * 0.36, 6.8);
+      const pts: Array<[number, number]> = [];
+      if (representation === 'raincloud') {
+        // Half-violin on left side of centerX
+        for (const pt of kde) {
+          const py = yAxis.toMm(pt.y);
+          if (py < topYMm) topYMm = py;
+          pts.push([centerX - 0.6 - pt.density * maxHalfW, py]);
+        }
+        for (let i = kde.length - 1; i >= 0; i--) {
+          pts.push([centerX - 0.6, yAxis.toMm(kde[i].y)]);
+        }
+      } else {
+        for (const pt of kde) {
+          const py = yAxis.toMm(pt.y);
+          if (py < topYMm) topYMm = py;
+          pts.push([centerX + pt.density * maxHalfW, py]);
+        }
+        for (let i = kde.length - 1; i >= 0; i--) {
+          pts.push([centerX - kde[i].density * maxHalfW, yAxis.toMm(kde[i].y)]);
+        }
+      }
+      bandLayer.nodes.push({
+        kind: 'polygon',
+        points: pts,
+        fill: color,
+        fillOpacity: 0.24,
+        stroke: color,
+        strokeWidth: 0.65 * PT_TO_MM,
+        dataAttr: { role: representation === 'raincloud' ? 'raincloud-kde' : 'violin', groupId: meta.groupId },
+      });
+    }
+  }
+
+  // 3. Box & Whisker (`box_points` or compact center box for `raincloud`)
+  if ((representation === 'box_points' || representation === 'raincloud') && s.n > 0) {
+    const boxW = representation === 'raincloud' ? Math.min(slotW * 0.14, 2.2) : Math.min(slotW * 0.44, 8.5);
+    const yQ1 = yAxis.toMm(s.q1);
+    const yQ3 = yAxis.toMm(s.q3);
+    const yMed = yAxis.toMm(s.median);
+    const yWhiskHi = yAxis.toMm(s.whiskerHigh);
+    const yWhiskLo = yAxis.toMm(s.whiskerLow);
+    const capW = boxW * 0.45;
+    if (yWhiskHi < topYMm) topYMm = yWhiskHi;
+
+    errorLayer.nodes.push(
+      { kind: 'line', x1: centerX, y1: yWhiskHi, x2: centerX, y2: yQ3, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
+      { kind: 'line', x1: centerX, y1: yQ1, x2: centerX, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
+      { kind: 'line', x1: centerX - capW, y1: yWhiskHi, x2: centerX + capW, y2: yWhiskHi, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
+      { kind: 'line', x1: centerX - capW, y1: yWhiskLo, x2: centerX + capW, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
+      {
+        kind: 'rect',
+        x: centerX - boxW / 2,
+        y: Math.min(yQ3, yQ1),
+        width: boxW,
+        height: Math.max(0.3, Math.abs(yQ1 - yQ3)),
+        fill: color,
+        fillOpacity: 0.22,
+        stroke: typo.inkColor,
+        strokeWidth: 0.75 * PT_TO_MM,
+      },
+      {
+        kind: 'line',
+        x1: centerX - boxW / 2,
+        y1: yMed,
+        x2: centerX + boxW / 2,
+        y2: yMed,
+        stroke: typo.inkColor,
+        strokeWidth: 1.15 * PT_TO_MM,
+      },
+    );
+  }
+
+  // 4. Default Mean ± SD / SEM / Median ± IQR crossbar + error stem behind points
+  if (
+    (representation === 'points_mean_sd' ||
+      representation === 'points_mean_sem' ||
+      representation === 'points_median_iqr' ||
+      representation === 'violin_points') &&
+    s.n > 0
+  ) {
+    const centerVal = representation === 'points_median_iqr' || representation === 'violin_points' ? s.median : s.mean;
+    const meanY = yAxis.toMm(centerVal);
+    const meanHalfW = Math.min(slotW * 0.25, 5.0 * PT_TO_MM * 2); // 10 pt rule per VISUAL_DESIGN_SPEC §3
+    const capHalfW = Math.min(meanHalfW * 0.6, 3.0 * PT_TO_MM); // 6 pt cap per VISUAL_DESIGN_SPEC §3
+    if (meanY < topYMm) topYMm = meanY;
+
+    errorLayer.nodes.push({
+      kind: 'line',
+      x1: centerX - meanHalfW,
+      y1: meanY,
+      x2: centerX + meanHalfW,
+      y2: meanY,
+      stroke: typo.inkColor,
+      strokeWidth: 1.0 * PT_TO_MM,
+      strokeLinecap: 'butt',
+      dataAttr: { role: 'summary-center', groupId: meta.groupId },
+    });
+
+    if (representation === 'points_median_iqr' && s.n > 1) {
+      const yQ3 = yAxis.toMm(s.q3);
+      const yQ1 = yAxis.toMm(s.q1);
+      if (yQ3 < topYMm) topYMm = yQ3;
+      errorLayer.nodes.push(
+        { kind: 'line', x1: centerX, y1: yQ3, x2: centerX, y2: yQ1, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+        { kind: 'line', x1: centerX - capHalfW, y1: yQ3, x2: centerX + capHalfW, y2: yQ3, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+        { kind: 'line', x1: centerX - capHalfW, y1: yQ1, x2: centerX + capHalfW, y2: yQ1, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+      );
+    } else if (representation !== 'violin_points') {
+      const err = halfErrorFor(effError);
+      if (err > 0) {
+        const yTop = yAxis.toMm(centerVal + err);
+        const yBot = yAxis.toMm(centerVal - err);
+        if (yTop < topYMm) topYMm = yTop;
+        errorLayer.nodes.push(
+          { kind: 'line', x1: centerX, y1: yTop, x2: centerX, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+          { kind: 'line', x1: centerX - capHalfW, y1: yTop, x2: centerX + capHalfW, y2: yTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+          { kind: 'line', x1: centerX - capHalfW, y1: yBot, x2: centerX + capHalfW, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+        );
+      }
+    }
+  }
+
+  // 5. Individual Data Points (rendered for ALL styles except `bar_only`!)
+  if (representation !== 'bar_only') {
+    const finite = values.filter(Number.isFinite);
+    const yMms = finite.map((v) => yAxis.toMm(v));
+    const offsets =
+      representation === 'before_after'
+        ? finite.map(() => 0)
+        : computeBeeswarmOffsetsMm(yMms, pointR, representation === 'raincloud' ? swarmHalfW * 0.65 : swarmHalfW);
+    const xBase = representation === 'raincloud' ? centerX + Math.min(slotW * 0.16, 2.4) : centerX;
+
+    for (let i = 0; i < finite.length; i++) {
+      const px = xBase + offsets[i];
+      const py = yMms[i];
+      if (py < topYMm) topYMm = py;
+      pointCoords.push({ x: px, y: py });
+      pointsLayer.nodes.push(
+        createMarkerNode(shape, px, py, pointR, {
+          fill: color,
+          fillOpacity: 0.85,
+          stroke: '#FFFFFF',
+          strokeWidth: 0.14,
+          dataAttr: { role: 'data-point', groupId: meta.groupId },
+        }),
+      );
+    }
+  }
+
+  // 6. Non-destructively excluded observations rendered as muted crosses
+  if (meta.showExcluded && excludedValues.length > 0) {
+    for (const ev of excludedValues) {
+      if (!Number.isFinite(ev)) continue;
+      const py = yAxis.toMm(ev);
+      if (py < topYMm) topYMm = py;
+      pointsLayer.nodes.push(
+        createMarkerNode('cross', centerX, py, pointR * 0.9, {
+          stroke: typo.mutedColor,
+          strokeWidth: 0.22,
+          strokeOpacity: 0.68,
+          dataAttr: { role: 'excluded-point', groupId: meta.groupId },
+        }),
+      );
+    }
+  }
+
+  return { topYMm, pointCoords };
+}
+
+export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const table = input.table;
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+  // DEFAULT MUST BE `points_mean_sd` (individual points overlaid on Mean ± SD)
+  const representation: ColumnRepresentation = spec?.representation ?? DEFAULT_COLUMN_REPRESENTATION;
+  const errorMode: ErrorBarStyle = spec?.errorBar ?? 'sd';
+  const showExcluded = spec?.showExcludedPoints !== false;
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: {
+      title: spec?.title ?? table.name,
+      journalPreset: spec?.journalPreset,
+      paletteId: spec?.palette ?? 'okabe_ito',
+    },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  // Extract active & excluded values per column
+  const groupData = table.columns.map((col, idx) => {
+    const active: number[] = [];
+    const excluded: number[] = [];
+    for (let r = 0; r < col.values.length; r++) {
+      const raw = col.values[r];
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+      if (isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })) {
+        excluded.push(raw);
+      } else {
+        active.push(raw);
+      }
+    }
+    const ov = spec?.seriesStyles?.find((s) => s.seriesId === col.id);
+    return {
+      id: col.id,
+      label: ov?.label ?? col.name,
+      values: active,
+      excluded,
+      color: applyCvdHex(ov?.color ?? col.color ?? palette[idx % palette.length], spec?.cvdSimulation),
+      shape: ov?.symbol ?? MARKER_SHAPES[idx % MARKER_SHAPES.length],
+    };
+  });
+
+  const allVals: number[] = [];
+  for (const g of groupData) {
+    allVals.push(...g.values);
+    if (showExcluded) allVals.push(...g.excluded);
+    if (g.values.length > 1) {
+      const s = summarizeValues(g.values);
+      allVals.push(s.mean + s.sd, s.mean - s.sd);
+    }
+  }
+  const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
+  const span = Math.max(1e-6, rawMax - rawMin);
+
+  const autoBracketList = collectAutoBracketsFromAnalyses(
+    input.analyses,
+    spec?.brackets,
+    spec?.autoBrackets !== false,
+  );
+  const headroomFrac = autoBracketList.length > 0 ? Math.min(0.45, 0.16 + autoBracketList.length * 0.08) : 0.1;
+
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
+  const includeZero =
+    representation === 'bar_points_sd' ||
+    representation === 'bar_points_sem' ||
+    representation === 'bar_only';
+
+  const maxCatLen = Math.max(0, ...groupData.map((g) => g.label.length));
+  const rotateX = groupData.length >= 4 && maxCatLen > 10 ? -35 : 0;
+
+  const marginLeft = yAxisSpec.label ? 15.5 : 11.5;
+  const marginRight = 4.5;
+  const marginTop = spec?.title ? 8.5 : 5.0;
+  const marginBottom = (spec?.xAxis?.title ? 14.0 : 10.0) + (rotateX ? 4.5 : 0);
+
+  const box: PlotBoxMm = {
+    x: marginLeft,
+    y: marginTop,
+    width: Math.max(22, widthMm - marginLeft - marginRight),
+    height: Math.max(20, heightMm - marginTop - marginBottom),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const yAxis = createAxisMapper(
+    rawMin - (includeZero ? 0 : span * 0.05),
+    rawMax + span * headroomFrac,
+    box.y + box.height,
+    box.y,
+    { includeZero, ...yAxisSpec },
+    5,
+  );
+
+  const nGroups = Math.max(1, groupData.length);
+  const slotW = box.width / nGroups;
+  const xCats = groupData.map((g, idx) => ({
+    id: g.id,
+    label: g.label,
+    xMm: box.x + (idx + 0.5) * slotW,
+  }));
+
+  renderAxesToScene(
+    doc,
+    box,
+    null,
+    yAxis,
+    toSceneAxisSpec(spec?.xAxis),
+    yAxisSpec,
+    typo,
+    { xCategories: xCats, rotateXLabelsDeg: rotateX },
+  );
+  renderTitle(doc, spec?.title, box, typo);
+  renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
+
+  const groupTopMap = new Map<string, number>();
+  const groupXMap = new Map<string, number>();
+
+  for (let i = 0; i < groupData.length; i++) {
+    const g = groupData[i];
+    const cx = xCats[i].xMm;
+    groupXMap.set(g.id, cx);
+    const { topYMm } = renderDistributionGroup(
+      doc,
+      cx,
+      slotW,
+      g.values,
+      g.excluded,
+      g.color,
+      g.shape,
+      representation,
+      errorMode,
+      yAxis,
+      box,
+      typo,
+      { groupId: g.id, groupLabel: g.label, showExcluded },
+    );
+    groupTopMap.set(g.id, topYMm);
+  }
+
+  // Paired before-after connecting lines (0.5 pt gray lines per VISUAL_DESIGN_SPEC §3)
+  if ((representation === 'before_after' || table.matchedRows) && groupData.length >= 2) {
+    const fitLayer = getOrCreateLayer(doc, 'fit-curves');
+    const maxRows = Math.max(...table.columns.map((c) => c.values.length));
+    for (let r = 0; r < maxRows; r++) {
+      const pts: Array<[number, number]> = [];
+      for (let c = 0; c < table.columns.length; c++) {
+        const v = getEffectiveCellValue(table, {
+          columnId: table.columns[c].id,
+          subcolumnIndex: 0,
+          rowIndex: r,
+        });
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          pts.push([xCats[c].xMm, yAxis.toMm(v)]);
+        }
+      }
+      if (pts.length >= 2) {
+        fitLayer.nodes.push({
+          kind: 'polyline',
+          points: pts,
+          fill: 'none',
+          stroke: typo.mutedColor,
+          strokeWidth: 0.5 * PT_TO_MM,
+          strokeOpacity: 0.55,
+          dataAttr: { role: 'paired-line', rowIndex: String(r) },
+        });
+      }
+    }
+  }
+
+  // Collision-free significance brackets
+  if (autoBracketList.length > 0) {
+    const bracketInputs: SignificanceBracketInput[] = [];
+    for (const b of autoBracketList) {
+      const x1 = groupXMap.get(b.groupAId);
+      const x2 = groupXMap.get(b.groupBId);
+      if (x1 === undefined || x2 === undefined) continue;
+      const loX = Math.min(x1, x2);
+      const hiX = Math.max(x1, x2);
+      let topY = box.y + box.height;
+      for (const [gid, gx] of groupXMap.entries()) {
+        if (gx >= loX - 0.5 && gx <= hiX + 0.5) {
+          topY = Math.min(topY, groupTopMap.get(gid) ?? box.y + box.height);
+        }
+      }
+      bracketInputs.push({
+        id: b.id,
+        x1Mm: x1,
+        x2Mm: x2,
+        dataTopYMm: topY,
+        pValue: b.pValue,
+        label: b.label,
+        labelStyle: b.labelStyle,
+        overrideYMm: b.overrideYMm,
+        overrideLabelOffsetXMm: b.overrideLabelOffsetXMm,
+        tipLengthMm: b.tipLengthMm,
+      });
+    }
+    const placed = layoutSignificanceBrackets(bracketInputs, { minTopYMm: box.y + 1.2 });
+    renderSignificanceBracketsToScene(doc, placed, typo);
+  }
+
+  if (spec?.legend?.visible && groupData.length > 1) {
+    const legendItems: LegendItem[] = groupData.map((g) => ({
+      label: g.label,
+      color: g.color,
+      swatch: 'circle',
+    }));
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: mapLegendPosition(spec.legend.position),
+      overrideXMm: spec.legend.offsetMm?.x,
+      overrideYMm: spec.legend.offsetMm?.y,
+      frame: spec.legend.frame ?? false,
+    });
+  }
+
+  renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Grouped 2-Way Plot (DEFAULT = `points_mean_sd`)
+// ---------------------------------------------------------------------------
+
+export interface GroupedPlotRenderInput {
+  table: GroupedTable;
+  spec?: Partial<PlotSpec>;
+  analyses?: readonly AnalysisResult[];
+  typography?: Partial<TypographySpec>;
+}
+
+export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const table = input.table;
+  const widthMm = spec?.widthMm ?? 96;
+  const heightMm = spec?.heightMm ?? 68;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+  const representation: ColumnRepresentation = spec?.representation ?? DEFAULT_COLUMN_REPRESENTATION;
+  const errorMode: ErrorBarStyle = spec?.errorBar ?? 'sd';
+  const showExcluded = spec?.showExcludedPoints !== false;
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: {
+      title: spec?.title ?? table.name,
+      journalPreset: spec?.journalPreset,
+      paletteId: spec?.palette ?? 'okabe_ito',
+    },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  const nRows = table.rowLabels.length;
+  const nCols = Math.max(1, table.groups.length);
+
+  // Extract values for each (rowIdx, groupIdx) cell
+  const cellValues: number[][][] = [];
+  const cellExcluded: number[][][] = [];
+  const allVals: number[] = [];
+
+  for (let r = 0; r < nRows; r++) {
+    cellValues[r] = [];
+    cellExcluded[r] = [];
+    for (let g = 0; g < table.groups.length; g++) {
+      const grp = table.groups[g];
+      const vals: number[] = [];
+      const ex: number[] = [];
+      if (table.subcolumnFormat === 'replicates') {
+        for (let sc = 0; sc < grp.subcolumns.length; sc++) {
+          const raw = grp.subcolumns[sc]?.[r];
+          if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+          if (isCellExcluded(table, { columnId: grp.id, subcolumnIndex: sc, rowIndex: r })) {
+            ex.push(raw);
+          } else {
+            vals.push(raw);
+          }
+        }
+      } else {
+        const mean = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: 0, rowIndex: r });
+        const err = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: 1, rowIndex: r });
+        if (typeof mean === 'number' && Number.isFinite(mean)) {
+          vals.push(mean);
+          if (typeof err === 'number' && Number.isFinite(err)) {
+            allVals.push(mean - err, mean + err);
+          }
+        }
+      }
+      cellValues[r][g] = vals;
+      cellExcluded[r][g] = ex;
+      allVals.push(...vals);
+      if (showExcluded) allVals.push(...ex);
+      if (vals.length > 1) {
+        const s = summarizeValues(vals);
+        allVals.push(s.mean + s.sd, s.mean - s.sd);
+      }
+    }
+  }
+
+  const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
+  const span = Math.max(1e-6, rawMax - rawMin);
+
+  const legendOutsideRight = spec?.legend?.visible !== false && spec?.legend?.position === 'outside_right';
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
+  const includeZero =
+    representation === 'bar_points_sd' ||
+    representation === 'bar_points_sem' ||
+    representation === 'bar_only';
+
+  const marginLeft = yAxisSpec.label ? 15.5 : 11.5;
+  const marginRight = legendOutsideRight ? 24.0 : 5.0;
+  const marginTop = spec?.title ? 8.5 : 5.0;
+  const marginBottom = (spec?.xAxis?.title || table.rowFactorName) ? 14.5 : 10.5;
+
+  const box: PlotBoxMm = {
+    x: marginLeft,
+    y: marginTop,
+    width: Math.max(24, widthMm - marginLeft - marginRight),
+    height: Math.max(20, heightMm - marginTop - marginBottom),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const yAxis = createAxisMapper(
+    rawMin - (includeZero ? 0 : span * 0.05),
+    rawMax + span * 0.16,
+    box.y + box.height,
+    box.y,
+    { includeZero, ...yAxisSpec },
+    5,
+  );
+
+  const rowSlotW = box.width / Math.max(1, nRows);
+  const xCats = table.rowLabels.map((label, r) => ({
+    label,
+    xMm: box.x + (r + 0.5) * rowSlotW,
+  }));
+
+  renderAxesToScene(
+    doc,
+    box,
+    null,
+    yAxis,
+    toSceneAxisSpec(spec?.xAxis, table.rowFactorName),
+    yAxisSpec,
+    typo,
+    { xCategories: xCats },
+  );
+  renderTitle(doc, spec?.title, box, typo);
+  renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
+
+  const groupColors = table.groups.map((grp, gi) => {
+    const ov = spec?.seriesStyles?.find((s) => s.seriesId === grp.id);
+    return applyCvdHex(ov?.color ?? grp.color ?? palette[gi % palette.length], spec?.cvdSimulation);
+  });
+  const groupShapes = table.groups.map((grp, gi) => {
+    const ov = spec?.seriesStyles?.find((s) => s.seriesId === grp.id);
+    return ov?.symbol ?? MARKER_SHAPES[gi % MARKER_SHAPES.length];
+  });
+
+  const subSlotW = (rowSlotW * 0.78) / nCols;
+  for (let r = 0; r < nRows; r++) {
+    const clusterLeft = xCats[r].xMm - (subSlotW * nCols) / 2;
+    for (let g = 0; g < table.groups.length; g++) {
+      const grp = table.groups[g];
+      const cx = clusterLeft + (g + 0.5) * subSlotW;
+      renderDistributionGroup(
+        doc,
+        cx,
+        subSlotW,
+        cellValues[r][g],
+        cellExcluded[r][g],
+        groupColors[g],
+        groupShapes[g],
+        representation,
+        errorMode,
+        yAxis,
+        box,
+        typo,
+        { groupId: `${table.rowLabels[r]}::${grp.id}`, groupLabel: grp.name, showExcluded },
+      );
+    }
+  }
+
+  if (spec?.legend?.visible !== false && table.groups.length > 0) {
+    const legendItems: LegendItem[] = table.groups.map((g, gi) => ({
+      label: spec?.seriesStyles?.find((s) => s.seriesId === g.id)?.label ?? g.name,
+      color: groupColors[gi],
+      swatch: representation.startsWith('bar') ? 'square' : 'circle',
+    }));
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: mapLegendPosition(spec?.legend?.position),
+      overrideXMm: spec?.legend?.offsetMm?.x,
+      overrideYMm: spec?.legend?.offsetMm?.y,
+      frame: spec?.legend?.frame ?? false,
+    });
+  }
+
+  renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 4. ROC Diagnostic Curve Plot
+// ---------------------------------------------------------------------------
+
+export interface RocPlotRenderInput {
+  result: RocAnalysisResult;
+  spec?: Partial<PlotSpec>;
+  typography?: Partial<TypographySpec>;
+}
+
+export function buildRocPlotScene(input: RocPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const widthMm = spec?.widthMm ?? 85;
+  const heightMm = spec?.heightMm ?? 75;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? 'ROC Diagnostic Curve' },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  const marginLeft = 15.5;
+  const marginRight = 5.0;
+  const marginTop = spec?.title ? 8.5 : 5.0;
+  const marginBottom = 14.0;
+  const plotSide = Math.max(24, Math.min(widthMm - marginLeft - marginRight, heightMm - marginTop - marginBottom));
+  const box: PlotBoxMm = {
+    x: marginLeft + Math.max(0, (widthMm - marginLeft - marginRight - plotSide) / 2),
+    y: marginTop,
+    width: plotSide,
+    height: plotSide,
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const xAxis = createAxisMapper(0, 1, box.x, box.x + box.width, {
+    min: 0,
+    max: 1,
+    explicitTicks: [0, 0.2, 0.4, 0.6, 0.8, 1.0],
+    ...toSceneAxisSpec(spec?.xAxis, '1 − Specificity (FPR)'),
+  });
+  const yAxis = createAxisMapper(0, 1, box.y + box.height, box.y, {
+    min: 0,
+    max: 1,
+    explicitTicks: [0, 0.2, 0.4, 0.6, 0.8, 1.0],
+    ...toSceneAxisSpec(spec?.yAxis, 'Sensitivity (TPR)'),
+  });
+
+  renderAxesToScene(
+    doc,
+    box,
+    xAxis,
+    yAxis,
+    { label: spec?.xAxis?.title || '1 − Specificity (FPR)', showGrid: spec?.xAxis?.showGrid },
+    { label: spec?.yAxis?.title || 'Sensitivity (TPR)', showGrid: spec?.yAxis?.showGrid },
+    typo,
+  );
+  renderTitle(doc, spec?.title, box, typo);
+
+  const gridLayer = getOrCreateLayer(doc, 'grid');
+  const curveLayer = getOrCreateLayer(doc, 'fit-curves');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+
+  // Diagonal identity / chance reference line
+  gridLayer.nodes.push({
+    kind: 'line',
+    id: 'roc-chance-line',
+    x1: box.x,
+    y1: box.y + box.height,
+    x2: box.x + box.width,
+    y2: box.y,
+    stroke: typo.mutedColor,
+    strokeWidth: 0.22,
+    strokeDasharray: [1.2, 1.0],
+  });
+
+  const legendItems: LegendItem[] = [];
+  for (let i = 0; i < input.result.curves.length; i++) {
+    const curve = input.result.curves[i];
+    const color = palette[i % palette.length];
+    const sortedPts = [...curve.points].sort((a, b) => a.fpr - b.fpr || a.sensitivity - b.sensitivity);
+    const polyPts: Array<[number, number]> = sortedPts.map((p) => [xAxis.toMm(p.fpr), yAxis.toMm(p.sensitivity)]);
+    if (polyPts.length >= 2) {
+      curveLayer.nodes.push({
+        kind: 'polyline',
+        id: `roc-curve-${curve.id}`,
+        points: polyPts,
+        fill: 'none',
+        stroke: color,
+        strokeWidth: typo.dataLineWidthMm,
+        strokeLinejoin: 'round',
+        dataAttr: { role: 'roc-curve', curveId: curve.id },
+      });
+    }
+
+    // Optimal Youden J cutoff point
+    const opt = curve.optimalCutoff;
+    if (opt && Number.isFinite(opt.sensitivity) && Number.isFinite(opt.specificity)) {
+      const ox = xAxis.toMm(1 - opt.specificity);
+      const oy = yAxis.toMm(opt.sensitivity);
+      pointsLayer.nodes.push({
+        kind: 'circle',
+        cx: ox,
+        cy: oy,
+        r: 2.2 * PT_TO_MM,
+        fill: '#FFFFFF',
+        stroke: color,
+        strokeWidth: 0.85 * PT_TO_MM,
+        dataAttr: { role: 'roc-youden-cutoff', curveId: curve.id },
+      });
+    }
+
+    legendItems.push({
+      label: `${curve.name} (AUC = ${curve.auc.toFixed(3)}, 95% CI ${curve.ciLower.toFixed(2)}–${curve.ciUpper.toFixed(2)})`,
+      color,
+      swatch: 'line',
+    });
+  }
+
+  if (input.result.comparison) {
+    annLayer.nodes.push({
+      kind: 'text',
+      x: box.x + box.width - 1.5,
+      y: box.y + box.height - 2.0,
+      text: `DeLong ΔAUC = ${input.result.comparison.aucDiff.toFixed(3)}, ${formatExactPValue(input.result.comparison.pValue)}`,
+      fontFamily: typo.fontFamily,
+      fontSizePt: Math.max(5.5, typo.annotationSizePt - 0.5),
+      fill: typo.inkColor,
+      textAnchor: 'end',
+      dataAttr: { role: 'roc-delong-callout' },
+    });
+  }
+
+  if (spec?.legend?.visible !== false && legendItems.length > 0) {
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: mapLegendPosition(spec?.legend?.position ?? 'bottom_right'),
+      overrideXMm: spec?.legend?.offsetMm?.x,
+      overrideYMm: spec?.legend?.offsetMm?.y,
+      frame: spec?.legend?.frame ?? true,
+    });
+  }
+
+  renderPlotAnnotations(doc, spec?.annotations, xAxis, yAxis, typo);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Correlation Heatmap Plot
+// ---------------------------------------------------------------------------
+
+export interface HeatmapPlotRenderInput {
+  result: CorrelationAnalysisResult;
+  spec?: Partial<PlotSpec>;
+  showValues?: boolean;
+  typography?: Partial<TypographySpec>;
+}
+
+export function buildHeatmapPlotScene(input: HeatmapPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const res = input.result;
+  const n = res.variableNames.length;
+  const widthMm = spec?.widthMm ?? Math.max(89, 34 + n * 10);
+  const heightMm = spec?.heightMm ?? Math.max(72, 26 + n * 10);
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? 'Correlation Matrix' },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  const maxNameW = Math.min(24, Math.max(12, ...res.variableNames.map((nm) => estimateTextWidthMm(nm, typo.tickLabelSizePt))));
+  const marginLeft = maxNameW + 3.5;
+  const marginRight = 16.0; // colorbar space
+  const marginTop = spec?.title ? 9.0 : 5.0;
+  const marginBottom = Math.min(22, maxNameW * 0.72 + 5.0);
+
+  const gridSide = Math.max(18, Math.min(widthMm - marginLeft - marginRight, heightMm - marginTop - marginBottom));
+  const box: PlotBoxMm = { x: marginLeft, y: marginTop, width: gridSide, height: gridSide };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+  renderTitle(doc, spec?.title, box, typo);
+
+  const dataLayer = getOrCreateLayer(doc, 'data-points');
+  const axesLayer = getOrCreateLayer(doc, 'axes');
+  const legendLayer = getOrCreateLayer(doc, 'legend');
+
+  const cellSize = n > 0 ? gridSide / n : gridSide;
+  const showVals = input.showValues !== false && cellSize >= 5.5;
+
+  for (let r = 0; r < n; r++) {
+    // Row label
+    axesLayer.nodes.push({
+      kind: 'text',
+      x: box.x - 1.4,
+      y: box.y + (r + 0.5) * cellSize,
+      text: res.variableNames[r],
+      fontFamily: typo.fontFamily,
+      fontSizePt: Math.min(typo.tickLabelSizePt, Math.max(5, cellSize * 0.65 / PT_TO_MM)),
+      fill: typo.inkColor,
+      textAnchor: 'end',
+      dominantBaseline: 'central',
+    });
+
+    // Col label
+    axesLayer.nodes.push({
+      kind: 'text',
+      x: box.x + (r + 0.5) * cellSize,
+      y: box.y + box.height + 1.6,
+      text: res.variableNames[r],
+      fontFamily: typo.fontFamily,
+      fontSizePt: Math.min(typo.tickLabelSizePt, Math.max(5, cellSize * 0.65 / PT_TO_MM)),
+      fill: typo.inkColor,
+      textAnchor: 'end',
+      dominantBaseline: 'hanging',
+      rotateDeg: -40,
+    });
+
+    for (let c = 0; c < n; c++) {
+      const val = res.rMatrix[r]?.[c];
+      const fill = typeof val === 'number' && Number.isFinite(val) ? sampleDivergingHex(val) : '#F4F4F5';
+      const cx = box.x + c * cellSize;
+      const cy = box.y + r * cellSize;
+
+      dataLayer.nodes.push({
+        kind: 'rect',
+        x: cx,
+        y: cy,
+        width: cellSize,
+        height: cellSize,
+        fill,
+        stroke: '#FFFFFF',
+        strokeWidth: 0.2,
+        dataAttr: { role: 'heatmap-cell', row: String(r), col: String(c) },
+      });
+
+      if (showVals && typeof val === 'number' && Number.isFinite(val)) {
+        const pVal = res.qMatrix?.[r]?.[c] ?? res.pMatrix?.[r]?.[c];
+        const star =
+          r !== c && typeof pVal === 'number' && pVal < 0.001
+            ? '***'
+            : r !== c && typeof pVal === 'number' && pVal < 0.01
+              ? '**'
+              : r !== c && typeof pVal === 'number' && pVal < 0.05
+                ? '*'
+                : '';
+        dataLayer.nodes.push({
+          kind: 'text',
+          x: cx + cellSize / 2,
+          y: cy + cellSize / 2,
+          text: `${val.toFixed(2).replace('-', '−')}${star}`,
+          fontFamily: typo.fontFamily,
+          fontSizePt: Math.max(4.5, Math.min(6.5, (cellSize * 0.34) / PT_TO_MM)),
+          fill: isDarkHex(fill) ? '#FFFFFF' : typo.inkColor,
+          textAnchor: 'middle',
+          dominantBaseline: 'central',
+        });
+      }
+    }
+  }
+
+  // Outer heatmap frame
+  axesLayer.nodes.push({
+    kind: 'rect',
+    x: box.x,
+    y: box.y,
+    width: box.width,
+    height: box.height,
+    fill: 'none',
+    stroke: typo.inkColor,
+    strokeWidth: typo.axisLineWidthMm,
+    strokeLinecap: 'square',
+  });
+
+  // Continuous diverging colorbar legend (-1 to +1)
+  const cbX = box.x + box.width + 3.0;
+  const cbW = 3.2;
+  const cbSteps = 24;
+  const stepH = box.height / cbSteps;
+  for (let i = 0; i < cbSteps; i++) {
+    const v = 1 - (2 * i) / (cbSteps - 1);
+    legendLayer.nodes.push({
+      kind: 'rect',
+      x: cbX,
+      y: box.y + i * stepH,
+      width: cbW,
+      height: stepH + 0.05,
+      fill: sampleDivergingHex(v),
+      stroke: 'none',
+    });
+  }
+  legendLayer.nodes.push(
+    {
+      kind: 'rect',
+      x: cbX,
+      y: box.y,
+      width: cbW,
+      height: box.height,
+      fill: 'none',
+      stroke: typo.inkColor,
+      strokeWidth: 0.18,
+    },
+    { kind: 'text', x: cbX + cbW + 1.2, y: box.y, text: '+1', fontFamily: typo.fontFamily, fontSizePt: typo.tickLabelSizePt - 0.5, fill: typo.inkColor, dominantBaseline: 'hanging' },
+    { kind: 'text', x: cbX + cbW + 1.2, y: box.y + box.height / 2, text: '0', fontFamily: typo.fontFamily, fontSizePt: typo.tickLabelSizePt - 0.5, fill: typo.inkColor, dominantBaseline: 'central' },
+    { kind: 'text', x: cbX + cbW + 1.2, y: box.y + box.height, text: '−1', fontFamily: typo.fontFamily, fontSizePt: typo.tickLabelSizePt - 0.5, fill: typo.inkColor, dominantBaseline: 'auto' },
+  );
+
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 6. PCA Biplot & Scree Plot
+// ---------------------------------------------------------------------------
+
+export interface PcaPlotRenderInput {
+  result: PcaAnalysisResult;
+  spec?: Partial<PlotSpec>;
+  mode?: 'biplot' | 'scree';
+  pcX?: number; // 0-based, default 0 (PC1)
+  pcY?: number; // 0-based, default 1 (PC2)
+  typography?: Partial<TypographySpec>;
+}
+
+export function buildPcaScreeScene(input: PcaPlotRenderInput): SceneDocument {
+  const spec = input.spec;
+  const res = input.result;
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? 'PCA Scree Plot' },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  const k = Math.min(10, res.varianceExplained.length);
+  const box: PlotBoxMm = {
+    x: 15.5,
+    y: spec?.title ? 8.5 : 5.0,
+    width: Math.max(24, widthMm - 21.0),
+    height: Math.max(20, heightMm - (spec?.title ? 22.0 : 18.5)),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const yAxis = createAxisMapper(0, 100, box.y + box.height, box.y, {
+    min: 0,
+    max: 100,
+    explicitTicks: [0, 20, 40, 60, 80, 100],
+  });
+
+  const slotW = box.width / Math.max(1, k);
+  const cats = Array.from({ length: k }, (_, i) => ({
+    label: `PC${i + 1}`,
+    xMm: box.x + (i + 0.5) * slotW,
+  }));
+
+  renderAxesToScene(
+    doc,
+    box,
+    null,
+    yAxis,
+    { label: spec?.xAxis?.title || 'Principal Component' },
+    { label: spec?.yAxis?.title || 'Variance Explained (%)' },
+    typo,
+    { xCategories: cats },
+  );
+  renderTitle(doc, spec?.title, box, typo);
+
+  const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
+  const curveLayer = getOrCreateLayer(doc, 'fit-curves');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+
+  const barColor = palette[5] ?? palette[0];
+  const lineColor = palette[6] ?? palette[1] ?? '#D55E00';
+  const cumPts: Array<[number, number]> = [];
+  const barW = Math.min(slotW * 0.58, 9.0);
+
+  for (let i = 0; i < k; i++) {
+    const pct = (res.varianceExplained[i] ?? 0) * (res.varianceExplained[i] <= 1.0001 ? 100 : 1);
+    const cum = (res.cumulativeVariance[i] ?? pct) * (res.cumulativeVariance[i] <= 1.0001 ? 100 : 1);
+    const yBar = yAxis.toMm(pct);
+    const yZero = yAxis.toMm(0);
+    bandLayer.nodes.push({
+      kind: 'rect',
+      x: cats[i].xMm - barW / 2,
+      y: yBar,
+      width: barW,
+      height: Math.max(0, yZero - yBar),
+      fill: barColor,
+      fillOpacity: 0.72,
+      stroke: typo.inkColor,
+      strokeWidth: 0.18,
+    });
+    const yCum = yAxis.toMm(cum);
+    cumPts.push([cats[i].xMm, yCum]);
+    pointsLayer.nodes.push({
+      kind: 'circle',
+      cx: cats[i].xMm,
+      cy: yCum,
+      r: typo.markerRadiusMm,
+      fill: lineColor,
+      stroke: '#FFFFFF',
+      strokeWidth: 0.16,
+    });
+  }
+
+  if (cumPts.length >= 2) {
+    curveLayer.nodes.push({
+      kind: 'polyline',
+      points: cumPts,
+      fill: 'none',
+      stroke: lineColor,
+      strokeWidth: typo.dataLineWidthMm * 0.85,
+    });
+  }
+
+  return doc;
+}
+
+export function buildPcaBiplotScene(input: PcaPlotRenderInput): SceneDocument {
+  if (input.mode === 'scree') return buildPcaScreeScene(input);
+
+  const spec = input.spec;
+  const res = input.result;
+  const pcX = input.pcX ?? 0;
+  const pcY = input.pcY ?? 1;
+  const widthMm = spec?.widthMm ?? 92;
+  const heightMm = spec?.heightMm ?? 70;
+  const typo: TypographySpec = { ...typographyFromPlotSpec(spec), ...input.typography };
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? 'PCA Biplot' },
+  });
+
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: widthMm,
+    height: heightMm,
+    fill: typo.backgroundColor,
+  });
+
+  const sxVals = res.scores.map((row) => row[pcX] ?? 0).filter(Number.isFinite);
+  const syVals = res.scores.map((row) => row[pcY] ?? 0).filter(Number.isFinite);
+  const maxAbsX = Math.max(1e-6, ...sxVals.map(Math.abs)) * 1.15;
+  const maxAbsY = Math.max(1e-6, ...syVals.map(Math.abs)) * 1.15;
+
+  const box: PlotBoxMm = {
+    x: 15.5,
+    y: spec?.title ? 8.5 : 5.0,
+    width: Math.max(24, widthMm - 21.0),
+    height: Math.max(20, heightMm - (spec?.title ? 22.0 : 18.5)),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const varX = (res.varianceExplained[pcX] ?? 0) * ((res.varianceExplained[pcX] ?? 0) <= 1.0001 ? 100 : 1);
+  const varY = (res.varianceExplained[pcY] ?? 0) * ((res.varianceExplained[pcY] ?? 0) <= 1.0001 ? 100 : 1);
+
+  const xAxis = createAxisMapper(-maxAbsX, maxAbsX, box.x, box.x + box.width, toSceneAxisSpec(spec?.xAxis), 5);
+  const yAxis = createAxisMapper(-maxAbsY, maxAbsY, box.y + box.height, box.y, toSceneAxisSpec(spec?.yAxis), 5);
+
+  renderAxesToScene(
+    doc,
+    box,
+    xAxis,
+    yAxis,
+    { label: spec?.xAxis?.title || `PC${pcX + 1} (${varX.toFixed(1)}%)` },
+    { label: spec?.yAxis?.title || `PC${pcY + 1} (${varY.toFixed(1)}%)` },
+    typo,
+  );
+  renderTitle(doc, spec?.title, box, typo);
+
+  const gridLayer = getOrCreateLayer(doc, 'grid');
+  const curveLayer = getOrCreateLayer(doc, 'fit-curves');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+
+  // Zero crosshair lines
+  const ox = xAxis.toMm(0);
+  const oy = yAxis.toMm(0);
+  gridLayer.nodes.push(
+    { kind: 'line', x1: ox, y1: box.y, x2: ox, y2: box.y + box.height, stroke: typo.gridColor, strokeWidth: 0.2, strokeDasharray: [1.0, 1.0] },
+    { kind: 'line', x1: box.x, y1: oy, x2: box.x + box.width, y2: oy, stroke: typo.gridColor, strokeWidth: 0.2, strokeDasharray: [1.0, 1.0] },
+  );
+
+  // Sample score points grouped by sampleGroups
+  const groupIdxMap = new Map<string, number>();
+  for (let i = 0; i < res.scores.length; i++) {
+    const grp = res.sampleGroups?.[i] ?? 'Samples';
+    if (!groupIdxMap.has(grp)) groupIdxMap.set(grp, groupIdxMap.size);
+    const gi = groupIdxMap.get(grp)!;
+    const color = palette[gi % palette.length];
+    const shape = MARKER_SHAPES[gi % MARKER_SHAPES.length];
+    const px = xAxis.toMm(res.scores[i][pcX] ?? 0);
+    const py = yAxis.toMm(res.scores[i][pcY] ?? 0);
+    pointsLayer.nodes.push(
+      createMarkerNode(shape, px, py, typo.markerRadiusMm * 1.1, {
+        fill: color,
+        fillOpacity: 0.85,
+        stroke: '#FFFFFF',
+        strokeWidth: 0.16,
+        dataAttr: { role: 'pca-score', sample: res.sampleLabels[i] ?? String(i), group: grp },
+      }),
+    );
+  }
+
+  // Variable loading vectors scaled nicely inside score box
+  const maxLoadX = Math.max(1e-6, ...res.loadings.map((l) => Math.abs(l[pcX] ?? 0)));
+  const maxLoadY = Math.max(1e-6, ...res.loadings.map((l) => Math.abs(l[pcY] ?? 0)));
+  const scaleX = (maxAbsX * 0.72) / maxLoadX;
+  const scaleY = (maxAbsY * 0.72) / maxLoadY;
+
+  for (let v = 0; v < res.loadings.length; v++) {
+    const lx = (res.loadings[v][pcX] ?? 0) * scaleX;
+    const ly = (res.loadings[v][pcY] ?? 0) * scaleY;
+    const tx = xAxis.toMm(lx);
+    const ty = yAxis.toMm(ly);
+    curveLayer.nodes.push({
+      kind: 'line',
+      x1: ox,
+      y1: oy,
+      x2: tx,
+      y2: ty,
+      stroke: '#B91C1C',
+      strokeWidth: 0.28,
+      strokeOpacity: 0.8,
+      dataAttr: { role: 'pca-loading', variable: res.variableNames[v] ?? String(v) },
+    });
+    annLayer.nodes.push({
+      kind: 'text',
+      x: tx + (tx >= ox ? 1.0 : -1.0),
+      y: ty + (ty >= oy ? 1.4 : -0.8),
+      text: res.variableNames[v] ?? `V${v + 1}`,
+      fontFamily: typo.fontFamily,
+      fontSizePt: Math.max(5.5, typo.annotationSizePt - 0.8),
+      fill: '#991B1B',
+      textAnchor: tx >= ox ? 'start' : 'end',
+    });
+  }
+
+  if (spec?.legend?.visible !== false && groupIdxMap.size > 1) {
+    const legendItems: LegendItem[] = [...groupIdxMap.entries()].map(([label, gi]) => ({
+      label,
+      color: palette[gi % palette.length],
+      swatch: 'circle',
+    }));
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: mapLegendPosition(spec?.legend?.position),
+      overrideXMm: spec?.legend?.offsetMm?.x,
+      overrideYMm: spec?.legend?.offsetMm?.y,
+      frame: spec?.legend?.frame ?? false,
+    });
+  }
+
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Contingency, Parts-of-Whole & Q–Q Plot Builders
+// ---------------------------------------------------------------------------
+
+export function buildContingencyPlotScene(
+  table: ContingencyTable,
+  spec?: Partial<PlotSpec>,
+): SceneDocument {
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo = typographyFromPlotSpec(spec);
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? table.name },
+  });
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect', x: 0, y: 0, width: widthMm, height: heightMm, fill: typo.backgroundColor,
+  });
+
+  const maxCount = Math.max(
+    1,
+    ...table.columns.flatMap((c) => c.counts.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))),
+  );
+  const box: PlotBoxMm = {
+    x: 15.0,
+    y: spec?.title ? 8.5 : 5.0,
+    width: Math.max(24, widthMm - 20.0),
+    height: Math.max(20, heightMm - (spec?.title ? 22.0 : 18.5)),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const yAxis = createAxisMapper(0, maxCount * 1.15, box.y + box.height, box.y, { includeZero: true, min: 0 }, 5);
+  const rowSlotW = box.width / Math.max(1, table.rowLabels.length);
+  const cats = table.rowLabels.map((label, r) => ({ label, xMm: box.x + (r + 0.5) * rowSlotW }));
+
+  renderAxesToScene(
+    doc,
+    box,
+    null,
+    yAxis,
+    { label: spec?.xAxis?.title || table.rowFactorName },
+    { label: spec?.yAxis?.title || 'Count' },
+    typo,
+    { xCategories: cats },
+  );
+  renderTitle(doc, spec?.title, box, typo);
+
+  const dataLayer = getOrCreateLayer(doc, 'data-points');
+  const nCols = Math.max(1, table.columns.length);
+  const barW = Math.min((rowSlotW * 0.72) / nCols, 10.0);
+  const baseY = yAxis.toMm(0);
+
+  for (let r = 0; r < table.rowLabels.length; r++) {
+    const startX = cats[r].xMm - (barW * nCols) / 2;
+    for (let c = 0; c < table.columns.length; c++) {
+      const val = table.columns[c].counts[r] ?? 0;
+      const topY = yAxis.toMm(val);
+      dataLayer.nodes.push({
+        kind: 'rect',
+        x: startX + c * barW + 0.2,
+        y: topY,
+        width: Math.max(0.8, barW - 0.4),
+        height: Math.max(0, baseY - topY),
+        fill: palette[c % palette.length],
+        fillOpacity: 0.85,
+        stroke: typo.inkColor,
+        strokeWidth: 0.16,
+      });
+    }
+  }
+
+  if (spec?.legend?.visible !== false && table.columns.length > 0) {
+    renderLegendToScene(
+      doc,
+      table.columns.map((c, i) => ({ label: c.name, color: palette[i % palette.length], swatch: 'square' })),
+      box,
+      typo,
+      { position: mapLegendPosition(spec?.legend?.position), frame: spec?.legend?.frame ?? false },
+    );
+  }
+  return doc;
+}
+
+export function buildPartsOfWholeScene(
+  table: PartsOfWholeTable,
+  spec?: Partial<PlotSpec>,
+): SceneDocument {
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo = typographyFromPlotSpec(spec);
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? table.name },
+  });
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect', x: 0, y: 0, width: widthMm, height: heightMm, fill: typo.backgroundColor,
+  });
+
+  const activeSlices = table.slices
+    .map((sl, i) => ({
+      id: sl.id,
+      label: sl.label,
+      value: typeof sl.value === 'number' && Number.isFinite(sl.value) && sl.value > 0 ? sl.value : 0,
+      color: applyCvdHex(sl.color ?? palette[i % palette.length], spec?.cvdSimulation),
+    }))
+    .filter((s) => s.value > 0);
+  const total = activeSlices.reduce((a, b) => a + b.value, 0) || 1;
+
+  const cx = widthMm * 0.36;
+  const cy = heightMm * 0.54;
+  const outerR = Math.min(widthMm * 0.28, heightMm * 0.36);
+  const innerR = outerR * 0.48;
+  const dataLayer = getOrCreateLayer(doc, 'data-points');
+
+  let angle = -Math.PI / 2;
+  for (const sl of activeSlices) {
+    const sweep = (sl.value / total) * Math.PI * 2;
+    const steps = Math.max(8, Math.ceil((sweep / (Math.PI * 2)) * 64));
+    const cmds: PathCommand[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const a = angle + (i / steps) * sweep;
+      const x = cx + Math.cos(a) * outerR;
+      const y = cy + Math.sin(a) * outerR;
+      cmds.push(i === 0 ? { op: 'M', x, y } : { op: 'L', x, y });
+    }
+    for (let i = steps; i >= 0; i--) {
+      const a = angle + (i / steps) * sweep;
+      cmds.push({ op: 'L', x: cx + Math.cos(a) * innerR, y: cy + Math.sin(a) * innerR });
+    }
+    cmds.push({ op: 'Z' });
+    dataLayer.nodes.push({
+      kind: 'path',
+      commands: cmds,
+      fill: sl.color,
+      stroke: '#FFFFFF',
+      strokeWidth: 0.35,
+      dataAttr: { role: 'donut-slice', sliceId: sl.id },
+    });
+    angle += sweep;
+  }
+
+  renderTitle(doc, spec?.title ?? table.name, { x: 4, y: 4, width: widthMm - 8, height: heightMm - 8 }, typo);
+  renderLegendToScene(
+    doc,
+    activeSlices.map((s) => ({
+      label: `${s.label} (${((s.value / total) * 100).toFixed(1)}%)`,
+      color: s.color,
+      swatch: 'square',
+    })),
+    { x: cx + outerR + 3, y: cy - outerR, width: widthMm - (cx + outerR + 6), height: outerR * 2 },
+    typo,
+    { overrideXMm: cx + outerR + 4, overrideYMm: Math.max(10, cy - outerR * 0.85), frame: false },
+  );
+  return doc;
+}
+
+export function buildQqPlotScene(
+  result: AssumptionsAnalysisResult,
+  spec?: Partial<PlotSpec>,
+): SceneDocument {
+  const widthMm = spec?.widthMm ?? 89;
+  const heightMm = spec?.heightMm ?? 65;
+  const typo = typographyFromPlotSpec(spec);
+  const palette = resolvePaletteColors(spec?.palette, spec?.customColors, spec?.cvdSimulation);
+
+  const doc = createEmptySceneDocument(widthMm, heightMm, {
+    backgroundColor: typo.backgroundColor,
+    defaultFontFamily: typo.fontFamily,
+    metadata: { title: spec?.title ?? 'Normal Q–Q Plot' },
+  });
+  getOrCreateLayer(doc, 'background').nodes.push({
+    kind: 'rect', x: 0, y: 0, width: widthMm, height: heightMm, fill: typo.backgroundColor,
+  });
+
+  const allX = result.perGroup.flatMap((g) => g.qqPoints.map((p) => p.theoretical));
+  const allY = result.perGroup.flatMap((g) => g.qqPoints.map((p) => p.observed));
+  const box: PlotBoxMm = {
+    x: 15.5,
+    y: spec?.title ? 8.5 : 5.0,
+    width: Math.max(24, widthMm - 21.0),
+    height: Math.max(20, heightMm - (spec?.title ? 22.0 : 18.5)),
+  };
+  doc.metadata = { ...doc.metadata, plotBoxMm: box };
+
+  const xAxis = createAxisMapper(
+    allX.length ? Math.min(...allX) : -3,
+    allX.length ? Math.max(...allX) : 3,
+    box.x,
+    box.x + box.width,
+  );
+  const yAxis = createAxisMapper(
+    allY.length ? Math.min(...allY) : -3,
+    allY.length ? Math.max(...allY) : 3,
+    box.y + box.height,
+    box.y,
+  );
+
+  renderAxesToScene(
+    doc,
+    box,
+    xAxis,
+    yAxis,
+    { label: spec?.xAxis?.title || 'Theoretical Normal Quantiles' },
+    { label: spec?.yAxis?.title || 'Observed Quantiles' },
+    typo,
+  );
+  renderTitle(doc, spec?.title, box, typo);
+
+  const curveLayer = getOrCreateLayer(doc, 'fit-curves');
+  const pointsLayer = getOrCreateLayer(doc, 'data-points');
+
+  for (let i = 0; i < result.perGroup.length; i++) {
+    const g = result.perGroup[i];
+    const color = palette[i % palette.length];
+    const obs = g.qqPoints.map((p) => p.observed);
+    const s = summarizeValues(obs);
+    if (s.n >= 2) {
+      curveLayer.nodes.push({
+        kind: 'line',
+        x1: xAxis.toMm(xAxis.domainMin),
+        y1: yAxis.toMm(s.mean + s.sd * xAxis.domainMin),
+        x2: xAxis.toMm(xAxis.domainMax),
+        y2: yAxis.toMm(s.mean + s.sd * xAxis.domainMax),
+        stroke: color,
+        strokeWidth: 0.28,
+        strokeDasharray: [1.2, 0.8],
+      });
+    }
+    for (const pt of g.qqPoints) {
+      pointsLayer.nodes.push({
+        kind: 'circle',
+        cx: xAxis.toMm(pt.theoretical),
+        cy: yAxis.toMm(pt.observed),
+        r: typo.markerRadiusMm,
+        fill: color,
+        fillOpacity: 0.82,
+        stroke: '#FFFFFF',
+        strokeWidth: 0.14,
+      });
+    }
+  }
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Inline Kaplan-Meier Fallback Helper (when rendering raw SurvivalTable)
+// ---------------------------------------------------------------------------
+
+function computeFallbackSurvivalArms(
+  table: SurvivalTable,
+  palette: readonly string[],
+): SurvivalArmRenderData[] {
+  return table.arms.map((arm, idx) => {
+    const obs: Array<{ time: number; event: 0 | 1 }> = [];
+    const n = Math.min(arm.times.length, arm.status.length);
+    for (let r = 0; r < n; r++) {
+      const t = getEffectiveCellValue(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: r });
+      const st = getEffectiveCellValue(table, { columnId: arm.id, subcolumnIndex: 1, rowIndex: r });
+      if (typeof t === 'number' && Number.isFinite(t) && (st === 0 || st === 1)) {
+        obs.push({ time: t, event: st });
+      }
+    }
+    obs.sort((a, b) => a.time - b.time);
+    let atRisk = obs.length;
+    let surv = 1;
+    const steps: SurvivalCurveStep[] = [{ time: 0, survival: 1, atRisk }];
+    let i = 0;
+    while (i < obs.length) {
+      const t = obs[i].time;
+      let events = 0;
+      let censored = 0;
+      while (i < obs.length && obs[i].time === t) {
+        if (obs[i].event === 1) events++;
+        else censored++;
+        i++;
+      }
+      if (atRisk > 0 && events > 0) {
+        surv *= 1 - events / atRisk;
+      }
+      steps.push({ time: t, survival: surv, atRisk, events, censored });
+      atRisk -= events + censored;
+    }
+    return {
+      id: arm.id,
+      label: arm.name,
+      color: arm.color ?? palette[idx % palette.length],
+      steps,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 9. Master Schema-Driven Dispatchers (`buildPlotScene` & `buildLayoutScene`)
+// ---------------------------------------------------------------------------
+
+export interface BuildPlotSceneOptions {
+  typography?: Partial<TypographySpec>;
+}
+
+/**
+ * Compile any schema `PlotSpec` + `DataTable` + linked `AnalysisResult[]`
+ * into a deterministic physical-mm `SceneDocument`.
+ */
+export function buildPlotScene(
+  spec: PlotSpec,
+  table: DataTable,
+  analyses: readonly AnalysisResult[] = [],
+  options: BuildPlotSceneOptions = {},
+): SceneDocument {
+  const palette = resolvePaletteColors(spec.palette, spec.customColors, spec.cvdSimulation);
+  const typo = { ...typographyFromPlotSpec(spec), ...options.typography };
+
+  // SuperPlot (from NestedTable or explicit superplot kind/representation)
+  if ((spec.kind === 'superplot' || spec.representation === 'superplot') && table.kind === 'nested') {
+    const nested = table as NestedTable;
+    const conditions: SuperPlotCondition[] = nested.groups.map((grp) => ({
+      id: grp.id,
+      label: grp.name,
+      replicates: grp.replicates.map((rep, rIdx) => {
+        const active: number[] = [];
+        const excluded: number[] = [];
+        for (let row = 0; row < rep.values.length; row++) {
+          const v = rep.values[row];
+          if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+          if (
+            isCellExcluded(nested, { columnId: grp.id, subcolumnIndex: rIdx, rowIndex: row }) ||
+            isCellExcluded(nested, { columnId: rep.id, subcolumnIndex: 0, rowIndex: row })
+          ) {
+            excluded.push(v);
+          } else {
+            active.push(v);
+          }
+        }
+        return {
+          id: rep.id,
+          label: rep.batchId ?? rep.name,
+          values: active,
+          excludedValues: spec.showExcludedPoints !== false ? excluded : undefined,
+        };
+      }),
+    }));
+
+    const autoBrackets = collectAutoBracketsFromAnalyses(analyses, spec.brackets, spec.autoBrackets !== false);
+    const groupIdx = new Map(nested.groups.map((g, idx) => [g.id, idx]));
+
+    return buildSuperPlotScene({
+      title: spec.title,
+      conditions,
+      widthMm: spec.widthMm,
+      heightMm: spec.heightMm,
+      yAxis: toSceneAxisSpec(spec.yAxis, nested.yTitle ? (nested.yUnits ? `${nested.yTitle} (${nested.yUnits})` : nested.yTitle) : undefined),
+      xLabel: spec.xAxis.title || nested.groupFactorName,
+      replicateColors: palette,
+      techDotOpacity: spec.superplot?.techDotOpacity ?? 0.3,
+      techDotSizePt: spec.superplot?.techDotSizePt ?? 2.5,
+      bioMeanSizePt: spec.superplot?.bioMeanSizePt ?? 6.0,
+      errorBar: spec.errorBar === 'sem' || spec.errorBar === 'ci95' || spec.errorBar === 'none' ? spec.errorBar : 'sd',
+      connectPairedReplicates: spec.superplot?.showConnectingLines,
+      showLegend: spec.legend.visible,
+      legendPosition:
+        spec.legend.position === 'outside_right'
+          ? 'right'
+          : spec.legend.position === 'outside_top'
+            ? 'top'
+            : spec.legend.position === 'top_left'
+              ? 'top-left'
+              : 'top-right',
+      legendOverrideMm: spec.legend.offsetMm,
+      brackets: autoBrackets
+        .filter((b) => groupIdx.has(b.groupAId) && groupIdx.has(b.groupBId))
+        .map((b) => ({
+          id: b.id,
+          groupAIndex: groupIdx.get(b.groupAId)!,
+          groupBIndex: groupIdx.get(b.groupBId)!,
+          pValue: b.pValue,
+          label: b.label,
+          labelStyle: b.labelStyle,
+          overrideYMm: b.overrideYMm,
+        })),
+      typography: typo,
+    });
+  }
+
+  if (spec.kind === 'survival' || table.kind === 'survival') {
+    const survRes = analyses.find((a): a is SurvivalAnalysisResult => a.kind === 'survival');
+    const arms: SurvivalArmRenderData[] = survRes
+      ? survRes.curves.map((c, idx) => ({
+          id: c.armId,
+          label: c.armName,
+          color: palette[idx % palette.length],
+          medianSurvival: c.medianSurvival,
+          steps: c.points.map((p) => ({
+            time: p.time,
+            survival: p.survival,
+            ciLow: p.ciLower,
+            ciHigh: p.ciUpper,
+            atRisk: p.atRisk,
+            events: p.events,
+            censored: p.censored,
+          })),
+        }))
+      : table.kind === 'survival'
+        ? computeFallbackSurvivalArms(table, palette)
+        : [];
+
+    const survOpts = spec.survival;
+    return buildSurvivalPlotScene({
+      title: spec.title,
+      arms,
+      widthMm: spec.widthMm,
+      heightMm: spec.heightMm,
+      xAxis: toSceneAxisSpec(spec.xAxis, table.kind === 'survival' ? (table.timeTitle ?? 'Time') : 'Time'),
+      yAxis: toSceneAxisSpec(spec.yAxis, 'Survival (%)'),
+      showConfidenceBands: survOpts?.showConfidenceBand ?? spec.showConfidenceBands ?? true,
+      showCensoringTicks: survOpts?.showCensorTicks ?? true,
+      showMedianLine: survOpts?.showMedianLines ?? false,
+      showRiskTable: survOpts?.showRiskTable ?? true,
+      statCallout: survRes
+        ? {
+            logRankP: survOpts?.showLogRankP !== false ? survRes.comparison?.pValue : undefined,
+            hazardRatio: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.hr : undefined,
+            hrCiLow: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.ciLower : undefined,
+            hrCiHigh: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.ciUpper : undefined,
+          }
+        : undefined,
+      palette,
+      legendPosition:
+        spec.legend.position === 'bottom_left'
+          ? 'bottom-left'
+          : spec.legend.position === 'top_left'
+            ? 'top-left'
+            : spec.legend.position === 'bottom_right'
+              ? 'bottom-right'
+              : 'top-right',
+      legendOverrideMm: spec.legend.offsetMm,
+      typography: typo,
+    });
+  }
+
+  if (spec.kind === 'roc') {
+    const rocRes = analyses.find((a): a is RocAnalysisResult => a.kind === 'roc');
+    if (rocRes) {
+      return buildRocPlotScene({ result: rocRes, spec, typography: typo });
+    }
+  }
+
+  if (spec.kind === 'heatmap') {
+    const corrRes = analyses.find((a): a is CorrelationAnalysisResult => a.kind === 'correlation');
+    if (corrRes) {
+      return buildHeatmapPlotScene({ result: corrRes, spec, typography: typo });
+    }
+  }
+
+  if (spec.kind === 'pca_biplot') {
+    const pcaRes = analyses.find((a): a is PcaAnalysisResult => a.kind === 'pca');
+    if (pcaRes) {
+      return buildPcaBiplotScene({ result: pcaRes, spec, typography: typo });
+    }
+  }
+
+  if (spec.kind === 'qq') {
+    const assumpRes = analyses.find((a): a is AssumptionsAnalysisResult => a.kind === 'assumptions');
+    if (assumpRes) {
+      return buildQqPlotScene(assumpRes, spec);
+    }
+  }
+
+  if (spec.kind === 'contingency' && table.kind === 'contingency') {
+    return buildContingencyPlotScene(table, spec);
+  }
+
+  if (spec.kind === 'parts_of_whole' && table.kind === 'parts_of_whole') {
+    return buildPartsOfWholeScene(table, spec);
+  }
+
+  if (spec.kind === 'xy' && table.kind === 'xy') {
+    const nlFits = analyses.filter((a): a is NonlinearRegressionResult => a.kind === 'nonlinear_regression');
+    return buildXyPlotScene({ table, spec, fits: nlFits, typography: typo });
+  }
+
+  if (table.kind === 'grouped') {
+    return buildGroupedPlotScene({ table, spec, analyses, typography: typo });
+  }
+
+  if (table.kind === 'column') {
+    return buildColumnPlotScene({ table, spec, analyses, typography: typo });
+  }
+
+  // Fallback: coerce multiple_variables or nested numeric columns into a ColumnTable view
+  if (table.kind === 'multiple_variables') {
+    const numCols = table.columns.filter((c) => c.kind === 'numeric');
+    const coerced: ColumnTable = {
+      id: table.id,
+      name: table.name,
+      kind: 'column',
+      exclusions: [],
+      columns: numCols.map((c) => ({
+        id: c.id,
+        name: c.name,
+        values: getEffectiveNumericValues(table, c.id),
+      })),
+    };
+    return buildColumnPlotScene({ table: coerced, spec, analyses, typography: typo });
+  }
+
+  if (table.kind === 'xy') {
+    const nlFits = analyses.filter((a): a is NonlinearRegressionResult => a.kind === 'nonlinear_regression');
+    return buildXyPlotScene({ table, spec, fits: nlFits, typography: typo });
+  }
+
+  // Empty placeholder figure if mismatched table/kind
+  const emptyDoc = createEmptySceneDocument(spec.widthMm, spec.heightMm, {
+    metadata: { title: spec.title ?? spec.name },
+  });
+  getOrCreateLayer(emptyDoc, 'background').nodes.push({
+    kind: 'rect',
+    x: 0,
+    y: 0,
+    width: spec.widthMm,
+    height: spec.heightMm,
+    fill: '#FFFFFF',
+  });
+  return emptyDoc;
+}
+
+/**
+ * Compile a schema `LayoutSpec` from a `SigCurveWorkspace` into one unified
+ * exact-mm multi-panel journal figure `SceneDocument`.
+ */
+export function buildLayoutScene(
+  layout: LayoutSpec,
+  workspace: SigCurveWorkspace,
+  preRenderedPanels?: ReadonlyMap<string, SceneDocument>,
+): SceneDocument {
+  const placements: MultiPanelPlacement[] = [];
+  const sortedPanels = [...layout.panels].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+
+  for (const panel of sortedPanels) {
+    let scene = preRenderedPanels?.get(panel.plotId);
+    if (!scene) {
+      const plotSpec = workspace.plots.find((p) => p.id === panel.plotId);
+      if (!plotSpec) continue;
+      const derived = workspace.computedSnapshot?.derivedTables?.[plotSpec.sourceId];
+      const rawTable = derived ?? workspace.tables.find((t) => t.id === plotSpec.sourceId);
+      if (!rawTable) continue;
+      const linkedResults: AnalysisResult[] = [];
+      for (const aid of plotSpec.analysisIds) {
+        const res = workspace.computedSnapshot?.results?.[aid];
+        if (res) linkedResults.push(res);
+      }
+      scene = buildPlotScene(
+        { ...plotSpec, widthMm: panel.widthMm, heightMm: panel.heightMm },
+        rawTable,
+        linkedResults,
+      );
+    }
+    placements.push({
+      id: panel.id,
+      label: panel.label,
+      xMm: panel.xMm,
+      yMm: panel.yMm,
+      scene,
+    });
+  }
+
+  const preset = BUILTIN_JOURNAL_ARTBOARDS[layout.journalPreset];
+  return composeMultiPanelFigure({
+    title: layout.name,
+    journalPreset: layout.journalPreset,
+    widthMm: layout.widthMm ?? preset?.widthMm ?? 183,
+    heightMm: layout.heightMm ?? preset?.heightMm ?? 120,
+    panelLabelStyle: layout.panelLabelStyle,
+    panelLabelSizePt: layout.panelLabelFontSizePt,
+    backgroundColor: layout.backgroundColor,
+    panels: placements,
+  });
+}

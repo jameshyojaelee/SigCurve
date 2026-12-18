@@ -1,0 +1,472 @@
+/**
+ * Canonical `.sigcurve.json` v1.0.0 Schema Barrel + Factory & Exclusion Helpers
+ */
+
+export * from './types.js';
+export * from './zod.js';
+
+import {
+  DEFAULT_COLUMN_REPRESENTATION,
+  SIGCURVE_SCHEMA_VERSION,
+  type CellExclusion,
+  type CellRef,
+  type ColumnRepresentation,
+  type DataTable,
+  type ErrorBarStyle,
+  type JournalPresetId,
+  type LayoutSpec,
+  type PaletteId,
+  type PanelLabelStyle,
+  type PlotKind,
+  type PlotSpec,
+  type SigCurveWorkspace,
+  type SignificanceStars,
+} from './types.js';
+import { SigCurveWorkspaceSchema } from './zod.js';
+
+export interface CreateEmptyWorkspaceOptions {
+  id?: string;
+  name?: string;
+  description?: string;
+  now?: string;
+}
+
+/**
+ * Create a valid, deterministic empty `.sigcurve.json` v1.0.0 workspace.
+ */
+export function createEmptyWorkspace(
+  options: CreateEmptyWorkspaceOptions = {},
+): SigCurveWorkspace {
+  const now = options.now ?? new Date().toISOString();
+  const workspace: SigCurveWorkspace = {
+    schemaVersion: SIGCURVE_SCHEMA_VERSION,
+    id: options.id ?? 'ws-default',
+    name: options.name ?? 'Untitled SigCurve Project',
+    createdAt: now,
+    updatedAt: now,
+    tables: [],
+    transforms: [],
+    analyses: [],
+    plots: [],
+    layouts: [],
+    provenance: [
+      {
+        id: 'prov-init',
+        timestamp: now,
+        actor: 'system',
+        action: 'create_workspace',
+        summary: 'Initialized empty SigCurve v1.0.0 workspace',
+      },
+    ],
+  };
+  if (options.description !== undefined) {
+    workspace.description = options.description;
+  }
+  return workspace;
+}
+
+export interface CreateDefaultPlotSpecOptions {
+  id: string;
+  name: string;
+  sourceId: string;
+  kind: PlotKind;
+  title?: string;
+  analysisIds?: string[];
+  representation?: ColumnRepresentation;
+  errorBar?: ErrorBarStyle;
+  palette?: PaletteId;
+  journalPreset?: JournalPresetId;
+  widthMm?: number;
+  heightMm?: number;
+  xTitle?: string;
+  yTitle?: string;
+}
+
+/**
+ * Create a publication-ready PlotSpec following SigCurve defaults:
+ * - Column/Grouped plots default to `points_mean_sd` (individual data points overlaid on Mean ± SD)
+ * - SuperPlots default to `superplot` with batch-colored technical dots + biological means
+ * - Colorblind-safe Okabe-Ito palette and Nature 1-column (89 × 65 mm) dimensions
+ */
+export function createDefaultPlotSpec(options: CreateDefaultPlotSpecOptions): PlotSpec {
+  const representation: ColumnRepresentation =
+    options.representation ??
+    (options.kind === 'superplot' ? 'superplot' : DEFAULT_COLUMN_REPRESENTATION);
+
+  const spec: PlotSpec = {
+    id: options.id,
+    name: options.name,
+    kind: options.kind,
+    sourceId: options.sourceId,
+    analysisIds: options.analysisIds ? [...options.analysisIds] : [],
+    representation,
+    errorBar: options.errorBar ?? 'sd',
+    palette: options.palette ?? 'okabe_ito',
+    cvdSimulation: 'none',
+    widthMm: options.widthMm ?? 89,
+    heightMm: options.heightMm ?? 65,
+    journalPreset: options.journalPreset ?? 'nature-1col',
+    fontFamily: 'Arial, Helvetica, sans-serif',
+    fontSizePt: 7,
+    xAxis: {
+      title: options.xTitle ?? '',
+      scale: 'linear',
+      showGrid: false,
+    },
+    yAxis: {
+      title: options.yTitle ?? '',
+      scale: 'linear',
+      showGrid: false,
+    },
+    showExcludedPoints: true,
+    showConfidenceBands: options.kind === 'xy' || options.kind === 'survival',
+    autoBrackets: options.kind === 'column' || options.kind === 'grouped' || options.kind === 'superplot',
+    seriesStyles: [],
+    brackets: [],
+    legend: {
+      visible: options.kind !== 'column',
+      position: 'top_right',
+      frame: false,
+    },
+    annotations: [],
+    referenceLines: [],
+    insets: [],
+  };
+
+  if (options.title !== undefined) {
+    spec.title = options.title;
+  }
+
+  if (options.kind === 'superplot' || representation === 'superplot') {
+    spec.superplot = {
+      showTechDots: true,
+      techDotOpacity: 0.35,
+      techDotSizePt: 2.5,
+      bioMeanSizePt: 5.5,
+      colorBy: 'batch',
+      showConnectingLines: false,
+    };
+  }
+
+  if (options.kind === 'survival') {
+    spec.survival = {
+      showCensorTicks: true,
+      showConfidenceBand: true,
+      showRiskTable: true,
+      showMedianLines: false,
+      showLogRankP: true,
+      showHazardRatio: true,
+    };
+  }
+
+  return spec;
+}
+
+const JOURNAL_LAYOUT_DEFAULTS: Readonly<
+  Record<
+    JournalPresetId,
+    { widthMm: number; heightMm: number; panelLabelStyle: PanelLabelStyle; panelLabelFontSizePt: number }
+  >
+> = {
+  'nature-1col': { widthMm: 89, heightMm: 65, panelLabelStyle: 'lowercase-bold', panelLabelFontSizePt: 8 },
+  'nature-1.5col': { widthMm: 120, heightMm: 80, panelLabelStyle: 'lowercase-bold', panelLabelFontSizePt: 8 },
+  'nature-2col': { widthMm: 183, heightMm: 120, panelLabelStyle: 'lowercase-bold', panelLabelFontSizePt: 8 },
+  'cell-1col': { widthMm: 85, heightMm: 65, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 12 },
+  'cell-2col': { widthMm: 174, heightMm: 125, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 12 },
+  'science-1col': { widthMm: 57, heightMm: 50, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 9 },
+  'science-2col': { widthMm: 184, heightMm: 120, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 9 },
+  'pnas-1col': { widthMm: 87, heightMm: 65, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 9 },
+  'pnas-2col': { widthMm: 178, heightMm: 120, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 9 },
+  'elife-1col': { widthMm: 90, heightMm: 68, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 10 },
+  'elife-2col': { widthMm: 180, heightMm: 120, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 10 },
+  'presentation-16x9': { widthMm: 160, heightMm: 90, panelLabelStyle: 'uppercase-bold', panelLabelFontSizePt: 12 },
+  custom: { widthMm: 100, heightMm: 75, panelLabelStyle: 'lowercase-bold', panelLabelFontSizePt: 9 },
+};
+
+export interface CreateDefaultLayoutSpecOptions {
+  id: string;
+  name: string;
+  journalPreset?: JournalPresetId;
+  widthMm?: number;
+  heightMm?: number;
+}
+
+/**
+ * Create a Multi-Panel Figure Composer LayoutSpec pre-configured with exact journal dimensions.
+ */
+export function createDefaultLayoutSpec(options: CreateDefaultLayoutSpecOptions): LayoutSpec {
+  const preset = options.journalPreset ?? 'nature-2col';
+  const defaults = JOURNAL_LAYOUT_DEFAULTS[preset];
+  return {
+    id: options.id,
+    name: options.name,
+    journalPreset: preset,
+    widthMm: options.widthMm ?? defaults.widthMm,
+    heightMm: options.heightMm ?? defaults.heightMm,
+    marginMm: { top: 4, right: 4, bottom: 4, left: 4 },
+    panelLabelStyle: defaults.panelLabelStyle,
+    panelLabelFontSizePt: defaults.panelLabelFontSizePt,
+    backgroundColor: '#ffffff',
+    panels: [],
+  };
+}
+
+/**
+ * Return the active CellExclusion matching a cell reference, if any.
+ */
+export function getActiveExclusion(
+  table: Pick<DataTable, 'exclusions'>,
+  ref: CellRef,
+): CellExclusion | undefined {
+  for (let i = table.exclusions.length - 1; i >= 0; i -= 1) {
+    const ex = table.exclusions[i];
+    if (
+      ex.active &&
+      ex.cellRef.columnId === ref.columnId &&
+      ex.cellRef.subcolumnIndex === ref.subcolumnIndex &&
+      ex.cellRef.rowIndex === ref.rowIndex
+    ) {
+      return ex;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Return true when a cell has an active non-destructive exclusion.
+ */
+export function isCellExcluded(table: Pick<DataTable, 'exclusions'>, ref: CellRef): boolean {
+  return getActiveExclusion(table, ref) !== undefined;
+}
+
+/**
+ * Count active non-destructive exclusions in a data table.
+ */
+export function countActiveExclusions(table: Pick<DataTable, 'exclusions'>): number {
+  let count = 0;
+  for (const ex of table.exclusions) {
+    if (ex.active) count += 1;
+  }
+  return count;
+}
+
+function normalizeCellValue(val: number | string | null | undefined): number | string | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  return val;
+}
+
+/**
+ * Read the effective cell value from any of the 8 DataTable archetypes,
+ * returning `null` when the cell is empty, out-of-bounds, non-finite,
+ * or masked by an active non-destructive `CellExclusion`.
+ */
+export function getEffectiveCellValue(
+  table: DataTable,
+  ref: CellRef,
+): number | string | null {
+  if (
+    !Number.isInteger(ref.rowIndex) ||
+    ref.rowIndex < 0 ||
+    !Number.isInteger(ref.subcolumnIndex) ||
+    ref.subcolumnIndex < 0
+  ) {
+    return null;
+  }
+
+  if (isCellExcluded(table, ref)) {
+    return null;
+  }
+
+  switch (table.kind) {
+    case 'xy': {
+      if (ref.columnId === '__x__') {
+        if (ref.subcolumnIndex === 0) return normalizeCellValue(table.xValues[ref.rowIndex]);
+        if (ref.subcolumnIndex === 1) return normalizeCellValue(table.xError?.[ref.rowIndex]);
+        if (ref.subcolumnIndex === 2) return normalizeCellValue(table.xErrorUpper?.[ref.rowIndex]);
+        return null;
+      }
+      const series = table.series.find((s) => s.id === ref.columnId);
+      if (!series) return null;
+      return normalizeCellValue(series.subcolumns[ref.subcolumnIndex]?.[ref.rowIndex]);
+    }
+
+    case 'column': {
+      if (ref.subcolumnIndex !== 0) return null;
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      if (!col) return null;
+      return normalizeCellValue(col.values[ref.rowIndex]);
+    }
+
+    case 'grouped': {
+      const grp = table.groups.find((g) => g.id === ref.columnId);
+      if (!grp) return null;
+      return normalizeCellValue(grp.subcolumns[ref.subcolumnIndex]?.[ref.rowIndex]);
+    }
+
+    case 'nested': {
+      const grp = table.groups.find((g) => g.id === ref.columnId);
+      if (grp) {
+        const rep = grp.replicates[ref.subcolumnIndex];
+        if (!rep) return null;
+        if (isCellExcluded(table, { columnId: rep.id, subcolumnIndex: 0, rowIndex: ref.rowIndex })) {
+          return null;
+        }
+        return normalizeCellValue(rep.values[ref.rowIndex]);
+      }
+      // Also support addressing a biological replicate directly by replicate.id (subcolumnIndex 0)
+      if (ref.subcolumnIndex === 0) {
+        for (const g of table.groups) {
+          const repIdx = g.replicates.findIndex((r) => r.id === ref.columnId);
+          if (repIdx !== -1) {
+            if (isCellExcluded(table, { columnId: g.id, subcolumnIndex: repIdx, rowIndex: ref.rowIndex })) {
+              return null;
+            }
+            return normalizeCellValue(g.replicates[repIdx].values[ref.rowIndex]);
+          }
+        }
+      }
+      return null;
+    }
+
+    case 'contingency': {
+      if (ref.subcolumnIndex !== 0) return null;
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      if (!col) return null;
+      return normalizeCellValue(col.counts[ref.rowIndex]);
+    }
+
+    case 'survival': {
+      const arm = table.arms.find((a) => a.id === ref.columnId);
+      if (!arm) return null;
+      // Excluding subcolumn 0 (observation row) masks both time and event status
+      if (
+        ref.subcolumnIndex === 1 &&
+        isCellExcluded(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: ref.rowIndex })
+      ) {
+        return null;
+      }
+      if (ref.subcolumnIndex === 0) return normalizeCellValue(arm.times[ref.rowIndex]);
+      if (ref.subcolumnIndex === 1) return normalizeCellValue(arm.status[ref.rowIndex]);
+      return null;
+    }
+
+    case 'parts_of_whole': {
+      if (ref.subcolumnIndex !== 0) return null;
+      if (ref.columnId === 'values' || ref.columnId === 'slices') {
+        const slice = table.slices[ref.rowIndex];
+        if (!slice) return null;
+        if (isCellExcluded(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 })) {
+          return null;
+        }
+        return normalizeCellValue(slice.value);
+      }
+      const sliceIdx = table.slices.findIndex((s) => s.id === ref.columnId);
+      if (sliceIdx === -1) return null;
+      if (ref.rowIndex !== 0 && ref.rowIndex !== sliceIdx) return null;
+      if (isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: sliceIdx })) {
+        return null;
+      }
+      return normalizeCellValue(table.slices[sliceIdx].value);
+    }
+
+    case 'multiple_variables': {
+      if (ref.subcolumnIndex !== 0) return null;
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      if (!col) return null;
+      return normalizeCellValue(col.values[ref.rowIndex]);
+    }
+  }
+}
+
+/**
+ * Convenience extractor returning all non-excluded finite numeric values
+ * for a given columnId (and optional subcolumnIndex) in a DataTable.
+ */
+export function getEffectiveNumericValues(
+  table: DataTable,
+  columnId: string,
+  subcolumnIndex = 0,
+): number[] {
+  let rowCount = 0;
+  switch (table.kind) {
+    case 'xy':
+      rowCount =
+        columnId === '__x__'
+          ? table.xValues.length
+          : (table.series.find((s) => s.id === columnId)?.subcolumns[subcolumnIndex]?.length ?? 0);
+      break;
+    case 'column':
+      rowCount = table.columns.find((c) => c.id === columnId)?.values.length ?? 0;
+      break;
+    case 'grouped':
+      rowCount =
+        table.groups.find((g) => g.id === columnId)?.subcolumns[subcolumnIndex]?.length ?? 0;
+      break;
+    case 'nested': {
+      const grp = table.groups.find((g) => g.id === columnId);
+      if (grp) {
+        rowCount = grp.replicates[subcolumnIndex]?.values.length ?? 0;
+      } else {
+        for (const g of table.groups) {
+          const rep = g.replicates.find((r) => r.id === columnId);
+          if (rep) {
+            rowCount = rep.values.length;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    case 'contingency':
+      rowCount = table.columns.find((c) => c.id === columnId)?.counts.length ?? 0;
+      break;
+    case 'survival': {
+      const arm = table.arms.find((a) => a.id === columnId);
+      rowCount = arm ? (subcolumnIndex === 1 ? arm.status.length : arm.times.length) : 0;
+      break;
+    }
+    case 'parts_of_whole':
+      rowCount = columnId === 'values' || columnId === 'slices' ? table.slices.length : 1;
+      break;
+    case 'multiple_variables':
+      rowCount = table.columns.find((c) => c.id === columnId)?.values.length ?? 0;
+      break;
+  }
+
+  const out: number[] = [];
+  for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+    const v = getEffectiveCellValue(table, { columnId, subcolumnIndex, rowIndex });
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Standard Prism / Nature publication significance star thresholds.
+ */
+export function formatSignificanceStars(pValue: number): SignificanceStars {
+  if (!Number.isFinite(pValue) || pValue >= 0.05) return 'ns';
+  if (pValue < 0.0001) return '****';
+  if (pValue < 0.001) return '***';
+  if (pValue < 0.01) return '**';
+  return '*';
+}
+
+/**
+ * Parse and validate an unknown JSON payload into a typed SigCurveWorkspace v1.0.0.
+ */
+export function parseWorkspace(input: unknown): SigCurveWorkspace {
+  return SigCurveWorkspaceSchema.parse(input);
+}
+
+/**
+ * Safely parse an unknown JSON payload into a SigCurveWorkspace without throwing.
+ */
+export function safeParseWorkspace(input: unknown) {
+  return SigCurveWorkspaceSchema.safeParse(input);
+}

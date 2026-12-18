@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Typecheck, Unit, Rust, E2E & Differential Oracle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux Tauri v2 & R differential oracle dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            r-base-core \
+            r-cran-jsonlite \
+            r-cran-survival \
+            r-cran-nlme \
+            r-cran-car \
+            r-cran-emmeans \
+            r-cran-lme4 \
+            r-cran-proc \
+            r-cran-mvtnorm
+
+      - name: Install Python scientific oracle packages
+        run: python3 -m pip install --quiet numpy scipy pandas
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build all 5 TypeScript workspaces
+        run: npm run build
+
+      - name: Build bundled desktop CLI & MCP resources
+        run: npm run build:desktop-resources
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest unit & integration tests
+        run: npm test
+
+      - name: Run Rust desktop unit & security tests
+        run: npm run test:rust
+
+      - name: Verify Linux desktop binary compiles with Tauri context
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Run Python + R differential math oracle smoke check
+        run: python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 200
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        run: npm run test:e2e

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default desktop window capabilities for SigCurve main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

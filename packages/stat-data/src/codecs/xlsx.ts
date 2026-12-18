@@ -1,0 +1,636 @@
+/**
+ * Pure-TS Multi-Sheet OOXML `.xlsx` Reader & Writer via `fflate` + XXE-Safe XML Parser.
+ *
+ * Zero DOM / Zero Node builtins / Zero external SheetJS dependency.
+ * CRITICAL SCIENTIFIC GUARANTEE:
+ * - String headers and gene symbols (e.g., `SEPT7`, `MARCH1`, `OCT4`, `DEC1`) are strictly
+ *   written as OOXML shared strings (`t="s"`) and read back verbatim as strings — NEVER
+ *   silently converted into Excel calendar dates!
+ */
+
+import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
+import {
+  createEmptyWorkspace,
+  type ColumnTable,
+  type DataTable,
+  type MultipleVariablesTable,
+  type SigCurveWorkspace,
+  type TableKind,
+  type XYTable,
+} from '@sigcurve/stat-core/schema';
+import {
+  escapeXml,
+  findChild,
+  findChildren,
+  getAllText,
+  parseXml,
+} from './xml.js';
+
+export type XlsxCellValue = string | number | boolean | null;
+
+export interface XlsxSheet {
+  name: string;
+  rows: XlsxCellValue[][];
+}
+
+export interface XlsxWorkbook {
+  sheets: XlsxSheet[];
+}
+
+const MAX_XLSX_BYTES = 100 * 1024 * 1024;
+const MAX_XLSX_ENTRIES = 10_000;
+const MAX_XLSX_RATIO = 200;
+const RATIO_CHECK_MIN_BYTES = 1024 * 1024;
+
+/** Convert 0-based column index to Excel column letters (0 -> 'A', 25 -> 'Z', 26 -> 'AA'). */
+export function colIndexToLetters(index: number): string {
+  let n = index + 1;
+  let letters = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letters = String.fromCharCode(65 + rem) + letters;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letters;
+}
+
+/** Convert Excel cell reference (e.g., `AB12`) to 0-based `{ row, col }`. */
+export function parseCellReference(ref: string): { row: number; col: number } | null {
+  const m = /^([A-Za-z]+)(\d+)$/.exec(ref.trim());
+  if (!m) return null;
+  const colLetters = m[1].toUpperCase();
+  const rowNum = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(rowNum) || rowNum < 1) return null;
+  let col = 0;
+  for (let i = 0; i < colLetters.length; i++) {
+    col = col * 26 + (colLetters.charCodeAt(i) - 64);
+  }
+  return { row: rowNum - 1, col: col - 1 };
+}
+
+function assertSafeXlsxPath(name: string): void {
+  const normalized = name.replace(/\\/g, '/');
+  if (
+    normalized.includes('\0') ||
+    normalized.startsWith('/') ||
+    /^[A-Za-z]:/.test(normalized) ||
+    normalized.split('/').some((seg) => seg === '..')
+  ) {
+    throw new Error(`XLSX security error: forbidden path "${name}"`);
+  }
+}
+
+function safeUnzipXlsx(
+  bytes: Uint8Array,
+  maxUncompressedBytes = MAX_XLSX_BYTES,
+): Record<string, Uint8Array> {
+  let plannedBytes = 0;
+  let entryCount = 0;
+  const entries = unzipSync(bytes, {
+    filter(file) {
+      assertSafeXlsxPath(file.name);
+      entryCount++;
+      if (entryCount > MAX_XLSX_ENTRIES) {
+        throw new Error(`XLSX security error: entry count exceeds limit (${MAX_XLSX_ENTRIES})`);
+      }
+      if (file.originalSize > maxUncompressedBytes) {
+        throw new Error('XLSX security error: entry decompressed size exceeds limit');
+      }
+      plannedBytes += file.originalSize;
+      if (plannedBytes > maxUncompressedBytes) {
+        throw new Error('XLSX security error: decompressed workbook exceeds size limit');
+      }
+      if (
+        file.originalSize >= RATIO_CHECK_MIN_BYTES &&
+        file.size > 0 &&
+        file.originalSize / file.size > MAX_XLSX_RATIO
+      ) {
+        throw new Error('XLSX security error: suspicious decompression ratio (ZIP bomb protection)');
+      }
+      return true;
+    },
+  });
+  let total = 0;
+  for (const [k, v] of Object.entries(entries)) {
+    assertSafeXlsxPath(k);
+    total += v.byteLength;
+    if (total > maxUncompressedBytes) {
+      throw new Error('XLSX security error: decompressed workbook exceeds size limit');
+    }
+  }
+  return entries;
+}
+
+function normalizeZipPath(baseDir: string, target: string): string {
+  const clean = target.replace(/^\/+/, '');
+  if (clean.startsWith('xl/')) return clean;
+  return baseDir ? `${baseDir}/${clean}` : clean;
+}
+
+/**
+ * Read a multi-sheet OOXML `.xlsx` `Uint8Array` into raw `XlsxWorkbook` sheets.
+ * Preserves all strings verbatim without date mangling.
+ */
+export function readXlsxWorkbook(
+  bytes: Uint8Array,
+  options: { maxUncompressedBytes?: number } = {},
+): XlsxWorkbook {
+  const entries = safeUnzipXlsx(bytes, options.maxUncompressedBytes);
+
+  // 1. Parse optional sharedStrings.xml
+  const sharedStrings: string[] = [];
+  if (entries['xl/sharedStrings.xml']) {
+    const sstRoot = parseXml(strFromU8(entries['xl/sharedStrings.xml']));
+    for (const si of findChildren(sstRoot, 'si')) {
+      sharedStrings.push(getAllText(si));
+    }
+  }
+
+  // 2. Parse workbook relationships (rId -> worksheet target path)
+  const relMap = new Map<string, string>();
+  if (entries['xl/_rels/workbook.xml.rels']) {
+    const relRoot = parseXml(strFromU8(entries['xl/_rels/workbook.xml.rels']));
+    for (const rel of findChildren(relRoot, 'Relationship')) {
+      if (rel.attrs.Id && rel.attrs.Target) {
+        relMap.set(rel.attrs.Id, normalizeZipPath('xl', rel.attrs.Target));
+      }
+    }
+  }
+
+  // 3. Parse workbook.xml for sheet names & order
+  const sheetDefs: Array<{ name: string; path: string }> = [];
+  if (entries['xl/workbook.xml']) {
+    const wbRoot = parseXml(strFromU8(entries['xl/workbook.xml']));
+    const sheetsEl = findChild(wbRoot, 'sheets');
+    if (sheetsEl) {
+      let idx = 1;
+      for (const sh of findChildren(sheetsEl, 'sheet')) {
+        const name = sh.attrs.name || `Sheet${idx}`;
+        const rId = sh.attrs['r:id'] ?? sh.attrs.id ?? '';
+        const target = relMap.get(rId) ?? `xl/worksheets/sheet${idx}.xml`;
+        sheetDefs.push({ name, path: target });
+        idx++;
+      }
+    }
+  } else {
+    // Fallback: scan xl/worksheets/sheet*.xml
+    const wsPaths = Object.keys(entries)
+      .filter((p) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(p))
+      .sort();
+    wsPaths.forEach((path, i) => sheetDefs.push({ name: `Sheet${i + 1}`, path }));
+  }
+
+  const sheets: XlsxSheet[] = [];
+  for (const def of sheetDefs) {
+    const rawSheet = entries[def.path];
+    if (!rawSheet) continue;
+    const wsRoot = parseXml(strFromU8(rawSheet));
+    const sheetData = findChild(wsRoot, 'sheetData');
+    const rowMap = new Map<number, Map<number, XlsxCellValue>>();
+    let maxRow = -1;
+    let maxCol = -1;
+
+    if (sheetData) {
+      let implicitRow = 0;
+      for (const rowEl of findChildren(sheetData, 'row')) {
+        const rowIdx = rowEl.attrs.r ? Number.parseInt(rowEl.attrs.r, 10) - 1 : implicitRow;
+        implicitRow = rowIdx + 1;
+        if (rowIdx < 0) continue;
+
+        let implicitCol = 0;
+        for (const cEl of findChildren(rowEl, 'c')) {
+          const parsedRef = cEl.attrs.r ? parseCellReference(cEl.attrs.r) : null;
+          const r = parsedRef ? parsedRef.row : rowIdx;
+          const c = parsedRef ? parsedRef.col : implicitCol;
+          implicitCol = c + 1;
+
+          const cellType = cEl.attrs.t ?? 'n';
+          let value: XlsxCellValue = null;
+
+          if (cellType === 's') {
+            const vEl = findChild(cEl, 'v');
+            const idx = vEl ? Number.parseInt(getAllText(vEl).trim(), 10) : Number.NaN;
+            value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length
+              ? sharedStrings[idx]
+              : '';
+          } else if (cellType === 'inlineStr') {
+            const isEl = findChild(cEl, 'is');
+            value = isEl ? getAllText(isEl) : '';
+          } else if (cellType === 'str' || cellType === 'e') {
+            const vEl = findChild(cEl, 'v');
+            value = vEl ? getAllText(vEl) : '';
+          } else if (cellType === 'b') {
+            const vEl = findChild(cEl, 'v');
+            value = vEl ? getAllText(vEl).trim() === '1' : false;
+          } else {
+            const vEl = findChild(cEl, 'v');
+            const raw = vEl ? getAllText(vEl).trim() : '';
+            if (raw === '') {
+              value = null;
+            } else {
+              const num = Number(raw);
+              value = Number.isFinite(num) ? num : raw;
+            }
+          }
+
+          let colMap = rowMap.get(r);
+          if (!colMap) {
+            colMap = new Map();
+            rowMap.set(r, colMap);
+          }
+          colMap.set(c, value);
+          if (r > maxRow) maxRow = r;
+          if (c > maxCol) maxCol = c;
+        }
+      }
+    }
+
+    const rows: XlsxCellValue[][] = [];
+    for (let r = 0; r <= maxRow; r++) {
+      const colMap = rowMap.get(r);
+      const rowArr = new Array<XlsxCellValue>(maxCol + 1).fill(null);
+      if (colMap) {
+        for (const [c, v] of colMap.entries()) {
+          rowArr[c] = v;
+        }
+      }
+      rows.push(rowArr);
+    }
+    sheets.push({ name: def.name, rows });
+  }
+
+  return { sheets };
+}
+
+function sanitizeSheetName(name: string, index: number, used: Set<string>): string {
+  // Excel rules: max 31 chars, forbidden chars \ / ? * [ ] :
+  let clean = name.replace(/[\\/?*[\]:]/g, '_').trim() || `Sheet${index + 1}`;
+  clean = clean.slice(0, 31);
+  if (!used.has(clean.toLowerCase())) {
+    used.add(clean.toLowerCase());
+    return clean;
+  }
+  const suffix = `_${index + 1}`;
+  const dedup = clean.slice(0, 31 - suffix.length) + suffix;
+  used.add(dedup.toLowerCase());
+  return dedup;
+}
+
+/**
+ * Write a multi-sheet `XlsxWorkbook` to a standards-compliant OOXML `.xlsx` `Uint8Array`.
+ * All strings are explicitly encoded in `xl/sharedStrings.xml` (`t="s"`) to prevent
+ * Excel from auto-converting gene symbols like `SEPT7` or `MARCH1` into dates.
+ */
+export function writeXlsxWorkbook(workbook: XlsxWorkbook): Uint8Array {
+  const sheets = workbook.sheets.length > 0 ? workbook.sheets : [{ name: 'Sheet1', rows: [] }];
+  const sharedStrings: string[] = [];
+  const ssIndex = new Map<string, number>();
+
+  const internString = (s: string): number => {
+    const existing = ssIndex.get(s);
+    if (existing !== undefined) return existing;
+    const idx = sharedStrings.length;
+    sharedStrings.push(s);
+    ssIndex.set(s, idx);
+    return idx;
+  };
+
+  const files: Zippable = {};
+  const usedNames = new Set<string>();
+  const sheetEntries: Array<{ name: string; sheetId: number; rId: string; file: string }> = [];
+
+  for (let si = 0; si < sheets.length; si++) {
+    const sh = sheets[si];
+    const safeName = sanitizeSheetName(sh.name, si, usedNames);
+    const sheetNum = si + 1;
+    const file = `worksheets/sheet${sheetNum}.xml`;
+    sheetEntries.push({ name: safeName, sheetId: sheetNum, rId: `rId${sheetNum}`, file });
+
+    const rowXmlParts: string[] = [];
+    for (let r = 0; r < sh.rows.length; r++) {
+      const row = sh.rows[r];
+      const cellsXml: string[] = [];
+      for (let c = 0; c < row.length; c++) {
+        const val = row[c];
+        if (val === null || val === undefined || val === '') continue;
+        const ref = `${colIndexToLetters(c)}${r + 1}`;
+        if (typeof val === 'number') {
+          if (Number.isFinite(val)) {
+            cellsXml.push(`<c r="${ref}"><v>${val}</v></c>`);
+          }
+        } else if (typeof val === 'boolean') {
+          cellsXml.push(`<c r="${ref}" t="b"><v>${val ? 1 : 0}</v></c>`);
+        } else {
+          const idx = internString(String(val));
+          cellsXml.push(`<c r="${ref}" t="s"><v>${idx}</v></c>`);
+        }
+      }
+      if (cellsXml.length > 0) {
+        rowXmlParts.push(`<row r="${r + 1}">${cellsXml.join('')}</row>`);
+      }
+    }
+
+    const wsXml = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+      '<sheetData>',
+      ...rowXmlParts,
+      '</sheetData>',
+      '</worksheet>',
+    ].join('');
+
+    files[`xl/${file}`] = strToU8(wsXml);
+  }
+
+  // xl/sharedStrings.xml
+  const sstItems = sharedStrings
+    .map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`)
+    .join('');
+  files['xl/sharedStrings.xml'] = strToU8(
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+      `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedStrings.length}" uniqueCount="${sharedStrings.length}">` +
+      sstItems +
+      '</sst>',
+  );
+
+  // xl/styles.xml (minimal valid stylesheet)
+  files['xl/styles.xml'] = strToU8(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<fonts count="1"><font><sz val="11"/><name val="Arial"/></font></fonts>' +
+      '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>' +
+      '</styleSheet>',
+  );
+
+  // xl/workbook.xml
+  const wbSheetsXml = sheetEntries
+    .map(
+      (s) =>
+        `<sheet name="${escapeXml(s.name)}" sheetId="${s.sheetId}" r:id="${s.rId}"/>`,
+    )
+    .join('');
+  files['xl/workbook.xml'] = strToU8(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+      `<sheets>${wbSheetsXml}</sheets>` +
+      '</workbook>',
+  );
+
+  // xl/_rels/workbook.xml.rels
+  const wbRels = [
+    ...sheetEntries.map(
+      (s) =>
+        `<Relationship Id="${s.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.file}"/>`,
+    ),
+    `<Relationship Id="rIdSharedStrings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`,
+    `<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`,
+  ].join('');
+  files['xl/_rels/workbook.xml.rels'] = strToU8(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wbRels}</Relationships>`,
+  );
+
+  // _rels/.rels
+  files['_rels/.rels'] = strToU8(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+      '</Relationships>',
+  );
+
+  // [Content_Types].xml
+  const sheetOverrides = sheetEntries
+    .map(
+      (s) =>
+        `<Override PartName="/xl/${s.file}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+    )
+    .join('');
+  files['[Content_Types].xml'] = strToU8(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      sheetOverrides +
+      '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      '</Types>',
+  );
+
+  return zipSync(files, { level: 6 });
+}
+
+/** Convert a `DataTable` into a clean `XlsxSheet` preserving all string identifiers verbatim. */
+export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
+  const rows: XlsxCellValue[][] = [];
+  switch (table.kind) {
+    case 'xy': {
+      const header: XlsxCellValue[] = [table.xTitle ?? 'X'];
+      for (const s of table.series) {
+        if (s.subcolumns.length <= 1) header.push(s.name);
+        else s.subcolumns.forEach((_, idx) => header.push(`${s.name} (${idx + 1})`));
+      }
+      rows.push(header);
+      const nRows = Math.max(
+        table.xValues.length,
+        ...table.series.flatMap((s) => s.subcolumns.map((sc) => sc.length)),
+      );
+      for (let r = 0; r < nRows; r++) {
+        const row: XlsxCellValue[] = [table.xValues[r] ?? null];
+        for (const s of table.series) {
+          for (const sc of s.subcolumns) row.push(sc[r] ?? null);
+        }
+        rows.push(row);
+      }
+      break;
+    }
+    case 'column': {
+      rows.push(table.columns.map((c) => c.name));
+      const nRows = Math.max(0, ...table.columns.map((c) => c.values.length));
+      for (let r = 0; r < nRows; r++) {
+        rows.push(table.columns.map((c) => c.values[r] ?? null));
+      }
+      break;
+    }
+    case 'grouped': {
+      const header: XlsxCellValue[] = [table.rowFactorName ?? 'Row'];
+      for (const g of table.groups) {
+        g.subcolumns.forEach((_, idx) => header.push(`${g.name} (${idx + 1})`));
+      }
+      rows.push(header);
+      for (let r = 0; r < table.rowLabels.length; r++) {
+        const row: XlsxCellValue[] = [table.rowLabels[r]];
+        for (const g of table.groups) {
+          for (const sc of g.subcolumns) row.push(sc[r] ?? null);
+        }
+        rows.push(row);
+      }
+      break;
+    }
+    case 'nested': {
+      const header: XlsxCellValue[] = [];
+      let maxRows = 0;
+      for (const g of table.groups) {
+        for (const rep of g.replicates) {
+          header.push(`${g.name} — ${rep.name}`);
+          if (rep.values.length > maxRows) maxRows = rep.values.length;
+        }
+      }
+      rows.push(header);
+      for (let r = 0; r < maxRows; r++) {
+        const row: XlsxCellValue[] = [];
+        for (const g of table.groups) {
+          for (const rep of g.replicates) row.push(rep.values[r] ?? null);
+        }
+        rows.push(row);
+      }
+      break;
+    }
+    case 'contingency': {
+      rows.push([table.rowFactorName ?? 'Row', ...table.columns.map((c) => c.name)]);
+      for (let r = 0; r < table.rowLabels.length; r++) {
+        rows.push([table.rowLabels[r], ...table.columns.map((c) => c.counts[r] ?? null)]);
+      }
+      break;
+    }
+    case 'survival': {
+      const header: XlsxCellValue[] = [];
+      let maxRows = 0;
+      for (const arm of table.arms) {
+        header.push(`${arm.name} Time`, `${arm.name} Event`);
+        maxRows = Math.max(maxRows, arm.times.length, arm.status.length);
+      }
+      rows.push(header);
+      for (let r = 0; r < maxRows; r++) {
+        const row: XlsxCellValue[] = [];
+        for (const arm of table.arms) row.push(arm.times[r] ?? null, arm.status[r] ?? null);
+        rows.push(row);
+      }
+      break;
+    }
+    case 'parts_of_whole': {
+      rows.push(['Category', table.valueTitle ?? 'Value']);
+      for (const sl of table.slices) rows.push([sl.label, sl.value]);
+      break;
+    }
+    case 'multiple_variables': {
+      rows.push(table.columns.map((c) => c.name));
+      const nRows = Math.max(0, ...table.columns.map((c) => c.values.length));
+      for (let r = 0; r < nRows; r++) {
+        rows.push(table.columns.map((c) => c.values[r] ?? null));
+      }
+      break;
+    }
+  }
+  return { name: table.name, rows };
+}
+
+/** Export every `DataTable` in a `SigCurveWorkspace` into a multi-sheet `.xlsx` archive. */
+export function exportWorkspaceToXlsx(workspace: SigCurveWorkspace): Uint8Array {
+  return writeXlsxWorkbook({
+    sheets: workspace.tables.map((t) => dataTableToXlsxSheet(t)),
+  });
+}
+
+/** Import an `.xlsx` file into a `SigCurveWorkspace`, preserving all string columns/headers verbatim. */
+export function importXlsxToWorkspace(
+  bytes: Uint8Array,
+  options: { tableKind?: TableKind; workspaceName?: string; now?: string } = {},
+): SigCurveWorkspace {
+  const wb = readXlsxWorkbook(bytes);
+  const now = options.now ?? new Date().toISOString();
+  const ws = createEmptyWorkspace({
+    id: 'ws-xlsx-import',
+    name: options.workspaceName ?? (wb.sheets[0]?.name || 'Excel Import'),
+    now,
+  });
+
+  for (let si = 0; si < wb.sheets.length; si++) {
+    const sheet = wb.sheets[si];
+    if (sheet.rows.length === 0) continue;
+    const headerRow = sheet.rows[0].map((v, i) => (v !== null && String(v).trim() !== '' ? String(v) : `Col ${i + 1}`));
+    const dataRows = sheet.rows.slice(1);
+    const nCols = headerRow.length;
+
+    // Inspect each column to see if numeric or string/gene IDs
+    const colIsNumeric = Array.from({ length: nCols }, (_, c) => {
+      let numCount = 0;
+      let nonEmpty = 0;
+      for (const r of dataRows) {
+        const v = r[c];
+        if (v === null || v === undefined || v === '') continue;
+        nonEmpty++;
+        if (typeof v === 'number' && Number.isFinite(v)) numCount++;
+      }
+      return nonEmpty > 0 && numCount === nonEmpty;
+    });
+
+    const hasStringDataCol = colIsNumeric.some((isNum) => !isNum);
+    const targetKind: TableKind =
+      options.tableKind ?? (hasStringDataCol ? 'multiple_variables' : 'column');
+
+    if (targetKind === 'xy' && nCols >= 2) {
+      const xy: XYTable = {
+        id: `xlsx-tbl-${si + 1}`,
+        name: sheet.name,
+        kind: 'xy',
+        xTitle: headerRow[0],
+        xFormat: 'numbers',
+        xValues: dataRows.map((r) => (typeof r[0] === 'number' ? r[0] : null)),
+        subcolumnFormat: 'replicates',
+        subcolumnCount: 1,
+        series: headerRow.slice(1).map((h, idx) => ({
+          id: `ser-${idx}`,
+          name: h,
+          subcolumns: [dataRows.map((r) => (typeof r[idx + 1] === 'number' ? (r[idx + 1] as number) : null))],
+        })),
+        exclusions: [],
+      };
+      ws.tables.push(xy);
+    } else if (targetKind === 'multiple_variables') {
+      const mv: MultipleVariablesTable = {
+        id: `xlsx-tbl-${si + 1}`,
+        name: sheet.name,
+        kind: 'multiple_variables',
+        columns: headerRow.map((h, c) => ({
+          id: `var-${c}`,
+          name: h,
+          kind: colIsNumeric[c] ? 'numeric' : 'categorical',
+          values: dataRows.map((r) => {
+            const v = r[c];
+            if (v === null || v === undefined) return null;
+            if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+            return v;
+          }),
+        })),
+        exclusions: [],
+      };
+      ws.tables.push(mv);
+    } else {
+      const colTable: ColumnTable = {
+        id: `xlsx-tbl-${si + 1}`,
+        name: sheet.name,
+        kind: 'column',
+        columns: headerRow.map((h, c) => ({
+          id: `col-${c}`,
+          name: h,
+          values: dataRows.map((r) => (typeof r[c] === 'number' ? (r[c] as number) : null)),
+        })),
+        exclusions: [],
+      };
+      ws.tables.push(colTable);
+    }
+  }
+
+  ws.provenance.push({
+    id: 'prov-import-xlsx',
+    timestamp: now,
+    actor: 'importer',
+    action: 'import_xlsx',
+    summary: `Imported ${ws.tables.length} sheet(s) from OOXML .xlsx (strings preserved verbatim)`,
+  });
+  return ws;
+}

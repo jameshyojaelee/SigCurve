@@ -1,0 +1,475 @@
+/**
+ * Unified File Importers & Publication Exporters for SigCurve Web/Desktop Studio.
+ *
+ * Supports importing:
+ * - `.sigcurve.json` / `.sigcurve`
+ * - GraphPad Prism `.pzfx` (v5–v9 XML, including FlowCyto handoff)
+ * - GraphPad Prism `.prism` (v10+ ZIP/JSON/CSV)
+ * - Excel `.xlsx` (zero gene-date mangling)
+ * - RFC 4180 `.csv` / `.tsv`
+ * - Microplate & qPCR raw exports: BioTek Gen5, SoftMax Pro, Tecan Magellan, QuantStudio qPCR
+ *
+ * And exporting:
+ * - Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, High-DPI PNG (300/600 DPI), Baseline TIFF
+ * - Canonical `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, `.csv`
+ */
+
+import {
+  createDefaultPlotSpec,
+  createEmptyWorkspace,
+  type ColumnTable,
+  type DataTable,
+  type PlotKind,
+  type SceneDocument,
+  type SigCurveWorkspace,
+  type XYTable,
+} from '@sigcurve/stat-core';
+import {
+  computeLivakDdCt,
+  detectInstrumentFormat,
+  exportSceneToEps,
+  exportSceneToPdf,
+  exportSceneToPng,
+  exportSceneToSvg,
+  exportSceneToTiff,
+  exportWorkspaceToXlsx,
+  importPlateOrQpcr,
+  importXlsxToWorkspace,
+  parseCsvGrid,
+  parseLocaleNumber,
+  parseQuantStudioQpcr,
+  readPrismArchive,
+  readPzfx,
+  safeDeserializeWorkspace,
+  serializeWorkspace,
+  writePrismArchive,
+  writePzfx,
+  type LivakDdCtOptions,
+  type ParsedQuantStudioQpcr,
+  type PlateOverflowWell,
+} from '@sigcurve/stat-data';
+
+export type DetectedImportKind =
+  | 'sigcurve'
+  | 'pzfx'
+  | 'prism'
+  | 'xlsx'
+  | 'biotek_gen5'
+  | 'softmax_pro'
+  | 'tecan_magellan'
+  | 'quantstudio_qpcr'
+  | 'csv';
+
+export interface DryRunImportPreview {
+  fileName: string;
+  detectedFormat: DetectedImportKind;
+  formatLabel: string;
+  workspace?: SigCurveWorkspace;
+  tables: DataTable[];
+  warnings: string[];
+  overflowWells: PlateOverflowWell[];
+  qpcr?: ParsedQuantStudioQpcr;
+  rawText?: string;
+}
+
+function defaultPlotKindForTable(table: DataTable): PlotKind {
+  switch (table.kind) {
+    case 'xy':
+      return 'xy';
+    case 'grouped':
+      return 'grouped';
+    case 'nested':
+      return 'superplot';
+    case 'survival':
+      return 'survival';
+    case 'contingency':
+      return 'contingency';
+    case 'parts_of_whole':
+      return 'parts_of_whole';
+    case 'multiple_variables':
+      return 'column';
+    default:
+      return 'column';
+  }
+}
+
+export function createStarterPlotForTable(table: DataTable, index = 0) {
+  const kind = defaultPlotKindForTable(table);
+  return createDefaultPlotSpec({
+    id: `plot-${table.id}-${index + 1}`,
+    name: `${table.name} Plot`,
+    title: table.name,
+    sourceId: table.id,
+    kind,
+    representation: kind === 'superplot' ? 'superplot' : 'points_mean_sd',
+    errorBar: 'sd',
+    yTitle:
+      'yTitle' in table && table.yTitle
+        ? table.yUnits
+          ? `${table.yTitle} (${table.yUnits})`
+          : table.yTitle
+        : undefined,
+    xTitle:
+      'xTitle' in table && table.xTitle
+        ? table.xUnits
+          ? `${table.xTitle} (${table.xUnits})`
+          : table.xTitle
+        : undefined,
+  });
+}
+
+function csvTextToTable(text: string, fileName: string): DataTable {
+  const parsed = parseCsvGrid(text);
+  const rows = parsed.rows;
+  const baseName = fileName.replace(/\.[^.]+$/, '') || 'Imported CSV';
+  const id = `tbl-csv-${Date.now().toString(36)}`;
+
+  if (rows.length === 0) {
+    return {
+      id,
+      name: baseName,
+      kind: 'column',
+      exclusions: [],
+      columns: [{ id: 'col-1', name: 'Group A', values: [] }],
+    };
+  }
+
+  // Detect header row if first row contains mostly non-numeric text
+  const firstRowNums = rows[0].filter((c) => parseLocaleNumber(c, parsed.decimalSeparator) !== null).length;
+  const hasHeader = firstRowNums < Math.ceil(rows[0].length / 2);
+  const headers = hasHeader
+    ? rows[0].map((h, i) => h.trim() || `Col ${i + 1}`)
+    : rows[0].map((_, i) => `Col ${i + 1}`);
+  const dataRows = hasHeader ? rows.slice(1) : rows;
+  const numCols = Math.max(...rows.map((r) => r.length));
+
+  // Heuristic: if col 0 header looks like X / Dose / Conc / Time, create XYTable
+  const firstHeader = (headers[0] ?? '').toLowerCase();
+  const looksLikeXy =
+    numCols >= 2 &&
+    /\b(x|dose|conc|concentration|log|time|day|hour|min|sec|wavelength|cycle)\b/.test(firstHeader);
+
+  if (looksLikeXy) {
+    const xValues = dataRows.map((r) => parseLocaleNumber(r[0] ?? '', parsed.decimalSeparator));
+    const series = [];
+    for (let c = 1; c < numCols; c++) {
+      series.push({
+        id: `series-${c}`,
+        name: headers[c] ?? `Series ${c}`,
+        subcolumns: [dataRows.map((r) => parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator))],
+      });
+    }
+    const xy: XYTable = {
+      id,
+      name: baseName,
+      kind: 'xy',
+      xTitle: headers[0] ?? 'X',
+      xFormat: 'numbers',
+      xValues,
+      yTitle: 'Response',
+      subcolumnFormat: 'replicates',
+      subcolumnCount: 1,
+      series,
+      exclusions: [],
+    };
+    return xy;
+  }
+
+  const colTable: ColumnTable = {
+    id,
+    name: baseName,
+    kind: 'column',
+    yTitle: 'Value',
+    columns: Array.from({ length: numCols }, (_, c) => ({
+      id: `col-${c + 1}`,
+      name: headers[c] ?? `Group ${c + 1}`,
+      values: dataRows.map((r) => parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator)),
+    })),
+    exclusions: [],
+  };
+  return colTable;
+}
+
+/**
+ * Parse raw file bytes or text into a dry-run preview without mutating workspace state.
+ */
+export function previewImportFile(
+  fileName: string,
+  payload: Uint8Array | string,
+): DryRunImportPreview {
+  const lower = fileName.toLowerCase();
+  const isText = typeof payload === 'string';
+  const decodeText = () =>
+    isText ? payload : new TextDecoder('utf-8', { fatal: false }).decode(payload);
+  const toBytes = () => (isText ? new TextEncoder().encode(payload) : payload);
+
+  if (lower.endsWith('.sigcurve.json') || lower.endsWith('.sigcurve') || lower.endsWith('.json')) {
+    const text = decodeText();
+    const parsed = safeDeserializeWorkspace(text);
+    if (parsed.success) {
+      return {
+        fileName,
+        detectedFormat: 'sigcurve',
+        formatLabel: 'SigCurve Workspace (.sigcurve.json v1.0.0)',
+        workspace: parsed.data,
+        tables: parsed.data.tables,
+        warnings: [],
+        overflowWells: [],
+        rawText: text,
+      };
+    }
+    throw new Error(`Invalid .sigcurve.json file: ${parsed.error.message}`);
+  }
+
+  if (lower.endsWith('.pzfx') || (isText && payload.trimStart().startsWith('<?xml') && payload.includes('GraphPadPrismFile'))) {
+    const text = decodeText();
+    const res = readPzfx(text, { workspaceName: fileName.replace(/\.pzfx$/i, '') });
+    return {
+      fileName,
+      detectedFormat: 'pzfx',
+      formatLabel: res.createdByProgram
+        ? `GraphPad Prism .pzfx (${res.createdByProgram} ${res.createdByVersion ?? ''})`.trim()
+        : 'GraphPad Prism XML (.pzfx)',
+      workspace: res.workspace,
+      tables: res.workspace.tables,
+      warnings: res.warnings,
+      overflowWells: [],
+      rawText: text,
+    };
+  }
+
+  if (lower.endsWith('.prism')) {
+    const res = readPrismArchive(toBytes(), { workspaceName: fileName.replace(/\.prism$/i, '') });
+    return {
+      fileName,
+      detectedFormat: 'prism',
+      formatLabel: `GraphPad Prism 10 Archive (.prism ${res.formatVersion ?? ''})`.trim(),
+      workspace: res.workspace,
+      tables: res.workspace.tables,
+      warnings: res.warnings,
+      overflowWells: [],
+    };
+  }
+
+  if (lower.endsWith('.xlsx')) {
+    const ws = importXlsxToWorkspace(toBytes(), {
+      workspaceName: fileName.replace(/\.xlsx$/i, ''),
+    });
+    return {
+      fileName,
+      detectedFormat: 'xlsx',
+      formatLabel: 'Excel Workbook (.xlsx, string-safe gene headers)',
+      workspace: ws,
+      tables: ws.tables,
+      warnings: [],
+      overflowWells: [],
+    };
+  }
+
+  const text = decodeText();
+  const instrument = detectInstrumentFormat(text);
+
+  if (instrument === 'quantstudio_qpcr') {
+    const qpcr = parseQuantStudioQpcr(text);
+    const refGene =
+      qpcr.targets.find((t) => /^(gapdh|actb|b-actin|18s|rplp0|hprt1?|tbp)$/i.test(t)) ??
+      qpcr.targets[0] ??
+      '';
+    const calibrator =
+      qpcr.samples.find((s) => /^(untreated|control|ctrl|wt|vehicle|mock|baseline)$/i.test(s)) ??
+      qpcr.samples[0] ??
+      '';
+    const ddct =
+      refGene && calibrator
+        ? computeLivakDdCt(qpcr, {
+            referenceGene: refGene,
+            calibratorSample: calibrator,
+            efficiency: 2.0,
+            outputMode: 'fold_change',
+          })
+        : null;
+    return {
+      fileName,
+      detectedFormat: 'quantstudio_qpcr',
+      formatLabel: 'Thermo Fisher QuantStudio qPCR (Livak ΔΔCt Ready)',
+      tables: ddct ? [...ddct.perTargetTables, ddct.groupedTable] : [],
+      warnings: ddct ? ddct.warnings : [],
+      overflowWells: [],
+      qpcr,
+      rawText: text,
+    };
+  }
+
+  if (instrument === 'biotek_gen5' || instrument === 'softmax_pro' || instrument === 'tecan_magellan') {
+    const res = importPlateOrQpcr(text);
+    const labels: Record<string, string> = {
+      biotek_gen5: 'BioTek Gen5 Microplate Reader',
+      softmax_pro: 'Molecular Devices SoftMax Pro',
+      tecan_magellan: 'Tecan Magellan / i-control',
+    };
+    return {
+      fileName,
+      detectedFormat: instrument,
+      formatLabel: labels[instrument] ?? instrument,
+      tables: res.tables,
+      warnings: res.warnings,
+      overflowWells: res.overflowWells,
+      rawText: text,
+    };
+  }
+
+  // Fallback: RFC 4180 CSV / TSV
+  const table = csvTextToTable(text, fileName);
+  return {
+    fileName,
+    detectedFormat: 'csv',
+    formatLabel: 'Delimited Table (CSV / TSV)',
+    tables: [table],
+    warnings: [],
+    overflowWells: [],
+    rawText: text,
+  };
+}
+
+export function rebuildQpcrPreview(
+  preview: DryRunImportPreview,
+  options: LivakDdCtOptions,
+): DryRunImportPreview {
+  if (!preview.qpcr) return preview;
+  const ddct = computeLivakDdCt(preview.qpcr, options);
+  return {
+    ...preview,
+    tables: [...ddct.perTargetTables, ddct.groupedTable],
+    warnings: ddct.warnings,
+  };
+}
+
+export function buildWorkspaceFromPreview(preview: DryRunImportPreview): SigCurveWorkspace {
+  if (preview.workspace) {
+    const ws: SigCurveWorkspace = {
+      ...preview.workspace,
+      plots:
+        preview.workspace.plots.length > 0
+          ? preview.workspace.plots
+          : preview.workspace.tables.slice(0, 2).map((t, i) => createStarterPlotForTable(t, i)),
+    };
+    return ws;
+  }
+
+  const ws = createEmptyWorkspace({
+    id: `ws-import-${Date.now().toString(36)}`,
+    name: preview.fileName.replace(/\.[^.]+$/, '') || 'Imported Study',
+    description: `Imported from ${preview.fileName} (${preview.formatLabel})`,
+  });
+  ws.tables = [...preview.tables];
+  ws.plots = preview.tables.slice(0, 2).map((t, i) => createStarterPlotForTable(t, i));
+  return ws;
+}
+
+// ============================================================================
+// Browser Download & Publication Export Helpers
+// ============================================================================
+
+export function triggerFileDownload(
+  filename: string,
+  content: string | Uint8Array,
+  mimeType: string,
+): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  const blobPart: BlobPart =
+    typeof content === 'string' ? content : new Uint8Array(content).buffer;
+  const blob = new Blob([blobPart], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function slugFilename(name: string, ext: string): string {
+  const base =
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'sigcurve-figure';
+  return `${base}.${ext.replace(/^\./, '')}`;
+}
+
+export function downloadSceneExport(
+  scene: SceneDocument,
+  baseName: string,
+  format: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600',
+): void {
+  switch (format) {
+    case 'svg': {
+      const svg = exportSceneToSvg(scene, { includeGeneratorComment: true });
+      triggerFileDownload(slugFilename(baseName, 'svg'), svg, 'image/svg+xml;charset=utf-8');
+      break;
+    }
+    case 'pdf': {
+      const pdf = exportSceneToPdf(scene);
+      triggerFileDownload(slugFilename(baseName, 'pdf'), pdf, 'application/pdf');
+      break;
+    }
+    case 'eps': {
+      const eps = exportSceneToEps(scene);
+      triggerFileDownload(slugFilename(baseName, 'eps'), eps, 'application/postscript');
+      break;
+    }
+    case 'png300': {
+      const png = exportSceneToPng(scene, { dpi: 300, supersample: 2 });
+      triggerFileDownload(slugFilename(baseName, 'png'), png, 'image/png');
+      break;
+    }
+    case 'png600': {
+      const png = exportSceneToPng(scene, { dpi: 600, supersample: 1 });
+      triggerFileDownload(slugFilename(baseName, 'png'), png, 'image/png');
+      break;
+    }
+    case 'tiff600': {
+      const tiff = exportSceneToTiff(scene, { dpi: 600, supersample: 1, compression: 'deflate' });
+      triggerFileDownload(slugFilename(baseName, 'tiff'), tiff, 'image/tiff');
+      break;
+    }
+  }
+}
+
+export function downloadWorkspaceExport(
+  workspace: SigCurveWorkspace,
+  format: 'sigcurve' | 'pzfx' | 'prism' | 'xlsx',
+): void {
+  switch (format) {
+    case 'sigcurve': {
+      const json = serializeWorkspace(workspace, { stripComputedSnapshot: true });
+      triggerFileDownload(
+        slugFilename(workspace.name, 'sigcurve.json'),
+        json,
+        'application/json;charset=utf-8',
+      );
+      break;
+    }
+    case 'pzfx': {
+      const xml = writePzfx(workspace);
+      triggerFileDownload(slugFilename(workspace.name, 'pzfx'), xml, 'application/xml;charset=utf-8');
+      break;
+    }
+    case 'prism': {
+      const zip = writePrismArchive(workspace);
+      triggerFileDownload(slugFilename(workspace.name, 'prism'), zip, 'application/zip');
+      break;
+    }
+    case 'xlsx': {
+      const bytes = exportWorkspaceToXlsx(workspace);
+      triggerFileDownload(
+        slugFilename(workspace.name, 'xlsx'),
+        bytes,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      break;
+    }
+  }
+}

@@ -1,0 +1,830 @@
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch, OwnedSemaphorePermit, Semaphore};
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+
+pub const DEFAULT_WS_HOST: &str = "127.0.0.1";
+pub const DEFAULT_WS_PORT: u16 = 47841;
+pub const MAX_WS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_WS_CLIENTS: usize = 16;
+pub const WS_BROADCAST_CAPACITY: usize = 32;
+pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsBridgeStatus {
+    pub running: bool,
+    pub host: String,
+    pub port: u16,
+    pub url: String,
+    pub connected_clients: usize,
+    pub allowed_origins: Vec<String>,
+}
+
+/// Strict WebSocket `Host` header allowlist to prevent DNS rebinding attacks against the
+/// localhost `:47841` SigCurve canvas bridge.
+///
+/// Allowed (case-insensitive):
+/// - `127.0.0.1:<expected_port>`
+/// - `localhost:<expected_port>`
+/// - `[::1]:<expected_port>`
+/// (and bare `127.0.0.1`, `localhost`, `[::1]` only when `expected_port == 80`).
+pub fn is_allowed_host(host: Option<&str>, expected_port: u16) -> bool {
+    let raw = match host {
+        Some(v) => v,
+        None => return false,
+    };
+
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || raw.contains('/')
+        || raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+    {
+        return false;
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let expected_v4 = format!("127.0.0.1:{expected_port}");
+    let expected_lh = format!("localhost:{expected_port}");
+    let expected_v6 = format!("[::1]:{expected_port}");
+
+    if lower == expected_v4 || lower == expected_lh || lower == expected_v6 {
+        return true;
+    }
+
+    if expected_port == 80 && matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+
+    false
+}
+
+/// Strict WebSocket `Origin` header allowlist for the localhost `:47841` SigCurve canvas bridge.
+///
+/// Allowed:
+/// - `None` (no `Origin` header — non-browser CLI / MCP clients)
+/// - `http://localhost` or `http://localhost:<1..=65535>`
+/// - `http://127.0.0.1` or `http://127.0.0.1:<1..=65535>`
+/// - `tauri://localhost`
+/// - `http://tauri.localhost` (Tauri v2 Windows default WebView2 origin)
+/// - `https://tauri.localhost`
+///
+/// Everything else (including `null`, `http://localhost.evil.com`, `https://evil.example`,
+/// paths, userinfo, control chars, or invalid ports) is strictly rejected.
+pub fn is_allowed_origin(origin: Option<&str>) -> bool {
+    let raw = match origin {
+        None => return true,
+        Some(v) => v,
+    };
+
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+    {
+        return false;
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if lower == "tauri://localhost"
+        || lower == "http://tauri.localhost"
+        || lower == "https://tauri.localhost"
+    {
+        return true;
+    }
+
+    let rest = match lower.strip_prefix("http://") {
+        Some(r) => r,
+        None => return false,
+    };
+
+    // Reject any path component or trailing slash.
+    if rest.contains('/') {
+        return false;
+    }
+
+    let (host, port_opt) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+
+    if host != "localhost" && host != "127.0.0.1" {
+        return false;
+    }
+
+    match port_opt {
+        None => true,
+        Some(port_str) => {
+            if port_str.is_empty()
+                || port_str.starts_with('0')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            match port_str.parse::<u16>() {
+                Ok(port) => port >= 1,
+                Err(_) => false,
+            }
+        }
+    }
+}
+
+pub fn allowed_origin_patterns() -> Vec<String> {
+    vec![
+        "http://localhost:*".to_string(),
+        "http://127.0.0.1:*".to_string(),
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct BroadcastEnvelope {
+    sender_id: Option<u64>,
+    payload: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WsTimeouts {
+    handshake: Duration,
+    write: Duration,
+    read_idle: Duration,
+}
+
+impl Default for WsTimeouts {
+    fn default() -> Self {
+        Self {
+            handshake: WS_HANDSHAKE_TIMEOUT,
+            write: WS_WRITE_TIMEOUT,
+            read_idle: WS_READ_IDLE_TIMEOUT,
+        }
+    }
+}
+
+struct ClientCounterGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ClientCounterGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for ClientCounterGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct WsBridgeHandle {
+    addr: SocketAddr,
+    running: Arc<AtomicBool>,
+    connected_clients: Arc<AtomicUsize>,
+    broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl WsBridgeHandle {
+    /// Starts the localhost-only WebSocket bridge server bound strictly to `127.0.0.1:<port>`.
+    /// Pass `port = 0` to bind an OS-assigned ephemeral port (useful in tests).
+    pub async fn start(port: u16) -> Result<Self, std::io::Error> {
+        Self::start_inner(port, MAX_WS_CLIENTS, WsTimeouts::default()).await
+    }
+
+    async fn start_inner(
+        port: u16,
+        max_clients: usize,
+        timeouts: WsTimeouts,
+    ) -> Result<Self, std::io::Error> {
+        let bind_addr = format!("{DEFAULT_WS_HOST}:{port}");
+        let listener = TcpListener::bind(&bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let bound_port = local_addr.port();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let connected_clients = Arc::new(AtomicUsize::new(0));
+        let next_client_id = Arc::new(AtomicU64::new(1));
+        let semaphore = Arc::new(Semaphore::new(max_clients));
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastEnvelope>(WS_BROADCAST_CAPACITY);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel::<bool>(false);
+
+        let running_bg = Arc::clone(&running);
+        let clients_bg = Arc::clone(&connected_clients);
+        let next_id_bg = Arc::clone(&next_client_id);
+        let tx_bg = broadcast_tx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let (mut stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => continue,
+                        };
+                        let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => {
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        stream.write_all(
+                                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        ),
+                                    )
+                                    .await;
+                                    let _ = stream.shutdown().await;
+                                });
+                                continue;
+                            }
+                        };
+                        let client_id = next_id_bg.fetch_add(1, Ordering::SeqCst);
+                        let clients = Arc::clone(&clients_bg);
+                        let tx = tx_bg.clone();
+                        let client_shutdown = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            handle_connection(
+                                client_id,
+                                bound_port,
+                                stream,
+                                permit,
+                                clients,
+                                tx,
+                                client_shutdown,
+                                timeouts,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+            running_bg.store(false, Ordering::SeqCst);
+        });
+
+        Ok(Self {
+            addr: local_addr,
+            running,
+            connected_clients,
+            broadcast_tx,
+            shutdown_tx,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn broadcast(&self, payload: String) -> Result<(), String> {
+        if payload.len() > MAX_WS_PAYLOAD_BYTES {
+            return Err(format!(
+                "WebSocket payload ({} bytes) exceeds maximum allowed size ({MAX_WS_PAYLOAD_BYTES} bytes)",
+                payload.len()
+            ));
+        }
+        let _ = self.broadcast_tx.send(BroadcastEnvelope {
+            sender_id: None,
+            payload,
+        });
+        Ok(())
+    }
+
+    pub fn status(&self) -> WsBridgeStatus {
+        WsBridgeStatus {
+            running: self.running.load(Ordering::SeqCst),
+            host: self.addr.ip().to_string(),
+            port: self.addr.port(),
+            url: format!("ws://{}:{}", self.addr.ip(), self.addr.port()),
+            connected_clients: self.connected_clients.load(Ordering::SeqCst),
+            allowed_origins: allowed_origin_patterns(),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WsBridgeHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn forbidden_response(reason: &str) -> ErrorResponse {
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .body(Some(reason.to_string()))
+        .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection(
+    client_id: u64,
+    expected_port: u16,
+    stream: tokio::net::TcpStream,
+    _permit: OwnedSemaphorePermit,
+    connected_clients: Arc<AtomicUsize>,
+    broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    timeouts: WsTimeouts,
+) {
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
+    ws_config.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
+
+    let handshake_fut = accept_hdr_async_with_config(
+        stream,
+        move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            // 1. Validate Host header: exactly one loopback Host matching expected_port.
+            let mut host_iter = req.headers().get_all("host").iter();
+            let first_host = host_iter.next();
+            if host_iter.next().is_some() {
+                return Err(forbidden_response("Forbidden Duplicate Host"));
+            }
+            let host_hdr = match first_host {
+                None => None,
+                Some(val) => match val.to_str() {
+                    Ok(s) => Some(s),
+                    Err(_) => return Err(forbidden_response("Forbidden Host")),
+                },
+            };
+            if !is_allowed_host(host_hdr, expected_port) {
+                return Err(forbidden_response("Forbidden Host"));
+            }
+
+            // 2. Validate Origin header: at most one allowlisted Origin.
+            let mut origin_iter = req.headers().get_all("origin").iter();
+            let first_origin = origin_iter.next();
+            if origin_iter.next().is_some() {
+                return Err(forbidden_response("Forbidden Duplicate Origin"));
+            }
+
+            let origin_hdr = match first_origin {
+                None => None,
+                Some(val) => match val.to_str() {
+                    Ok(s) => Some(s),
+                    Err(_) => return Err(forbidden_response("Forbidden Origin")),
+                },
+            };
+
+            if !is_allowed_origin(origin_hdr) {
+                return Err(forbidden_response("Forbidden Origin"));
+            }
+
+            Ok(response)
+        },
+        Some(ws_config),
+    );
+
+    let ws_stream = tokio::select! {
+        _ = wait_shutdown(&mut shutdown_rx) => return,
+        res = tokio::time::timeout(timeouts.handshake, handshake_fut) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    };
+
+    let _counter_guard = ClientCounterGuard::new(connected_clients);
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+    let mut rx = broadcast_tx.subscribe();
+    let mut awaiting_pong = false;
+
+    loop {
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    ws_sink.send(Message::Close(None)),
+                )
+                .await;
+                break;
+            }
+            incoming = tokio::time::timeout(timeouts.read_idle, ws_source.next()) => {
+                match incoming {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        awaiting_pong = false;
+                        if txt.len() <= MAX_WS_PAYLOAD_BYTES {
+                            let raw = txt.to_string();
+                            match serde_json::from_str::<serde_json::Value>(&raw) {
+                                Ok(parsed) => {
+                                    let event_type = parsed
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unknown");
+                                    let msg_id = parsed.get("id").and_then(|v| v.as_str());
+
+                                    if event_type != "ping" {
+                                        let _ = broadcast_tx.send(BroadcastEnvelope {
+                                            sender_id: Some(client_id),
+                                            payload: raw,
+                                        });
+                                    }
+
+                                    let mut ack = serde_json::json!({
+                                        "type": "ack",
+                                        "event": event_type,
+                                        "status": "ok"
+                                    });
+                                    if let Some(id_val) = msg_id {
+                                        ack["id"] = serde_json::Value::String(id_val.to_string());
+                                    }
+                                    let send_res = tokio::time::timeout(
+                                        timeouts.write,
+                                        ws_sink.send(Message::Text(ack.to_string().into())),
+                                    )
+                                    .await;
+                                    if !matches!(send_res, Ok(Ok(()))) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    let err_msg = serde_json::json!({
+                                        "type": "error",
+                                        "status": "error",
+                                        "payload": { "message": "Invalid JSON bridge message" }
+                                    });
+                                    let send_res = tokio::time::timeout(
+                                        timeouts.write,
+                                        ws_sink.send(Message::Text(err_msg.to_string().into())),
+                                    )
+                                    .await;
+                                    if !matches!(send_res, Ok(Ok(()))) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(payload)))) => {
+                        awaiting_pong = false;
+                        let send_res = tokio::time::timeout(
+                            timeouts.write,
+                            ws_sink.send(Message::Pong(payload)),
+                        )
+                        .await;
+                        if !matches!(send_res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Pong(_)))) => {
+                        awaiting_pong = false;
+                    }
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+                    Ok(Some(Ok(_))) => {
+                        awaiting_pong = false;
+                    }
+                    Err(_) => {
+                        if awaiting_pong {
+                            // Peer failed to answer keepalive ping within timeout window.
+                            break;
+                        }
+                        awaiting_pong = true;
+                        let ping_res = tokio::time::timeout(
+                            timeouts.write,
+                            ws_sink.send(Message::Ping(Vec::new().into())),
+                        )
+                        .await;
+                        if !matches!(ping_res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Ok(env) => {
+                        // Exclude sender so clients never receive their own broadcasts echoed back.
+                        if env.sender_id == Some(client_id) {
+                            continue;
+                        }
+                        let send_res = tokio::time::timeout(
+                            timeouts.write,
+                            ws_sink.send(Message::Text(env.payload.into())),
+                        )
+                        .await;
+                        if !matches!(send_res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    async fn send_raw_upgrade(addr: SocketAddr, raw_request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("timed out reading HTTP response")
+            .expect("failed reading HTTP response");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn allows_valid_localhost_tauri_and_missing_origins() {
+        assert!(is_allowed_origin(None));
+        assert!(is_allowed_origin(Some("http://localhost")));
+        assert!(is_allowed_origin(Some("http://localhost:5173")));
+        assert!(is_allowed_origin(Some("http://localhost:47841")));
+        assert!(is_allowed_origin(Some("http://127.0.0.1")));
+        assert!(is_allowed_origin(Some("http://127.0.0.1:5173")));
+        assert!(is_allowed_origin(Some("tauri://localhost")));
+        assert!(is_allowed_origin(Some("http://tauri.localhost")));
+        assert!(is_allowed_origin(Some("https://tauri.localhost")));
+        assert!(is_allowed_origin(Some("HTTP://LOCALHOST:3000")));
+        assert!(is_allowed_origin(Some("HTTP://TAURI.LOCALHOST")));
+    }
+
+    #[test]
+    fn rejects_spoofed_null_malicious_and_malformed_origins() {
+        let rejected = [
+            "",
+            "null",
+            "NULL",
+            "   ",
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:5173",
+            "http://127.0.0.1.evil.com:5173",
+            "http://evil.localhost:5173",
+            "https://evil.example",
+            "https://evil.com",
+            "https://localhost:5173",
+            "http://tauri.localhost.evil.com",
+            "tauri://localhost.evil.com",
+            "https://tauri.localhost.evil.com",
+            "http://localhost@evil.com",
+            "http://localhost:5173/extra",
+            "http://localhost:0",
+            "http://localhost:080",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "http://0.0.0.0:5173",
+            "ws://localhost:47841",
+            "file://",
+            "http://localhost:5173\r\nX-Injected: 1",
+        ];
+
+        for origin in rejected {
+            assert!(
+                !is_allowed_origin(Some(origin)),
+                "Origin '{origin}' MUST be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_loopback_host_header_and_blocks_dns_rebinding() {
+        assert!(is_allowed_host(Some("127.0.0.1:47841"), 47841));
+        assert!(is_allowed_host(Some("localhost:47841"), 47841));
+        assert!(is_allowed_host(Some("LOCALHOST:47841"), 47841));
+        assert!(is_allowed_host(Some("[::1]:47841"), 47841));
+        assert!(is_allowed_host(Some("localhost"), 80));
+
+        let rejected = [
+            None,
+            Some(""),
+            Some("evil.com:47841"),
+            Some("localhost.evil.com:47841"),
+            Some("127.0.0.1:9999"),
+            Some("localhost"),
+            Some("0.0.0.0:47841"),
+            Some("127.0.0.1:47841/path"),
+            Some("user@localhost:47841"),
+            Some("localhost:47841\r\nX-Test: 1"),
+        ];
+        for host in rejected {
+            assert!(
+                !is_allowed_host(host, 47841),
+                "Host '{host:?}' MUST be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_ws_bridge_rejects_spoofed_null_duplicate_headers_dns_rebinding_and_broadcasts() {
+        let mut bridge = WsBridgeHandle::start(0).await.unwrap();
+        let addr = bridge.addr();
+        let port = addr.port();
+        let url = bridge.status().url;
+
+        // 1. Spoofed origin must be rejected with HTTP 403.
+        let mut evil_req = url.as_str().into_client_request().unwrap();
+        evil_req.headers_mut().insert(
+            "Origin",
+            HeaderValue::from_static("http://localhost.evil.com"),
+        );
+        assert!(
+            connect_async(evil_req).await.is_err(),
+            "spoofed origin handshake must fail"
+        );
+
+        // 2. Null origin must be rejected with HTTP 403.
+        let mut null_req = url.as_str().into_client_request().unwrap();
+        null_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("null"));
+        assert!(
+            connect_async(null_req).await.is_err(),
+            "null origin handshake must fail"
+        );
+
+        // 3. Duplicate Origin headers must be rejected with HTTP 403.
+        let dup_origin_http = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Origin: http://localhost:5173\r\n\
+             Origin: https://evil.example\r\n\r\n"
+        );
+        let dup_origin_resp = send_raw_upgrade(addr, &dup_origin_http).await;
+        assert!(
+            dup_origin_resp.contains("403 Forbidden"),
+            "duplicate Origin headers must return 403, got: {dup_origin_resp}"
+        );
+
+        // 4. Duplicate Host headers must be rejected with HTTP 403.
+        let dup_host_http = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Host: evil.example:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let dup_host_resp = send_raw_upgrade(addr, &dup_host_http).await;
+        assert!(
+            dup_host_resp.contains("403 Forbidden") || dup_host_resp.contains("400 Bad Request"),
+            "duplicate Host headers must be rejected, got: {dup_host_resp}"
+        );
+
+        // 5. DNS-rebinding Host header must be rejected with HTTP 403.
+        let mut rebind_req = url.as_str().into_client_request().unwrap();
+        rebind_req.headers_mut().insert(
+            "Host",
+            HeaderValue::from_str(&format!("evil.example:{port}")).unwrap(),
+        );
+        assert!(
+            connect_async(rebind_req).await.is_err(),
+            "DNS-rebinding Host header must be rejected"
+        );
+
+        // 6. Windows Tauri v2 http://tauri.localhost origin must be accepted.
+        let mut win_tauri_req = url.as_str().into_client_request().unwrap();
+        win_tauri_req.headers_mut().insert(
+            "Origin",
+            HeaderValue::from_static("http://tauri.localhost"),
+        );
+        let (mut win_ws, _) = connect_async(win_tauri_req).await.unwrap();
+        let _ = win_ws.close(None).await;
+
+        // 7. Valid localhost browser origin and CLI (no Origin) connect and exchange events.
+        let mut browser_req = url.as_str().into_client_request().unwrap();
+        browser_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
+        let (mut browser_ws, _) = connect_async(browser_req).await.unwrap();
+
+        let cli_req = url.as_str().into_client_request().unwrap();
+        let (mut cli_ws, _) = connect_async(cli_req).await.unwrap();
+
+        let payload = r#"{"type":"curve:fit","analysisId":"ic50_4pl","id":"req-1"}"#;
+        cli_ws
+            .send(Message::Text(payload.into()))
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), browser_ws.next())
+            .await
+            .expect("timed out waiting for broadcast")
+            .expect("stream closed")
+            .expect("ws error");
+
+        assert_eq!(received.into_text().unwrap().as_str(), payload);
+
+        // 8. Sender receives structured `ack` and NEVER receives its own broadcast echoed back.
+        let ack_msg = tokio::time::timeout(Duration::from_secs(2), cli_ws.next())
+            .await
+            .expect("timed out waiting for ack")
+            .expect("cli stream closed")
+            .expect("cli ws error");
+        let ack_json: serde_json::Value =
+            serde_json::from_str(ack_msg.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(ack_json["type"], "ack");
+        assert_eq!(ack_json["event"], "curve:fit");
+        assert_eq!(ack_json["id"], "req-1");
+        assert_eq!(ack_json["status"], "ok");
+
+        let echo_check = tokio::time::timeout(Duration::from_millis(150), cli_ws.next()).await;
+        assert!(
+            echo_check.is_err(),
+            "sender must NOT receive its own broadcast echoed back"
+        );
+
+        // 9. Clean shutdown cancels active client tasks immediately.
+        bridge.shutdown();
+        let closed = tokio::time::timeout(Duration::from_secs(2), browser_ws.next())
+            .await
+            .expect("active client must receive close/disconnect on shutdown");
+        assert!(
+            matches!(closed, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "expected close on shutdown, got {closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_max_clients_cap_and_handshake_timeout() {
+        let timeouts = WsTimeouts {
+            handshake: Duration::from_millis(200),
+            write: Duration::from_secs(2),
+            read_idle: Duration::from_secs(30),
+        };
+        let mut bridge = WsBridgeHandle::start_inner(0, 2, timeouts).await.unwrap();
+        let addr = bridge.addr();
+        let url = bridge.status().url;
+
+        // Open max_clients (2) valid WebSocket connections.
+        let (mut c1, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut c2, _) = connect_async(url.as_str()).await.unwrap();
+
+        // 3rd connection must be rejected due to cap.
+        assert!(
+            connect_async(url.as_str()).await.is_err(),
+            "connection exceeding max_clients cap must be rejected"
+        );
+
+        // Close one connection, then open a stalled TCP socket (never completes WS handshake).
+        let _ = c1.close(None).await;
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+        // Wait past handshake timeout (200ms) so the stalled socket is evicted and permit freed.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // A valid client can now connect again.
+        let (mut c3, _) = connect_async(url.as_str()).await.unwrap();
+        assert_eq!(bridge.status().connected_clients, 2);
+
+        bridge.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), c2.next()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), c3.next()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(bridge.status().connected_clients, 0);
+    }
+}

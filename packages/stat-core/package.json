@@ -1,0 +1,43 @@
+{
+  "name": "@sigcurve/stat-core",
+  "version": "0.1.0",
+  "description": "Pure TypeScript zero-DOM biostatistics, nonlinear regression, REML mixed-effects, reactive DAG, guardrails, and headless SVG SceneGraph engine",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/SigCurve.git",
+    "directory": "packages/stat-core"
+  },
+  "homepage": "https://github.com/jameshyojaelee/SigCurve#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/SigCurve/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "default": "./dist/schema/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "zod": "^3.24.3"
+  },
+  "files": ["dist", "LICENSE", "README.md"]
+}

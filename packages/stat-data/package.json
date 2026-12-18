@@ -1,0 +1,41 @@
+{
+  "name": "@sigcurve/stat-data",
+  "version": "0.1.0",
+  "description": "SigCurve lossless file codecs (.sigcurve.json, .pzfx, .prism, .xlsx, CSV), plate/qPCR importers, vector/raster exporters, R/Python code ejection, Notion publisher, catalogs, and fixtures",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/SigCurve.git",
+    "directory": "packages/stat-data"
+  },
+  "homepage": "https://github.com/jameshyojaelee/SigCurve#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/SigCurve/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@sigcurve/stat-core": "0.1.0",
+    "fflate": "^0.8.2",
+    "zod": "^3.24.3"
+  },
+  "files": ["dist", "LICENSE", "README.md"]
+}

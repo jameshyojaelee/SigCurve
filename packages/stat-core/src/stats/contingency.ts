@@ -1,0 +1,812 @@
+/**
+ * Contingency Table Inference & Effect-Size Confidence Intervals:
+ * - 2x2 Fisher's exact test (exact log-space hypergeometric)
+ * - RxC Fisher-Freeman-Halton exact test (Mehta-Patel branch-and-bound network algorithm)
+ * - Pearson chi-square test (with optional Yates' continuity correction for 2x2)
+ * - Cochran-Armitage chi-square test for trend (2xC or Rx2, matches R prop.trend.test)
+ * - Odds Ratio with Baptista-Pike exact conditional CI (Fisher noncentral hypergeometric inversion)
+ *   and Woolf logit CI
+ * - Relative Risk (Katz log CI), Attributable Risk (Wald CI), Sensitivity & Specificity (Wilson CI)
+ *
+ * Pure TypeScript (zero DOM, zero Node builtins).
+ */
+
+import {
+  chi2Sf,
+  lnChoose,
+  lnFactorial,
+  normalQuantile,
+} from '../math/index.js';
+import { formatSignificanceStars } from '../schema/index.js';
+import type {
+  ContingencyAnalysisResult,
+  ContingencyAnalysisSpec,
+  IntervalEstimate,
+} from '../schema/types.js';
+
+export interface Fisher2x2Result {
+  pValue: number;
+  pLess: number;
+  pGreater: number;
+  oddsRatio: number;
+  exact: true;
+}
+
+export interface ChiSquareResult {
+  chi2: number;
+  df: number;
+  pValue: number;
+  expectedCounts: number[][];
+  yatesApplied: boolean;
+}
+
+export interface CochranArmitageResult {
+  chi2: number;
+  z: number;
+  df: 1;
+  pValue: number;
+  scores: number[];
+}
+
+// ============================================================================
+// Wilson Score Proportion CI (used for Sensitivity / Specificity)
+// ============================================================================
+
+function wilsonProportionCI(
+  k: number,
+  n: number,
+  alpha = 0.05,
+): IntervalEstimate {
+  if (n <= 0) return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'wilson' };
+  const p = k / n;
+  const z = normalQuantile(1 - alpha / 2);
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = (p + z2 / (2 * n)) / denom;
+  const half = (z / denom) * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n));
+  return {
+    estimate: p,
+    ciLower: Math.max(0, center - half),
+    ciUpper: Math.min(1, center + half),
+    method: 'wilson',
+  };
+}
+
+// ============================================================================
+// 2x2 Exact Fisher's Test
+// ============================================================================
+
+/**
+ * Exact 2x2 Fisher's test on [[a, b], [c, d]].
+ * Matches R stats::fisher.test() and scipy.stats.fisher_exact() to < 1e-13.
+ */
+export function fisherExact2x2(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+): Fisher2x2Result {
+  const ai = Math.round(a);
+  const bi = Math.round(b);
+  const ci = Math.round(c);
+  const di = Math.round(d);
+  if (ai < 0 || bi < 0 || ci < 0 || di < 0) {
+    throw new Error('Contingency counts must be non-negative integers');
+  }
+
+  const r1 = ai + bi;
+  const r2 = ci + di;
+  const c1 = ai + ci;
+  const N = r1 + r2;
+
+  const or =
+    bi === 0 || ci === 0
+      ? ai === 0 || di === 0
+        ? NaN
+        : Infinity
+      : (ai * di) / (bi * ci);
+
+  if (N === 0) {
+    return { pValue: 1, pLess: 1, pGreater: 1, oddsRatio: or, exact: true };
+  }
+
+  const lo = Math.max(0, c1 - r2);
+  const hi = Math.min(r1, c1);
+  const lnDenom = lnChoose(N, c1);
+  const lnPobs = lnChoose(r1, ai) + lnChoose(r2, c1 - ai) - lnDenom;
+  const pObs = Math.exp(lnPobs);
+
+  let pTwo = 0;
+  let pLess = 0;
+  let pGreater = 0;
+  const thresh = pObs * (1 + 1e-12);
+
+  for (let k = lo; k <= hi; k++) {
+    const pk = Math.exp(lnChoose(r1, k) + lnChoose(r2, c1 - k) - lnDenom);
+    if (pk <= thresh) pTwo += pk;
+    if (k <= ai) pLess += pk;
+    if (k >= ai) pGreater += pk;
+  }
+
+  return {
+    pValue: Math.min(1, pTwo),
+    pLess: Math.min(1, pLess),
+    pGreater: Math.min(1, pGreater),
+    oddsRatio: or,
+    exact: true,
+  };
+}
+
+// ============================================================================
+// Exact RxC Fisher-Freeman-Halton Test (Mehta-Patel Network Branch-and-Bound)
+// Matches R stats::fisher.test(m) to < 1e-12
+// ============================================================================
+
+/**
+ * Exact RxC Fisher's exact test using Mehta-Patel column-wise network branch-and-bound
+ * with exact subtree probability shortcut (falls back to deterministic Patefield Monte Carlo
+ * only if node budget is exceeded on gigantic sparse/high-count tables).
+ */
+export function fisherExactRxC(
+  rawTable: readonly (readonly number[])[],
+  maxNodes = 2_000_000,
+): { pValue: number; exact: boolean } {
+  // Sanitize & drop all-zero rows/cols
+  const R0 = rawTable.length;
+  const C0 = R0 > 0 ? rawTable[0]!.length : 0;
+  const rowSums0 = new Int32Array(R0);
+  const colSums0 = new Int32Array(C0);
+  let totalN = 0;
+
+  for (let i = 0; i < R0; i++) {
+    for (let j = 0; j < C0; j++) {
+      const v = Math.round(rawTable[i]![j]!);
+      if (v < 0) throw new Error('Contingency counts must be non-negative');
+      rowSums0[i] = rowSums0[i]! + v;
+      colSums0[j] = colSums0[j]! + v;
+      totalN += v;
+    }
+  }
+
+  const activeRows: number[] = [];
+  const activeCols: number[] = [];
+  for (let i = 0; i < R0; i++) if (rowSums0[i]! > 0) activeRows.push(i);
+  for (let j = 0; j < C0; j++) if (colSums0[j]! > 0) activeCols.push(j);
+
+  let R = activeRows.length;
+  let C = activeCols.length;
+  if (R <= 1 || C <= 1 || totalN === 0) {
+    return { pValue: 1, exact: true };
+  }
+  if (R === 2 && C === 2) {
+    const r0 = activeRows[0]!;
+    const r1 = activeRows[1]!;
+    const c0 = activeCols[0]!;
+    const c1 = activeCols[1]!;
+    return {
+      pValue: fisherExact2x2(
+        rawTable[r0]![c0]!,
+        rawTable[r0]![c1]!,
+        rawTable[r1]![c0]!,
+        rawTable[r1]![c1]!,
+      ).pValue,
+      exact: true,
+    };
+  }
+
+  // Transpose so R <= C (minimizes branching dimension per column!)
+  const transposed = R > C;
+  if (transposed) {
+    const tmp = R;
+    R = C;
+    C = tmp;
+  }
+
+  // Build compacted matrix and sort rows descending, cols descending
+  const mat: number[][] = Array.from({ length: R }, (_, i) =>
+    Array.from({ length: C }, (_, j) =>
+      Math.round(
+        transposed
+          ? rawTable[activeRows[j]!]![activeCols[i]!]!
+          : rawTable[activeRows[i]!]![activeCols[j]!]!,
+      ),
+    ),
+  );
+
+  const rowSums = new Int32Array(R);
+  const colSums = new Int32Array(C);
+  for (let i = 0; i < R; i++) {
+    for (let j = 0; j < C; j++) {
+      rowSums[i] = rowSums[i]! + mat[i]![j]!;
+      colSums[j] = colSums[j]! + mat[i]![j]!;
+    }
+  }
+
+  // Precompute ln(k!) up to totalN
+  const lnF = new Float64Array(totalN + 1);
+  for (let k = 2; k <= totalN; k++) {
+    lnF[k] = lnF[k - 1]! + Math.log(k);
+  }
+
+  let lnNum = -lnF[totalN]!;
+  for (let i = 0; i < R; i++) lnNum += lnF[rowSums[i]!]!;
+  for (let j = 0; j < C; j++) lnNum += lnF[colSums[j]!]!;
+
+  let lnObsDenom = 0;
+  for (let i = 0; i < R; i++) {
+    for (let j = 0; j < C; j++) {
+      lnObsDenom += lnF[mat[i]![j]!]!;
+    }
+  }
+
+  // Sort columns ascending by colSum (smallest columns first for tighter bounds)
+  const colOrder = Array.from({ length: C }, (_, j) => j).sort(
+    (a, b) => colSums[a]! - colSums[b]!,
+  );
+  const cSorted = Int32Array.from(colOrder.map((j) => colSums[j]!));
+
+  // Suffix sums of remaining column totals and suffix sum of ln(c_k!)
+  const cSuffix = new Int32Array(C + 1);
+  const lnCSuffix = new Float64Array(C + 1);
+  for (let j = C - 1; j >= 0; j--) {
+    cSuffix[j] = cSuffix[j + 1]! + cSorted[j]!;
+    lnCSuffix[j] = lnCSuffix[j + 1]! + lnF[cSorted[j]!]!;
+  }
+
+  // Analytical Jensen lower bound on remaining sum_{i, k>=j} ln(t_{ik}!)
+  // Spreading each column k evenly across R rows gives a strict, ultra-fast lower bound!
+  const colMinLn = new Float64Array(C + 1);
+  for (let j = C - 1; j >= 0; j--) {
+    const ck = cSorted[j]!;
+    const q = Math.floor(ck / R);
+    const rem = ck - q * R;
+    const minCol = (R - rem) * lnF[q]! + rem * lnF[q + 1]!;
+    colMinLn[j] = colMinLn[j + 1]! + minCol;
+  }
+
+  const threshold = lnObsDenom - 1e-11;
+  const remRows = Int32Array.from(rowSums);
+  let pAcc = 0;
+  let nodes = 0;
+  let budgetExceeded = false;
+
+  // Tighter row-based minimum bound for remaining subtable
+  const lowerBoundRemaining = (colIdx: number): number => {
+    const remCols = C - colIdx;
+    let rowMin = 0;
+    for (let i = 0; i < R; i++) {
+      const ri = remRows[i]!;
+      const q = Math.floor(ri / remCols);
+      const rem = ri - q * remCols;
+      rowMin += (remCols - rem) * lnF[q]! + rem * lnF[q + 1]!;
+    }
+    const cMin = colMinLn[colIdx]!;
+    return rowMin > cMin ? rowMin : cMin;
+  };
+
+  // Greedy upper bound on remaining sum_{i, k>=j} ln(t_{ik}!):
+  // Since ln(x!) is superadditive (ln((a+b)!) >= ln(a!) + ln(b!)),
+  // putting as much mass as possible into a single cell per row/col maximizes sum ln(t!).
+  // Strict upper bound: min(sum_i ln(remRows[i]!), sum_{k>=j} ln(c[k]!)).
+  const upperBoundRemaining = (colIdx: number): number => {
+    let rowMax = 0;
+    for (let i = 0; i < R; i++) rowMax += lnF[remRows[i]!]!;
+    const colMax = lnCSuffix[colIdx]!;
+    return rowMax < colMax ? rowMax : colMax;
+  };
+
+  const dfsColumn = (colIdx: number, curLnDenom: number): void => {
+    if (budgetExceeded) return;
+    nodes++;
+    if (nodes > maxNodes) {
+      budgetExceeded = true;
+      return;
+    }
+
+    // Last column is completely determined: t_{i, C-1} = remRows[i]
+    if (colIdx === C - 1) {
+      let finalLn = curLnDenom;
+      for (let i = 0; i < R; i++) finalLn += lnF[remRows[i]!]!;
+      if (finalLn >= threshold) {
+        pAcc += Math.exp(lnNum - finalLn);
+      }
+      return;
+    }
+
+    // Mehta-Patel upper-bound prune: even the smallest-probability completion has P > P_obs
+    if (curLnDenom + upperBoundRemaining(colIdx) < threshold) {
+      return;
+    }
+
+    // Mehta-Patel lower-bound shortcut: EVERY completion has P <= P_obs!
+    // Exact closed-form total probability of all completions in this subtree:
+    if (curLnDenom + lowerBoundRemaining(colIdx) >= threshold) {
+      const mRem = cSuffix[colIdx]!;
+      let sumLnRemR = 0;
+      for (let i = 0; i < R; i++) sumLnRemR += lnF[remRows[i]!]!;
+      const subtreeP = Math.exp(
+        lnNum - curLnDenom + lnF[mRem]! - sumLnRemR - lnCSuffix[colIdx]!,
+      );
+      pAcc += subtreeP;
+      return;
+    }
+
+    // Enumerate feasible assignments for column `colIdx` with sum cSorted[colIdx]
+    const colTarget = cSorted[colIdx]!;
+    const nextColsTotal = cSuffix[colIdx + 1]!;
+
+    // Compute suffix sums of remRows for tight feasibility bounds during row recursion
+    const remRowSuffix = new Int32Array(R + 1);
+    for (let i = R - 1; i >= 0; i--) {
+      remRowSuffix[i] = remRowSuffix[i + 1]! + remRows[i]!;
+    }
+
+    const fillRow = (rowIdx: number, remCol: number, colLn: number): void => {
+      if (budgetExceeded) return;
+      if (rowIdx === R - 1) {
+        if (remCol < 0 || remCol > remRows[rowIdx]!) return;
+        remRows[rowIdx] = remRows[rowIdx]! - remCol;
+        dfsColumn(colIdx + 1, colLn + lnF[remCol]!);
+        remRows[rowIdx] = remRows[rowIdx]! + remCol;
+        return;
+      }
+
+      const maxOtherRows = remRowSuffix[rowIdx + 1]!;
+      const lo = Math.max(0, remCol - maxOtherRows);
+      const hi = Math.min(remCol, remRows[rowIdx]!);
+      // Also check that remaining entries across rows >= nextColsTotal (automatically satisfied since sum(remRows) - colTarget = nextColsTotal)
+      void nextColsTotal;
+
+      for (let x = lo; x <= hi; x++) {
+        remRows[rowIdx] = remRows[rowIdx]! - x;
+        fillRow(rowIdx + 1, remCol - x, colLn + lnF[x]!);
+        remRows[rowIdx] = remRows[rowIdx]! + x;
+        if (budgetExceeded) return;
+      }
+    };
+
+    fillRow(0, colTarget, curLnDenom);
+  };
+
+  dfsColumn(0, 0);
+
+  if (!budgetExceeded) {
+    return { pValue: Math.min(1, pAcc), exact: true };
+  }
+
+  // Deterministic Monte Carlo fallback (Fisher-Yates permutation of expanded labels)
+  // only triggered for gigantic high-count RxC tables exceeding 2M Mehta-Patel nodes
+  const nSim = 50_000;
+  let rngState = 0x9e3779b9;
+  const nextRand = (): number => {
+    rngState ^= rngState << 13;
+    rngState ^= rngState >>> 17;
+    rngState ^= rngState << 5;
+    return (rngState >>> 0) / 4294967296;
+  };
+
+  const colLabels = new Int32Array(totalN);
+  let pos = 0;
+  for (let j = 0; j < C; j++) {
+    for (let k = 0; k < colSums[j]!; k++) colLabels[pos++] = j;
+  }
+
+  const counts = new Int32Array(C);
+  let hits = 0;
+  for (let sim = 0; sim < nSim; sim++) {
+    // Fisher-Yates shuffle
+    for (let i = totalN - 1; i > 0; i--) {
+      const j = Math.floor(nextRand() * (i + 1));
+      const tmp = colLabels[i]!;
+      colLabels[i] = colLabels[j]!;
+      colLabels[j] = tmp;
+    }
+    let simLn = 0;
+    let offset = 0;
+    for (let r = 0; r < R; r++) {
+      counts.fill(0);
+      const rs = rowSums[r]!;
+      for (let k = 0; k < rs; k++) {
+        const cj = colLabels[offset++]!;
+        counts[cj] = counts[cj]! + 1;
+      }
+      for (let c = 0; c < C; c++) simLn += lnF[counts[c]!]!;
+    }
+    if (simLn >= threshold) hits++;
+  }
+
+  return { pValue: (hits + 1) / (nSim + 1), exact: false };
+}
+
+// ============================================================================
+// Pearson Chi-Square Test (with optional Yates correction for 2x2)
+// ============================================================================
+
+export function pearsonChiSquare(
+  table: readonly (readonly number[])[],
+  options: { yatesCorrection?: boolean } = {},
+): ChiSquareResult {
+  const R = table.length;
+  const C = R > 0 ? table[0]!.length : 0;
+  const rowSums = new Float64Array(R);
+  const colSums = new Float64Array(C);
+  let N = 0;
+
+  for (let i = 0; i < R; i++) {
+    for (let j = 0; j < C; j++) {
+      const v = table[i]![j]!;
+      rowSums[i] = rowSums[i]! + v;
+      colSums[j] = colSums[j]! + v;
+      N += v;
+    }
+  }
+
+  const df = (R - 1) * (C - 1);
+  const expectedCounts: number[][] = Array.from({ length: R }, (_, i) =>
+    Array.from({ length: C }, (_, j) =>
+      N > 0 ? (rowSums[i]! * colSums[j]!) / N : 0,
+    ),
+  );
+
+  if (R < 2 || C < 2 || N <= 0) {
+    return { chi2: NaN, df, pValue: NaN, expectedCounts, yatesApplied: false };
+  }
+
+  const yatesApplied = Boolean(options.yatesCorrection && R === 2 && C === 2);
+  let chi2 = 0;
+  for (let i = 0; i < R; i++) {
+    for (let j = 0; j < C; j++) {
+      const e = expectedCounts[i]![j]!;
+      if (e <= 0) continue;
+      const diff = Math.abs(table[i]![j]! - e);
+      const adj = yatesApplied ? Math.max(0, diff - 0.5) : diff;
+      chi2 += (adj * adj) / e;
+    }
+  }
+
+  const pValue = chi2Sf(chi2, df);
+  return { chi2, df, pValue, expectedCounts, yatesApplied };
+}
+
+// ============================================================================
+// Cochran-Armitage Chi-Square Test for Trend (2xC or Rx2)
+// Exact match to R stats::prop.trend.test()
+// ============================================================================
+
+export function cochranArmitageTrend(
+  table: readonly (readonly number[])[],
+  scores?: readonly number[],
+): CochranArmitageResult {
+  const R = table.length;
+  const C = R > 0 ? table[0]!.length : 0;
+
+  // Normalize to 2 x K
+  let xRow: number[];
+  let nCol: number[];
+  if (R === 2) {
+    xRow = table[0]!.map((v) => v);
+    nCol = table[0]!.map((v, j) => v + table[1]![j]!);
+  } else if (C === 2) {
+    xRow = table.map((r) => r[0]!);
+    nCol = table.map((r) => r[0]! + r[1]!);
+  } else {
+    throw new Error('Cochran-Armitage trend test requires a 2xC or Rx2 table');
+  }
+
+  const K = xRow.length;
+  const s = scores ? [...scores] : Array.from({ length: K }, (_, j) => j + 1);
+
+  let N = 0;
+  let X = 0;
+  let sumNS = 0;
+  for (let j = 0; j < K; j++) {
+    N += nCol[j]!;
+    X += xRow[j]!;
+    sumNS += nCol[j]! * s[j]!;
+  }
+
+  if (N <= 0 || X === 0 || X === N) {
+    return { chi2: 0, z: 0, df: 1, pValue: 1, scores: s };
+  }
+
+  const pHat = X / N;
+  const sBar = sumNS / N;
+  let num = 0;
+  let denS = 0;
+  for (let j = 0; j < K; j++) {
+    const ds = s[j]! - sBar;
+    num += (xRow[j]! - nCol[j]! * pHat) * ds;
+    denS += nCol[j]! * ds * ds;
+  }
+
+  const denom = pHat * (1 - pHat) * denS;
+  const z = denom > 0 ? num / Math.sqrt(denom) : 0;
+  const chi2 = z * z;
+  const pValue = chi2Sf(chi2, 1);
+
+  return { chi2, z, df: 1, pValue, scores: s };
+}
+
+// ============================================================================
+// Odds Ratio CIs: Baptista-Pike Exact Conditional & Woolf Logit
+// ============================================================================
+
+/**
+ * Exact Baptista-Pike (1977) conditional two-sided Odds Ratio CI
+ * via log-space Fisher noncentral hypergeometric two-sided tail inversion.
+ * Matches GraphPad Prism's Baptista-Pike CI to < 1e-10.
+ */
+export function baptistaPikeOrCI(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  alpha = 0.05,
+): IntervalEstimate & { method: 'baptista_pike' } {
+  const ai = Math.round(a);
+  const bi = Math.round(b);
+  const ci = Math.round(c);
+  const di = Math.round(d);
+
+  const n1 = ai + bi;
+  const n2 = ci + di;
+  const m1 = ai + ci;
+  const loK = Math.max(0, m1 - n2);
+  const hiK = Math.min(n1, m1);
+
+  const estimate =
+    bi === 0 || ci === 0
+      ? ai === 0 || di === 0
+        ? NaN
+        : Infinity
+      : (ai * di) / (bi * ci);
+
+  const len = hiK - loK + 1;
+  const ks = new Float64Array(len);
+  const logComb = new Float64Array(len);
+  for (let idx = 0; idx < len; idx++) {
+    const k = loK + idx;
+    ks[idx] = k;
+    logComb[idx] =
+      lnFactorial(n1) -
+      lnFactorial(k) -
+      lnFactorial(n1 - k) +
+      lnFactorial(n2) -
+      lnFactorial(m1 - k) -
+      lnFactorial(n2 - (m1 - k));
+  }
+  const aIdx = ai - loK;
+  const lw = new Float64Array(len);
+  const probs = new Float64Array(len);
+
+  const twoSidedP = (logPsi: number): number => {
+    let maxLw = -Infinity;
+    for (let i = 0; i < len; i++) {
+      const v = logComb[i]! + ks[i]! * logPsi;
+      lw[i] = v;
+      if (v > maxLw) maxLw = v;
+    }
+    let sum = 0;
+    for (let i = 0; i < len; i++) {
+      const p = Math.exp(lw[i]! - maxLw);
+      probs[i] = p;
+      sum += p;
+    }
+    const pObs = probs[aIdx]! / sum;
+    const thresh = pObs * (1 + 1e-12);
+    let pTwo = 0;
+    for (let i = 0; i < len; i++) {
+      const pi = probs[i]! / sum;
+      if (pi <= thresh) pTwo += pi;
+    }
+    return pTwo;
+  };
+
+  const orAnchor =
+    bi > 0 && ci > 0 && ai > 0 && di > 0 ? (ai * di) / (bi * ci) : 1;
+  const anchorLog = Math.log(Math.max(orAnchor, 1e-12));
+
+  // Lower bound
+  let ciLower: number;
+  if (ai <= loK) {
+    ciLower = 0;
+  } else {
+    let hiLp = anchorLog;
+    // Ensure hiLp has p >= alpha (at exact MLE p should be close to 1)
+    while (twoSidedP(hiLp) < alpha && hiLp < 60) hiLp += 1;
+    let loLp = hiLp - 1;
+    while (twoSidedP(loLp) > alpha && loLp > -60) loLp -= 2;
+    if (twoSidedP(loLp) > alpha) {
+      ciLower = 0;
+    } else {
+      for (let iter = 0; iter < 80; iter++) {
+        const mid = 0.5 * (loLp + hiLp);
+        if (twoSidedP(mid) < alpha) loLp = mid;
+        else hiLp = mid;
+      }
+      ciLower = Math.exp(0.5 * (loLp + hiLp));
+    }
+  }
+
+  // Upper bound
+  let ciUpper: number;
+  if (ai >= hiK) {
+    ciUpper = Infinity;
+  } else {
+    let loLp = anchorLog;
+    while (twoSidedP(loLp) < alpha && loLp > -60) loLp -= 1;
+    let hiLp = loLp + 1;
+    while (twoSidedP(hiLp) > alpha && hiLp < 60) hiLp += 2;
+    if (twoSidedP(hiLp) > alpha) {
+      ciUpper = Infinity;
+    } else {
+      for (let iter = 0; iter < 80; iter++) {
+        const mid = 0.5 * (loLp + hiLp);
+        if (twoSidedP(mid) < alpha) hiLp = mid;
+        else loLp = mid;
+      }
+      ciUpper = Math.exp(0.5 * (loLp + hiLp));
+    }
+  }
+
+  return { estimate, ciLower, ciUpper, method: 'baptista_pike' };
+}
+
+/**
+ * Woolf logit Odds Ratio CI (applies Haldane-Anscombe +0.5 adjustment when any cell is zero).
+ */
+export function woolfOrCI(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  alpha = 0.05,
+): IntervalEstimate & { method: 'woolf' } {
+  const hasZero = a === 0 || b === 0 || c === 0 || d === 0;
+  const aa = hasZero ? a + 0.5 : a;
+  const bb = hasZero ? b + 0.5 : b;
+  const cc = hasZero ? c + 0.5 : c;
+  const dd = hasZero ? d + 0.5 : d;
+
+  const estimate =
+    b === 0 || c === 0 ? (a === 0 || d === 0 ? NaN : Infinity) : (a * d) / (b * c);
+  const logOr = Math.log((aa * dd) / (bb * cc));
+  const se = Math.sqrt(1 / aa + 1 / bb + 1 / cc + 1 / dd);
+  const z = normalQuantile(1 - alpha / 2);
+  return {
+    estimate,
+    ciLower: Math.exp(logOr - z * se),
+    ciUpper: Math.exp(logOr + z * se),
+    method: 'woolf',
+  };
+}
+
+/**
+ * Relative Risk with Katz log CI (applies +0.5 adjustment if a == 0 or c == 0).
+ */
+export function relativeRiskCI(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  alpha = 0.05,
+): IntervalEstimate {
+  const n1 = a + b;
+  const n2 = c + d;
+  if (n1 <= 0 || n2 <= 0) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'katz' };
+  }
+  const p1 = a / n1;
+  const p2 = c / n2;
+  const estimate = p2 > 0 ? p1 / p2 : p1 === 0 ? NaN : Infinity;
+
+  const adj = a === 0 || c === 0 ? 0.5 : 0;
+  const a1 = a + adj;
+  const c1 = c + adj;
+  const n1a = n1 + 2 * adj;
+  const n2a = n2 + 2 * adj;
+  const logRr = Math.log((a1 / n1a) / (c1 / n2a));
+  const se = Math.sqrt(1 / a1 - 1 / n1a + 1 / c1 - 1 / n2a);
+  const z = normalQuantile(1 - alpha / 2);
+
+  return {
+    estimate,
+    ciLower: Math.exp(logRr - z * se),
+    ciUpper: Math.exp(logRr + z * se),
+    method: 'katz',
+  };
+}
+
+// ============================================================================
+// High-Level Contingency Analysis Runner
+// ============================================================================
+
+export function runContingencyAnalysis(
+  table: readonly (readonly number[])[],
+  spec: Omit<ContingencyAnalysisSpec, 'kind'>,
+): ContingencyAnalysisResult {
+  const alpha = spec.alpha ?? 0.05;
+  const rows = table.length;
+  const cols = rows > 0 ? table[0]!.length : 0;
+  let totalN = 0;
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) totalN += table[i]![j]!;
+  }
+
+  const chiBase = pearsonChiSquare(table, { yatesCorrection: spec.yatesCorrection });
+  let statistic: number | undefined;
+  let df: number | undefined;
+  let pValue: number;
+  let exact = false;
+
+  if (spec.method === 'fisher_exact') {
+    const f = fisherExactRxC(table);
+    pValue = f.pValue;
+    exact = f.exact;
+  } else if (spec.method === 'chi_square_trend') {
+    const tr = cochranArmitageTrend(table);
+    statistic = tr.chi2;
+    df = tr.df;
+    pValue = tr.pValue;
+  } else {
+    statistic = chiBase.chi2;
+    df = chiBase.df;
+    pValue = chiBase.pValue;
+  }
+
+  let effectSizes: ContingencyAnalysisResult['effectSizes'];
+  if (rows === 2 && cols === 2) {
+    const a = table[0]![0]!;
+    const b = table[0]![1]!;
+    const c = table[1]![0]!;
+    const d = table[1]![1]!;
+    const ciMethod = spec.ciMethod ?? 'baptista_pike';
+    const oddsRatio =
+      ciMethod === 'woolf'
+        ? woolfOrCI(a, b, c, d, alpha)
+        : baptistaPikeOrCI(a, b, c, d, alpha);
+    const relativeRisk = relativeRiskCI(a, b, c, d, alpha);
+
+    // Attributable risk (risk difference p1 - p2) Wald CI
+    const n1 = a + b;
+    const n2 = c + d;
+    const p1 = n1 > 0 ? a / n1 : NaN;
+    const p2 = n2 > 0 ? c / n2 : NaN;
+    const ar = p1 - p2;
+    const seAr =
+      n1 > 0 && n2 > 0
+        ? Math.sqrt((p1 * (1 - p1)) / n1 + (p2 * (1 - p2)) / n2)
+        : NaN;
+    const z = normalQuantile(1 - alpha / 2);
+
+    effectSizes = {
+      oddsRatio,
+      relativeRisk,
+      attributableRisk: {
+        estimate: ar,
+        ciLower: Math.max(-1, ar - z * seAr),
+        ciUpper: Math.min(1, ar + z * seAr),
+        method: 'wald',
+      },
+      sensitivity: wilsonProportionCI(a, a + c, alpha),
+      specificity: wilsonProportionCI(d, b + d, alpha),
+    };
+  }
+
+  return {
+    kind: 'contingency',
+    method: spec.method,
+    alpha,
+    rows,
+    cols,
+    totalN,
+    statistic,
+    df,
+    pValue,
+    exact,
+    significant: pValue < alpha,
+    stars: formatSignificanceStars(pValue),
+    expectedCounts: chiBase.expectedCounts,
+    effectSizes,
+  };
+}
