@@ -88,7 +88,7 @@ const EMPTY_SECTION_META = {
   tables: {
     icon: 'table' as const,
     title: 'No data table selected',
-    description: 'Create a Prism-compatible table or drop a .pzfx, .prism, Excel, CSV, or plate file.',
+    description: 'Create a structured data table or drop a TapeStation, Qubit, NanoDrop, Seahorse, qPCR, Excel, CSV, or Prism .pzfx / .prism file.',
   },
   transforms: {
     icon: 'transform' as const,
@@ -155,8 +155,8 @@ const HELP_GUIDE_ENTRIES: readonly HelpGuideEntry[] = [
     id: 'help-tidy-import',
     tab: 'data',
     icon: 'upload',
-    title: 'Import .pzfx, .prism, Excel, Plate & Tidy CSV',
-    description: 'Auto-pivot long-format R/pandas CSVs into Prism tables, or drop BioTek Gen5, SoftMax, and QuantStudio files.',
+    title: 'Import Lab Instruments, Prism .pzfx / .prism Tables, Excel & Tidy CSV',
+    description: 'Drop TapeStation CSV/XML, Qubit CSV, NanoDrop TSV, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio, plate readers, Tidy CSV, or Prism .pzfx / .prism table import/export.',
     demoFixtureId: 'flowcyto-pzfx',
     demoLabel: 'Try .pzfx Demo',
   },
@@ -206,12 +206,12 @@ const HELP_GUIDE_ENTRIES: readonly HelpGuideEntry[] = [
     demoFixtureId: 'kaplan-meier-survival',
     demoLabel: 'Try Survival',
   },
-  // 3. Plot & Magic
+  // 3. Plot & Style Copy
   {
-    id: 'help-prism-magic',
+    id: 'help-style-copy',
     tab: 'plot',
     icon: 'wand',
-    title: 'Prism Magic (Copy & Apply Graph Style)',
+    title: 'Style Copy (Copy & Apply Graph Style)',
     description: 'Copy palette, representation, error bars, fonts, and journal dimensions from one plot and unify all graphs.',
     shortcut: '⌘K',
   },
@@ -269,8 +269,8 @@ const HELP_GUIDE_ENTRIES: readonly HelpGuideEntry[] = [
     id: 'help-eln-roundtrip',
     tab: 'ai',
     icon: 'notion',
-    title: 'Multi-ELN Hub & Prism (.pzfx / .prism) Round-Trip',
-    description: 'Publish to Notion, Obsidian, Benchling, eLabFTW (.eln), Quarto, Overleaf LaTeX, or save back to .pzfx/.prism.',
+    title: 'Multi-ELN Hub & Prism .pzfx / .prism Table Import/Export',
+    description: 'Publish to Notion, Obsidian, Benchling, eLabFTW (.eln), Quarto, Overleaf LaTeX, or use Prism .pzfx / .prism table import/export.',
     shortcut: '⌘E',
   },
 ];
@@ -322,11 +322,11 @@ function QuickStartStrip({
           type="button"
           className="sc-btn sc-btn-sm"
           data-testid="quick-start-import"
-          title="Import .pzfx, .prism, Excel, plate reader, or tidy R/pandas CSV"
+          title="Import TapeStation, Qubit, NanoDrop, Seahorse XF, Incucyte, Bio-Rad CFX, Prism .pzfx / .prism tables, Excel, or Tidy CSV"
           onClick={onImport}
         >
           <Icon name="upload" size={12} />
-          <span>Import Prism / Plate / Tidy CSV</span>
+          <span>Import Lab File / Prism / CSV</span>
         </button>
         <button
           type="button"
@@ -421,7 +421,7 @@ function HelpGuideModal({ close }: { close: () => void }) {
           options={[
             { value: 'data', label: '1. Data & Tables', testId: 'help-tab-data' },
             { value: 'analyze', label: '2. Analyze & Pharma Fits', testId: 'help-tab-analyze' },
-            { value: 'plot', label: '3. Plot & Magic', testId: 'help-tab-plot' },
+            { value: 'plot', label: '3. Plot & Style', testId: 'help-tab-plot' },
             { value: 'ai', label: '4. R/Python, ELN & AI', testId: 'help-tab-ai' },
           ]}
         />
@@ -841,6 +841,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
         e.preventDefault();
         dragDepthRef.current = 0;
         setDraggingFile(false);
+        if (s.activeModal === 'import-wizard') return;
         if (e.dataTransfer.files.length > 0) {
           void s.handleDropFiles(e.dataTransfer.files);
         }
@@ -973,7 +974,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
           }}
         >
           <Icon name="upload" size={24} />
-          <span>Drop .sigcurve.json, .pzfx, .prism, .xlsx, .csv, or Plate / qPCR file to import</span>
+          <span>Drop TapeStation, Qubit, NanoDrop, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio, Plate, .pzfx/.prism, .xlsx, or CSV to plot</span>
         </div>
       )}
 

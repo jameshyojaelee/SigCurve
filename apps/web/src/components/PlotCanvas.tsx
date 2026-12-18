@@ -1538,22 +1538,22 @@ export function PlotCanvas({
                     </button>
                   ))}
                   <div className="sc-popover-sep" />
-                  <div className="sc-popover-label">Prism Interop</div>
+                  <div className="sc-popover-label">Prism Table Export</div>
                   <button
                     type="button"
                     role="menuitem"
                     className="sc-popover-item"
                     data-testid="canvas-export-pzfx"
-                    title="Export study tables as GraphPad Prism 5–9 XML (.pzfx)"
+                    title="Prism .pzfx / .prism table import/export — export tables as .pzfx (v5–9 XML)"
                     onClick={() => {
                       downloadWorkspaceExport(s.workspace, 'pzfx');
-                      s.notify('Exported GraphPad Prism (.pzfx)');
+                      s.notify('Exported Prism .pzfx tables');
                       setExportMenuOpen(false);
                     }}
                   >
                     <span>Prism · .pzfx</span>
                     <span className="sc-section-muted" style={{ fontSize: 11 }}>
-                      Prism 5–9 XML
+                      Table XML
                     </span>
                   </button>
                   <button
@@ -1561,16 +1561,16 @@ export function PlotCanvas({
                     role="menuitem"
                     className="sc-popover-item"
                     data-testid="canvas-export-prism"
-                    title="Export study tables as GraphPad Prism 10 archive (.prism)"
+                    title="Prism .pzfx / .prism table import/export — export tables as .prism (v10 archive)"
                     onClick={() => {
                       downloadWorkspaceExport(s.workspace, 'prism');
-                      s.notify('Exported GraphPad Prism 10 (.prism)');
+                      s.notify('Exported Prism .prism tables');
                       setExportMenuOpen(false);
                     }}
                   >
                     <span>Prism 10 · .prism</span>
                     <span className="sc-section-muted" style={{ fontSize: 11 }}>
-                      Archive ZIP
+                      Table ZIP
                     </span>
                   </button>
                 </div>
@@ -2281,22 +2281,22 @@ export function PlotCanvas({
 
           <span className="sc-float-bar-sep" aria-hidden="true" />
 
-          {/* Prism Magic Style Copy / Apply (1-click icon action, ultra-compact in Split View) */}
-          <div className="sc-float-bar-group" role="group" aria-label="Prism Magic style">
+          {/* Style Copy / Apply (1-click icon action, ultra-compact in Split View) */}
+          <div className="sc-float-bar-group" role="group" aria-label="Style Copy">
             <button
               type="button"
               className={`sc-float-btn ${s.copiedPlotStyle ? 'active sc-magic-active' : ''}`}
               data-testid="canvas-magic-style"
               aria-label={
                 s.copiedPlotStyle
-                  ? 'Prism Magic: Apply copied style to this graph'
-                  : 'Prism Magic: Copy current graph style'
+                  ? 'Style Copy: Apply copied style to this graph'
+                  : 'Style Copy: Copy current graph style'
               }
               aria-pressed={Boolean(s.copiedPlotStyle)}
               title={
                 s.copiedPlotStyle
-                  ? 'Prism Magic: Apply copied style here (Shift+click to copy instead)'
-                  : 'Prism Magic: Copy this graph style to reuse on other plots'
+                  ? 'Style Copy: Apply copied style here (Shift+click to copy instead)'
+                  : 'Style Copy: Copy this graph style to reuse on other plots'
               }
               style={{ width: 26, padding: 0 }}
               onClick={(e) => {

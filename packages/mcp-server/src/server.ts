@@ -60,6 +60,7 @@ import {
   createDoseResponseWorkspace,
   dataTableToXlsxSheet,
   deserializeWorkspace,
+  detectInstrumentFile,
   detectInstrumentFormat,
   ejectToPythonScript,
   ejectToRScript,
@@ -75,6 +76,7 @@ import {
   getFixtureWorkspace,
   getJournalPreset,
   importFromNotionTable,
+  importInstrumentToWorkspace,
   importPlateOrQpcr,
   importXlsxToWorkspace,
   parseAiPatchResponse,
@@ -91,6 +93,7 @@ import {
   writePzfx,
   type ElnExportOptions,
   type ElnFormat,
+  type InstrumentId,
   type NotionPlotAttachment,
   type TidyColumnMapping,
   type TidyTargetKind,
@@ -248,12 +251,29 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'import_file',
     description:
-      'Import a .sigcurve.json, .sigcurve, GraphPad Prism .pzfx / .prism, Excel .xlsx, CSV/TSV, FlowCyto .pzfx, or plate-reader/qPCR file (or a built-in fixtureId) into the active workspace.',
+      'Import a .sigcurve.json, .sigcurve, Prism .pzfx / .prism table import/export, Excel .xlsx, CSV/TSV, or raw bench instrument file (TapeStation CSV/XML, Qubit CSV, NanoDrop TSV, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio qPCR, BioTek Gen5, SoftMax Pro, Tecan Magellan, BMG LABTECH) — or a built-in fixtureId — into the active workspace.',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: { type: 'string', description: 'Workspace-contained path to file to import' },
         fixtureId: { type: 'string', description: 'Optional built-in biomedical fixture ID (e.g., dose-response-ic50, nested-superplot)' },
+        instrumentId: {
+          type: 'string',
+          enum: [
+            'tapestation',
+            'qubit',
+            'nanodrop',
+            'biorad_cfx',
+            'quantstudio',
+            'seahorse',
+            'incucyte',
+            'bmg',
+            'biotek_gen5',
+            'softmax_pro',
+            'tecan_magellan',
+          ],
+          description: 'Optional bench instrument adapter override (auto-detected automatically when omitted)',
+        },
         tableKind: {
           type: 'string',
           enum: ['xy', 'column', 'grouped', 'nested', 'contingency', 'survival', 'parts_of_whole', 'multiple_variables'],
@@ -267,7 +287,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'export_file',
     description:
-      'Export or convert the active workspace (or a single table) atomically to .sigcurve.json, .pzfx, .prism, .xlsx, .csv, or .tsv inside the workspace root.',
+      'Export or convert the active workspace (or a single table) atomically to .sigcurve.json, Prism .pzfx / .prism tables, .xlsx, .csv, or .tsv inside the workspace root.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -870,11 +890,11 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
 
-  // --- Prism Magic, Tidy R/Python Pivot, Repro Bundle & AI Subscriptions (5) ---
+  // --- Style Copy, Tidy R/Python Pivot, Repro Bundle & AI Subscriptions (5) ---
   {
     name: 'copy_graph_style',
     description:
-      'Prism "Magic" — copy visual style attributes (palette, representation, error bars, journal dimensions, typography, legend, axis grid/ticks, bracket & series styles) from a source plotId onto a target plotId or "all" workspace plots.',
+      'Style Copy — copy visual style attributes (palette, representation, error bars, journal dimensions, typography, legend, axis grid/ticks, bracket & series styles) from a source plotId onto a target plotId or "all" workspace plots.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1130,11 +1150,31 @@ export function importCsvTextToWorkspace(
   return ws;
 }
 
+export interface LoadedInstrumentMetadata {
+  instrumentId: InstrumentId;
+  displayName: string;
+  category: string;
+  recipeLabel: string;
+  summary: string;
+  primaryTableId: string;
+  primaryPlotId: string;
+  primaryLayoutId?: string;
+  autoExcludedCount: number;
+}
+
+export interface LoadedWorkspaceResult {
+  workspace: SigCurveWorkspace;
+  detectedFormat: string;
+  warnings: string[];
+  instrument?: LoadedInstrumentMetadata;
+}
+
 export function loadWorkspaceFromPath(
   filePath: string,
-  options: { tableKind?: TableKind } = {},
-): { workspace: SigCurveWorkspace; detectedFormat: string; warnings: string[] } {
+  options: { tableKind?: TableKind; adapterId?: InstrumentId } = {},
+): LoadedWorkspaceResult {
   const lower = filePath.toLowerCase();
+  const filename = path.basename(filePath);
   const baseName = path.basename(filePath, path.extname(filePath));
 
   if (lower.endsWith('.sigcurve.json') || lower.endsWith('.sigcurve') || lower.endsWith('.json')) {
@@ -1153,6 +1193,29 @@ export function loadWorkspaceFromPath(
   }
   if (lower.endsWith('.xlsx')) {
     const bytes = new Uint8Array(fs.readFileSync(filePath));
+    // Auto-detect structured instrument .xlsx exports (e.g. Seahorse XF Mito Stress) before generic workbook import
+    const matchedXlsx = options.adapterId
+      ? { instrumentId: options.adapterId, matched: true, confidence: 1 }
+      : detectInstrumentFile(bytes, filename);
+    if (matchedXlsx && matchedXlsx.matched && matchedXlsx.confidence >= 0.7) {
+      const inst = importInstrumentToWorkspace(bytes, filename, matchedXlsx.instrumentId);
+      return {
+        workspace: inst.workspace,
+        detectedFormat: inst.instrumentId,
+        warnings: inst.warnings,
+        instrument: {
+          instrumentId: inst.instrumentId,
+          displayName: inst.displayName,
+          category: inst.category,
+          recipeLabel: inst.recipeLabel,
+          summary: inst.summary,
+          primaryTableId: inst.primaryTableId,
+          primaryPlotId: inst.primaryPlotId,
+          primaryLayoutId: inst.primaryLayoutId,
+          autoExcludedCount: inst.autoExcludedCount,
+        },
+      };
+    }
     const ws = importXlsxToWorkspace(bytes, {
       tableKind: options.tableKind,
       workspaceName: baseName,
@@ -1160,8 +1223,33 @@ export function loadWorkspaceFromPath(
     return { workspace: ws, detectedFormat: 'xlsx', warnings: [] };
   }
 
-  // Text-based files: check instrument plate-reader / QuantStudio signatures before generic CSV/TSV
-  const text = fs.readFileSync(filePath, 'utf8');
+  // Raw instrument exports (TapeStation CSV/XML, Qubit CSV, NanoDrop TSV, Seahorse XF, Incucyte, Bio-Rad CFX, BMG, QuantStudio, BioTek, SoftMax, Tecan)
+  const rawBytes = new Uint8Array(fs.readFileSync(filePath));
+  const matchedInst = options.adapterId
+    ? { instrumentId: options.adapterId, matched: true, confidence: 1 }
+    : detectInstrumentFile(rawBytes, filename);
+  if (matchedInst && matchedInst.matched && matchedInst.confidence >= 0.7) {
+    const inst = importInstrumentToWorkspace(rawBytes, filename, matchedInst.instrumentId);
+    return {
+      workspace: inst.workspace,
+      detectedFormat: inst.instrumentId,
+      warnings: inst.warnings,
+      instrument: {
+        instrumentId: inst.instrumentId,
+        displayName: inst.displayName,
+        category: inst.category,
+        recipeLabel: inst.recipeLabel,
+        summary: inst.summary,
+        primaryTableId: inst.primaryTableId,
+        primaryPlotId: inst.primaryPlotId,
+        primaryLayoutId: inst.primaryLayoutId,
+        autoExcludedCount: inst.autoExcludedCount,
+      },
+    };
+  }
+
+  // Legacy plate-reader fallback & generic RFC 4180 CSV/TSV
+  const text = new TextDecoder('utf-8').decode(rawBytes);
   const instrument = detectInstrumentFormat(text);
   if (instrument !== 'unknown') {
     const imported = importPlateOrQpcr(text);
@@ -1746,6 +1834,7 @@ export class SigCurveMcpEngine {
         let importedWs: SigCurveWorkspace;
         let detectedFormat = 'fixture';
         let warnings: string[] = [];
+        let instrumentInfo: LoadedInstrumentMetadata | undefined;
 
         if (typeof args.fixtureId === 'string' && args.fixtureId.trim().length > 0) {
           const fx = getFixtureWorkspace(args.fixtureId.trim());
@@ -1755,10 +1844,12 @@ export class SigCurveMcpEngine {
           const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
           const loaded = loadWorkspaceFromPath(safePath, {
             tableKind: args.tableKind as TableKind | undefined,
+            adapterId: args.instrumentId as InstrumentId | undefined,
           });
           importedWs = loaded.workspace;
           detectedFormat = loaded.detectedFormat;
           warnings = loaded.warnings;
+          instrumentInfo = loaded.instrument;
         } else {
           throw new Error('import_file requires either filePath or fixtureId');
         }
@@ -1772,7 +1863,9 @@ export class SigCurveMcpEngine {
         } else {
           this.workspace = importedWs;
         }
-        const summary = `Imported ${importedWs.tables.length} table(s) (${detectedFormat})`;
+        const summary = instrumentInfo
+          ? `Imported ${instrumentInfo.displayName} (${instrumentInfo.recipeLabel}, ${importedWs.tables.length} table(s), ${importedWs.plots.length} plot(s))`
+          : `Imported ${importedWs.tables.length} table(s) (${detectedFormat})`;
         this.appendProvenance('import_file', summary);
         this.recompute();
         this.emitBridge('workspace:update', {
@@ -1780,14 +1873,21 @@ export class SigCurveMcpEngine {
           summary,
           workspaceId: this.workspace.id,
           tables: this.workspace.tables.length,
+          ...(instrumentInfo ? { instrument: instrumentInfo } : {}),
           workspace: this.workspace,
         });
-        this.emitAgentActivity('import_file', summary, { tableId: importedWs.tables[0]?.id });
+        this.emitAgentActivity('import_file', summary, {
+          tableId: instrumentInfo?.primaryTableId ?? importedWs.tables[0]?.id,
+          plotId: instrumentInfo?.primaryPlotId ?? importedWs.plots[0]?.id,
+        });
         return {
           ok: true,
           detectedFormat,
           workspaceId: this.workspace.id,
           tableIds: importedWs.tables.map((t) => t.id),
+          plotIds: importedWs.plots.map((p) => p.id),
+          layoutIds: importedWs.layouts.map((l) => l.id),
+          ...(instrumentInfo ? { instrument: instrumentInfo } : {}),
           warnings,
         };
       }
@@ -3096,7 +3196,7 @@ export class SigCurveMcpEngine {
         const targetIdSet = new Set(targetPlots.map((p) => p.id));
         this.workspace.plots = this.workspace.plots.map((plot) => {
           if (!targetIdSet.has(plot.id)) return plot;
-          const patched = applyPrismMagicPlotStyle(plot, sourcePlot, {
+          const patched = applyCopiedPlotStyle(plot, sourcePlot, {
             includeDimensions,
             includeAxisFormatting,
           });
@@ -3104,7 +3204,7 @@ export class SigCurveMcpEngine {
           return patched;
         });
 
-        const summary = `Copied Prism Magic graph style from "${sourcePlot.name}" to ${
+        const summary = `Style Copy: copied graph style from "${sourcePlot.name}" to ${
           targetRaw === 'all' ? `${updatedPlotIds.length} plot(s)` : `"${targetPlots[0]?.name ?? targetRaw}"`
         }`;
         this.appendProvenance('copy_graph_style', summary, sourcePlot.id);
@@ -3489,7 +3589,7 @@ function deepCloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function applyPrismMagicPlotStyle(
+function applyCopiedPlotStyle(
   target: PlotSpec,
   source: PlotSpec,
   options: { includeDimensions: boolean; includeAxisFormatting: boolean },

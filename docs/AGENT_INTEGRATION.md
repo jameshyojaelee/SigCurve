@@ -125,10 +125,10 @@ Every tool ships with official **MCP 2025-03-26 `annotations`** (`readOnlyHint`,
 | **Workspace & I/O (8)** | `workspace_info` | Inspect active workspace metadata, tables, analyses, plots, and exclusions | `readOnlyHint: true` |
 | | `create_table` | Create any of the 8 Prism-compatible table archetypes (`xy`, `column`, `grouped`, `nested`, `contingency`, `survival`, `parts_of_whole`, `multiple_variables`) | `destructiveHint: false` |
 | | `update_cells` | Batch-update cell values, row titles, or subcolumns with audit provenance | `idempotentHint: true` |
-| | `import_file` | Import `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, `.csv`/`.tsv`, FlowCyto `.pzfx`, or plate-reader/qPCR files | `destructiveHint: false` |
+| | `import_file` | Import `.sigcurve.json`, Prism `.pzfx` (v5–9) &amp; `.prism` (v10) tables, `.xlsx`, `.csv`/`.tsv`, FlowCyto `.pzfx`, or any of the 11 auto-detected bench instruments (TapeStation, Qubit, NanoDrop, Bio-Rad CFX, QuantStudio, Seahorse XF, Incucyte, BMG LABTECH, BioTek Gen5, SoftMax Pro, Tecan Magellan) with instant Drop-to-Plot recipes | `destructiveHint: false` |
 | | `pivot_tidy_csv` | Auto-detect and pivot tidy long-format R/pandas CSV (inline or workspace file) into a Prism `xy`, `column`, `grouped`, or `nested` (SuperPlot) DataTable | `destructiveHint: false` |
 | | `clone_family_template` | Duplicate a DataTable and its entire linked family (chained transforms, analyses, plots with remapped IDs), optionally clearing cell values for a new plate | `destructiveHint: false` |
-| | `export_file` | Export or convert workspace/tables to `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, or `.csv` | `idempotentHint: true` |
+| | `export_file` | Export or convert workspace/tables to `.sigcurve.json`, Prism `.pzfx` (v5–9) &amp; `.prism` (v10) tables, `.xlsx`, or `.csv` | `idempotentHint: true` |
 | | `toggle_exclusion` | Non-destructively exclude or restore cells with recorded `reason` and `source` (`manual` / `rout` / `grubbs`) | `destructiveHint: false` |
 | **Transforms & Stats (9)** | `apply_transform` | Chain `log10`, `ln`, `normalize_0_100`, `baseline_subtract`, `fold_change`, `ddCt`, `prune_rows`, or safe AST `formula_col` | `destructiveHint: false` |
 | | `run_descriptive` | Mean, SD, SEM, median, IQR, 95% CI, geometric mean/SD factor, CV% | `readOnlyHint: true` |
@@ -142,8 +142,8 @@ Every tool ships with official **MCP 2025-03-26 `annotations`** (`readOnlyHint`,
 | **Nonlinear Regression (3)** | `fit_curve` | Multi-start QR Levenberg-Marquardt across 25+ equations + safe AST custom equations, weighting, robust loss, global sharing, profile-likelihood CIs | `readOnlyHint: false` |
 | | `compare_models` | Extra sum-of-squares $F$-test and $\text{AIC}_c$ comparison (nested equations or shared-parameter global fits) | `readOnlyHint: true` |
 | | `interpolate_unknowns` | Interpolate unknown X from Y (or Y from X) with confidence intervals from a fitted curve | `readOnlyHint: true` |
-| **Figures, Prism Magic & Vision (6)** | `configure_plot` | Configure plot archetype (`points_mean_sd`, `superplot`, `xy`, `survival`, `roc`, `pca_biplot`, etc.), palettes, axes, brackets, annotations | `idempotentHint: true` |
-| | `copy_graph_style` | Prism "Magic" — copy visual styling (palette, representation, error bars, journal dimensions, typography, legend, axis grid/ticks, bracket/series styling) onto a target `plotId` or `'all'` plots | `idempotentHint: true` |
+| **Figures, Style Copy &amp; Vision (6)** | `configure_plot` | Configure plot archetype (`points_mean_sd`, `superplot`, `xy`, `survival`, `roc`, `pca_biplot`, etc.), palettes, axes, brackets, annotations | `idempotentHint: true` |
+| | `copy_graph_style` | Style Copy — copy visual styling (palette, representation, error bars, journal dimensions, typography, legend, axis grid/ticks, bracket/series styling) onto a target `plotId` or `'all'` plots | `idempotentHint: true` |
 | | `compose_layout` | Assemble multi-panel journal figure artboards (`nature-1col`/`2col`, `cell`, `science`, `pnas`, `elife`) with panel badges | `idempotentHint: true` |
 | | `render_plot` | Render physical-mm `SceneGraph` to a native multimodal **`image/png`** content block for visual AI inspection | `readOnlyHint: true` |
 | | `critique_and_fix_figure` | Run `proposeFigureCritique()`, optionally apply `plotPatch` fixes, and return **before/after multimodal `image/png`** visual confirmation | `idempotentHint: true` |
@@ -179,7 +179,7 @@ Both `render_plot` and `critique_and_fix_figure` render exact physical-mm `Scene
 1. `analyze-dose-response` — Guided 4PL/5PL dose-response fitting with ROUT outlier audit, profile-likelihood CIs, global IC50 comparison, and visual inspection
 2. `audit-stats-assumptions` — Assumption screening (Shapiro-Wilk, Brown-Forsythe, pseudoreplication check) with principled parametric vs. Welch/nonparametric/Nested recommendations
 3. `prepare-nature-figure` — Multi-panel physical-mm journal layout (`89 mm` / `183 mm`), Okabe-Ito palette check, CVD readability check, and layered SVG/PDF export
-4. `migrate-prism-project` — Guided lossless `.pzfx` / `.prism` ingestion, exclusion audit, and verification
+4. `migrate-prism-project` — Guided Prism `.pzfx` (v5–9) & `.prism` (v10) table import/export, exclusion audit, and verification
 5. `write-methods-section` — Manuscript-ready Statistics & Graphing Methods prose + reproducible R/Python supplementary script ejection
 6. `reviewer-2-audit` — Pre-submission Reviewer #2 scientific integrity audit + figure critique visual before/after verification + safe auto-fix workflow
 7. `publish-eln-bundle` — Integrity-gated packaging and export/publishing to Notion Database, Obsidian Vault, Benchling, eLabFTW / RO-Crate `.eln`, Quarto, Jupyter, or Overleaf LaTeX

@@ -1744,18 +1744,22 @@ test.describe('15 Categorized Pharma Demos, Interactive Quick Guide & Help Toolt
 });
 
 // ============================================================================
-// 18. 20-Year Prism Veteran UX: Magic Style, Clone Family, Linked Hover & Pills
+// 18. Veteran UX: Style Copy, Clone Family, Linked Hover & Sliding Pills
 // ============================================================================
 
-test.describe('Prism Magic Style, Clone Family Template, Linked Hover & Sliding Pills', () => {
+test.describe('Style Copy, Clone Family Template, Linked Hover & Sliding Pills', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  test('verifies sliding workflow/inspector pills, Linked Family hover, Clone Family Template, Prism Magic Copy/Apply, Subcolumn Format, and Prism .pzfx/.prism exports', async ({
+  test('verifies sliding workflow/inspector pills, Linked Family hover, Clone Family Template, Style Copy, Subcolumn Format, and Prism .pzfx/.prism exports', async ({
     page,
   }) => {
     await page.goto('/');
     await waitForDagSettled(page);
     await selectFixture(page, 'showcase-multipanel');
+
+    // Legal hygiene: ensure zero user-facing "Prism Magic" occurrences remain
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    expect(bodyText.toLowerCase()).not.toContain('prism magic');
 
     // 1. Sliding segmented indicators on Workflow Bar & Inspector Tabs
     const workflowBar = page.getByTestId('workflow-bar');
@@ -1778,13 +1782,14 @@ test.describe('Prism Magic Style, Clone Family Template, Linked Hover & Sliding 
     await page.getByTestId('inspector-tab-style').click();
     await expect(inspectorTabs).toHaveAttribute('data-active-index', '0');
 
-    // 2. Prism Magic: Copy style from Plot 1 and Apply All to Plot 2
+    // 2. Style Copy: Copy style from Plot 1 and Apply All to Plot 2
     const navPlots = page.locator('[data-testid^="nav-graphs-"]');
     expect(await navPlots.count()).toBeGreaterThanOrEqual(2);
     await navPlots.nth(0).click();
     await page.getByTestId('palette-nature_npg').click();
     await expect(page.getByTestId('palette-nature_npg')).toHaveClass(/active/);
 
+    await expect(page.getByTestId('inspector-magic-bar')).toContainText(/Style Copy/i);
     await page.getByTestId('inspector-magic-copy').click();
     await expect(page.getByTestId('inspector-magic-apply')).toBeVisible();
     await expect(page.getByTestId('inspector-magic-apply-all')).toBeVisible();
@@ -2010,5 +2015,319 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
 
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden();
+  });
+});
+
+// ============================================================================
+// 21. Bench-Instrument Drop-to-Plot Suite (All 11 Instruments -> Live Split View)
+// ============================================================================
+
+const E2E_QUBIT_CSV = `Test Date,Test Name,Assay Name,Sample Name,Original Sample Conc.,Original Sample Conc. Units,Qubit Tube Conc.,Qubit Tube Conc. Units,Sample Volume (uL),Dilution Factor,Std 1 RFU,Std 2 RFU,Extended Info
+2026-03-14 09:12:04,Run-01,dsDNA High Sensitivity,Vehicle_1,44.2,ng/uL,0.221,ng/uL,1,200,82.4,14910.2,OK
+2026-03-14 09:12:22,Run-01,dsDNA High Sensitivity,Vehicle_2,47.8,ng/uL,0.239,ng/uL,1,200,82.4,14910.2,OK
+2026-03-14 09:12:41,Run-01,dsDNA High Sensitivity,Vehicle_3,41.6,ng/uL,0.208,ng/uL,1,200,82.4,14910.2,OK
+2026-03-14 09:13:18,Run-01,dsDNA High Sensitivity,Treated_1,78.4,ng/uL,0.392,ng/uL,1,200,82.4,14910.2,OK
+2026-03-14 09:13:37,Run-01,dsDNA High Sensitivity,Treated_2,82.1,ng/uL,0.411,ng/uL,1,200,82.4,14910.2,OK
+2026-03-14 09:13:55,Run-01,dsDNA High Sensitivity,Treated_3,Out of Range,ng/uL,Too Low,ng/uL,1,200,82.4,14910.2,Sample too low
+`;
+
+const E2E_TAPESTATION_TRACE_CSV = `Size [bp],Library_Ctrl [FU],Library_HighPCR [FU],Library_BeadClean [FU]
+25,2480,2510,2460
+100,48,140,44
+200,115,180,108
+300,1380,1490,1420
+325,1890,1960,2040
+400,740,860,790
+600,78,190,72
+1500,2190,2240,2170
+`;
+
+const E2E_TAPESTATION_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<File>
+  <FileInformation>
+    <AssayName>RNA ScreenTape</AssayName>
+    <Instrument>Agilent 4200 TapeStation</Instrument>
+  </FileInformation>
+  <Samples>
+    <Sample><WellNumber>EL1</WellNumber><Comment>Ladder</Comment><RINe>-</RINe><Concentration>140.0</Concentration></Sample>
+    <Sample><WellNumber>A1</WellNumber><Comment>Control_1</Comment><RINe>9.2</RINe><Concentration>164.5</Concentration><RegionMolarity>268.0</RegionMolarity><AverageSize>1910</AverageSize></Sample>
+    <Sample><WellNumber>B1</WellNumber><Comment>Control_2</Comment><RINe>8.9</RINe><Concentration>152.3</Concentration><RegionMolarity>249.4</RegionMolarity><AverageSize>1885</AverageSize></Sample>
+    <Sample><WellNumber>C1</WellNumber><Comment>Control_3</Comment><RINe>9.1</RINe><Concentration>159.0</Concentration><RegionMolarity>258.2</RegionMolarity><AverageSize>1900</AverageSize></Sample>
+    <Sample><WellNumber>D1</WellNumber><Comment>HeatShock_1</Comment><RINe>6.2</RINe><Concentration>118.4</Concentration><RegionMolarity>196.0</RegionMolarity><AverageSize>1320</AverageSize></Sample>
+    <Sample><WellNumber>E1</WellNumber><Comment>HeatShock_2</Comment><RINe>5.8</RINe><Concentration>109.7</Concentration><RegionMolarity>182.5</RegionMolarity><AverageSize>1240</AverageSize></Sample>
+    <Sample><WellNumber>F1</WellNumber><Comment>HeatShock_3</Comment><RINe>6.5</RINe><Concentration>122.1</Concentration><RegionMolarity>201.3</RegionMolarity><AverageSize>1390</AverageSize></Sample>
+  </Samples>
+</File>
+`;
+
+async function dispatchCanvasFileDrop(page: Page, fileName: string, content: string, mimeType = 'text/csv') {
+  await page.evaluate(
+    ({ name, text, type }) => {
+      const target = document.querySelector('.app');
+      if (!target) throw new Error('Missing .app drop target');
+      const dt = new DataTransfer();
+      dt.items.add(new File([text], name, { type }));
+      const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+      target.dispatchEvent(ev);
+    },
+    { name: fileName, text: content, type: mimeType },
+  );
+}
+
+test.describe('Bench-Instrument Drop-to-Plot Suite (All 11 Lab Instruments)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('runs 1-click Import & Plot Now -> Live Split View across TapeStation, Qubit, NanoDrop, Seahorse XF, Incucyte, and Bio-Rad CFX', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await waitForDagSettled(page);
+
+    const openWizard = async () => {
+      await page.getByTestId('toolbar-import-btn').click();
+      const modal = page.getByTestId('import-wizard-modal');
+      await expect(modal).toBeVisible();
+      return modal;
+    };
+
+    // 1. Agilent TapeStation (RINe dashed 7.0 QC line + alert exclusion + 2-panel layout)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-tapestation').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/TapeStation/i);
+      await expect(modal.getByTestId('import-qc-exclusions')).toBeVisible();
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+      await expect(page.getByTestId('data-grid')).toBeVisible();
+      const refLines = page.getByTestId('paper-sheet').locator('svg.sc-scene-svg [data-role="reference-line"]');
+      expect(await refLines.count()).toBeGreaterThanOrEqual(1);
+      await expect(refLines.first()).toHaveAttribute('stroke-dasharray', /\d/);
+
+      await page.getByTestId('workflow-step-compose').click();
+      await expect(page.locator('svg.sc-scene-svg text', { hasText: /^a$/ }).first()).toBeVisible();
+      await expect(page.locator('svg.sc-scene-svg text', { hasText: /^b$/ }).first()).toBeVisible();
+    }
+
+    // 2. Qubit Fluorometer (Out-of-Range non-destructive exclusion + points_mean_sd plot)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-qubit').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/Qubit/i);
+      await expect(modal.getByTestId('import-qc-exclusions')).toContainText(/Out of Range|Too Low/i);
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+      await expect(page.getByTestId('data-grid').locator('.excluded').first()).toBeVisible();
+      await expect(page.getByTestId('paper-sheet').locator('svg.sc-scene-svg')).toBeVisible();
+    }
+
+    // 3. NanoDrop One/2000 (Concentration + A260/A280 Purity w/ dashed 1.8 & 2.0 QC lines + 2-panel layout)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-nanodrop').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/NanoDrop/i);
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+
+      // Switch to Purity plot (2nd graph) and confirm both 1.8 and 2.0 dashed QC reference lines
+      const navPlots = page.locator('[data-testid^="nav-graphs-"]');
+      expect(await navPlots.count()).toBeGreaterThanOrEqual(2);
+      await navPlots.nth(1).click();
+      await waitForDagSettled(page);
+      const yRefLines = page
+        .getByTestId('paper-sheet')
+        .locator('svg.sc-scene-svg [data-role="reference-line"][data-axis="y"]');
+      await expect(yRefLines).toHaveCount(2);
+      await expect(yRefLines.nth(0)).toHaveAttribute('stroke-dasharray', /\d/);
+      await expect(yRefLines.nth(1)).toHaveAttribute('stroke-dasharray', /\d/);
+      await expect(page.getByTestId('paper-sheet').locator('svg.sc-scene-svg')).toContainText('1.8');
+      await expect(page.getByTestId('paper-sheet').locator('svg.sc-scene-svg')).toContainText('2.0');
+
+      await page.getByTestId('workflow-step-compose').click();
+      await expect(page.locator('svg.sc-scene-svg')).toContainText('1.8');
+    }
+
+    // 4. Seahorse XF Mito Stress (3 dashed vertical injection lines: Oligomycin, FCCP, Rot/AA + 2-panel layout)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-seahorse').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/Seahorse/i);
+      await expect(modal.getByTestId('import-qc-exclusions')).toBeVisible();
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+
+      const xRefLines = page
+        .getByTestId('paper-sheet')
+        .locator('svg.sc-scene-svg [data-role="reference-line"][data-axis="x"]');
+      expect(await xRefLines.count()).toBeGreaterThanOrEqual(3);
+      const svgText = await page.getByTestId('paper-sheet').locator('svg.sc-scene-svg').textContent();
+      expect(svgText).toMatch(/Oligo(mycin)?/);
+      expect(svgText).toContain('FCCP');
+      expect(svgText).toContain('Rot/AA');
+
+      await page.getByTestId('workflow-step-compose').click();
+      await expect(page.locator('svg.sc-scene-svg')).toContainText('Bioenergetics');
+    }
+
+    // 5. Incucyte Live-Cell Confluence (XY kinetic growth + converged logistic curve fit)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-incucyte').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/Incucyte/i);
+      await expect(modal.getByTestId('import-qc-exclusions')).toBeVisible();
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+      expect(
+        await page.getByTestId('paper-sheet').locator('svg.sc-scene-svg [data-role="fit-curve"]').count(),
+      ).toBeGreaterThanOrEqual(2);
+    }
+
+    // 6. Bio-Rad CFX qPCR (Livak 2^-ΔΔCt fold-change + 1.0x reference line + excluded Undetermined/N/A)
+    {
+      const modal = await openWizard();
+      await modal.getByTestId('sample-biorad-cfx').click();
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(/Bio-Rad CFX/i);
+      await expect(modal.getByTestId('import-qc-exclusions')).toBeVisible();
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+      expect(
+        await page.getByTestId('paper-sheet').locator('svg.sc-scene-svg [data-role="reference-line"]').count(),
+      ).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  test('verifies remaining 5 lab instruments, direct canvas Drag-and-Drop (Qubit CSV, TapeStation Trace & XML), and Command Palette entry', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await waitForDagSettled(page);
+
+    // 1. Remaining 5 instruments via ImportWizardModal
+    const remaining: Array<{
+      label: string;
+      testId?: string;
+      expectRegex: RegExp;
+      extraCheck?: (modal: ReturnType<Page['getByTestId']>) => Promise<void>;
+    }> = [
+      {
+        label: 'QuantStudio qPCR',
+        testId: 'sample-quantstudio',
+        expectRegex: /QuantStudio/i,
+        extraCheck: async (m) => {
+          await expect(m.getByTestId('qpcr-ddct-builder')).toBeVisible();
+        },
+      },
+      {
+        label: 'BioTek Gen5',
+        testId: 'sample-biotek',
+        expectRegex: /BioTek Gen5/i,
+        extraCheck: async (m) => {
+          await expect(m).toContainText(/OVRFLW|overflow/i);
+        },
+      },
+      { label: 'BMG Plate', testId: 'sample-bmg', expectRegex: /BMG/i },
+      { label: 'SoftMax Pro', expectRegex: /SoftMax Pro/i },
+      { label: 'Tecan Magellan', expectRegex: /Tecan Magellan/i },
+    ];
+
+    for (const item of remaining) {
+      await page.getByTestId('toolbar-import-btn').click();
+      const modal = page.getByTestId('import-wizard-modal');
+      await expect(modal).toBeVisible();
+      if (item.testId) {
+        await modal.getByTestId(item.testId).click();
+      } else {
+        await modal.getByRole('button', { name: item.label }).click();
+      }
+      await expect(modal.getByTestId('import-detected-instrument')).toContainText(item.expectRegex);
+      if (item.extraCheck) await item.extraCheck(modal);
+      await modal.getByTestId('import-instant-plot-btn').click();
+      await expect(modal).toBeHidden();
+      await waitForDagSettled(page);
+      await expect(page.getByTestId('split-view-shell')).toBeVisible();
+      await expect(page.getByTestId('paper-sheet').locator('svg.sc-scene-svg')).toBeVisible();
+    }
+
+    // 2. Direct Drag-and-Drop onto main app canvas (Qubit CSV, TapeStation Trace CSV, TapeStation XML)
+    await dispatchCanvasFileDrop(page, 'qubit_run.csv', E2E_QUBIT_CSV, 'text/csv');
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    await expect(page.getByTestId('toast-stack')).toContainText(/Qubit/i);
+    await expect(page.getByTestId('data-grid').locator('.excluded').first()).toBeVisible();
+
+    await dispatchCanvasFileDrop(page, 'tapestation_trace.csv', E2E_TAPESTATION_TRACE_CSV, 'text/csv');
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    await expect(page.getByTestId('paper-sheet').locator('svg.sc-scene-svg')).toContainText(/Size|FU/i);
+
+    await dispatchCanvasFileDrop(page, 'tapestation_rine.xml', E2E_TAPESTATION_XML, 'application/xml');
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    expect(
+      await page.getByTestId('paper-sheet').locator('svg.sc-scene-svg [data-role="reference-line"]').count(),
+    ).toBeGreaterThanOrEqual(1);
+
+    // 3. Command Palette entry opens Import Lab Instrument File wizard
+    await page.getByTestId('toolbar-cmdk-btn').click();
+    const cmdk = page.getByTestId('command-palette');
+    await expect(cmdk).toBeVisible();
+    await cmdk.getByTestId('command-palette-input').fill('Instrument');
+    await cmdk.getByTestId('cmdk-item-tool-import-instrument').click();
+    await expect(page.getByTestId('import-wizard-modal')).toBeVisible();
+    await page.keyboard.press('Escape');
+  });
+});
+
+test.describe('Bench-Instrument Import Wizard & Live Split View Layout Cleanliness (1280x800)', () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+
+  test('keeps ImportWizardModal & post-drop Live Split View unclipped with zero overflow and zero Prism Magic strings', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await waitForDagSettled(page);
+
+    await page.getByTestId('toolbar-import-btn').click();
+    const modal = page.getByTestId('import-wizard-modal');
+    await expect(modal).toBeVisible();
+    await modal.getByTestId('sample-seahorse').click();
+    await expect(modal.getByTestId('import-detected-instrument')).toBeVisible();
+    await expect(modal.getByTestId('import-instant-plot-btn')).toBeVisible();
+
+    // Check modal stays inside 1280x800 viewport with zero horizontal overflow
+    const modalBox = await modal.boundingBox();
+    expect(modalBox).not.toBeNull();
+    expect(modalBox!.x).toBeGreaterThanOrEqual(0);
+    expect(modalBox!.x + modalBox!.width).toBeLessThanOrEqual(1281);
+    expect(modalBox!.y).toBeGreaterThanOrEqual(0);
+    expect(modalBox!.y + modalBox!.height).toBeLessThanOrEqual(801);
+
+    const modalOverflow = await modal.evaluate((el) => el.scrollWidth > el.clientWidth + 2);
+    expect(modalOverflow, 'ImportWizardModal should not overflow horizontally at 1280x800').toBe(false);
+
+    // Verify zero "Prism Magic" strings inside the modal
+    const modalText = await modal.innerText();
+    expect(modalText.toLowerCase()).not.toContain('prism magic');
+
+    // Click Import & Plot Now -> verify clean Live Split View layout at 1280x800
+    await modal.getByTestId('import-instant-plot-btn').click();
+    await expect(modal).toBeHidden();
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    await assertCleanLayoutAndNoOverlap(page, '1280x800-instrument-split');
+
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    expect(bodyText.toLowerCase()).not.toContain('prism magic');
   });
 });

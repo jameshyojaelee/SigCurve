@@ -1,23 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  buildLayoutScene,
   buildPlotScene,
   DEFAULT_COLUMN_REPRESENTATION,
   evaluateWorkspace,
   type GuardrailDiagnostic,
 } from '@sigcurve/stat-core';
 import {
+  auditPublicationSvg,
   BIOTEK_GEN5_RAW_FIXTURE,
   buildAiSubscriptionContextPack,
   decodeNotionEmbedPayload,
+  detectInstrumentFile,
   encodeNotionEmbedPayload,
   exportReproducibleCodeBundle,
   exportRoCrateElnArchive,
+  exportSceneToSvg,
   FLOWCYTO_PZFX_HANDOFF_FIXTURE,
+  importInstrumentToWorkspace,
   QUANTSTUDIO_QPCR_RAW_FIXTURE,
   safeParseAiPatchResponse,
+  SAMPLE_INSTRUMENT_FILES,
+  SAMPLE_LIGHTCYCLER_CSV,
+  SAMPLE_TAPESTATION_TRACE_CSV,
+  SAMPLE_TAPESTATION_XML,
   serializeWorkspace,
   writePrismArchive,
+  type InstrumentId,
 } from '@sigcurve/stat-data';
 import { App } from '../src/App';
 import { AnalysisView } from '../src/components/AnalysisView';
@@ -459,7 +469,7 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     }
   });
 
-  it('supports Prism Magic style copy/apply, Clone Family Template, Linked Family lineage, 4-tab Code Studio, Pharma Analysis cards, and Subscription-First AI views', () => {
+  it('supports Style Copy copy/apply, Clone Family Template, Linked Family lineage, 4-tab Code Studio, Pharma Analysis cards, and Subscription-First AI views', () => {
     const multiWs = buildStudioFixture('showcase-multipanel');
     const sourceStyle = extractPlotStyle({
       ...multiWs.plots[0]!,
@@ -502,6 +512,8 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     expect(shellHtml).toContain('data-testid="inspector-magic-bar"');
     expect(shellHtml).toContain('data-testid="inspector-magic-copy"');
     expect(shellHtml).toContain('data-testid="canvas-magic-style"');
+    expect(shellHtml).toContain('Style Copy');
+    expect(shellHtml.toLowerCase()).not.toContain('prism magic');
     expect(shellHtml).toContain('data-testid="nav-info-toggle"');
     expect(shellHtml).toContain('Pharmacology &amp; Kinetics');
 
@@ -536,5 +548,105 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-panel-sub-ai"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-copy-context-btn"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-ollama-toggle"');
+    expect(analysisAndModalsHtml.toLowerCase()).not.toContain('prism magic');
+  });
+
+  it('auto-detects all 11 bench instruments + Trace/XML/LightCycler, renders zero-crash SSR Studio views & ImportWizard chips, and passes SVG audit', () => {
+    const allIds: readonly InstrumentId[] = [
+      'tapestation',
+      'qubit',
+      'nanodrop',
+      'biorad_cfx',
+      'quantstudio',
+      'seahorse',
+      'incucyte',
+      'bmg',
+      'biotek_gen5',
+      'softmax_pro',
+      'tecan_magellan',
+    ];
+
+    for (const id of allIds) {
+      const sample = SAMPLE_INSTRUMENT_FILES[id];
+      const detected = detectInstrumentFile(sample.content, sample.filename);
+      expect(detected?.matched, `Expected ${id} to match`).toBe(true);
+      expect(detected?.instrumentId).toBe(id);
+      expect(detected!.confidence).toBeGreaterThanOrEqual(0.8);
+
+      const imported = importInstrumentToWorkspace(sample.content, sample.filename, id);
+      const evalRes = evaluateWorkspace(imported.workspace);
+      expect(Object.keys(evalRes.errors), `DAG errors for ${id}`).toEqual([]);
+
+      const primaryPlot = imported.workspace.plots.find((p) => p.id === imported.primaryPlotId);
+      expect(primaryPlot, `Primary plot missing for ${id}`).toBeDefined();
+      const sourceTable = imported.workspace.tables.find((t) => t.id === primaryPlot!.sourceId);
+      expect(sourceTable, `Source table missing for ${id}`).toBeDefined();
+      const linkedResults = primaryPlot!.analysisIds
+        .map((aid) => evalRes.snapshot.results[aid])
+        .filter((r): r is NonNullable<typeof r> => Boolean(r));
+      const plotSvg = exportSceneToSvg(buildPlotScene(primaryPlot!, sourceTable!, linkedResults));
+      expect(auditPublicationSvg(plotSvg).valid, `Plot SVG audit failed for ${id}`).toBe(true);
+
+      if (imported.primaryLayoutId) {
+        const evaluatedWs = { ...imported.workspace, computedSnapshot: evalRes.snapshot };
+        const layout = evaluatedWs.layouts.find((l) => l.id === imported.primaryLayoutId)!;
+        const layoutSvg = exportSceneToSvg(buildLayoutScene(layout, evaluatedWs));
+        expect(auditPublicationSvg(layoutSvg).valid, `Layout SVG audit failed for ${id}`).toBe(true);
+      }
+
+      if (
+        id === 'tapestation' ||
+        id === 'qubit' ||
+        id === 'nanodrop' ||
+        id === 'seahorse' ||
+        id === 'incucyte' ||
+        id === 'biorad_cfx'
+      ) {
+        const appHtml = renderToStaticMarkup(<App initialWorkspace={imported.workspace} />);
+        expect(appHtml).toContain('data-testid="paper-sheet"');
+        expect(appHtml.toLowerCase()).not.toContain('prism magic');
+      }
+    }
+
+    // Specialized variants: TapeStation Trace CSV, TapeStation XML, LightCycler CSV
+    for (const variant of [
+      { id: 'tapestation' as const, name: 'trace.csv', content: SAMPLE_TAPESTATION_TRACE_CSV },
+      { id: 'tapestation' as const, name: 'rine.xml', content: SAMPLE_TAPESTATION_XML },
+      { id: 'biorad_cfx' as const, name: 'lightcycler.csv', content: SAMPLE_LIGHTCYCLER_CSV },
+    ]) {
+      const det = detectInstrumentFile(variant.content, variant.name);
+      expect(det?.instrumentId).toBe(variant.id);
+      const res = importInstrumentToWorkspace(variant.content, variant.name, variant.id);
+      expect(Object.keys(evaluateWorkspace(res.workspace).errors)).toEqual([]);
+    }
+
+    // ImportWizardModal & CommandPalette SSR verify all instrument chips & command entry
+    const doseWs = buildStudioFixture('dose-response-4pl');
+    const modalAndCmdHtml = renderToStaticMarkup(
+      <ToastProvider>
+        <StudioProvider initialWorkspace={doseWs}>
+          <ImportWizardModal close={() => {}} />
+          <CommandPalette open onClose={() => {}} />
+        </StudioProvider>
+      </ToastProvider>,
+    );
+    for (const chipId of [
+      'sample-tapestation',
+      'sample-qubit',
+      'sample-nanodrop',
+      'sample-seahorse',
+      'sample-incucyte',
+      'sample-biorad-cfx',
+      'sample-quantstudio',
+      'sample-biotek',
+      'sample-bmg',
+    ]) {
+      expect(modalAndCmdHtml).toContain(`data-testid="${chipId}"`);
+    }
+    expect(modalAndCmdHtml).toContain('SoftMax Pro');
+    expect(modalAndCmdHtml).toContain('Tecan Magellan');
+    expect(modalAndCmdHtml).toContain('data-testid="cmdk-item-tool-import-instrument"');
+    expect(modalAndCmdHtml).toContain('Import Lab Instrument File');
+    expect(modalAndCmdHtml.toLowerCase()).not.toContain('prism magic');
   });
 });

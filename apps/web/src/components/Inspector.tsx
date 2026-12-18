@@ -44,7 +44,7 @@ const PLOT_INSPECTOR_TABS: ReadonlyArray<{
     id: 'style',
     label: 'Style',
     testId: 'inspector-tab-style',
-    title: 'Plot style, Prism Magic formatting, error bars, palette, and annotations',
+    title: 'Plot style, Style Copy formatting, error bars, palette, and annotations',
   },
   {
     id: 'axes_fit',
@@ -907,7 +907,7 @@ function PlotInspector({
       <div ref={scrollRef} className="sc-inspector-scroll">
         {activeTab === 'style' && (
           <div key="tab-style" className="sc-view-enter">
-            {/* Prism "Magic" 1-Click Style Copy & Apply Control */}
+            {/* Style Copy: 1-Click Format Copy & Apply Control */}
             <div
               data-testid="inspector-magic-bar"
               style={{
@@ -925,7 +925,7 @@ function PlotInspector({
                   style={{ gap: 5, fontSize: 11, fontWeight: 600, color: 'var(--mute)', minWidth: 0 }}
                 >
                   <Icon name="wand" size={12} />
-                  <span>Magic</span>
+                  <span>Style Copy</span>
                   {s.copiedPlotStyle && (
                     <span className="sc-badge sc-badge-fit" style={{ fontSize: 9.5, padding: '1px 5px' }}>
                       Copied
@@ -957,7 +957,7 @@ function PlotInspector({
                     type="button"
                     className="sc-btn sc-btn-sm sc-btn-fit"
                     data-testid="inspector-magic-apply"
-                    title="Apply the copied Prism Magic style to this active graph"
+                    title="Apply the copied style to this active graph"
                     onClick={() => s.applyCopiedPlotStyle(plot.id)}
                   >
                     <Icon name="check" size={11} />
@@ -967,7 +967,7 @@ function PlotInspector({
                     type="button"
                     className="sc-btn sc-btn-sm sc-btn-primary"
                     data-testid="inspector-magic-apply-all"
-                    title={`Apply the copied Prism Magic style to all ${s.workspace.plots.length} graphs in this project`}
+                    title={`Apply the copied style to all ${s.workspace.plots.length} graphs in this project`}
                     onClick={() => s.applyCopiedPlotStyle('all')}
                   >
                     <Icon name="layers" size={11} />
@@ -2397,7 +2397,7 @@ function TableInspector({ table }: { table: DataTable }) {
           <button
             type="button"
             className="sc-btn sc-btn-sm"
-            title="Save table and workspace as GraphPad Prism 5–9 (.pzfx) XML"
+            title="Prism .pzfx / .prism table import/export — save tables as .pzfx (v5–9 XML)"
             onClick={() => downloadWorkspaceExport(s.workspace, 'pzfx')}
           >
             Export .pzfx
@@ -2405,7 +2405,7 @@ function TableInspector({ table }: { table: DataTable }) {
           <button
             type="button"
             className="sc-btn sc-btn-sm"
-            title="Save table and workspace as GraphPad Prism 10 (.prism) archive"
+            title="Prism .pzfx / .prism table import/export — save tables as .prism (v10 archive)"
             onClick={() => downloadWorkspaceExport(s.workspace, 'prism')}
           >
             Export .prism

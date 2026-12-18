@@ -6,6 +6,16 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  parseRfc4180,
+  SAMPLE_INSTRUMENT_FILES,
+  SAMPLE_LIGHTCYCLER_CSV,
+  SAMPLE_SEAHORSE_CSV,
+  SAMPLE_TAPESTATION_TRACE_CSV,
+  SAMPLE_TAPESTATION_XML,
+  writeXlsxWorkbook,
+  type InstrumentId,
+} from '@sigcurve/stat-data';
+import {
   ALL_SIGCURVE_TOOL_NAMES,
   CanvasWsBridge,
   createWsBridgeOrRelay,
@@ -711,7 +721,14 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
     }
   });
 
-  it('executes Prism Magic copy_graph_style, clone_family_template, pivot_tidy_csv, export_repro_bundle, and apply_ai_patch with security guards', async () => {
+  it('executes Style Copy copy_graph_style, clone_family_template, pivot_tidy_csv, export_repro_bundle, and apply_ai_patch with security guards', async () => {
+    // Legal hygiene: ensure tool metadata uses "Style Copy" and zero occurrences of "Prism Magic"
+    const copyStyleDef = SIGCURVE_TOOL_DEFINITIONS.find((t) => t.name === 'copy_graph_style');
+    expect(copyStyleDef?.description).toContain('Style Copy');
+    for (const def of SIGCURVE_TOOL_DEFINITIONS) {
+      expect(def.description.toLowerCase()).not.toContain('prism magic');
+    }
+
     const root = makeTempDir('sigcurve-mcp-v2-');
     const broadcasted: WsBridgeMessage[] = [];
     const mockBridge = {
@@ -749,7 +766,7 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
       expect(blankTable.series[0]!.subcolumns[0]!.every((v) => v === null)).toBe(true);
     }
 
-    // 2. copy_graph_style (Prism Magic: copy styled source plot onto target & 'all')
+    // 2. copy_graph_style (Style Copy: copy styled source plot onto target & 'all')
     const sourcePlotId = engine.getWorkspace().plots[0]!.id;
     const targetPlotId = cloneJson.clonedPlotIds[0] as string;
     const cfgSrc = await engine.executeTool('configure_plot', {
@@ -915,6 +932,129 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
     ]) {
       expect(activityTools.has(toolName), `Expected agent_activity broadcast for ${toolName}`).toBe(true);
     }
+  });
+
+  it('auto-detects and imports all 11 bench instruments + Trace/XML/LightCycler/Seahorse .xlsx via MCP import_file & renders valid publication SVGs', async () => {
+    const root = makeTempDir('sigcurve-mcp-instruments-');
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+
+    const allIds: readonly InstrumentId[] = [
+      'tapestation',
+      'qubit',
+      'nanodrop',
+      'biorad_cfx',
+      'quantstudio',
+      'seahorse',
+      'incucyte',
+      'bmg',
+      'biotek_gen5',
+      'softmax_pro',
+      'tecan_magellan',
+    ];
+
+    for (const id of allIds) {
+      const sample = SAMPLE_INSTRUMENT_FILES[id];
+      fs.writeFileSync(path.join(root, sample.filename), sample.content, 'utf8');
+
+      const res = await engine.executeTool('import_file', { filePath: sample.filename });
+      expect(res.isError, `import_file failed for ${id}: ${res.content[0]?.text}`).toBeUndefined();
+      const json = JSON.parse(String(res.content[0]!.text));
+      expect(json.detectedFormat).toBe(id);
+      expect(json.instrument.instrumentId).toBe(id);
+      expect(json.tableIds.length).toBeGreaterThanOrEqual(1);
+      expect(json.plotIds.length).toBeGreaterThanOrEqual(1);
+
+      const ws = engine.getWorkspace();
+      if (id === 'nanodrop') {
+        expect(json.layoutIds.length).toBeGreaterThanOrEqual(1);
+        const purityPlot = ws.plots.find((p) => p.referenceLines.length >= 2);
+        expect(purityPlot).toBeDefined();
+        expect(purityPlot!.referenceLines.map((r) => r.value)).toEqual(expect.arrayContaining([1.8, 2.0]));
+        const exported = await engine.executeTool('export_figure', {
+          filePath: 'figures/nanodrop-purity.svg',
+          plotId: purityPlot!.id,
+          format: 'svg',
+        });
+        expect(exported.isError).toBeUndefined();
+        const svg = fs.readFileSync(path.join(root, 'figures/nanodrop-purity.svg'), 'utf8');
+        expect(svg).toContain('data-role="reference-line"');
+        expect(svg).toContain('stroke-dasharray');
+      } else if (id === 'seahorse') {
+        expect(json.layoutIds.length).toBeGreaterThanOrEqual(1);
+        const ocrPlot = ws.plots.find((p) => p.referenceLines.length >= 3);
+        expect(ocrPlot).toBeDefined();
+        const exported = await engine.executeTool('export_figure', {
+          filePath: 'figures/seahorse-ocr.svg',
+          plotId: ocrPlot!.id,
+          format: 'svg',
+        });
+        expect(exported.isError).toBeUndefined();
+        const svg = fs.readFileSync(path.join(root, 'figures/seahorse-ocr.svg'), 'utf8');
+        expect(svg).toContain('data-role="reference-line"');
+        expect(svg).toMatch(/Oligo(mycin)?/);
+        const pngRes = await engine.executeTool('render_plot', {
+          layoutId: json.layoutIds[0],
+          dpi: 96,
+        });
+        expect(pngRes.isError).toBeUndefined();
+        expect(pngRes.content.some((c) => c.type === 'image' && c.mimeType === 'image/png')).toBe(true);
+      } else if (id === 'tapestation') {
+        expect(json.layoutIds.length).toBeGreaterThanOrEqual(1);
+        expect(json.instrument.autoExcludedCount).toBeGreaterThanOrEqual(1);
+      } else if (id === 'qubit') {
+        expect(json.instrument.autoExcludedCount).toBeGreaterThanOrEqual(1);
+      } else if (id === 'biorad_cfx') {
+        expect(json.instrument.autoExcludedCount).toBeGreaterThanOrEqual(1);
+        expect(ws.plots.some((p) => p.referenceLines.some((r) => r.value === 1))).toBe(true);
+      } else if (id === 'incucyte') {
+        expect(ws.analyses.some((a) => a.spec.kind === 'nonlinear_regression')).toBe(true);
+      }
+    }
+
+    // Specialized format variants + explicit instrumentId override + path traversal guard
+    fs.writeFileSync(path.join(root, 'tapestation-trace.csv'), SAMPLE_TAPESTATION_TRACE_CSV, 'utf8');
+    const traceRes = await engine.executeTool('import_file', {
+      filePath: 'tapestation-trace.csv',
+      instrumentId: 'tapestation',
+    });
+    expect(traceRes.isError).toBeUndefined();
+    expect(JSON.parse(String(traceRes.content[0]!.text)).detectedFormat).toBe('tapestation');
+    expect(engine.getWorkspace().tables[0]!.kind).toBe('xy');
+
+    fs.writeFileSync(path.join(root, 'tapestation.xml'), SAMPLE_TAPESTATION_XML, 'utf8');
+    const xmlRes = await engine.executeTool('import_file', { filePath: 'tapestation.xml' });
+    expect(xmlRes.isError).toBeUndefined();
+    expect(JSON.parse(String(xmlRes.content[0]!.text)).detectedFormat).toBe('tapestation');
+
+    fs.writeFileSync(path.join(root, 'lightcycler.csv'), SAMPLE_LIGHTCYCLER_CSV, 'utf8');
+    const lcRes = await engine.executeTool('import_file', { filePath: 'lightcycler.csv' });
+    expect(lcRes.isError).toBeUndefined();
+    expect(JSON.parse(String(lcRes.content[0]!.text)).detectedFormat).toBe('biorad_cfx');
+
+    const csvRows = parseRfc4180(SAMPLE_SEAHORSE_CSV, ',');
+    const xlsxRows = csvRows.map((row) =>
+      row.map((cell) => {
+        const trimmed = cell.trim();
+        if (trimmed === '') return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : trimmed;
+      }),
+    );
+    fs.writeFileSync(
+      path.join(root, 'seahorse-rate.xlsx'),
+      writeXlsxWorkbook({
+        sheets: [
+          { name: 'Assay Configuration', rows: [['Instrument', 'Seahorse XFe96']] },
+          { name: 'Rate', rows: xlsxRows },
+        ],
+      }),
+    );
+    const xlsxRes = await engine.executeTool('import_file', { filePath: 'seahorse-rate.xlsx' });
+    expect(xlsxRes.isError).toBeUndefined();
+    expect(JSON.parse(String(xlsxRes.content[0]!.text)).detectedFormat).toBe('seahorse');
+
+    const escapeRes = await engine.executeTool('import_file', { filePath: '../outside.csv' });
+    expect(escapeRes.isError).toBe(true);
   });
 });
 

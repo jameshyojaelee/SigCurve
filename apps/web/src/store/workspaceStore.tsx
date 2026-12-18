@@ -39,9 +39,12 @@ import {
 } from '@sigcurve/stat-core';
 import {
   applyAiPatchToWorkspace,
+  detectInstrumentFile,
+  importInstrumentToWorkspace,
   safeDeserializeWorkspace,
   safeParseAiPatchResponse,
   serializeWorkspace,
+  type InstrumentImportResult,
 } from '@sigcurve/stat-data';
 import { computeClient } from '../workers/computeClient';
 import {
@@ -192,7 +195,7 @@ function findLinkedPlotForTable(ws: SigCurveWorkspace, tableId: string): PlotSpe
 }
 
 // ============================================================================
-// Prism "Magic" (Format Copy / Apply Style), Clone Family & Linked Family Helpers
+// Style Copy (Format Copy / Apply Style), Clone Family & Linked Family Helpers
 // ============================================================================
 
 export function extractPlotStyle(plot: PlotSpec): Partial<PlotSpec> {
@@ -1096,7 +1099,16 @@ export interface StudioContextValue {
 
   // Workspace mutations
   loadFixture: (fixtureId: string) => void;
-  replaceWorkspace: (next: SigCurveWorkspace, summary?: string) => void;
+  replaceWorkspace: (
+    next: SigCurveWorkspace,
+    summary?: string,
+    options?: {
+      openSplitView?: boolean;
+      focusSection?: StudioSection;
+      focusId?: string;
+    },
+  ) => void;
+  openInstrumentImport: (result: InstrumentImportResult) => void;
   renameWorkspace: (name: string) => void;
   commitWorkspace: (
     updater: (prev: SigCurveWorkspace) => SigCurveWorkspace,
@@ -1127,7 +1139,7 @@ export interface StudioContextValue {
   critiqueAndFixActivePlot: () => void;
   handleDropFiles: (files: FileList | File[]) => Promise<void>;
 
-  // Prism "Magic" (Format Copy/Apply), Clone Family, Linked Family Highlight & AI Subscription Patch
+  // Style Copy (Format Copy/Apply), Clone Family, Linked Family Highlight & AI Subscription Patch
   copiedPlotStyle: Partial<PlotSpec> | null;
   copyPlotStyle: (plotId?: string) => void;
   applyCopiedPlotStyle: (target: string | 'all') => void;
@@ -1160,6 +1172,40 @@ function pickInitialSelection(ws: SigCurveWorkspace): { section: StudioSection; 
   if (ws.analyses[0]) return { section: 'analyses', id: ws.analyses[0].id };
   if (ws.layouts[0]) return { section: 'layouts', id: ws.layouts[0].id };
   return { section: 'tables', id: '' };
+}
+
+function formatInstrumentImportToast(result: InstrumentImportResult): string {
+  if (result.autoExcludedCount <= 0) {
+    return `Imported ${result.displayName} → Instant Plot`;
+  }
+  const activeDetails = result.workspace.tables.flatMap((t) =>
+    t.exclusions.filter((ex) => ex.active).map((ex) => `${ex.ruleDetail ?? ''} ${ex.reason}`),
+  );
+  const joined = activeDetails.join(' | ');
+  let flagKind = `QC flag${result.autoExcludedCount === 1 ? '' : 's'}`;
+  if (/out of range|too low|too high/i.test(joined)) {
+    flagKind = 'Out-of-Range';
+  } else if (/ovrflw|\bover\b|overflow|saturation|\*{4,}/i.test(joined)) {
+    flagKind = 'overflow';
+  } else if (/undetermined|\bn\/a\b|nan/i.test(joined)) {
+    flagKind = 'Undetermined';
+  } else if (/out of focus/i.test(joined)) {
+    flagKind = 'Out-of-Focus';
+  } else if (/alert|degraded|rin/i.test(joined)) {
+    flagKind = 'QC alert';
+  }
+  return `Imported ${result.displayName} → Instant Plot (${result.autoExcludedCount} ${flagKind} excluded)`;
+}
+
+function isExplicitWorkspaceOrPrismFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return (
+    lower.endsWith('.sigcurve.json') ||
+    lower.endsWith('.sigcurve') ||
+    lower.endsWith('.json') ||
+    lower.endsWith('.pzfx') ||
+    lower.endsWith('.prism')
+  );
 }
 
 function loadInitialWorkspace(): { workspace: SigCurveWorkspace; fixtureId: string } {
@@ -1378,6 +1424,29 @@ export function StudioProvider({
         void (async () => {
           for (const entry of entries) {
             const { name, bytes } = await readOpenedDesktopFile(entry);
+            if (!isExplicitWorkspaceOrPrismFile(name)) {
+              const detected = detectInstrumentFile(bytes, name);
+              if (detected && detected.matched && detected.confidence >= 0.7) {
+                const imported = importInstrumentToWorkspace(bytes, name, detected.instrumentId);
+                setWorkspace(imported.workspace);
+                setPast([]);
+                setFuture([]);
+                setActiveFixtureId('custom');
+                if (imported.workspace.computedSnapshot) {
+                  setSnapshot(imported.workspace.computedSnapshot);
+                }
+                setResolvedTables(
+                  Object.fromEntries(imported.workspace.tables.map((t) => [t.id, t])),
+                );
+                setSection('graphs');
+                setActiveId(imported.primaryPlotId || imported.workspace.plots[0]?.id || '');
+                setSplitViewState(true);
+                writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+                runEvaluation(imported.workspace);
+                notify(formatInstrumentImportToast(imported));
+                continue;
+              }
+            }
             const preview = previewImportFile(name, bytes);
             const ws = buildWorkspaceFromPreview(preview);
             setWorkspace(ws);
@@ -1729,20 +1798,54 @@ export function StudioProvider({
   );
 
   const replaceWorkspace = useCallback(
-    (next: SigCurveWorkspace, summary?: string) => {
+    (
+      next: SigCurveWorkspace,
+      summary?: string,
+      options?: {
+        openSplitView?: boolean;
+        focusSection?: StudioSection;
+        focusId?: string;
+      },
+    ) => {
       setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
       setFuture([]);
       setWorkspace(next);
       setActiveFixtureId('custom');
       setDismissedGuardrails(new Set());
-      const sel = pickInitialSelection(next);
+      if (next.computedSnapshot) {
+        setSnapshot(next.computedSnapshot);
+      }
+      setResolvedTables(Object.fromEntries(next.tables.map((t) => [t.id, t])));
+      const sel =
+        options?.focusSection && options?.focusId
+          ? { section: options.focusSection, id: options.focusId }
+          : pickInitialSelection(next);
       setSection(sel.section);
       setActiveId(sel.id);
       setSelectedElement(null);
+      if (options?.openSplitView && next.tables.length > 0) {
+        setSplitViewState(true);
+        writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+      }
       runEvaluation(next);
       if (summary) notify(summary);
     },
     [workspace, runEvaluation, notify],
+  );
+
+  const openInstrumentImport = useCallback(
+    (result: InstrumentImportResult) => {
+      const targetPlotId = result.primaryPlotId || result.workspace.plots[0]?.id;
+      const targetTableId = result.primaryTableId || result.workspace.tables[0]?.id;
+      setPendingImportPreview(null);
+      setActiveModal(null);
+      replaceWorkspace(result.workspace, formatInstrumentImportToast(result), {
+        openSplitView: true,
+        focusSection: targetPlotId ? 'graphs' : 'tables',
+        focusId: targetPlotId ?? targetTableId ?? '',
+      });
+    },
+    [replaceWorkspace],
   );
 
   const renameWorkspace = useCallback(
@@ -2027,6 +2130,14 @@ export function StudioProvider({
       const first = list[0];
       try {
         const bytes = new Uint8Array(await first.arrayBuffer());
+        if (!isExplicitWorkspaceOrPrismFile(first.name)) {
+          const detected = detectInstrumentFile(bytes, first.name);
+          if (detected && detected.matched && detected.confidence >= 0.7) {
+            const imported = importInstrumentToWorkspace(bytes, first.name, detected.instrumentId);
+            openInstrumentImport(imported);
+            return;
+          }
+        }
         const preview = previewImportFile(first.name, bytes);
         setPendingImportPreview(preview);
         setActiveModal('import-wizard');
@@ -2034,7 +2145,7 @@ export function StudioProvider({
         notify(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [notify],
+    [notify, openInstrumentImport],
   );
 
   const toggleStrictOffline = useCallback(
@@ -2124,7 +2235,7 @@ export function StudioProvider({
         return;
       }
       setCopiedPlotStyle(extractPlotStyle(sourcePlot));
-      notify(`Copied Prism Magic style from "${sourcePlot.name}"`);
+      notify(`Style Copy: copied style from "${sourcePlot.name}"`);
     },
     [section, activeId, splitPlot, notify],
   );
@@ -2132,7 +2243,7 @@ export function StudioProvider({
   const applyCopiedPlotStyle = useCallback(
     (target: string | 'all') => {
       if (!copiedPlotStyle) {
-        notify('Copy a graph style first (Prism Magic)');
+        notify('Copy a graph style first (Style Copy)');
         return;
       }
       const ws = workspaceRef.current;
@@ -2148,11 +2259,11 @@ export function StudioProvider({
             plots: prev.plots.map((p) => applyPlotStylePatch(p, copiedPlotStyle)),
           }),
           {
-            action: 'prism_magic_style',
-            summary: `Applied Prism Magic style to all ${count} graph${count === 1 ? '' : 's'}`,
+            action: 'style_copy',
+            summary: `Style Copy: applied style to all ${count} graph${count === 1 ? '' : 's'}`,
           },
         );
-        notify(`Applied Prism Magic style to all ${count} graph${count === 1 ? '' : 's'}`);
+        notify(`Style Copy: applied style to all ${count} graph${count === 1 ? '' : 's'}`);
         return;
       }
       const targetPlot = ws.plots.find((p) => p.id === target);
@@ -2166,12 +2277,12 @@ export function StudioProvider({
           plots: prev.plots.map((p) => (p.id === target ? applyPlotStylePatch(p, copiedPlotStyle) : p)),
         }),
         {
-          action: 'prism_magic_style',
+          action: 'style_copy',
           targetId: target,
-          summary: `Applied Prism Magic style to "${targetPlot.name}"`,
+          summary: `Style Copy: applied style to "${targetPlot.name}"`,
         },
       );
-      notify(`Applied Prism Magic style to "${targetPlot.name}"`);
+      notify(`Style Copy: applied style to "${targetPlot.name}"`);
     },
     [copiedPlotStyle, commitWorkspace, notify],
   );
@@ -2384,6 +2495,7 @@ export function StudioProvider({
       syncWorkspaceToWs,
       loadFixture,
       replaceWorkspace,
+      openInstrumentImport,
       renameWorkspace,
       commitWorkspace,
       activeTable,
@@ -2470,6 +2582,7 @@ export function StudioProvider({
       syncWorkspaceToWs,
       loadFixture,
       replaceWorkspace,
+      openInstrumentImport,
       renameWorkspace,
       commitWorkspace,
       activeTable,

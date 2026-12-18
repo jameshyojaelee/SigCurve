@@ -9,4 +9,5 @@
 export * from './catalogs/index.js';
 export * from './fixtures/index.js';
 export * from './codecs/index.js';
+export * from './codecs/instruments/index.js';
 export * from './export/index.js';

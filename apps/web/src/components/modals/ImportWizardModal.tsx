@@ -3,13 +3,19 @@ import type { DataTable } from '@sigcurve/stat-core';
 import {
   autoDetectTidyMapping,
   BIOTEK_GEN5_RAW_FIXTURE,
+  detectInstrumentFile,
   FLOWCYTO_PZFX_HANDOFF_FIXTURE,
+  importInstrumentToWorkspace,
   pivotTidyCsvToPrismTable,
   QUANTSTUDIO_QPCR_RAW_FIXTURE,
+  SAMPLE_INSTRUMENT_FILES,
   SAMPLE_TIDY_CSV_DOSE_RESPONSE,
   SAMPLE_TIDY_CSV_SUPERPLOT,
   SOFTMAX_PRO_RAW_FIXTURE,
   TECAN_MAGELLAN_RAW_FIXTURE,
+  type InstrumentFileDetectionMatch,
+  type InstrumentId,
+  type InstrumentImportResult,
   type LivakDdCtOptions,
   type TidyAutoDetectResult,
   type TidyColumnMapping,
@@ -26,16 +32,37 @@ import { useStudio } from '../../store/workspaceStore';
 import { fmtNum, Icon, Modal } from '../UI';
 
 const SUPPORTED_FORMATS = [
-  '.pzfx',
-  '.prism',
+  'TapeStation CSV/XML',
+  'Qubit CSV',
+  'NanoDrop TSV',
+  'Seahorse XF',
+  'Incucyte',
+  'Bio-Rad CFX',
+  'QuantStudio qPCR',
+  'BioTek Gen5',
+  'BMG',
+  '.pzfx / .prism',
   '.xlsx',
-  '.csv',
-  'Tidy R/pandas',
-  'Gen5',
-  'SoftMax',
-  'Tecan',
-  'QuantStudio',
+  'Tidy CSV',
 ];
+
+interface InstrumentPreviewState {
+  fileName: string;
+  detection: InstrumentFileDetectionMatch;
+  result: InstrumentImportResult;
+  detectMs: number;
+}
+
+function isExplicitWorkspaceOrPrismFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return (
+    lower.endsWith('.sigcurve.json') ||
+    lower.endsWith('.sigcurve') ||
+    lower.endsWith('.json') ||
+    lower.endsWith('.pzfx') ||
+    lower.endsWith('.prism')
+  );
+}
 
 const TIDY_KIND_LABELS: Record<TidyTargetKind, string> = {
   xy: 'XY (Dose / Kinetics)',
@@ -188,6 +215,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
   });
   const [error, setError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [instrumentPreview, setInstrumentPreview] = useState<InstrumentPreviewState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // QuantStudio qPCR ΔΔCt Livak Builder options
@@ -224,6 +252,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
 
   const applyPreview = (next: DryRunImportPreview) => {
     setError(null);
+    setInstrumentPreview(null);
     setWideFallbackTables(next.tables);
 
     if (next.detectedFormat === 'csv' && next.rawText) {
@@ -304,12 +333,112 @@ export function ImportWizardModal({ close }: { close: () => void }) {
     [tidyEnabled, preview],
   );
 
+  const inspectPayload = (
+    fileName: string,
+    payload: Uint8Array | string,
+    explicitAdapterId?: InstrumentId,
+  ) => {
+    setError(null);
+    if (!explicitAdapterId && isExplicitWorkspaceOrPrismFile(fileName)) {
+      applyPreview(previewImportFile(fileName, payload));
+      return;
+    }
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const detected = detectInstrumentFile(payload, fileName);
+    const detectMs = Math.max(
+      0.1,
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+    );
+    const matchedId =
+      explicitAdapterId ??
+      (detected && detected.matched && detected.confidence >= 0.7 ? detected.instrumentId : undefined);
+
+    if (matchedId) {
+      const instResult = importInstrumentToWorkspace(payload, fileName, matchedId);
+      const effectiveDetection: InstrumentFileDetectionMatch =
+        detected && detected.instrumentId === matchedId
+          ? detected
+          : {
+              matched: true,
+              confidence: 1,
+              summary: instResult.summary,
+              instrumentId: instResult.instrumentId,
+              displayName: instResult.displayName,
+              vendorHint: instResult.displayName,
+              category: instResult.category,
+              adapter: detected?.adapter as InstrumentFileDetectionMatch['adapter'],
+            };
+
+      // Preserve interactive QuantStudio ΔΔCt mapping controls and BioTek overflow readout
+      const legacyPreview =
+        matchedId === 'quantstudio' || matchedId === 'biotek_gen5'
+          ? previewImportFile(fileName, payload)
+          : null;
+
+      const nextPreview: DryRunImportPreview = {
+        fileName,
+        detectedFormat:
+          matchedId === 'quantstudio'
+            ? 'quantstudio_qpcr'
+            : matchedId === 'biotek_gen5' ||
+                matchedId === 'softmax_pro' ||
+                matchedId === 'tecan_magellan'
+              ? matchedId
+              : 'csv',
+        formatLabel: `${instResult.displayName} · ${instResult.recipeLabel}`,
+        workspace: instResult.workspace,
+        tables: legacyPreview?.qpcr ? legacyPreview.tables : instResult.workspace.tables,
+        warnings: instResult.warnings,
+        overflowWells: legacyPreview?.overflowWells ?? [],
+        qpcr: legacyPreview?.qpcr,
+      };
+
+      setInstrumentPreview({
+        fileName,
+        detection: effectiveDetection,
+        result: instResult,
+        detectMs,
+      });
+      setWideFallbackTables(nextPreview.tables);
+      setTidyDetect(null);
+      setTidyMapping(null);
+      setTidyEnabled(false);
+      setPreview(nextPreview);
+
+      if (nextPreview.qpcr) {
+        const defRef =
+          nextPreview.qpcr.targets.find((t) => /^(gapdh|actb|18s|rplp0|hprt1?)$/i.test(t)) ??
+          nextPreview.qpcr.targets[0] ??
+          '';
+        const defCal =
+          nextPreview.qpcr.samples.find((smp) => /^(untreated|control|ctrl|wt|vehicle)$/i.test(smp)) ??
+          nextPreview.qpcr.samples[0] ??
+          '';
+        setRefGene(defRef);
+        setCalibrator(defCal);
+      }
+      return;
+    }
+
+    applyPreview(previewImportFile(fileName, payload));
+  };
+
   const handleFiles = async (files: FileList | File[]) => {
     const file = Array.from(files)[0];
     if (!file) return;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      applyPreview(previewImportFile(file.name, bytes));
+      inspectPayload(file.name, bytes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const loadInstrumentSample = (id: InstrumentId) => {
+    try {
+      const sample = SAMPLE_INSTRUMENT_FILES[id];
+      inspectPayload(sample.filename, sample.content, id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -341,6 +470,38 @@ export function ImportWizardModal({ close }: { close: () => void }) {
       }
     }
   };
+
+  const commitInstantInstrumentPlot = () => {
+    if (!instrumentPreview) {
+      commitAsNewWorkspace();
+      return;
+    }
+    s.openInstrumentImport(instrumentPreview.result);
+    close();
+  };
+
+  const autoExcludedItems = useMemo(() => {
+    if (!instrumentPreview) return [];
+    const seen = new Set<string>();
+    const items: Array<{ id: string; tableName: string; detail: string }> = [];
+    for (const tbl of instrumentPreview.result.workspace.tables) {
+      for (const ex of tbl.exclusions) {
+        if (!ex.active) continue;
+        const detail = (ex.ruleDetail || ex.reason).trim();
+        const key = [
+          ex.reason.trim().toLowerCase(),
+          detail.toLowerCase(),
+          ex.cellRef.columnId,
+          ex.cellRef.subcolumnIndex,
+          ex.cellRef.rowIndex,
+        ].join('|');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ id: ex.id, tableName: tbl.name, detail });
+      }
+    }
+    return items;
+  }, [instrumentPreview]);
 
   const commitAsNewWorkspace = () => {
     if (!preview) return;
@@ -455,6 +616,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setDragOver(false);
           if (e.dataTransfer.files.length > 0) void handleFiles(e.dataTransfer.files);
         }}
@@ -462,7 +624,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
         <div className="sc-row" style={{ gap: 8 }}>
           <Icon name="upload" size={16} />
           <strong style={{ fontSize: 13, color: 'var(--ink)' }}>
-            {preview ? 'Drop another file to replace preview' : 'Drop a file or click to browse'}
+            {preview ? 'Drop another lab file to replace preview' : 'Drop any lab instrument export or table file'}
           </strong>
         </div>
         <div className="sc-row" style={{ flexWrap: 'wrap', justifyContent: 'center', gap: 5 }}>
@@ -476,7 +638,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
           ref={fileInputRef}
           type="file"
           hidden
-          accept=".sigcurve.json,.sigcurve,.json,.pzfx,.prism,.xlsx,.csv,.tsv,.txt"
+          accept=".sigcurve.json,.sigcurve,.json,.pzfx,.prism,.xlsx,.csv,.tsv,.txt,.xml"
           onChange={(e) => {
             if (e.target.files) {
               void handleFiles(e.target.files);
@@ -486,70 +648,139 @@ export function ImportWizardModal({ close }: { close: () => void }) {
         />
       </div>
 
-      {/* 1-Click Demo Sample Chips */}
-      <div className="sc-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-        <span className="sc-section-muted">Demo samples</span>
-        <button
-          type="button"
-          className="sc-chip"
-          data-testid="sample-tidy-csv"
-          title="Load long-format R/pandas tidy CSV and auto-pivot into a SuperPlot table"
-          onClick={() => applyPreview(previewImportFile('superplot-tidy-pandas.csv', SAMPLE_TIDY_CSV_SUPERPLOT))}
-        >
-          Load Tidy R/pandas Demo
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          data-testid="sample-tidy-dose-csv"
-          title="Load tidy R/pandas dose-response CSV and auto-pivot into an XY curve table"
-          onClick={() => applyPreview(previewImportFile('dose-response-tidy.csv', SAMPLE_TIDY_CSV_DOSE_RESPONSE))}
-        >
-          Tidy Dose–Response
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          data-testid="sample-flowcyto-pzfx"
-          title="Load GraphPad Prism .pzfx immunophenotyping table handoff"
-          onClick={() => applyPreview(previewImportFile('flowcyto-handoff.pzfx', FLOWCYTO_PZFX_HANDOFF_FIXTURE))}
-        >
-          FlowCyto .pzfx
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          data-testid="sample-quantstudio"
-          title="Load Thermo QuantStudio qPCR run with interactive Livak ΔΔCt controls"
-          onClick={() => applyPreview(previewImportFile('quantstudio-il6.txt', QUANTSTUDIO_QPCR_RAW_FIXTURE))}
-        >
-          QuantStudio qPCR
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          data-testid="sample-biotek"
-          title="Load BioTek Gen5 microplate ELISA export with overflow flagging"
-          onClick={() => applyPreview(previewImportFile('biotek-gen5-elisa.txt', BIOTEK_GEN5_RAW_FIXTURE))}
-        >
-          BioTek Gen5
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          title="Load Molecular Devices SoftMax Pro microplate export"
-          onClick={() => applyPreview(previewImportFile('softmax-pro-plate.txt', SOFTMAX_PRO_RAW_FIXTURE))}
-        >
-          SoftMax Pro
-        </button>
-        <button
-          type="button"
-          className="sc-chip"
-          title="Load Tecan Magellan microplate export"
-          onClick={() => applyPreview(previewImportFile('tecan-magellan.txt', TECAN_MAGELLAN_RAW_FIXTURE))}
-        >
-          Tecan Magellan
-        </button>
+      {/* 1-Click Synthetic Lab Instrument Demo Chips */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div className="sc-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+          <span className="sc-section-muted">Lab instruments</span>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-tapestation"
+            title="Load TapeStation CSV/XML RINe & Molarity QC export with dashed 7.0 QC threshold"
+            onClick={() => loadInstrumentSample('tapestation')}
+          >
+            TapeStation
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-qubit"
+            title="Load Qubit CSV fluorometry export with automatic Out-of-Range QC exclusion"
+            onClick={() => loadInstrumentSample('qubit')}
+          >
+            Qubit
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-nanodrop"
+            title="Load NanoDrop TSV export with Concentration + A260/A280 Purity (1.8 / 2.0 QC lines)"
+            onClick={() => loadInstrumentSample('nanodrop')}
+          >
+            NanoDrop
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-seahorse"
+            title="Load Seahorse XF Mito Stress export with Oligomycin, FCCP, Rot/AA injection lines"
+            onClick={() => loadInstrumentSample('seahorse')}
+          >
+            Seahorse XF
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-incucyte"
+            title="Load Incucyte live-cell confluence time-course with logistic growth curve fit"
+            onClick={() => loadInstrumentSample('incucyte')}
+          >
+            Incucyte
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-biorad-cfx"
+            title="Load Bio-Rad CFX qPCR Cq export with automatic Livak 2^-ΔΔCt fold-change"
+            onClick={() => loadInstrumentSample('biorad_cfx')}
+          >
+            Bio-Rad CFX
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-quantstudio"
+            title="Load QuantStudio qPCR run with interactive Livak ΔΔCt controls"
+            onClick={() => inspectPayload('quantstudio-il6.txt', QUANTSTUDIO_QPCR_RAW_FIXTURE, 'quantstudio')}
+          >
+            QuantStudio qPCR
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-biotek"
+            title="Load BioTek Gen5 microplate ELISA export with overflow flagging"
+            onClick={() => inspectPayload('biotek-gen5-elisa.txt', BIOTEK_GEN5_RAW_FIXTURE, 'biotek_gen5')}
+          >
+            BioTek Gen5
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-bmg"
+            title="Load BMG CLARIOstar / PHERAstar microplate export with overflow exclusion"
+            onClick={() => loadInstrumentSample('bmg')}
+          >
+            BMG Plate
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            title="Load SoftMax Pro microplate export"
+            onClick={() => inspectPayload('softmax-pro-plate.txt', SOFTMAX_PRO_RAW_FIXTURE, 'softmax_pro')}
+          >
+            SoftMax Pro
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            title="Load Tecan Magellan microplate export"
+            onClick={() => inspectPayload('tecan-magellan.txt', TECAN_MAGELLAN_RAW_FIXTURE, 'tecan_magellan')}
+          >
+            Tecan Magellan
+          </button>
+        </div>
+
+        <div className="sc-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+          <span className="sc-section-muted">Tables &amp; Prism</span>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-tidy-csv"
+            title="Load long-format R/pandas tidy CSV and auto-pivot into a SuperPlot table"
+            onClick={() => applyPreview(previewImportFile('superplot-tidy-pandas.csv', SAMPLE_TIDY_CSV_SUPERPLOT))}
+          >
+            Load Tidy R/pandas Demo
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-tidy-dose-csv"
+            title="Load tidy R/pandas dose-response CSV and auto-pivot into an XY curve table"
+            onClick={() => applyPreview(previewImportFile('dose-response-tidy.csv', SAMPLE_TIDY_CSV_DOSE_RESPONSE))}
+          >
+            Tidy Dose–Response
+          </button>
+          <button
+            type="button"
+            className="sc-chip"
+            data-testid="sample-flowcyto-pzfx"
+            title="Prism .pzfx / .prism table import/export — load FlowCyto .pzfx immunophenotyping table"
+            onClick={() => applyPreview(previewImportFile('flowcyto-handoff.pzfx', FLOWCYTO_PZFX_HANDOFF_FIXTURE))}
+          >
+            FlowCyto .pzfx
+          </button>
+        </div>
       </div>
 
       {error && <div className="sc-badge sc-badge-error">{error}</div>}
@@ -565,6 +796,85 @@ export function ImportWizardModal({ close }: { close: () => void }) {
             <span className="sc-badge">{preview.tables.length} table(s)</span>
           </div>
           <div className="sc-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {/* Auto-Detected Bench Instrument Banner + 1-Click Instant Plot CTA */}
+            {instrumentPreview && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--accent)',
+                  background: 'var(--active)',
+                }}
+              >
+                <div className="sc-spread" style={{ gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: '1 1 240px' }}>
+                    <div className="sc-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <span
+                        className="sc-badge sc-badge-success"
+                        data-testid="import-detected-instrument"
+                      >
+                        <Icon name="sparkle" size={11} />
+                        <span>
+                          Detected: {instrumentPreview.result.displayName} · Instant{' '}
+                          {instrumentPreview.result.category === 'nucleic_acid_qc' ? 'QC ' : ''}Plot Ready
+                        </span>
+                      </span>
+                      <span className="sc-badge sc-mono" style={{ fontSize: 10 }}>
+                        {Math.round(instrumentPreview.detection.confidence * 100)}% match ·{' '}
+                        {instrumentPreview.detectMs < 1
+                          ? '<1 ms'
+                          : `${instrumentPreview.detectMs.toFixed(1)} ms`}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 500 }}>
+                      {instrumentPreview.result.recipeLabel}
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--mute)' }}>
+                      {instrumentPreview.result.summary} ·{' '}
+                      {instrumentPreview.result.workspace.plots.length} plot(s)
+                      {instrumentPreview.result.workspace.layouts.length > 0
+                        ? ` · ${instrumentPreview.result.workspace.layouts.length} multi-panel layout`
+                        : ''}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-primary"
+                    data-testid="import-instant-plot-btn"
+                    title="Load this lab instrument workspace directly into Live Split View (Data + Live Plot)"
+                    onClick={commitInstantInstrumentPlot}
+                    style={{ flexShrink: 0 }}
+                  >
+                    <Icon name="graph" size={13} />
+                    <span>Import &amp; Plot Now →</span>
+                  </button>
+                </div>
+
+                {autoExcludedItems.length > 0 && (
+                  <div
+                    className="sc-badge sc-badge-warn"
+                    data-testid="import-qc-exclusions"
+                    style={{ whiteSpace: 'normal', alignSelf: 'flex-start', fontSize: 11 }}
+                  >
+                    <Icon name="warning" size={12} />
+                    <span>
+                      {autoExcludedItems.length} QC flag{autoExcludedItems.length === 1 ? '' : 's'} auto-excluded
+                      (non-destructive):{' '}
+                      {autoExcludedItems
+                        .slice(0, 4)
+                        .map((item) => item.detail)
+                        .join(' · ')}
+                      {autoExcludedItems.length > 4 ? ` (+${autoExcludedItems.length - 4} more)` : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Tidy Long-Format R / pandas CSV Auto-Pivot Mapper */}
             {preview.detectedFormat === 'csv' && tidyDetect && tidyMapping && (
               <div

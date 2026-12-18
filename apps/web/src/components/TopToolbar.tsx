@@ -167,9 +167,9 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     setOpenMenu(null);
     downloadWorkspaceExport(s.workspace, format);
     if (format === 'pzfx') {
-      s.notify('Exported GraphPad Prism 5–9 (.pzfx) file');
+      s.notify('Exported Prism .pzfx (v5–9) tables');
     } else if (format === 'prism') {
-      s.notify('Exported GraphPad Prism 10 (.prism) archive');
+      s.notify('Exported Prism .prism (v10) tables');
     } else {
       s.notify('Saved workspace (.sigcurve.json)');
     }
@@ -367,7 +367,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           className="sc-btn sc-btn-subtle"
           data-testid="toolbar-cmdk-btn"
           aria-label="Quick Actions (⌘K)"
-          title="Search commands, Prism Magic, analyses, and demos (⌘K)"
+          title="Search commands, Style Copy, analyses, and demos (⌘K)"
           style={{ gap: 5, padding: '0 7px' }}
           onClick={triggerCommandPalette}
         >
@@ -381,7 +381,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           type="button"
           className="sc-btn sc-btn-primary"
           data-testid="toolbar-import-btn"
-          title="Import Prism (.pzfx/.prism), Excel, Tidy CSV, or plate files"
+          title="Import lab instrument files (TapeStation, Qubit, NanoDrop, Seahorse, qPCR), Prism .pzfx / .prism tables, Excel, or Tidy CSV"
           onClick={() => {
             setOpenMenu(null);
             s.setActiveModal('import-wizard');
@@ -398,7 +398,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             className={`sc-btn ${openMenu === 'export' ? 'sc-btn-active' : ''}`}
             data-testid="toolbar-export-btn"
             aria-label="Export figure or workspace"
-            title="Export SVG, PDF, PNG, Prism (.pzfx/.prism), or SigCurve files"
+            title="Export SVG, PDF, PNG, Prism .pzfx / .prism tables, or SigCurve JSON"
             aria-haspopup="menu"
             aria-expanded={openMenu === 'export'}
             onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
@@ -460,7 +460,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                 </>
               )}
 
-              <div className="sc-popover-label">Workspace &amp; Prism Round-Trip</div>
+              <div className="sc-popover-label">Workspace &amp; Prism Table Export</div>
               <button
                 type="button"
                 role="menuitem"
@@ -480,12 +480,12 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                 role="menuitem"
                 className="sc-popover-item"
                 data-testid="export-menu-pzfx"
-                title="Save for GraphPad Prism 5–9 XML collaborators (.pzfx)"
+                title="Prism .pzfx / .prism table import/export — save tables as .pzfx (v5–9 XML)"
                 onClick={() => handleWorkspaceExport('pzfx')}
               >
                 <span className="sc-row" style={{ gap: 7 }}>
                   <Icon name="table" size={13} />
-                  <span>GraphPad Prism (5–9)</span>
+                  <span>Prism Tables (5–9)</span>
                 </span>
                 <span className="sc-section-muted">.pzfx</span>
               </button>
@@ -494,12 +494,12 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                 role="menuitem"
                 className="sc-popover-item"
                 data-testid="export-menu-prism"
-                title="Save for GraphPad Prism 10 collaborators (.prism)"
+                title="Prism .pzfx / .prism table import/export — save tables as .prism (v10 archive)"
                 onClick={() => handleWorkspaceExport('prism')}
               >
                 <span className="sc-row" style={{ gap: 7 }}>
                   <Icon name="table" size={13} />
-                  <span>GraphPad Prism 10</span>
+                  <span>Prism 10 Tables</span>
                 </span>
                 <span className="sc-section-muted">.prism</span>
               </button>

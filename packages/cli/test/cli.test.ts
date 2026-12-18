@@ -4,7 +4,16 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createDoseResponseWorkspace,
+  deserializeWorkspace,
+  parseRfc4180,
+  SAMPLE_INSTRUMENT_FILES,
+  SAMPLE_LIGHTCYCLER_CSV,
+  SAMPLE_SEAHORSE_CSV,
+  SAMPLE_TAPESTATION_TRACE_CSV,
+  SAMPLE_TAPESTATION_XML,
   serializeWorkspace,
+  writeXlsxWorkbook,
+  type InstrumentId,
 } from '@sigcurve/stat-data';
 import {
   ALL_AGENT_TARGETS,
@@ -578,5 +587,147 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
     const ctxStdoutJson = JSON.parse(ctxStdoutRes.stdout);
     expect(ctxStdoutJson.prompt).toContain('sigcurve-patch-v1');
     expect(typeof ctxStdoutJson.snapshot.reviewerScore).toBe('number');
+  });
+
+  it('auto-detects and processes all 11 bench instruments + Trace/XML/LightCycler/Seahorse .xlsx via inspect, convert, auto, and plot', async () => {
+    const dir = makeTempDir('sigcurve-cli-instruments-');
+    const allIds: readonly InstrumentId[] = [
+      'tapestation',
+      'qubit',
+      'nanodrop',
+      'biorad_cfx',
+      'quantstudio',
+      'seahorse',
+      'incucyte',
+      'bmg',
+      'biotek_gen5',
+      'softmax_pro',
+      'tecan_magellan',
+    ];
+
+    // 1. Auto-detect all 11 instrument exports via `sigcurve inspect`
+    for (const id of allIds) {
+      const sample = SAMPLE_INSTRUMENT_FILES[id];
+      const filePath = path.join(dir, sample.filename);
+      fs.writeFileSync(filePath, sample.content, 'utf8');
+
+      const insp = await execCli(['inspect', filePath, '--json']);
+      expect(insp.code, `inspect failed for ${id}: ${insp.stderr}`).toBe(EXIT_OK);
+      const inspJson = JSON.parse(insp.stdout);
+      expect(inspJson.detectedFormat).toBe(id);
+      expect(inspJson.instrument.instrumentId).toBe(id);
+      expect(inspJson.tables.length).toBeGreaterThanOrEqual(1);
+      expect(inspJson.plots.length).toBeGreaterThanOrEqual(1);
+      expect(inspJson.diagnostics.filter((d: { severity: string }) => d.severity === 'error')).toEqual([]);
+    }
+
+    // 2. Specialized variants: TapeStation Electropherogram Trace CSV, TapeStation XML, LightCycler CSV, Seahorse .xlsx
+    const tracePath = path.join(dir, 'tapestation_trace.csv');
+    fs.writeFileSync(tracePath, SAMPLE_TAPESTATION_TRACE_CSV, 'utf8');
+    const traceInsp = await execCli(['inspect', tracePath, '--json']);
+    expect(traceInsp.code).toBe(EXIT_OK);
+    expect(JSON.parse(traceInsp.stdout).detectedFormat).toBe('tapestation');
+
+    const xmlPath = path.join(dir, 'tapestation_rine.xml');
+    fs.writeFileSync(xmlPath, SAMPLE_TAPESTATION_XML, 'utf8');
+    const xmlInsp = await execCli(['inspect', xmlPath, '--json']);
+    expect(xmlInsp.code).toBe(EXIT_OK);
+    expect(JSON.parse(xmlInsp.stdout).detectedFormat).toBe('tapestation');
+
+    const lcPath = path.join(dir, 'lightcycler_cp.csv');
+    fs.writeFileSync(lcPath, SAMPLE_LIGHTCYCLER_CSV, 'utf8');
+    const lcInsp = await execCli(['inspect', lcPath, '--json']);
+    expect(lcInsp.code).toBe(EXIT_OK);
+    expect(JSON.parse(lcInsp.stdout).detectedFormat).toBe('biorad_cfx');
+
+    const csvRows = parseRfc4180(SAMPLE_SEAHORSE_CSV, ',');
+    const xlsxRows = csvRows.map((row) =>
+      row.map((cell) => {
+        const trimmed = cell.trim();
+        if (trimmed === '') return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : trimmed;
+      }),
+    );
+    const seahorseXlsxPath = path.join(dir, 'seahorse_mito_stress.xlsx');
+    fs.writeFileSync(
+      seahorseXlsxPath,
+      writeXlsxWorkbook({
+        sheets: [
+          { name: 'Assay Configuration', rows: [['Instrument', 'Seahorse XFe96']] },
+          { name: 'Rate', rows: xlsxRows },
+        ],
+      }),
+    );
+    const xlsxInsp = await execCli(['inspect', seahorseXlsxPath, '--json']);
+    expect(xlsxInsp.code).toBe(EXIT_OK);
+    const xlsxJson = JSON.parse(xlsxInsp.stdout);
+    expect(xlsxJson.detectedFormat).toBe('seahorse');
+    expect(xlsxJson.layouts).toBeGreaterThanOrEqual(1);
+
+    // 3. Explicit --instrument override + `sigcurve auto --apply` & `sigcurve convert` & `sigcurve render`
+    const featuredIds: readonly InstrumentId[] = [
+      'tapestation',
+      'qubit',
+      'nanodrop',
+      'seahorse',
+      'incucyte',
+      'biorad_cfx',
+    ];
+    for (const id of featuredIds) {
+      const sample = SAMPLE_INSTRUMENT_FILES[id];
+      const inPath = path.join(dir, sample.filename);
+      const outWsPath = path.join(dir, `${id}-auto.sigcurve.json`);
+      const autoRes = await execCli(['auto', inPath, '--apply', '--out', outWsPath, '--json']);
+      expect(autoRes.code, `auto failed for ${id}: ${autoRes.stderr}`).toBe(EXIT_OK);
+      const autoJson = JSON.parse(autoRes.stdout);
+      expect(autoJson.ok).toBe(true);
+      expect(autoJson.detectedFormat).toBe(id);
+      expect(autoJson.instrument.instrumentId).toBe(id);
+      expect(autoJson.plotsCount).toBeGreaterThanOrEqual(1);
+      expect(fs.existsSync(outWsPath)).toBe(true);
+
+      const convertedWsPath = path.join(dir, `${id}-converted.sigcurve.json`);
+      const convRes = await execCli([
+        'convert',
+        inPath,
+        convertedWsPath,
+        '--instrument',
+        id,
+        '--json',
+      ]);
+      expect(convRes.code, `convert failed for ${id}: ${convRes.stderr}`).toBe(EXIT_OK);
+      const convJson = JSON.parse(convRes.stdout);
+      expect(convJson.inputFormat).toBe(id);
+      const loadedWs = deserializeWorkspace(fs.readFileSync(convertedWsPath, 'utf8'));
+
+      // Verify instrument-specific reference lines, layouts & non-destructive QC exclusions
+      if (id === 'nanodrop') {
+        expect(loadedWs.layouts.length).toBeGreaterThanOrEqual(1);
+        const purityPlot = loadedWs.plots.find((p) => p.referenceLines.length >= 2);
+        expect(purityPlot).toBeDefined();
+        expect(purityPlot!.referenceLines.map((r) => r.value)).toEqual(expect.arrayContaining([1.8, 2.0]));
+      }
+      if (id === 'seahorse') {
+        expect(loadedWs.layouts.length).toBeGreaterThanOrEqual(1);
+        const ocrPlot = loadedWs.plots.find((p) => p.referenceLines.length >= 3);
+        expect(ocrPlot).toBeDefined();
+        expect(ocrPlot!.referenceLines.every((r) => r.axis === 'x')).toBe(true);
+        const svgOut = path.join(dir, 'seahorse.svg');
+        const rnd = await execCli(['plot', inPath, '--out', svgOut, '--json']);
+        expect(rnd.code).toBe(EXIT_OK);
+        const svgText = fs.readFileSync(svgOut, 'utf8');
+        expect(svgText).toContain('data-role="reference-line"');
+        expect(svgText).toContain('stroke-dasharray');
+      }
+      if (id === 'qubit') {
+        const totalExcl = loadedWs.tables.reduce((acc, t) => acc + t.exclusions.filter((e) => e.active).length, 0);
+        expect(totalExcl).toBeGreaterThanOrEqual(1);
+      }
+      if (id === 'biorad_cfx') {
+        const refPlot = loadedWs.plots.find((p) => p.referenceLines.some((r) => r.value === 1));
+        expect(refPlot).toBeDefined();
+      }
+    }
   });
 });

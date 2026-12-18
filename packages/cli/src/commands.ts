@@ -52,6 +52,7 @@ import {
   publishWorkspaceToNotion,
   type ElnExportOptions,
   type ElnFormat,
+  type InstrumentId,
   type NotionPlotAttachment,
   type TidyColumnMapping,
   type TidyTargetKind,
@@ -65,6 +66,7 @@ import {
   saveWorkspaceToPath,
   SIGCURVE_TOOL_DEFINITIONS,
   writeFileAtomicSafe,
+  type LoadedInstrumentMetadata,
 } from '@sigcurve/mcp-server';
 import {
   ALL_AGENT_TARGETS,
@@ -146,6 +148,7 @@ const VALUE_FLAGS = new Set([
   'batch-col',
   'goal',
   'assistant',
+  'instrument',
 ]);
 
 export interface ParsedCliArgs {
@@ -233,7 +236,13 @@ function flagNum(flags: Record<string, string | boolean>, key: string): number |
 function loadInputWorkspace(
   parsed: ParsedCliArgs,
   positionalIndex = 0,
-): { workspace: SigCurveWorkspace; sourceLabel: string; detectedFormat: string; warnings: string[] } {
+): {
+  workspace: SigCurveWorkspace;
+  sourceLabel: string;
+  detectedFormat: string;
+  warnings: string[];
+  instrument?: LoadedInstrumentMetadata;
+} {
   const fixtureId = flagStr(parsed.flags, 'fixture');
   if (fixtureId) {
     const ws = getFixtureWorkspace(fixtureId);
@@ -249,12 +258,14 @@ function loadInputWorkspace(
   }
   const loaded = loadWorkspaceFromPath(filePath, {
     tableKind: flagStr(parsed.flags, 'table-kind') as TableKind | undefined,
+    adapterId: flagStr(parsed.flags, 'instrument') as InstrumentId | undefined,
   });
   return {
     workspace: loaded.workspace,
     sourceLabel: path.resolve(filePath),
     detectedFormat: loaded.detectedFormat,
     warnings: loaded.warnings,
+    instrument: loaded.instrument,
   };
 }
 
@@ -393,15 +404,15 @@ function printHelp(io: CliIo): void {
       'Usage: sigcurve <command> [args] [flags]',
       '',
       'Commands:',
-      '  inspect <file>                         Inspect .sigcurve.json, .pzfx, .prism, .xlsx, CSV/TSV, or plate files',
-      '  auto <file> [--apply] [--out <ws>]     Deterministic assumption-aware auto-analysis + optimal publication plot',
+      '  inspect <file>                         Inspect .sigcurve.json, Prism .pzfx/.prism tables, .xlsx, CSV/TSV, or lab instrument files',
+      '  auto <file> [--apply] [--out <ws>]     Auto-detect lab instrument or run assumption-aware analysis + publication plot',
       '  audit <file> [--min-score 80]          Reviewer #2 integrity CI gate (exit 0 pass / 3 critical or < threshold)',
       '  analyze <file> --test <spec>           Run statistical tests, REML mixed models, survival, ROC, PCA + methods',
       '  fit <file> --model <eq>                Fit nonlinear regression (4PL/5PL/kinetics/global + profile CIs)',
       '  compare <file> --null <e1> --alt <e2>  Compare nonlinear models via extra-SS F-test and AICc',
       '  plot <file> --out <fig.svg|pdf|...>    Render publication SVG, PDF 1.4, EPS, or 300/600 DPI PNG/TIFF',
       '  batch <template.sigcurve.json> <in...> Apply template analyses & plots across multiple input files',
-      '  convert <in> <out>                     Lossless conversion across .sigcurve.json, .pzfx, .prism, .xlsx, .csv',
+      '  convert <in> <out>                     Convert lab instrument exports, .sigcurve.json, Prism .pzfx/.prism tables, .xlsx, .csv',
       '  eject <file> --lang r|python           Export standalone reproducible R or Python script',
       '  bundle <file> --out <repro.zip>        Export reproducible .zip (data.csv, R, Python, SVG, methods, batch, README)',
       '  pivot <tidy.csv> [--target <kind>]     Auto-pivot tidy R/pandas CSV to Prism xy|column|grouped|nested workspace',
@@ -449,11 +460,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
   switch (parsed.command) {
     case 'inspect': {
-      const { workspace, sourceLabel, detectedFormat, warnings } = loadInputWorkspace(parsed);
+      const { workspace, sourceLabel, detectedFormat, warnings, instrument } = loadInputWorkspace(parsed);
       const evalRes = evaluateWorkspace(workspace);
       const out = {
         source: sourceLabel,
         detectedFormat,
+        ...(instrument ? { instrument } : {}),
         schemaVersion: workspace.schemaVersion,
         id: workspace.id,
         name: workspace.name,
@@ -480,15 +492,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       emit(
         out,
         `SigCurve Inspect (${detectedFormat}): ${workspace.name}\n` +
+          (instrument
+            ? `  Instrument: ${instrument.displayName} · ${instrument.recipeLabel}${
+                instrument.autoExcludedCount > 0
+                  ? ` (${instrument.autoExcludedCount} QC flag(s) auto-excluded)`
+                  : ''
+              }\n`
+            : '') +
           `  Tables (${workspace.tables.length}): ${workspace.tables.map((t) => `${t.name} [${t.kind}]`).join(', ')}\n` +
-          `  Analyses: ${workspace.analyses.length} | Plots: ${workspace.plots.length} | Diagnostics: ${evalRes.snapshot.diagnostics.length}`,
+          `  Analyses: ${workspace.analyses.length} | Plots: ${workspace.plots.length} | Layouts: ${workspace.layouts.length} | Diagnostics: ${evalRes.snapshot.diagnostics.length}`,
       );
       return EXIT_OK;
     }
 
     case 'auto': {
-      const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const tableId = flagStr(parsed.flags, 'table') ?? workspace.tables[0]?.id;
+      const { workspace, sourceLabel, detectedFormat, instrument } = loadInputWorkspace(parsed);
+      const tableId = flagStr(parsed.flags, 'table') ?? instrument?.primaryTableId ?? workspace.tables[0]?.id;
       if (!tableId) {
         throw new CliError('Workspace contains no tables to auto-analyze', EXIT_ERROR);
       }
@@ -536,7 +555,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               summary,
               tableId: analysis.tableId,
               analysisId: analysis.analysisNode.id,
-              plotId: analysis.optimalPlotSpec.id,
+              plotId: instrument?.primaryPlotId ?? analysis.optimalPlotSpec.id,
               workspace: updatedWorkspace,
             },
           },
@@ -551,7 +570,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               summary,
               timestamp,
               tableId: analysis.tableId,
-              plotId: analysis.optimalPlotSpec.id,
+              plotId: instrument?.primaryPlotId ?? analysis.optimalPlotSpec.id,
             },
           },
           { host: parsed.wsHost, port: parsed.wsPort },
@@ -562,13 +581,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const out = {
         ok: true,
         source: sourceLabel,
+        detectedFormat,
+        ...(instrument ? { instrument } : {}),
         applied: shouldApply,
+        plotsCount: updatedWorkspace.plots.length,
+        layoutsCount: updatedWorkspace.layouts.length,
         ...(resolvedOutPath ? { outPath: resolvedOutPath } : {}),
         ...serializable,
       };
       emit(
         out,
-        `Auto-Analyze (${analysis.tableKind}): ${analysis.analysisName}\n` +
+        (instrument ? `Instrument: ${instrument.displayName} (${instrument.recipeLabel})\n` : '') +
+          `Auto-Analyze (${analysis.tableKind}): ${analysis.analysisName}\n` +
           `  Headline: ${analysis.headlineSummary}\n` +
           `  Rationale: ${analysis.rationale}\n` +
           (resolvedOutPath ? `  Saved workspace -> ${resolvedOutPath}\n` : '') +
@@ -953,6 +977,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const loaded = loadWorkspaceFromPath(inPath, {
         tableKind: flagStr(parsed.flags, 'table-kind') as TableKind | undefined,
+        adapterId: flagStr(parsed.flags, 'instrument') as InstrumentId | undefined,
       });
       const absOut = path.resolve(outPath);
       const saved = saveWorkspaceToPath(loaded.workspace, absOut, {
@@ -971,13 +996,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ok: true,
         input: path.resolve(inPath),
         inputFormat: loaded.detectedFormat,
+        ...(loaded.instrument ? { instrument: loaded.instrument } : {}),
         output: absOut,
         outputFormat: saved.format,
         tables: loaded.workspace.tables.length,
+        plots: loaded.workspace.plots.length,
+        layouts: loaded.workspace.layouts.length,
         bytesWritten: saved.bytesWritten,
         warnings: loaded.warnings,
       };
-      emit(out, `Converted ${loaded.detectedFormat} -> ${saved.format} (${absOut}, ${saved.bytesWritten} bytes)`);
+      emit(
+        out,
+        `Converted ${loaded.instrument ? `${loaded.instrument.displayName} (${loaded.detectedFormat})` : loaded.detectedFormat} -> ${saved.format} (${absOut}, ${saved.bytesWritten} bytes)`,
+      );
       return EXIT_OK;
     }
 

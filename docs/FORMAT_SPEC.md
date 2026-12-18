@@ -2,7 +2,7 @@
 
 > **Canonical Native Schema:** `.sigcurve.json` (`schemaVersion: "1.0.0"`)  
 > **Source of Truth:** [`packages/stat-core/src/schema/types.ts`](../packages/stat-core/src/schema/types.ts) & [`zod.ts`](../packages/stat-core/src/schema/zod.ts)  
-> **Interop Formats:** GraphPad Prism 5–9 (`.pzfx`), GraphPad Prism 10+ (`.prism`), Excel (`.xlsx`), CSV/TSV, Plate Readers / qPCR, FlowCyto `.pzfx`, Layered SVG, Vector PDF 1.4, EPS, PNG/TIFF
+> **Interop Formats:** Prism `.pzfx` (v5–9) & `.prism` (v10) table import/export, Excel (`.xlsx`), CSV/TSV, 11 Bench Instruments (TapeStation, Qubit, NanoDrop, Bio-Rad CFX, QuantStudio, Seahorse XF, Incucyte, BMG LABTECH, BioTek Gen5, SoftMax Pro, Tecan Magellan), FlowCyto `.pzfx`, Layered SVG, Vector PDF 1.4, EPS, PNG/TIFF
 
 ---
 
@@ -163,9 +163,11 @@ Each `AnalysisNode` (`{ id, name, sourceId, spec, enabled }`) specifies one of 1
 
 ---
 
-## 5. GraphPad Prism Interoperability (`.pzfx` & `.prism`)
+## 5. Prism `.pzfx` (v5–9) & `.prism` (v10) Table Import/Export
 
-### 5.1 GraphPad Prism 5–9 XML (`.pzfx`)
+SigCurve implements clean-room **Prism `.pzfx` (v5–9) & `.prism` (v10) table import/export** covering all 8 data table archetypes, replicate & summary subcolumns, row titles, info notes, and non-destructive `Excluded="1"` cell flags. Closed binary graph-style blobs are not parsed; SigCurve generates physical-mm publication plots directly from imported tables.
+
+### 5.1 Prism `.pzfx` (v5–9) XML Table Codec
 SigCurve reads and writes `.pzfx` XML files via a pure-TS, zero-XXE XML parser/serializer (DTD declarations and external entities are strictly rejected):
 - **XML Structure:** `<GraphPadPrismFile PrismXMLVersion="5.00">`, `<Info>` notes/constants, `<Table ID="..." TableType="...">`, `<Title>`, `<XColumn>`, `<RowTitlesColumn>`, `<YColumn Subcolumns="N">`, `<Subcolumn>`, and `<d Excluded="1">value</d>`.
 - **TableType Mapping:**
@@ -184,28 +186,37 @@ SigCurve reads and writes `.pzfx` XML files via a pure-TS, zero-XXE XML parser/s
 - **Exclusions:** `<d Excluded="1">42.7</d>` is imported non-destructively into `table.exclusions` with `source: "manual"` and `reason: "Imported excluded cell from Prism .pzfx"`, and re-emitted with `Excluded="1"` on export.
 - **FlowCyto `.pzfx` Handoff:** FlowCyto exports `PrismXMLVersion="5.00"`, `TableType="TwoWay"`, `<RowTitlesColumn>`, and padded `<YColumn Subcolumns="N">` blocks representing gated population percentages/MFIs across cohorts. SigCurve ingests FlowCyto `.pzfx` files directly as first-class `grouped` tables with zero reformatting.
 
-### 5.2 GraphPad Prism 10+ Archive (`.prism`)
-GraphPad Prism 10 replaced `.pzfx` with a ZIP archive container (`.prism`), breaking backward compatibility with Prism 5–9. SigCurve reads and writes `.prism` archives in pure TypeScript (`fflate`) across Browser, Desktop, CLI, and MCP:
+### 5.2 Prism `.prism` (v10) Archive Table Codec
+GraphPad Prism 10 replaced `.pzfx` with a ZIP archive container (`.prism`), breaking backward compatibility with Prism 5–9. SigCurve reads and writes `.prism` table archives in pure TypeScript (`fflate`) across Browser, Desktop, CLI, and MCP:
 - **Archive Layout:**
   - `document.json` — Project metadata, sheet registry, and version tags
   - `data/sheets/<sheetId>/sheet.json` — Sheet title, table type, subcolumn configuration, and notes
   - `data/tables/<tableId>/content.json` — Column/subcolumn definitions, format metadata, and excluded cell coordinates
   - `data/tables/<tableId>/data.csv` — Tabular numeric cell payload
 - **Schema Tolerance:** Defensive traversal handles minor Prism 10.0–10.4+ structural variations and falls back to scanning `data/tables/*/data.csv` if metadata pointers differ, while preserving unrecognized Prism metadata fields in `table.metadata`.
-- **Cross-Version Bridge:** `sigcurve convert study.prism legacy.pzfx` and `sigcurve convert legacy.pzfx study.prism` convert losslessly in both directions.
+- **Cross-Version Table Bridge:** `sigcurve convert study.prism legacy.pzfx` and `sigcurve convert legacy.pzfx study.prism` convert table data, subcolumns, notes, and exclusions cleanly in both directions.
 
 ---
 
-## 6. Tabular, Plate Reader & qPCR Parsers
+## 6. Tabular & 11 Auto-Detecting Bench Instrument Parsers
 
-| Format / Instrument | Detection Signature | Key Parsing Guarantees |
+All 11 bench instrument adapters implement `InstrumentAdapter` (`detect()` + `parse()`) in `@sigcurve/stat-data`, returning a complete, DAG-validated `SigCurveWorkspace` with ready-to-render plots/layouts and non-destructive `CellExclusion` flags:
+
+| Format / Instrument | Detection Signature | Key Parsing &amp; Drop-to-Plot Guarantees |
 | :--- | :--- | :--- |
 | **Excel `.xlsx`** | ZIP OOXML (`xl/workbook.xml`, `xl/sharedStrings.xml`, `xl/worksheets/*.xml`) | Pure-TS `fflate` + safe XML parser; multi-sheet support; **explicitly preserves string headers (`SEPT7`, `MARCH1`, `OCT4`) without Excel date mangling** |
-| **CSV / TSV** | Extension or delimiter frequency analysis (`,`, `\t`, `;`) | RFC 4180 quoted fields, BOM stripping, European decimal-comma (`1,234` vs `12,5`) auto-detection |
-| **BioTek Gen5** | `Read N:wavelength` / `Software Version` / 96- or 384-well `A–H` / `A–P` grid matrices | Multi-read / multi-wavelength extraction; automatically flags `OVRFLW` saturated wells as candidate non-destructive exclusions |
-| **Molecular Devices SoftMax Pro** | `##BLOCKS=` header and `~End` block terminators | Preserves multi-block plate reads, kinetic reads, and wavelength metadata |
-| **Tecan Magellan / i-control** | Well-coordinate / cycle-time CSV or Excel plate tables | Extracts endpoint grids and kinetic time-series directly into `xy` or `grouped` tables |
-| **Thermo Fisher QuantStudio qPCR** | `[Results]` / `[Amplification Data]` sections with `Well`, `Sample Name`, `Target Name`, `CT` / `Cq` | Parses `Undetermined` safely as `null`; pairs directly with the built-in **Livak $\Delta\Delta C_t$** transform (`ddCt`) for normalized fold-change output |
+| **CSV / TSV** | Extension or delimiter frequency analysis (`,`, `\t`, `;`) | RFC 4180 quoted fields, BOM stripping, European decimal-comma (`1,234` vs `12,5`) auto-detection, Tidy R/pandas long-to-Prism auto-pivot |
+| **1. Agilent TapeStation** | `RINe` / `DIN` / `Region Molarity` / `Sample Description` (`.csv`/`.xml`) or `Size [bp]` + `FU` trace | Generates RINe/DIN QC plot (dashed `7.0` threshold, degraded flags) + Conc./Molarity tables, or overlaid XY electropherogram trace |
+| **2. Thermo Fisher Qubit** | `Original Sample Conc.` / `Qubit Tube Conc.` / `Assay Name` (`.csv`) | Groups replicates, converts `Out of Range` / `Too Low` / `Too High` into non-destructive exclusions, outputs `points_mean_sd` concentration plot + stats |
+| **3. Thermo Fisher NanoDrop** | `Nucleic Acid` + `A260/A280` (`260/280`) + `A260/A230` (`.tsv`/`.csv`) | Creates Concentration + Purity tables and a **2-panel publication layout** with dashed `1.8` &amp; `2.0` `A260/A280` QC lines and low-purity warnings |
+| **4. Bio-Rad CFX / LightCycler** | `Well`, `Fluor`, `Target`, `Sample`, `Cq` or `Pos`, `Name`, `Cp` (`.csv`) | Excludes `N/A`/`NaN`/`Undetermined`, auto-detects housekeeping gene &amp; control group, computes Livak $2^{-\Delta\Delta C_t}$ fold-change plot + stats |
+| **5. Thermo Fisher QuantStudio** | `[Results]` / `[Amplification Data]` sections with `Well`, `Sample Name`, `Target Name`, `CT` / `Cq` | Parses `Undetermined` safely as `null`; pairs directly with the built-in **Livak $\Delta\Delta C_t$** transform (`ddCt`) for normalized fold-change output |
+| **6. Agilent Seahorse XF** | `OCR` + `ECAR` + `Measurement`/`Time` + `Group` (`.xlsx` or `.csv`) | Generates a **2-panel Nature 2-col layout**: XY OCR kinetic trace with dashed `Oligomycin`, `FCCP`, `Rot/AA` lines + Basal/ATP-Linked/Maximal/Spare Capacity grouped metrics |
+| **7. Sartorius Incucyte** | `Elapsed` + time-series replicate columns (`Confluence` / `Phase` / `Green` / `Red`) (`.txt`/`.csv`) | Outputs an XY kinetic growth curve (`Elapsed Time (h)` vs `Confluence (%)`, Mean ± SD) with automatic logistic/sigmoidal growth fit |
+| **8. BMG LABTECH** | `User:` / `Test Name:` / `BMG` / `CLARIOstar` / `PHERAstar` / `Chromatic` (`.csv`/`.txt`) | Extracts 96/384-well grids or tables, converts `OVER`/`OVRFLW`/`*****` into non-destructive exclusions, renders grouped `points_mean_sd` plot |
+| **9. BioTek Gen5** | `Read N:wavelength` / `Software Version` / 96- or 384-well `A–H` / `A–P` grid matrices | Multi-read / multi-wavelength extraction; automatically flags `OVRFLW` saturated wells as candidate non-destructive exclusions |
+| **10. Molecular Devices SoftMax Pro** | `##BLOCKS=` header and `~End` block terminators | Preserves multi-block plate reads, kinetic reads, and wavelength metadata |
+| **11. Tecan Magellan / i-control** | Well-coordinate / cycle-time CSV or Excel plate tables | Extracts endpoint grids and kinetic time-series directly into `xy` or `grouped` tables |
 
 ---
 

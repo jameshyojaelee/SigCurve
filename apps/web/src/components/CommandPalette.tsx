@@ -645,23 +645,23 @@ export function CommandPalette({
       {
         id: 'magic-copy-style',
         group: 'Tools & Export',
-        label: 'Prism Magic: Copy Graph Style',
+        label: 'Style Copy: Copy Graph Style',
         subtitle: 'Copy palette, representation, error bars, font, dimensions & legend style',
-        badge: s.copiedPlotStyle ? 'Copied' : 'Magic',
+        badge: s.copiedPlotStyle ? 'Copied' : 'Style Copy',
         icon: 'wand',
-        keywords: 'prism magic copy graph style format painter palette font error bar legend',
+        keywords: 'style copy graph format painter palette font error bar legend',
         run: () => s.copyPlotStyle(),
       },
       {
         id: 'magic-apply-all',
         group: 'Tools & Export',
-        label: 'Prism Magic: Apply Style to All Graphs',
+        label: 'Style Copy: Apply Style to All Graphs',
         subtitle: s.copiedPlotStyle
-          ? 'Unify every graph in this workspace with the copied Prism Magic style'
+          ? 'Unify every graph in this workspace with the copied style'
           : 'Copy a graph style first, then unify every graph in 1 click',
-        badge: s.copiedPlotStyle ? 'Ready' : 'Magic',
+        badge: s.copiedPlotStyle ? 'Ready' : 'Style Copy',
         icon: 'wand',
-        keywords: 'prism magic apply style all graphs unify consistent format painter',
+        keywords: 'style copy apply all graphs unify consistent format painter',
         run: () => s.applyCopiedPlotStyle('all'),
       },
       {
@@ -697,27 +697,27 @@ export function CommandPalette({
       {
         id: 'export-pzfx',
         group: 'Tools & Export',
-        label: 'Save As GraphPad Prism (.pzfx)',
-        subtitle: 'Export lossless GraphPad Prism 5–9 XML file for collaborators',
+        label: 'Export Prism .pzfx Tables (v5–9)',
+        subtitle: 'Prism .pzfx / .prism table import/export — save data tables as .pzfx XML',
         badge: '.pzfx',
         icon: 'download',
-        keywords: 'save export graphpad prism pzfx xml 5 6 7 8 9 roundtrip',
+        keywords: 'save export prism pzfx table xml 5 6 7 8 9 roundtrip',
         run: () => {
           downloadWorkspaceExport(s.workspace, 'pzfx');
-          toast.success('Exported GraphPad Prism 5–9 (.pzfx)');
+          toast.success('Exported Prism .pzfx (v5–9) tables');
         },
       },
       {
         id: 'export-prism',
         group: 'Tools & Export',
-        label: 'Save As GraphPad Prism 10 (.prism)',
-        subtitle: 'Export lossless GraphPad Prism 10 archive for collaborators',
+        label: 'Export Prism .prism Tables (v10)',
+        subtitle: 'Prism .pzfx / .prism table import/export — save data tables as .prism archive',
         badge: '.prism',
         icon: 'download',
-        keywords: 'save export graphpad prism 10 archive zip roundtrip',
+        keywords: 'save export prism 10 table archive zip roundtrip',
         run: () => {
           downloadWorkspaceExport(s.workspace, 'prism');
-          toast.success('Exported GraphPad Prism 10 (.prism)');
+          toast.success('Exported Prism .prism (v10) tables');
         },
       },
       {
@@ -754,12 +754,22 @@ export function CommandPalette({
         run: () => s.critiqueAndFixActivePlot(),
       },
       {
+        id: 'tool-import-instrument',
+        group: 'Tools & Export',
+        label: 'Import Lab Instrument File (TapeStation / Qubit / NanoDrop / Seahorse / qPCR)',
+        subtitle: 'Drop TapeStation CSV/XML, Qubit CSV, NanoDrop TSV, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio, or plate reader files for instant plots',
+        badge: 'Instant Plot',
+        icon: 'upload',
+        keywords: 'import lab instrument tapestation qubit nanodrop seahorse xf incucyte biorad cfx quantstudio qpcr bmg biotek gen5 softmax tecan instant plot',
+        run: () => s.setActiveModal('import-wizard'),
+      },
+      {
         id: 'tool-import',
         group: 'Tools & Export',
-        label: 'Import File / Prism Migration',
-        subtitle: '.pzfx, .prism, .xlsx, .csv, Gen5, SoftMax, Tecan & QuantStudio',
+        label: 'Import File / Prism .pzfx & .prism Tables',
+        subtitle: 'Prism .pzfx / .prism table import/export, .xlsx, Tidy CSV, and 11 bench instruments',
         icon: 'upload',
-        keywords: 'import open upload prism pzfx excel csv plate reader qpcr migration',
+        keywords: 'import open upload prism pzfx table excel csv plate reader qpcr migration',
         run: () => s.setActiveModal('import-wizard'),
       },
       {
