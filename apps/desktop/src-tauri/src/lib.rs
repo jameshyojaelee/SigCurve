@@ -17,10 +17,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use vault::{VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
-    allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
+    allowed_origin_patterns, default_desktop_runtime_path, generate_handoff_token,
+    HandoffFocusCallback, WsBridgeConfig, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST,
+    DEFAULT_WS_PORT, MAX_WS_CLIENTS,
 };
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -30,6 +32,14 @@ pub const MAX_OPENED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub struct OpenedFileEntry {
     pub path: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRuntimeInfo {
+    pub running: bool,
+    pub ws_url: String,
+    pub runtime_file_path: String,
 }
 
 fn default_vault_root() -> PathBuf {
@@ -264,6 +274,7 @@ pub fn is_supported_sigcurve_file(path: &Path) -> bool {
         None => return false,
     };
     name.ends_with(".sigcurve.json")
+        || name.ends_with(".sigcurve-handoff.json")
         || name.ends_with(".sigcurve")
         || name.ends_with(".pzfx")
         || name.ends_with(".prism")
@@ -632,6 +643,39 @@ impl DesktopState {
     /// Reads bytes of a file ONLY if it was explicitly allowlisted via OS open events or startup args.
     /// Canonicalizes first, validates extension after canonicalization, opens once, and caps reads
     /// at `MAX_OPENED_FILE_BYTES` via `Read::take`.
+    pub fn get_handoff_runtime_info(&self) -> Result<HandoffRuntimeInfo, String> {
+        let guard = self
+            .ws_bridge
+            .lock()
+            .map_err(|_| "failed to lock ws_bridge state".to_string())?;
+        if let Some(handle) = guard.as_ref() {
+            let st = handle.status();
+            let rt_path = handle
+                .runtime_file_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| default_desktop_runtime_path().display().to_string());
+            Ok(HandoffRuntimeInfo {
+                running: st.running,
+                ws_url: st.url,
+                runtime_file_path: rt_path,
+            })
+        } else {
+            Ok(HandoffRuntimeInfo {
+                running: false,
+                ws_url: format!("ws://{DEFAULT_WS_HOST}:{DEFAULT_WS_PORT}"),
+                runtime_file_path: default_desktop_runtime_path().display().to_string(),
+            })
+        }
+    }
+
+    pub fn shutdown_ws_bridge(&self) {
+        if let Ok(mut guard) = self.ws_bridge.lock() {
+            if let Some(mut handle) = guard.take() {
+                handle.shutdown();
+            }
+        }
+    }
+
     pub fn read_opened_file(&self, path: &str) -> Result<Vec<u8>, String> {
         self.read_opened_file_with_limit(path, MAX_OPENED_FILE_BYTES)
     }
@@ -931,6 +975,15 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn get_handoff_runtime_info(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<HandoffRuntimeInfo, String> {
+        require_main_window(&window)?;
+        state.get_handoff_runtime_info()
+    }
+
+    #[tauri::command]
     pub fn get_strict_offline(
         window: tauri::WebviewWindow,
         state: tauri::State<'_, IntegrationState>,
@@ -1053,8 +1106,26 @@ pub fn run() {
                     let _ = state.set_vault_root(&vault_dir);
                 }
 
-                // Start embedded localhost WS bridge on :47841
-                let handle = tauri::async_runtime::block_on(WsBridgeHandle::start(DEFAULT_WS_PORT));
+                // Start embedded localhost WS bridge on :47841 with authenticated handoff token,
+                // foreground focus callback, and owner-only ~/.sigcurve/desktop-runtime.json discovery file.
+                let focus_app = app.handle().clone();
+                let on_handoff_focus: HandoffFocusCallback = Arc::new(move || {
+                    if let Some(win) = focus_app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                });
+                let bridge_config = WsBridgeConfig {
+                    max_clients: MAX_WS_CLIENTS,
+                    handoff_token: generate_handoff_token(),
+                    on_handoff_focus: Some(on_handoff_focus),
+                    runtime_file_path: Some(default_desktop_runtime_path()),
+                };
+                let handle = tauri::async_runtime::block_on(WsBridgeHandle::start_with_config(
+                    DEFAULT_WS_PORT,
+                    bridge_config,
+                ));
                 if let Ok(bridge) = handle {
                     if let Ok(mut guard) = state.ws_bridge.lock() {
                         *guard = Some(bridge);
@@ -1081,6 +1152,7 @@ pub fn run() {
                 commands::detect_agent_configs,
                 commands::ws_bridge_status,
                 commands::ws_bridge_broadcast,
+                commands::get_handoff_runtime_info,
                 commands::get_strict_offline,
                 commands::set_strict_offline,
                 commands::notion_api_request,
@@ -1094,19 +1166,29 @@ pub fn run() {
             .expect("error while building SigCurve desktop application");
 
         app.run(|app_handle, event| {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if let tauri::RunEvent::Opened { urls } = event {
-                let state = app_handle.state::<DesktopState>();
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        if let Ok(entry) = state.allowlist_opened_file(&path) {
-                            let _ = app_handle.emit("sigcurve:open-file", &entry);
+            match event {
+                tauri::RunEvent::Exit => {
+                    let state = app_handle.state::<DesktopState>();
+                    state.shutdown_ws_bridge();
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                tauri::RunEvent::Opened { urls } => {
+                    let state = app_handle.state::<DesktopState>();
+                    for url in urls {
+                        if let Ok(path) = url.to_file_path() {
+                            if let Ok(entry) = state.allowlist_opened_file(&path) {
+                                let _ = app_handle.emit("sigcurve:open-file", &entry);
+                            }
                         }
                     }
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
                 }
+                _ => {}
             }
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            let _ = (app_handle, event);
         });
     }
 
@@ -1482,5 +1564,46 @@ mod tests {
             assert!(write_export_file_safe(&link_path, b"PWN").is_err());
             assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
         }
+    }
+
+    #[test]
+    fn allows_sigcurve_handoff_json_and_exposes_safe_runtime_info_without_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff_file = dir.path().join("flowcyto-study.sigcurve-handoff.json");
+        let plain_json = dir.path().join("random.json");
+        fs::write(
+            &handoff_file,
+            br#"{"protocol":"sigcurve-handoff-v1","sourceApp":"FlowCyto"}"#,
+        )
+        .unwrap();
+        fs::write(&plain_json, b"{}").unwrap();
+
+        assert!(is_supported_sigcurve_file(&handoff_file));
+        assert!(is_supported_sigcurve_file(Path::new(
+            "/Users/lab/.sigcurve/inbox/FLOWCYTO-01.SIGCURVE-HANDOFF.JSON"
+        )));
+        assert!(!is_supported_sigcurve_file(&plain_json));
+
+        let state = DesktopState::default();
+        let entry = state.allowlist_opened_file(&handoff_file).unwrap();
+        assert_eq!(entry.name, "flowcyto-study.sigcurve-handoff.json");
+        assert!(state.allowlist_opened_file(&plain_json).is_err());
+
+        let bytes = state.read_opened_file(&entry.path).unwrap();
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("sigcurve-handoff-v1"));
+
+        let info = state.get_handoff_runtime_info().unwrap();
+        assert!(!info.running);
+        assert!(info.ws_url.starts_with("ws://127.0.0.1:"));
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("running").is_some());
+        assert!(json.get("wsUrl").is_some());
+        assert!(json.get("runtimeFilePath").is_some());
+        assert!(
+            json.get("handoffToken").is_none(),
+            "get_handoff_runtime_info must never expose raw handoffToken"
+        );
     }
 }

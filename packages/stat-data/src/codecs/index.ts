@@ -9,4 +9,5 @@ export * from './pzfx.js';
 export * from './prism.js';
 export * from './xlsx.js';
 export * from './plates.js';
+export * from './handoff.js';
 export * from './instruments/index.js';

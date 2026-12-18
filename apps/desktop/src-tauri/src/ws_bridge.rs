@@ -1,9 +1,14 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, OwnedSemaphorePermit, Semaphore};
@@ -22,6 +27,203 @@ pub const WS_BROADCAST_CAPACITY: usize = 32;
 pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+static RUNTIME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub type HandoffFocusCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopRuntimeFile {
+    pub version: String,
+    pub pid: u32,
+    pub ws_url: String,
+    pub handoff_token: String,
+}
+
+#[derive(Clone)]
+pub struct WsBridgeConfig {
+    pub max_clients: usize,
+    pub handoff_token: String,
+    pub on_handoff_focus: Option<HandoffFocusCallback>,
+    pub runtime_file_path: Option<PathBuf>,
+}
+
+impl Default for WsBridgeConfig {
+    fn default() -> Self {
+        Self {
+            max_clients: MAX_WS_CLIENTS,
+            handoff_token: generate_handoff_token(),
+            on_handoff_focus: None,
+            runtime_file_path: None,
+        }
+    }
+}
+
+/// Generates a cryptographically random 32-byte (64 lowercase hex characters) handoff token.
+pub fn generate_handoff_token() -> String {
+    let mut bytes = [0u8; 32];
+    let mut filled = false;
+
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                filled = true;
+            }
+        }
+    }
+
+    if !filled {
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        for chunk_idx in 0..4 {
+            let state = RandomState::new();
+            let mut hasher = state.build_hasher();
+            hasher.write_u128(now_nanos);
+            hasher.write_u32(pid);
+            hasher.write_usize(chunk_idx);
+            let val = hasher.finish().to_le_bytes();
+            bytes[chunk_idx * 8..(chunk_idx + 1) * 8].copy_from_slice(&val);
+        }
+    }
+
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Constant-time byte slice comparison to prevent timing side-channels when verifying handoff tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Returns the default Desktop runtime discovery path (`~/.sigcurve/desktop-runtime.json`).
+pub fn default_desktop_runtime_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        PathBuf::from(home)
+            .join(".sigcurve")
+            .join("desktop-runtime.json")
+    } else {
+        std::env::temp_dir().join("sigcurve-desktop-runtime.json")
+    }
+}
+
+/// Atomically writes `~/.sigcurve/desktop-runtime.json` with owner-only (`0o600` on Unix) permissions.
+pub fn write_desktop_runtime_file(path: &Path, info: &DesktopRuntimeFile) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write desktop runtime file to symlink: {}",
+                path.display()
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("desktop runtime path has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create desktop runtime dir {}: {e}", parent.display()))?;
+
+    let payload = serde_json::to_vec_pretty(info)
+        .map_err(|e| format!("failed to serialize desktop runtime info: {e}"))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("desktop-runtime.json");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = RUNTIME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to stage desktop runtime file: {e}")),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create desktop runtime staging file: {e}")),
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        tmp_file.write_all(&payload)?;
+        tmp_file.write_all(b"\n")?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing desktop runtime file: {err}"));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "refusing to replace symlink at desktop runtime path: {}",
+                path.display()
+            ));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to finalize desktop runtime file: {err}"));
+    }
+
+    Ok(())
+}
+
+/// Removes the desktop runtime discovery file if it belongs to `expected_pid` (or unconditionally when `None`).
+pub fn cleanup_desktop_runtime_file(path: &Path, expected_pid: Option<u32>) {
+    if let Some(pid) = expected_pid {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<DesktopRuntimeFile>(&raw) {
+                if parsed.pid != pid {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(path);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,24 +407,50 @@ pub struct WsBridgeHandle {
     connected_clients: Arc<AtomicUsize>,
     broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
     shutdown_tx: watch::Sender<bool>,
+    handoff_token: Arc<String>,
+    runtime_file_path: Option<PathBuf>,
 }
 
 impl WsBridgeHandle {
     /// Starts the localhost-only WebSocket bridge server bound strictly to `127.0.0.1:<port>`.
     /// Pass `port = 0` to bind an OS-assigned ephemeral port (useful in tests).
     pub async fn start(port: u16) -> Result<Self, std::io::Error> {
-        Self::start_inner(port, MAX_WS_CLIENTS, WsTimeouts::default()).await
+        Self::start_with_config(port, WsBridgeConfig::default()).await
+    }
+
+    /// Starts the WebSocket bridge with explicit handoff token, focus callback, and optional
+    /// `~/.sigcurve/desktop-runtime.json` discovery file.
+    pub async fn start_with_config(
+        port: u16,
+        config: WsBridgeConfig,
+    ) -> Result<Self, std::io::Error> {
+        Self::start_inner(port, config, WsTimeouts::default()).await
     }
 
     async fn start_inner(
         port: u16,
-        max_clients: usize,
+        config: WsBridgeConfig,
         timeouts: WsTimeouts,
     ) -> Result<Self, std::io::Error> {
+        let max_clients = config.max_clients;
         let bind_addr = format!("{DEFAULT_WS_HOST}:{port}");
         let listener = TcpListener::bind(&bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let bound_port = local_addr.port();
+
+        let handoff_token = Arc::new(config.handoff_token);
+        let on_handoff_focus = config.on_handoff_focus;
+        let runtime_file_path = config.runtime_file_path;
+
+        if let Some(ref rt_path) = runtime_file_path {
+            let rt_info = DesktopRuntimeFile {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+                ws_url: format!("ws://{}:{}", local_addr.ip(), bound_port),
+                handoff_token: (*handoff_token).clone(),
+            };
+            let _ = write_desktop_runtime_file(rt_path, &rt_info);
+        }
 
         let running = Arc::new(AtomicBool::new(true));
         let connected_clients = Arc::new(AtomicUsize::new(0));
@@ -237,6 +465,8 @@ impl WsBridgeHandle {
         let clients_bg = Arc::clone(&connected_clients);
         let next_id_bg = Arc::clone(&next_client_id);
         let tx_bg = broadcast_tx.clone();
+        let token_bg = Arc::clone(&handoff_token);
+        let focus_bg = on_handoff_focus.clone();
 
         tokio::spawn(async move {
             loop {
@@ -270,6 +500,8 @@ impl WsBridgeHandle {
                         let c_sem = Arc::clone(&client_semaphore);
                         let tx = tx_bg.clone();
                         let client_shutdown = shutdown_rx.clone();
+                        let client_token = Arc::clone(&token_bg);
+                        let client_focus = focus_bg.clone();
                         tokio::spawn(async move {
                             handle_connection(
                                 client_id,
@@ -281,6 +513,8 @@ impl WsBridgeHandle {
                                 tx,
                                 client_shutdown,
                                 timeouts,
+                                client_token,
+                                client_focus,
                             )
                             .await;
                         });
@@ -296,11 +530,21 @@ impl WsBridgeHandle {
             connected_clients,
             broadcast_tx,
             shutdown_tx,
+            handoff_token,
+            runtime_file_path,
         })
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn handoff_token(&self) -> &str {
+        &self.handoff_token
+    }
+
+    pub fn runtime_file_path(&self) -> Option<&Path> {
+        self.runtime_file_path.as_deref()
     }
 
     pub fn broadcast(&self, payload: String) -> Result<(), String> {
@@ -331,6 +575,9 @@ impl WsBridgeHandle {
     pub fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.running.store(false, Ordering::SeqCst);
+        if let Some(ref rt_path) = self.runtime_file_path {
+            cleanup_desktop_runtime_file(rt_path, Some(std::process::id()));
+        }
     }
 }
 
@@ -376,6 +623,8 @@ async fn handle_connection(
     broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
     timeouts: WsTimeouts,
+    handoff_token: Arc<String>,
+    on_handoff_focus: Option<HandoffFocusCallback>,
 ) {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
@@ -507,6 +756,84 @@ async fn handle_connection(
                                         .get("type")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("unknown");
+
+                                    if event_type == "suite_handoff" {
+                                        let provided_token =
+                                            parsed.get("token").and_then(|v| v.as_str());
+                                        let authorized = provided_token
+                                            .map(|t| {
+                                                constant_time_eq(
+                                                    t.as_bytes(),
+                                                    handoff_token.as_bytes(),
+                                                )
+                                            })
+                                            .unwrap_or(false);
+
+                                        if !authorized {
+                                            let reject_ack = serde_json::json!({
+                                                "type": "suite_handoff_ack",
+                                                "ok": false,
+                                                "error": "unauthorized"
+                                            });
+                                            let send_res = tokio::time::timeout(
+                                                timeouts.write,
+                                                ws_sink.send(Message::Text(
+                                                    reject_ack.to_string().into(),
+                                                )),
+                                            )
+                                            .await;
+                                            if !matches!(send_res, Ok(Ok(()))) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+
+                                        let payload_val = parsed
+                                            .get("payload")
+                                            .cloned()
+                                            .unwrap_or(serde_json::Value::Null);
+                                        let handoff_id = payload_val
+                                            .get("handoffId")
+                                            .and_then(|v| v.as_str())
+                                            .or_else(|| {
+                                                parsed.get("handoffId").and_then(|v| v.as_str())
+                                            });
+
+                                        // Strip token before forwarding to SigCurve webview.
+                                        let forwarded = serde_json::json!({
+                                            "type": "suite_handoff",
+                                            "payload": payload_val
+                                        });
+                                        let _ = broadcast_tx.send(BroadcastEnvelope {
+                                            sender_id: Some(client_id),
+                                            payload: forwarded.to_string(),
+                                        });
+
+                                        if let Some(cb) = on_handoff_focus.as_ref() {
+                                            cb();
+                                        }
+
+                                        let mut ok_ack = serde_json::json!({
+                                            "type": "suite_handoff_ack",
+                                            "ok": true
+                                        });
+                                        if let Some(id_str) = handoff_id {
+                                            ok_ack["handoffId"] =
+                                                serde_json::Value::String(id_str.to_string());
+                                        }
+                                        let send_res = tokio::time::timeout(
+                                            timeouts.write,
+                                            ws_sink.send(Message::Text(
+                                                ok_ack.to_string().into(),
+                                            )),
+                                        )
+                                        .await;
+                                        if !matches!(send_res, Ok(Ok(()))) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+
                                     let msg_id = parsed.get("id").and_then(|v| v.as_str());
 
                                     if event_type != "ping" {
@@ -859,7 +1186,16 @@ mod tests {
             write: Duration::from_secs(2),
             read_idle: Duration::from_secs(30),
         };
-        let mut bridge = WsBridgeHandle::start_inner(0, 2, timeouts).await.unwrap();
+        let mut bridge = WsBridgeHandle::start_inner(
+            0,
+            WsBridgeConfig {
+                max_clients: 2,
+                ..WsBridgeConfig::default()
+            },
+            timeouts,
+        )
+        .await
+        .unwrap();
         let addr = bridge.addr();
         let url = bridge.status().url;
 
@@ -892,5 +1228,156 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), c3.next()).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(bridge.status().connected_clients, 0);
+    }
+
+    #[tokio::test]
+    async fn authenticated_suite_handoff_writes_0600_runtime_file_strips_token_focuses_and_rejects_bad_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_path = dir.path().join(".sigcurve").join("desktop-runtime.json");
+        let focus_count = Arc::new(AtomicUsize::new(0));
+        let focus_count_cb = Arc::clone(&focus_count);
+
+        let token = generate_handoff_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let mut bridge = WsBridgeHandle::start_with_config(
+            0,
+            WsBridgeConfig {
+                max_clients: MAX_WS_CLIENTS,
+                handoff_token: token.clone(),
+                on_handoff_focus: Some(Arc::new(move || {
+                    focus_count_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+                runtime_file_path: Some(runtime_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Runtime discovery file exists with exact schema and 0o600 Unix permissions.
+        assert!(runtime_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&runtime_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "desktop-runtime.json MUST have 0600 permissions");
+        }
+        let rt_parsed: DesktopRuntimeFile =
+            serde_json::from_str(&fs::read_to_string(&runtime_path).unwrap()).unwrap();
+        assert_eq!(rt_parsed.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(rt_parsed.pid, std::process::id());
+        assert_eq!(rt_parsed.ws_url, bridge.status().url);
+        assert_eq!(rt_parsed.handoff_token, token);
+
+        // 2. Connect webview client + external FlowCyto sender client.
+        let url = bridge.status().url;
+        let mut webview_req = url.as_str().into_client_request().unwrap();
+        webview_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        let (mut webview_ws, _) = connect_async(webview_req).await.unwrap();
+
+        let (mut sender_ws, _) = connect_async(url.as_str()).await.unwrap();
+
+        // 3. Invalid token MUST return unauthorized ACK and MUST NOT broadcast or invoke focus.
+        let bad_msg = serde_json::json!({
+            "type": "suite_handoff",
+            "token": "0000000000000000000000000000000000000000000000000000000000000000",
+            "payload": { "handoffId": "evil-handoff" }
+        });
+        sender_ws
+            .send(Message::Text(bad_msg.to_string().into()))
+            .await
+            .unwrap();
+        let bad_ack_raw = tokio::time::timeout(Duration::from_secs(2), sender_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let bad_ack: serde_json::Value =
+            serde_json::from_str(bad_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(bad_ack["type"], "suite_handoff_ack");
+        assert_eq!(bad_ack["ok"], false);
+        assert_eq!(bad_ack["error"], "unauthorized");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 0);
+
+        // Missing token must also be rejected.
+        let missing_tok_msg = serde_json::json!({
+            "type": "suite_handoff",
+            "payload": { "handoffId": "no-token" }
+        });
+        sender_ws
+            .send(Message::Text(missing_tok_msg.to_string().into()))
+            .await
+            .unwrap();
+        let missing_ack_raw = tokio::time::timeout(Duration::from_secs(2), sender_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let missing_ack: serde_json::Value =
+            serde_json::from_str(missing_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(missing_ack["type"], "suite_handoff_ack");
+        assert_eq!(missing_ack["ok"], false);
+        assert_eq!(missing_ack["error"], "unauthorized");
+
+        // Confirm nothing was broadcast to webview.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), webview_ws.next())
+                .await
+                .is_err(),
+            "unauthorized suite_handoff MUST NOT broadcast to webview"
+        );
+
+        // 4. Valid token -> sender gets ok ACK with handoffId, focus callback runs, webview gets token-stripped payload.
+        let valid_msg = serde_json::json!({
+            "type": "suite_handoff",
+            "token": token,
+            "payload": {
+                "protocol": "sigcurve-handoff-v1",
+                "sourceApp": "FlowCyto",
+                "handoffId": "fc-live-42",
+                "studyTitle": "CD69 Panel"
+            }
+        });
+        sender_ws
+            .send(Message::Text(valid_msg.to_string().into()))
+            .await
+            .unwrap();
+
+        let ok_ack_raw = tokio::time::timeout(Duration::from_secs(2), sender_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ok_ack: serde_json::Value =
+            serde_json::from_str(ok_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(ok_ack["type"], "suite_handoff_ack");
+        assert_eq!(ok_ack["ok"], true);
+        assert_eq!(ok_ack["handoffId"], "fc-live-42");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 1);
+
+        let fwd_raw = tokio::time::timeout(Duration::from_secs(2), webview_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let fwd_text = fwd_raw.into_text().unwrap();
+        assert!(
+            !fwd_text.contains(&token),
+            "forwarded suite_handoff MUST strip handoff token"
+        );
+        let fwd_json: serde_json::Value = serde_json::from_str(fwd_text.as_str()).unwrap();
+        assert_eq!(fwd_json["type"], "suite_handoff");
+        assert!(fwd_json.get("token").is_none());
+        assert_eq!(fwd_json["payload"]["handoffId"], "fc-live-42");
+
+        // 5. Shutdown cleans up desktop-runtime.json automatically.
+        bridge.shutdown();
+        assert!(
+            !runtime_path.exists(),
+            "desktop-runtime.json must be cleaned up on shutdown"
+        );
     }
 }

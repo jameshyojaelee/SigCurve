@@ -1,0 +1,1462 @@
+/**
+ * BioSuite 1-Click Live Handoff Codec (`sigcurve-handoff-v1`).
+ *
+ * Pure TypeScript (zero DOM, zero Node builtins — runs identically in Browser,
+ * Tauri WebView, CLI, MCP server, and Web Workers).
+ *
+ * Supports:
+ * - Strict Zod validation (`SuiteHandoffPayloadSchema`) with table/row/col caps
+ * - `encodeSuiteHandoffHash` / `decodeSuiteHandoffHash` (`z1.<deflate+base64url>`)
+ *   with pre-inflate & streaming post-inflate bomb protection (<= 128 KB encoded,
+ *   <= 2 MiB decoded JSON, <= 50x compression ratio)
+ * - `importSuiteHandoffToWorkspace(payload, existingWorkspace?)` with Smart Biological Mode:
+ *   1. Condition + Donor (>= 2 conditions & >= 2 donors): NestedTable + SuperPlot + Nested REML/ANOVA
+ *      for primary metric (% Parent), plus ColumnTable + points_mean_sd for secondary metrics (MFI)
+ *   2. Condition-grouped (>= 2 conditions): Condition-pivoted ColumnTables + points_mean_sd +
+ *      Welch's t-test (2 conditions) or 1-way ANOVA + Tukey (3+ conditions)
+ *   3. Direct populations: Clean ColumnTables + points_mean_sd + descriptive/Welch/ANOVA
+ * - Automatic 2-panel Nature 2-col (183 mm) Layout when >= 2 plots exist
+ * - In-place live re-sync preserving 100% of user plot styles, palettes, axis ranges,
+ *   manual significance brackets, annotations, and multi-panel Layouts
+ */
+
+import { deflateSync, Inflate, strFromU8, strToU8 } from 'fflate';
+import { z } from 'zod';
+import {
+  createDefaultLayoutSpec,
+  createDefaultPlotSpec,
+  createEmptyWorkspace,
+  type AnalysisNode,
+  type CellValue,
+  type ColumnTable,
+  type DataTable,
+  type NestedBioReplicate,
+  type NestedGroupColumn,
+  type NestedTable,
+  type NumericDataColumn,
+  type PlotSpec,
+  type SigCurveWorkspace,
+  type WorkspaceNote,
+} from '@sigcurve/stat-core/schema';
+
+// ---------------------------------------------------------------------------
+// Shared Protocol Constants & Limits
+// ---------------------------------------------------------------------------
+
+export const SUITE_HANDOFF_PROTOCOL = 'sigcurve-handoff-v1' as const;
+export const BIOSUITE_BROADCAST_CHANNEL = 'biosuite-handoff-v1' as const;
+export const SUITE_HANDOFF_HASH_PREFIX = 'z1.' as const;
+
+export const MAX_HANDOFF_TABLES = 24;
+export const MAX_HANDOFF_ROWS = 5000;
+export const MAX_HANDOFF_COLS = 256;
+export const MAX_HANDOFF_ENCODED_BYTES = 128 * 1024; // 128 KB
+export const MAX_HANDOFF_DECODED_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_HANDOFF_COMPRESSION_RATIO = 50;
+
+const HANDOFF_NOTE_ID = 'note-suite-handoff';
+
+// ---------------------------------------------------------------------------
+// Strict Zod Schemas
+// ---------------------------------------------------------------------------
+
+const FiniteNumberOrNullSchema = z
+  .number()
+  .refine((v) => Number.isFinite(v), { message: 'Cell values must be finite numbers or null' })
+  .nullable();
+
+export const SuiteHandoffColumnSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    name: z.string().min(1).max(200),
+    values: z.array(FiniteNumberOrNullSchema).max(MAX_HANDOFF_ROWS),
+  })
+  .strict();
+
+export const SuiteHandoffTableSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    title: z.string().min(1).max(200),
+    yTitle: z.string().max(200),
+    yUnits: z.string().max(64).optional(),
+    kind: z.literal('column'),
+    rowTitles: z.array(z.string().max(200)).max(MAX_HANDOFF_ROWS),
+    columns: z.array(SuiteHandoffColumnSchema).min(1).max(MAX_HANDOFF_COLS),
+  })
+  .strict();
+
+export const SuiteHandoffConditionAssignmentSchema = z
+  .object({
+    sampleName: z.string().min(1).max(200),
+    condition: z.string().min(1).max(128),
+    donor: z.string().max(128).optional(),
+  })
+  .strict();
+
+export const SuiteHandoffPayloadSchema = z
+  .object({
+    protocol: z.literal(SUITE_HANDOFF_PROTOCOL),
+    sourceApp: z.string().min(1).max(64),
+    sourceVersion: z.string().max(32).optional(),
+    handoffId: z.string().min(1).max(128),
+    sentAt: z.string().max(64),
+    studyTitle: z.string().min(1).max(200),
+    metricChannel: z.string().max(120).optional(),
+    tables: z.array(SuiteHandoffTableSchema).min(1).max(MAX_HANDOFF_TABLES),
+    conditionAssignments: z
+      .array(SuiteHandoffConditionAssignmentSchema)
+      .max(MAX_HANDOFF_ROWS)
+      .optional(),
+    pzfxXml: z.string().max(MAX_HANDOFF_DECODED_BYTES).optional(),
+  })
+  .strict();
+
+export type SuiteHandoffColumn = z.infer<typeof SuiteHandoffColumnSchema>;
+export type SuiteHandoffTable = z.infer<typeof SuiteHandoffTableSchema>;
+export type SuiteHandoffConditionAssignment = z.infer<
+  typeof SuiteHandoffConditionAssignmentSchema
+>;
+export type SuiteHandoffPayload = z.infer<typeof SuiteHandoffPayloadSchema>;
+
+export type HandoffBiologicalMode = 'superplot' | 'condition_grouped' | 'direct';
+
+export interface WorkspaceHandoffMeta {
+  protocol: typeof SUITE_HANDOFF_PROTOCOL;
+  handoffId: string;
+  sourceApp: string;
+  sourceVersion?: string;
+  lastSyncedAt: string;
+  studyTitle?: string;
+  metricChannel?: string;
+  mode?: HandoffBiologicalMode;
+}
+
+export interface ImportSuiteHandoffResult {
+  workspace: SigCurveWorkspace;
+  mode: 'created' | 'updated';
+  biologicalMode: HandoffBiologicalMode;
+  handoffId: string;
+  sourceApp: string;
+  summary: string;
+  tablesCount: number;
+  plotsCount: number;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-TS URL-Safe Base64 & Deflate Bomb-Guarded Hash Codec (`z1.`)
+// ---------------------------------------------------------------------------
+
+const B64URL_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+const B64URL_LOOKUP: Int16Array = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < B64URL_ALPHABET.length; i += 1) {
+    table[B64URL_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+function uint8ToBase64Url(bytes: Uint8Array): string {
+  const len = bytes.length;
+  let out = '';
+  let i = 0;
+  for (; i + 2 < len; i += 3) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out +=
+      B64URL_ALPHABET[(n >>> 18) & 63]! +
+      B64URL_ALPHABET[(n >>> 12) & 63]! +
+      B64URL_ALPHABET[(n >>> 6) & 63]! +
+      B64URL_ALPHABET[n & 63]!;
+  }
+  const rem = len - i;
+  if (rem === 1) {
+    const n = bytes[i]!;
+    out += B64URL_ALPHABET[(n >>> 2) & 63]! + B64URL_ALPHABET[(n << 4) & 63]!;
+  } else if (rem === 2) {
+    const n = (bytes[i]! << 8) | bytes[i + 1]!;
+    out +=
+      B64URL_ALPHABET[(n >>> 10) & 63]! +
+      B64URL_ALPHABET[(n >>> 4) & 63]! +
+      B64URL_ALPHABET[(n << 2) & 63]!;
+  }
+  return out;
+}
+
+function base64UrlToUint8(input: string): Uint8Array | null {
+  const clean = input.replace(/=+$/, '');
+  if (clean.length === 0 || clean.length % 4 === 1) return null;
+
+  const fullQuads = Math.floor(clean.length / 4);
+  const rem = clean.length % 4;
+  const outLen = fullQuads * 3 + (rem === 2 ? 1 : rem === 3 ? 2 : 0);
+  const out = new Uint8Array(outLen);
+
+  let outIdx = 0;
+  let i = 0;
+  for (; i + 3 < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) return null;
+    const v0 = B64URL_LOOKUP[c0]!;
+    const v1 = B64URL_LOOKUP[c1]!;
+    const v2 = B64URL_LOOKUP[c2]!;
+    const v3 = B64URL_LOOKUP[c3]!;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[outIdx++] = (n >>> 16) & 255;
+    out[outIdx++] = (n >>> 8) & 255;
+    out[outIdx++] = n & 255;
+  }
+
+  if (rem === 2) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    if (c0 >= 128 || c1 >= 128) return null;
+    const v0 = B64URL_LOOKUP[c0]!;
+    const v1 = B64URL_LOOKUP[c1]!;
+    if (v0 < 0 || v1 < 0) return null;
+    out[outIdx++] = ((v0 << 2) | (v1 >>> 4)) & 255;
+  } else if (rem === 3) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    if (c0 >= 128 || c1 >= 128 || c2 >= 128) return null;
+    const v0 = B64URL_LOOKUP[c0]!;
+    const v1 = B64URL_LOOKUP[c1]!;
+    const v2 = B64URL_LOOKUP[c2]!;
+    if (v0 < 0 || v1 < 0 || v2 < 0) return null;
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+    out[outIdx++] = (n >>> 16) & 255;
+    out[outIdx++] = (n >>> 8) & 255;
+  }
+
+  return out;
+}
+
+function extractHandoffToken(rawHashOrParam: string): string {
+  const trimmed = rawHashOrParam.trim();
+  if (!trimmed) {
+    throw new Error('Handoff hash parameter is empty');
+  }
+
+  if (trimmed.startsWith(SUITE_HANDOFF_HASH_PREFIX)) {
+    return trimmed;
+  }
+
+  // Handle full URLs (`https://...#handoff=z1...` or `?handoff=z1...`)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      throw new Error('Malformed handoff URL');
+    }
+    const fromHash = extractParamFromQueryLike(parsedUrl.hash.replace(/^#/, ''));
+    if (fromHash) return fromHash;
+    const fromSearch = parsedUrl.searchParams.get('handoff');
+    if (fromSearch) return fromSearch.trim();
+    throw new Error('URL does not contain a handoff= parameter');
+  }
+
+  // Handle `#handoff=z1...`, `?handoff=z1...`, `handoff=z1...`, or `foo=1&handoff=z1...`
+  const stripped = trimmed.replace(/^[?#]+/, '');
+  const extracted = extractParamFromQueryLike(stripped);
+  if (extracted) {
+    return extracted;
+  }
+
+  throw new Error('Expected handoff token prefixed with "z1." or a handoff= query/hash parameter');
+}
+
+function extractParamFromQueryLike(segment: string): string | null {
+  if (!segment) return null;
+  if (segment.startsWith(SUITE_HANDOFF_HASH_PREFIX)) return segment;
+  const parts = segment.split('&');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === 'handoff') {
+      const rawVal = part.slice(eqIdx + 1).trim();
+      try {
+        return decodeURIComponent(rawVal);
+      } catch {
+        return rawVal;
+      }
+    }
+  }
+  return null;
+}
+
+function safeInflateWithGuards(
+  compressed: Uint8Array,
+  maxDecodedBytes: number,
+  maxRatio: number,
+): Uint8Array {
+  if (compressed.byteLength === 0) {
+    throw new Error('Compressed handoff payload is empty');
+  }
+
+  const ratioCap = compressed.byteLength * maxRatio;
+  const effectiveCap = Math.min(maxDecodedBytes, ratioCap);
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let failureReason: string | null = null;
+
+  try {
+    const inflator = new Inflate((chunk) => {
+      total += chunk.byteLength;
+      if (total > maxDecodedBytes) {
+        failureReason = `Decoded handoff payload exceeds ${maxDecodedBytes} byte safety limit`;
+        throw new Error(failureReason);
+      }
+      if (total > ratioCap) {
+        failureReason = `Decoded handoff payload exceeds ${maxRatio}x compression ratio safety limit`;
+        throw new Error(failureReason);
+      }
+      if (total > effectiveCap) {
+        failureReason = 'Decoded handoff payload exceeds safety cap';
+        throw new Error(failureReason);
+      }
+      chunks.push(chunk);
+    });
+    inflator.push(compressed, true);
+  } catch (err) {
+    if (failureReason) {
+      throw new Error(failureReason);
+    }
+    throw new Error(
+      `Failed to inflate handoff payload: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (total === 0) {
+    throw new Error('Inflated handoff payload is empty');
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return merged;
+}
+
+/**
+ * Validate and compress a `SuiteHandoffPayload` into a URL-safe `z1.<deflate+base64url>` token.
+ * Enforces the 2 MiB raw JSON cap and 128 KB encoded token cap.
+ */
+export function encodeSuiteHandoffHash(payload: SuiteHandoffPayload): string {
+  const validated = SuiteHandoffPayloadSchema.parse(payload);
+
+  const encodeObject = (obj: SuiteHandoffPayload): { token: string; rawByteLen: number } => {
+    const jsonBytes = strToU8(JSON.stringify(obj));
+    if (jsonBytes.byteLength > MAX_HANDOFF_DECODED_BYTES) {
+      throw new Error(
+        `Handoff payload JSON (${jsonBytes.byteLength} bytes) exceeds ${MAX_HANDOFF_DECODED_BYTES} byte limit`,
+      );
+    }
+    const compressed = deflateSync(jsonBytes, { level: 9 });
+    const token = `${SUITE_HANDOFF_HASH_PREFIX}${uint8ToBase64Url(compressed)}`;
+    return { token, rawByteLen: jsonBytes.byteLength };
+  };
+
+  let encoded = encodeObject(validated);
+
+  // If optional pzfxXml pushes the URL hash over 128 KB, retry without pzfxXml while preserving structured tables.
+  if (encoded.token.length > MAX_HANDOFF_ENCODED_BYTES && validated.pzfxXml !== undefined) {
+    const { pzfxXml: _omitPzfx, ...compact } = validated;
+    encoded = encodeObject(compact);
+  }
+
+  if (encoded.token.length > MAX_HANDOFF_ENCODED_BYTES) {
+    throw new Error(
+      `Encoded handoff hash (${encoded.token.length} bytes) exceeds ${MAX_HANDOFF_ENCODED_BYTES} byte limit`,
+    );
+  }
+
+  return encoded.token;
+}
+
+/**
+ * Decode, inflate (with strict size & compression-ratio bomb guards), and strictly
+ * Zod-validate a `sigcurve-handoff-v1` URL hash/query/raw `z1.` token.
+ *
+ * Accepts `#handoff=z1....`, `?handoff=z1....`, full URLs, or raw `z1....`.
+ * Throws a descriptive Error if malformed, oversized, ratio-capped, or schema-invalid.
+ */
+export function decodeSuiteHandoffHash(rawHashOrParam: string): SuiteHandoffPayload {
+  if (typeof rawHashOrParam !== 'string') {
+    throw new Error('Handoff hash input must be a string');
+  }
+
+  // Pre-extraction guard against absurdly huge URL strings
+  if (rawHashOrParam.length > MAX_HANDOFF_ENCODED_BYTES + 4096) {
+    throw new Error(
+      `Handoff input exceeds maximum allowed encoded length (${MAX_HANDOFF_ENCODED_BYTES} bytes)`,
+    );
+  }
+
+  const token = extractHandoffToken(rawHashOrParam);
+  if (!token.startsWith(SUITE_HANDOFF_HASH_PREFIX)) {
+    throw new Error(`Unsupported handoff encoding prefix (expected "${SUITE_HANDOFF_HASH_PREFIX}")`);
+  }
+  if (token.length > MAX_HANDOFF_ENCODED_BYTES) {
+    throw new Error(
+      `Encoded handoff token (${token.length} bytes) exceeds ${MAX_HANDOFF_ENCODED_BYTES} byte limit`,
+    );
+  }
+
+  const body = token.slice(SUITE_HANDOFF_HASH_PREFIX.length);
+  if (!/^[A-Za-z0-9\-_]+$/.test(body)) {
+    throw new Error('Encoded handoff token contains invalid base64url characters');
+  }
+
+  const compressed = base64UrlToUint8(body);
+  if (!compressed || compressed.byteLength === 0) {
+    throw new Error('Invalid base64url encoding in handoff token');
+  }
+
+  const inflated = safeInflateWithGuards(
+    compressed,
+    MAX_HANDOFF_DECODED_BYTES,
+    MAX_HANDOFF_COMPRESSION_RATIO,
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(strFromU8(inflated));
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON inside handoff payload: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  return SuiteHandoffPayloadSchema.parse(parsed);
+}
+
+/**
+ * Non-throwing wrapper around `decodeSuiteHandoffHash`.
+ */
+export function safeDecodeSuiteHandoffHash(
+  rawHashOrParam: string,
+): { ok: true; payload: SuiteHandoffPayload } | { ok: false; error: string } {
+  try {
+    return { ok: true, payload: decodeSuiteHandoffHash(rawHashOrParam) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance / Metadata Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract structured BioSuite handoff provenance metadata from a `SigCurveWorkspace`,
+ * reading from `workspace.metadata` first and falling back to the structured handoff note.
+ */
+export function getWorkspaceHandoffMeta(
+  ws: SigCurveWorkspace | null | undefined,
+): WorkspaceHandoffMeta | null {
+  if (!ws) return null;
+
+  const meta = ws.metadata;
+  if (
+    meta &&
+    meta.suiteHandoffProtocol === SUITE_HANDOFF_PROTOCOL &&
+    typeof meta.suiteHandoffId === 'string' &&
+    meta.suiteHandoffId.length > 0 &&
+    typeof meta.suiteHandoffSourceApp === 'string' &&
+    meta.suiteHandoffSourceApp.length > 0
+  ) {
+    const modeVal = meta.suiteHandoffMode;
+    const mode: HandoffBiologicalMode | undefined =
+      modeVal === 'superplot' || modeVal === 'condition_grouped' || modeVal === 'direct'
+        ? modeVal
+        : undefined;
+    return {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      handoffId: meta.suiteHandoffId,
+      sourceApp: meta.suiteHandoffSourceApp,
+      ...(typeof meta.suiteHandoffSourceVersion === 'string' &&
+      meta.suiteHandoffSourceVersion.length > 0
+        ? { sourceVersion: meta.suiteHandoffSourceVersion }
+        : {}),
+      lastSyncedAt:
+        typeof meta.suiteHandoffLastSyncedAt === 'string' &&
+        meta.suiteHandoffLastSyncedAt.length > 0
+          ? meta.suiteHandoffLastSyncedAt
+          : ws.updatedAt,
+      ...(typeof meta.suiteHandoffStudyTitle === 'string' &&
+      meta.suiteHandoffStudyTitle.length > 0
+        ? { studyTitle: meta.suiteHandoffStudyTitle }
+        : {}),
+      ...(typeof meta.suiteHandoffMetricChannel === 'string' &&
+      meta.suiteHandoffMetricChannel.length > 0
+        ? { metricChannel: meta.suiteHandoffMetricChannel }
+        : {}),
+      ...(mode ? { mode } : {}),
+    };
+  }
+
+  const note = ws.notes?.find((n) => n.id === HANDOFF_NOTE_ID);
+  const constants = note?.constants;
+  if (
+    constants &&
+    constants.protocol === SUITE_HANDOFF_PROTOCOL &&
+    typeof constants.handoffId === 'string' &&
+    constants.handoffId.length > 0 &&
+    typeof constants.sourceApp === 'string' &&
+    constants.sourceApp.length > 0
+  ) {
+    const modeVal = constants.mode;
+    const mode: HandoffBiologicalMode | undefined =
+      modeVal === 'superplot' || modeVal === 'condition_grouped' || modeVal === 'direct'
+        ? modeVal
+        : undefined;
+    return {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      handoffId: constants.handoffId,
+      sourceApp: constants.sourceApp,
+      ...(constants.sourceVersion ? { sourceVersion: constants.sourceVersion } : {}),
+      lastSyncedAt: constants.lastSyncedAt || ws.updatedAt,
+      ...(constants.studyTitle ? { studyTitle: constants.studyTitle } : {}),
+      ...(constants.metricChannel ? { metricChannel: constants.metricChannel } : {}),
+      ...(mode ? { mode } : {}),
+    };
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Smart Biological Workspace Importer & In-Place Live Re-Sync
+// ---------------------------------------------------------------------------
+
+function slugifyId(raw: string, fallback: string): string {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return clean || fallback;
+}
+
+function makeUniqueId(base: string, used: Set<string>): string {
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  let suffix = 2;
+  while (used.has(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${base}-${suffix}`;
+  used.add(unique);
+  return unique;
+}
+
+function formatYAxisTitle(yTitle: string, yUnits?: string): string {
+  const title = yTitle.trim();
+  const units = yUnits?.trim();
+  if (!title) return units ?? '';
+  if (!units) return title;
+  if (title.includes(`(${units})`) || title.endsWith(units)) return title;
+  return `${title} (${units})`;
+}
+
+interface NormalizedAssignment {
+  condition: string;
+  donor?: string;
+}
+
+function stripSampleExtension(name: string): string {
+  return name.replace(/\.(fcs|lmd|csv|tsv)$/i, '').trim();
+}
+
+function buildAssignmentLookup(
+  assignments?: readonly SuiteHandoffConditionAssignment[],
+): Map<string, NormalizedAssignment> {
+  const map = new Map<string, NormalizedAssignment>();
+  if (!assignments) return map;
+  for (const item of assignments) {
+    const condition = item.condition.trim();
+    if (!condition) continue;
+    const donor = item.donor?.trim() || undefined;
+    const norm: NormalizedAssignment = donor ? { condition, donor } : { condition };
+
+    const exact = item.sampleName.trim();
+    if (exact && !map.has(exact)) {
+      map.set(exact, norm);
+    }
+    const lower = exact.toLowerCase();
+    if (lower && !map.has(lower)) {
+      map.set(lower, norm);
+    }
+    const noExt = stripSampleExtension(exact).toLowerCase();
+    if (noExt && !map.has(noExt)) {
+      map.set(noExt, norm);
+    }
+  }
+  return map;
+}
+
+function lookupSampleAssignment(
+  sampleName: string | undefined,
+  lookup: Map<string, NormalizedAssignment>,
+): NormalizedAssignment | undefined {
+  if (!sampleName) return undefined;
+  const trimmed = sampleName.trim();
+  if (!trimmed) return undefined;
+  return (
+    lookup.get(trimmed) ??
+    lookup.get(trimmed.toLowerCase()) ??
+    lookup.get(stripSampleExtension(trimmed).toLowerCase())
+  );
+}
+
+function detectBiologicalMode(
+  payload: SuiteHandoffPayload,
+  lookup: Map<string, NormalizedAssignment>,
+): { mode: HandoffBiologicalMode; conditions: string[]; donors: string[] } {
+  if (!payload.conditionAssignments || payload.conditionAssignments.length === 0) {
+    return { mode: 'direct', conditions: [], donors: [] };
+  }
+
+  const conditionSet = new Set<string>();
+  const donorSet = new Set<string>();
+  const matchedConditions = new Set<string>();
+  const matchedDonors = new Set<string>();
+
+  for (const a of payload.conditionAssignments) {
+    const cond = a.condition.trim();
+    const donor = a.donor?.trim();
+    if (cond) conditionSet.add(cond);
+    if (donor) donorSet.add(donor);
+  }
+
+  // Verify assignments match actual rows across payload tables
+  for (const tbl of payload.tables) {
+    for (const rowTitle of tbl.rowTitles) {
+      const hit = lookupSampleAssignment(rowTitle, lookup);
+      if (hit) {
+        matchedConditions.add(hit.condition);
+        if (hit.donor) matchedDonors.add(hit.donor);
+      }
+    }
+  }
+
+  const effectiveConditions = matchedConditions.size >= 2 ? [...matchedConditions] : [];
+  const effectiveDonors = matchedDonors.size >= 2 ? [...matchedDonors] : [];
+
+  if (effectiveConditions.length >= 2 && effectiveDonors.length >= 2) {
+    return {
+      mode: 'superplot',
+      conditions: effectiveConditions,
+      donors: effectiveDonors,
+    };
+  }
+  if (effectiveConditions.length >= 2) {
+    return {
+      mode: 'condition_grouped',
+      conditions: effectiveConditions,
+      donors: [...donorSet],
+    };
+  }
+  return { mode: 'direct', conditions: [...conditionSet], donors: [...donorSet] };
+}
+
+function isPrimaryPercentParentTable(tbl: SuiteHandoffTable): boolean {
+  const haystack = `${tbl.id} ${tbl.title} ${tbl.yTitle} ${tbl.yUnits ?? ''}`.toLowerCase();
+  return /%\s*parent|pct[-_\s]?parent|percent|frequency|freq\b/.test(haystack);
+}
+
+function selectPrimaryTableIndex(tables: readonly SuiteHandoffTable[]): number {
+  const idx = tables.findIndex(isPrimaryPercentParentTable);
+  return idx >= 0 ? idx : 0;
+}
+
+function pickPrimaryPopulationColumn(tbl: SuiteHandoffTable): SuiteHandoffColumn {
+  for (const col of tbl.columns) {
+    if (col.values.some((v) => typeof v === 'number' && Number.isFinite(v))) {
+      return col;
+    }
+  }
+  return tbl.columns[0]!;
+}
+
+function buildTableDisplayName(tbl: SuiteHandoffTable, primaryCol?: SuiteHandoffColumn): string {
+  const base = tbl.title.trim() || tbl.id;
+  if (!primaryCol) return base;
+  const colName = primaryCol.name.trim();
+  if (!colName) return base;
+  if (base.toLowerCase().includes(colName.toLowerCase())) return base;
+  return `${base} — ${colName}`;
+}
+
+function buildNestedTableForHandoff(
+  tbl: SuiteHandoffTable,
+  tableId: string,
+  primaryCol: SuiteHandoffColumn,
+  lookup: Map<string, NormalizedAssignment>,
+  conditionOrder: readonly string[],
+  donorOrder: readonly string[],
+): NestedTable {
+  // condition -> donor -> values[]
+  const bucket = new Map<string, Map<string, CellValue[]>>();
+  for (const cond of conditionOrder) {
+    bucket.set(cond, new Map<string, CellValue[]>());
+  }
+
+  const rowCount = Math.max(tbl.rowTitles.length, primaryCol.values.length);
+  for (let r = 0; r < rowCount; r += 1) {
+    const val = primaryCol.values[r] ?? null;
+    if (val === null || !Number.isFinite(val)) continue;
+    const sample = tbl.rowTitles[r];
+    const assigned = lookupSampleAssignment(sample, lookup);
+    if (!assigned) continue;
+
+    let donorMap = bucket.get(assigned.condition);
+    if (!donorMap) {
+      donorMap = new Map<string, CellValue[]>();
+      bucket.set(assigned.condition, donorMap);
+    }
+    const donorKey = assigned.donor ?? 'Unassigned';
+    let vals = donorMap.get(donorKey);
+    if (!vals) {
+      vals = [];
+      donorMap.set(donorKey, vals);
+    }
+    vals.push(val);
+  }
+
+  const usedGroupIds = new Set<string>();
+  const usedRepIds = new Set<string>();
+  const groups: NestedGroupColumn[] = [];
+
+  for (const [condName, donorMap] of bucket.entries()) {
+    const grpId = makeUniqueId(`grp-${slugifyId(condName, 'cond')}`, usedGroupIds);
+    const orderedDonors: string[] = [];
+    for (const d of donorOrder) {
+      if (donorMap.has(d)) orderedDonors.push(d);
+    }
+    for (const d of donorMap.keys()) {
+      if (!orderedDonors.includes(d)) orderedDonors.push(d);
+    }
+
+    const replicates: NestedBioReplicate[] = [];
+    for (const donorName of orderedDonors) {
+      const vals = donorMap.get(donorName) ?? [];
+      if (vals.length === 0) continue;
+      const repId = makeUniqueId(
+        `${grpId}-${slugifyId(donorName, 'donor')}`,
+        usedRepIds,
+      );
+      replicates.push({
+        id: repId,
+        name: donorName,
+        batchId: donorName,
+        values: vals,
+      });
+    }
+
+    if (replicates.length > 0) {
+      groups.push({
+        id: grpId,
+        name: condName,
+        replicates,
+      });
+    }
+  }
+
+  return {
+    id: tableId,
+    name: buildTableDisplayName(tbl, primaryCol),
+    kind: 'nested',
+    groupFactorName: 'Condition',
+    bioReplicateLabel: 'Donor',
+    yTitle: tbl.yTitle,
+    ...(tbl.yUnits ? { yUnits: tbl.yUnits } : {}),
+    groups,
+    exclusions: [],
+    metadata: {
+      handoffSourceTableId: tbl.id,
+      handoffColumnId: primaryCol.id,
+      handoffColumnName: primaryCol.name,
+      handoffMode: 'superplot',
+    },
+  };
+}
+
+function buildConditionPivotedColumnTable(
+  tbl: SuiteHandoffTable,
+  tableId: string,
+  primaryCol: SuiteHandoffColumn,
+  lookup: Map<string, NormalizedAssignment>,
+  conditionOrder: readonly string[],
+): ColumnTable {
+  const condValues = new Map<string, CellValue[]>();
+  for (const cond of conditionOrder) {
+    condValues.set(cond, []);
+  }
+
+  const rowCount = Math.max(tbl.rowTitles.length, primaryCol.values.length);
+  for (let r = 0; r < rowCount; r += 1) {
+    const val = primaryCol.values[r] ?? null;
+    const sample = tbl.rowTitles[r];
+    const assigned = lookupSampleAssignment(sample, lookup);
+    if (!assigned) continue;
+    let list = condValues.get(assigned.condition);
+    if (!list) {
+      list = [];
+      condValues.set(assigned.condition, list);
+    }
+    list.push(val !== null && Number.isFinite(val) ? val : null);
+  }
+
+  const usedColIds = new Set<string>();
+  const columns: NumericDataColumn[] = [];
+  let maxRows = 0;
+
+  for (const [condName, values] of condValues.entries()) {
+    if (values.length === 0) continue;
+    const colId = makeUniqueId(`col-${slugifyId(condName, 'cond')}`, usedColIds);
+    columns.push({
+      id: colId,
+      name: condName,
+      values,
+    });
+    if (values.length > maxRows) maxRows = values.length;
+  }
+
+  const rowTitles = Array.from({ length: maxRows }, (_, idx) => `Sample ${idx + 1}`);
+
+  return {
+    id: tableId,
+    name: buildTableDisplayName(tbl, primaryCol),
+    kind: 'column',
+    yTitle: tbl.yTitle,
+    ...(tbl.yUnits ? { yUnits: tbl.yUnits } : {}),
+    rowTitles,
+    columns,
+    exclusions: [],
+    metadata: {
+      handoffSourceTableId: tbl.id,
+      handoffColumnId: primaryCol.id,
+      handoffColumnName: primaryCol.name,
+      handoffMode: 'condition_grouped',
+    },
+  };
+}
+
+function buildDirectColumnTable(tbl: SuiteHandoffTable, tableId: string): ColumnTable {
+  const usedColIds = new Set<string>();
+  const columns: NumericDataColumn[] = tbl.columns.map((col, idx) => {
+    const baseId = slugifyId(col.id, `col-${idx + 1}`);
+    const colId = makeUniqueId(baseId, usedColIds);
+    return {
+      id: colId,
+      name: col.name,
+      values: col.values.map((v) => (v !== null && Number.isFinite(v) ? v : null)),
+    };
+  });
+
+  return {
+    id: tableId,
+    name: tbl.title,
+    kind: 'column',
+    yTitle: tbl.yTitle,
+    ...(tbl.yUnits ? { yUnits: tbl.yUnits } : {}),
+    rowTitles: [...tbl.rowTitles],
+    columns,
+    exclusions: [],
+    metadata: {
+      handoffSourceTableId: tbl.id,
+      handoffMode: 'direct',
+    },
+  };
+}
+
+function buildDefaultAnalysisForTable(
+  table: DataTable,
+  analysisId: string,
+  biologicalMode: HandoffBiologicalMode,
+): AnalysisNode {
+  if (table.kind === 'nested') {
+    const groupCount = table.groups.length;
+    const method = groupCount === 2 ? 'nested_t' : 'nested_one_way_anova';
+    return {
+      id: analysisId,
+      name:
+        method === 'nested_t'
+          ? `Nested t-Test (REML) — ${table.name}`
+          : `Nested 1-Way ANOVA (REML) — ${table.name}`,
+      sourceId: table.id,
+      spec: {
+        kind: 'nested_model',
+        method,
+        ...(groupCount >= 3
+          ? { postHoc: { method: 'tukey' as const, family: 'all_pairs' as const, alpha: 0.05 } }
+          : {}),
+        alpha: 0.05,
+      },
+      enabled: true,
+    };
+  }
+
+  if (table.kind === 'column') {
+    const colCount = table.columns.length;
+    if (biologicalMode === 'condition_grouped' || biologicalMode === 'superplot') {
+      if (colCount === 2) {
+        return {
+          id: analysisId,
+          name: `Welch's t-Test — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'two_sample_test',
+            method: 'welch_t',
+            groupAId: table.columns[0]!.id,
+            groupBId: table.columns[1]!.id,
+            alpha: 0.05,
+            tail: 'two_sided',
+          },
+          enabled: true,
+        };
+      }
+      if (colCount >= 3) {
+        return {
+          id: analysisId,
+          name: `1-Way ANOVA + Tukey — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'one_way_anova',
+            method: 'ordinary',
+            postHoc: { method: 'tukey', family: 'all_pairs', alpha: 0.05 },
+            alpha: 0.05,
+          },
+          enabled: true,
+        };
+      }
+    } else {
+      // Direct mode: 1-way ANOVA + Tukey when >= 3 columns, Welch's t-test when 2 columns, descriptive when 1 column
+      if (colCount >= 3) {
+        return {
+          id: analysisId,
+          name: `1-Way ANOVA + Tukey — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'one_way_anova',
+            method: 'ordinary',
+            postHoc: { method: 'tukey', family: 'all_pairs', alpha: 0.05 },
+            alpha: 0.05,
+          },
+          enabled: true,
+        };
+      }
+      if (colCount === 2) {
+        return {
+          id: analysisId,
+          name: `Descriptive & Welch's t-Test — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'two_sample_test',
+            method: 'welch_t',
+            groupAId: table.columns[0]!.id,
+            groupBId: table.columns[1]!.id,
+            alpha: 0.05,
+            tail: 'two_sided',
+          },
+          enabled: true,
+        };
+      }
+    }
+  }
+
+  return {
+    id: analysisId,
+    name: `Descriptive Statistics — ${table.name}`,
+    sourceId: table.id,
+    spec: {
+      kind: 'descriptive',
+      alpha: 0.05,
+      ciLevel: 0.95,
+    },
+    enabled: true,
+  };
+}
+
+function buildDefaultPlotForTable(
+  table: DataTable,
+  plotId: string,
+  analysisId: string,
+  biologicalMode: HandoffBiologicalMode,
+): PlotSpec {
+  const yTitle =
+    table.kind === 'nested' || table.kind === 'column'
+      ? formatYAxisTitle(table.yTitle ?? '', table.yUnits)
+      : '';
+
+  if (table.kind === 'nested') {
+    return createDefaultPlotSpec({
+      id: plotId,
+      name: `${table.name} SuperPlot`,
+      title: table.name,
+      sourceId: table.id,
+      kind: 'superplot',
+      representation: 'superplot',
+      analysisIds: [analysisId],
+      xTitle: 'Condition',
+      yTitle,
+      journalPreset: 'nature-1col',
+      widthMm: 86,
+      heightMm: 65,
+      palette: 'okabe_ito',
+    });
+  }
+
+  return createDefaultPlotSpec({
+    id: plotId,
+    name: table.name,
+    title: table.name,
+    sourceId: table.id,
+    kind: 'column',
+    representation: 'points_mean_sd',
+    analysisIds: [analysisId],
+    xTitle: biologicalMode === 'direct' ? 'Population' : 'Condition',
+    yTitle,
+    journalPreset: 'nature-1col',
+    widthMm: 86,
+    heightMm: 65,
+    palette: 'okabe_ito',
+  });
+}
+
+function buildTwoPanelNatureLayout(studyTitle: string, plots: readonly PlotSpec[]) {
+  const panelWidth = 86;
+  const panelHeight = 65;
+  const colsPerRow = 2;
+  const rows = Math.ceil(plots.length / colsPerRow);
+  const topMargin = 5;
+  const rowGap = 4;
+  const bottomMargin = 6;
+  const totalHeight = topMargin + rows * panelHeight + (rows - 1) * rowGap + bottomMargin;
+
+  const layout = createDefaultLayoutSpec({
+    id: 'layout-handoff-fig1',
+    name: `${studyTitle} — Figure 1`,
+    journalPreset: 'nature-2col',
+    widthMm: 183,
+    heightMm: totalHeight,
+  });
+
+  plots.forEach((plot, idx) => {
+    const colIdx = idx % colsPerRow;
+    const rowIdx = Math.floor(idx / colsPerRow);
+    const xMm = colIdx === 0 ? 4 : 93;
+    const yMm = topMargin + rowIdx * (panelHeight + rowGap);
+    layout.panels.push({
+      id: `panel-${String.fromCharCode(97 + (idx % 26))}${idx >= 26 ? Math.floor(idx / 26) : ''}`,
+      plotId: plot.id,
+      xMm,
+      yMm,
+      widthMm: panelWidth,
+      heightMm: panelHeight,
+    });
+  });
+
+  return layout;
+}
+
+interface GeneratedTableBundle {
+  sourceTableId: string;
+  table: DataTable;
+  analysis: AnalysisNode;
+  plot: PlotSpec;
+}
+
+function buildIncomingBundles(
+  payload: SuiteHandoffPayload,
+  lookup: Map<string, NormalizedAssignment>,
+  biologicalMode: HandoffBiologicalMode,
+  conditions: readonly string[],
+  donors: readonly string[],
+): GeneratedTableBundle[] {
+  const primaryIdx = selectPrimaryTableIndex(payload.tables);
+  const usedTableIds = new Set<string>();
+  const usedAnalysisIds = new Set<string>();
+  const usedPlotIds = new Set<string>();
+
+  return payload.tables.map((srcTbl, idx) => {
+    const slug = slugifyId(srcTbl.id, `table-${idx + 1}`);
+    const tableId = makeUniqueId(`tbl-handoff-${slug}`, usedTableIds);
+    const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
+    const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
+
+    let table: DataTable;
+    if (biologicalMode === 'superplot') {
+      const primaryCol = pickPrimaryPopulationColumn(srcTbl);
+      if (idx === primaryIdx) {
+        table = buildNestedTableForHandoff(
+          srcTbl,
+          tableId,
+          primaryCol,
+          lookup,
+          conditions,
+          donors,
+        );
+      } else {
+        table = buildConditionPivotedColumnTable(
+          srcTbl,
+          tableId,
+          primaryCol,
+          lookup,
+          conditions,
+        );
+      }
+    } else if (biologicalMode === 'condition_grouped') {
+      const primaryCol = pickPrimaryPopulationColumn(srcTbl);
+      table = buildConditionPivotedColumnTable(
+        srcTbl,
+        tableId,
+        primaryCol,
+        lookup,
+        conditions,
+      );
+    } else {
+      table = buildDirectColumnTable(srcTbl, tableId);
+    }
+
+    const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+    const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+
+    return {
+      sourceTableId: srcTbl.id,
+      table,
+      analysis,
+      plot,
+    };
+  });
+}
+
+function buildHandoffMetadata(
+  payload: SuiteHandoffPayload,
+  biologicalMode: HandoffBiologicalMode,
+  syncedAt: string,
+): Record<string, string> {
+  return {
+    suiteHandoffProtocol: SUITE_HANDOFF_PROTOCOL,
+    suiteHandoffId: payload.handoffId,
+    suiteHandoffSourceApp: payload.sourceApp,
+    ...(payload.sourceVersion ? { suiteHandoffSourceVersion: payload.sourceVersion } : {}),
+    suiteHandoffLastSyncedAt: syncedAt,
+    suiteHandoffStudyTitle: payload.studyTitle,
+    suiteHandoffMode: biologicalMode,
+    ...(payload.metricChannel ? { suiteHandoffMetricChannel: payload.metricChannel } : {}),
+  };
+}
+
+function buildHandoffNote(
+  payload: SuiteHandoffPayload,
+  biologicalMode: HandoffBiologicalMode,
+  syncedAt: string,
+): WorkspaceNote {
+  return {
+    id: HANDOFF_NOTE_ID,
+    title: `Live Handoff: ${payload.sourceApp}`,
+    body: `Linked to ${payload.sourceApp}${payload.sourceVersion ? ` v${payload.sourceVersion}` : ''} study "${payload.studyTitle}" (mode: ${biologicalMode}). Last synced at ${syncedAt}.`,
+    constants: {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      handoffId: payload.handoffId,
+      sourceApp: payload.sourceApp,
+      ...(payload.sourceVersion ? { sourceVersion: payload.sourceVersion } : {}),
+      lastSyncedAt: syncedAt,
+      studyTitle: payload.studyTitle,
+      mode: biologicalMode,
+      ...(payload.metricChannel ? { metricChannel: payload.metricChannel } : {}),
+    },
+  };
+}
+
+function cloneWorkspace(ws: SigCurveWorkspace): SigCurveWorkspace {
+  return JSON.parse(JSON.stringify(ws)) as SigCurveWorkspace;
+}
+
+/**
+ * Merge updated data into an existing table in place while preserving existing IDs
+ * (table ID, matching column/group/replicate IDs, exclusions, notes) so all user
+ * plot styles, seriesStyles, brackets, annotations, and analyses remain seamlessly bound.
+ */
+function mergeTableInPlace(existing: DataTable, incoming: DataTable): DataTable {
+  if (existing.kind === 'column' && incoming.kind === 'column') {
+    const existingById = new Map(existing.columns.map((c) => [c.id, c]));
+    const existingByName = new Map(
+      existing.columns.map((c) => [c.name.trim().toLowerCase(), c]),
+    );
+    const usedColIds = new Set<string>();
+
+    const mergedColumns: NumericDataColumn[] = incoming.columns.map((inCol) => {
+      const prev =
+        existingById.get(inCol.id) ??
+        existingByName.get(inCol.name.trim().toLowerCase());
+      const resolvedId = makeUniqueId(prev ? prev.id : inCol.id, usedColIds);
+      return {
+        ...(prev?.color ? { color: prev.color } : {}),
+        id: resolvedId,
+        name: inCol.name,
+        values: [...inCol.values],
+      };
+    });
+
+    return {
+      ...existing,
+      yTitle: incoming.yTitle ?? existing.yTitle,
+      ...(incoming.yUnits !== undefined ? { yUnits: incoming.yUnits } : {}),
+      rowTitles: incoming.rowTitles ? [...incoming.rowTitles] : existing.rowTitles,
+      columns: mergedColumns,
+      metadata: {
+        ...(existing.metadata ?? {}),
+        ...(incoming.metadata ?? {}),
+      },
+    };
+  }
+
+  if (existing.kind === 'nested' && incoming.kind === 'nested') {
+    const existingGrpById = new Map(existing.groups.map((g) => [g.id, g]));
+    const existingGrpByName = new Map(
+      existing.groups.map((g) => [g.name.trim().toLowerCase(), g]),
+    );
+    const usedGrpIds = new Set<string>();
+    const usedRepIds = new Set<string>();
+
+    const mergedGroups: NestedGroupColumn[] = incoming.groups.map((inGrp) => {
+      const prevGrp =
+        existingGrpById.get(inGrp.id) ??
+        existingGrpByName.get(inGrp.name.trim().toLowerCase());
+      const resolvedGrpId = makeUniqueId(prevGrp ? prevGrp.id : inGrp.id, usedGrpIds);
+
+      const prevRepById = new Map((prevGrp?.replicates ?? []).map((r) => [r.id, r]));
+      const prevRepByName = new Map(
+        (prevGrp?.replicates ?? []).map((r) => [r.name.trim().toLowerCase(), r]),
+      );
+
+      const mergedReps: NestedBioReplicate[] = inGrp.replicates.map((inRep) => {
+        const prevRep =
+          prevRepById.get(inRep.id) ??
+          prevRepByName.get(inRep.name.trim().toLowerCase());
+        const resolvedRepId = makeUniqueId(prevRep ? prevRep.id : inRep.id, usedRepIds);
+        return {
+          id: resolvedRepId,
+          name: inRep.name,
+          ...(inRep.batchId ? { batchId: inRep.batchId } : {}),
+          values: [...inRep.values],
+        };
+      });
+
+      return {
+        ...(prevGrp?.color ? { color: prevGrp.color } : {}),
+        id: resolvedGrpId,
+        name: inGrp.name,
+        replicates: mergedReps,
+      };
+    });
+
+    return {
+      ...existing,
+      yTitle: incoming.yTitle ?? existing.yTitle,
+      ...(incoming.yUnits !== undefined ? { yUnits: incoming.yUnits } : {}),
+      groups: mergedGroups,
+      metadata: {
+        ...(existing.metadata ?? {}),
+        ...(incoming.metadata ?? {}),
+      },
+    };
+  }
+
+  // Fallback if table archetype changed between syncs: preserve table ID & exclusions
+  return {
+    ...incoming,
+    id: existing.id,
+    exclusions: existing.exclusions,
+    ...(existing.notes ? { notes: existing.notes } : {}),
+    metadata: {
+      ...(existing.metadata ?? {}),
+      ...(incoming.metadata ?? {}),
+    },
+  };
+}
+
+/**
+ * Import a validated `sigcurve-handoff-v1` payload into a publication-ready
+ * `SigCurveWorkspace`, OR update an existing workspace in place when its
+ * linked `handoffId` matches `payload.handoffId`.
+ */
+export function importSuiteHandoffToWorkspace(
+  payload: SuiteHandoffPayload,
+  existingWorkspace?: SigCurveWorkspace,
+): ImportSuiteHandoffResult {
+  const validated = SuiteHandoffPayloadSchema.parse(payload);
+  const syncedAt = validated.sentAt || new Date().toISOString();
+
+  const lookup = buildAssignmentLookup(validated.conditionAssignments);
+  const { mode: biologicalMode, conditions, donors } = detectBiologicalMode(validated, lookup);
+  const bundles = buildIncomingBundles(
+    validated,
+    lookup,
+    biologicalMode,
+    conditions,
+    donors,
+  );
+
+  const existingMeta = getWorkspaceHandoffMeta(existingWorkspace);
+  const shouldUpdateInPlace =
+    existingWorkspace !== undefined &&
+    existingMeta !== null &&
+    existingMeta.handoffId === validated.handoffId;
+
+  if (shouldUpdateInPlace) {
+    const nextWs = cloneWorkspace(existingWorkspace);
+    delete nextWs.computedSnapshot;
+    nextWs.updatedAt = syncedAt;
+
+    let updatedTablesCount = 0;
+    let addedTablesCount = 0;
+
+    for (const bundle of bundles) {
+      const matchIdx = nextWs.tables.findIndex(
+        (t) =>
+          t.metadata?.handoffSourceTableId === bundle.sourceTableId ||
+          t.id === bundle.table.id,
+      );
+
+      if (matchIdx >= 0) {
+        const currentTable = nextWs.tables[matchIdx]!;
+        nextWs.tables[matchIdx] = mergeTableInPlace(currentTable, bundle.table);
+        updatedTablesCount += 1;
+      } else {
+        // Brand-new table arrived on re-sync: append without altering existing plots/layouts
+        const existingTableIds = new Set(nextWs.tables.map((t) => t.id));
+        const existingAnIds = new Set(nextWs.analyses.map((a) => a.id));
+        const existingPlotIds = new Set(nextWs.plots.map((p) => p.id));
+
+        const newTableId = makeUniqueId(bundle.table.id, existingTableIds);
+        const newAnId = makeUniqueId(bundle.analysis.id, existingAnIds);
+        const newPlotId = makeUniqueId(bundle.plot.id, existingPlotIds);
+
+        nextWs.tables.push({ ...bundle.table, id: newTableId });
+        nextWs.analyses.push({ ...bundle.analysis, id: newAnId, sourceId: newTableId });
+        nextWs.plots.push({
+          ...bundle.plot,
+          id: newPlotId,
+          sourceId: newTableId,
+          analysisIds: [newAnId],
+        });
+        addedTablesCount += 1;
+      }
+    }
+
+    nextWs.metadata = {
+      ...(nextWs.metadata ?? {}),
+      ...buildHandoffMetadata(validated, biologicalMode, syncedAt),
+    };
+
+    const handoffNote = buildHandoffNote(validated, biologicalMode, syncedAt);
+    const existingNotes = nextWs.notes ? [...nextWs.notes] : [];
+    const noteIdx = existingNotes.findIndex((n) => n.id === HANDOFF_NOTE_ID);
+    if (noteIdx >= 0) {
+      existingNotes[noteIdx] = handoffNote;
+    } else {
+      existingNotes.push(handoffNote);
+    }
+    nextWs.notes = existingNotes;
+
+    nextWs.provenance.push({
+      id: `prov-handoff-sync-${nextWs.provenance.length + 1}`,
+      timestamp: syncedAt,
+      actor: 'importer',
+      action: 'suite_handoff_sync',
+      summary: `Synced live update from ${validated.sourceApp} (${updatedTablesCount} updated${addedTablesCount > 0 ? `, ${addedTablesCount} added` : ''}; plot styles preserved)`,
+      details: {
+        protocol: SUITE_HANDOFF_PROTOCOL,
+        handoffId: validated.handoffId,
+        sourceApp: validated.sourceApp,
+        biologicalMode,
+      },
+    });
+
+    return {
+      workspace: nextWs,
+      mode: 'updated',
+      biologicalMode,
+      handoffId: validated.handoffId,
+      sourceApp: validated.sourceApp,
+      summary: `Synced live from ${validated.sourceApp} (${updatedTablesCount} table${updatedTablesCount === 1 ? '' : 's'} updated, plot styles preserved)`,
+      tablesCount: nextWs.tables.length,
+      plotsCount: nextWs.plots.length,
+    };
+  }
+
+  // Fresh import (`mode: 'created'`)
+  const ws = createEmptyWorkspace({
+    id: `ws-handoff-${slugifyId(validated.handoffId, 'study')}`,
+    name: validated.studyTitle,
+    description: `Live handoff from ${validated.sourceApp}${validated.sourceVersion ? ` v${validated.sourceVersion}` : ''}${validated.metricChannel ? ` (${validated.metricChannel})` : ''}.`,
+    now: syncedAt,
+  });
+
+  for (const bundle of bundles) {
+    ws.tables.push(bundle.table);
+    ws.analyses.push(bundle.analysis);
+    ws.plots.push(bundle.plot);
+  }
+
+  if (ws.plots.length >= 2) {
+    ws.layouts.push(buildTwoPanelNatureLayout(validated.studyTitle, ws.plots));
+  }
+
+  ws.metadata = {
+    ...(ws.metadata ?? {}),
+    ...buildHandoffMetadata(validated, biologicalMode, syncedAt),
+  };
+  ws.notes = [buildHandoffNote(validated, biologicalMode, syncedAt)];
+
+  const modeLabel =
+    biologicalMode === 'superplot'
+      ? 'SuperPlot + Nested REML'
+      : biologicalMode === 'condition_grouped'
+        ? 'Condition-Grouped'
+        : 'Direct Populations';
+
+  ws.provenance.push({
+    id: 'prov-handoff-import',
+    timestamp: syncedAt,
+    actor: 'importer',
+    action: 'suite_handoff_import',
+    summary: `Imported ${ws.tables.length} table${ws.tables.length === 1 ? '' : 's'} from ${validated.sourceApp} (${modeLabel})`,
+    details: {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      handoffId: validated.handoffId,
+      sourceApp: validated.sourceApp,
+      biologicalMode,
+    },
+  });
+
+  return {
+    workspace: ws,
+    mode: 'created',
+    biologicalMode,
+    handoffId: validated.handoffId,
+    sourceApp: validated.sourceApp,
+    summary: `Received live handoff from ${validated.sourceApp} — ${ws.tables.length} table${ws.tables.length === 1 ? '' : 's'} plotted (${modeLabel})`,
+    tablesCount: ws.tables.length,
+    plotsCount: ws.plots.length,
+  };
+}

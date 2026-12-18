@@ -974,7 +974,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
           }}
         >
           <Icon name="upload" size={24} />
-          <span>Drop TapeStation, Qubit, NanoDrop, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio, Plate, .pzfx/.prism, .xlsx, or CSV to plot</span>
+          <span>Drop FlowCyto (.sigcurve-handoff.json), TapeStation, Qubit, NanoDrop, Seahorse XF, Incucyte, Bio-Rad CFX, QuantStudio, Plate, .pzfx/.prism, .xlsx, or CSV to plot</span>
         </div>
       )}
 

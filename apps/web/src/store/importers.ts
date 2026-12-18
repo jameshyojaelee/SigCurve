@@ -34,6 +34,7 @@ import {
   exportSceneToTiff,
   exportWorkspaceToXlsx,
   importPlateOrQpcr,
+  importSuiteHandoffToWorkspace,
   importXlsxToWorkspace,
   parseCsvGrid,
   parseLocaleNumber,
@@ -42,16 +43,20 @@ import {
   readPzfx,
   safeDeserializeWorkspace,
   serializeWorkspace,
+  SUITE_HANDOFF_PROTOCOL,
+  SuiteHandoffPayloadSchema,
   writePrismArchive,
   writePzfx,
   type LivakDdCtOptions,
   type ParsedQuantStudioQpcr,
   type PlateOverflowWell,
+  type SuiteHandoffPayload,
 } from '@sigcurve/stat-data';
 import { isDesktopRuntime, saveFileWithDesktopDialog } from './desktopBridge';
 
 export type DetectedImportKind =
   | 'sigcurve'
+  | 'suite_handoff'
   | 'pzfx'
   | 'prism'
   | 'xlsx'
@@ -66,11 +71,38 @@ export interface DryRunImportPreview {
   detectedFormat: DetectedImportKind;
   formatLabel: string;
   workspace?: SigCurveWorkspace;
+  handoffPayload?: SuiteHandoffPayload;
   tables: DataTable[];
   warnings: string[];
   overflowWells: PlateOverflowWell[];
   qpcr?: ParsedQuantStudioQpcr;
   rawText?: string;
+}
+
+/**
+ * Inspect raw bytes or text and return a validated `sigcurve-handoff-v1` payload
+ * if the document is a BioSuite live handoff JSON file (`.sigcurve-handoff.json`
+ * or any JSON carrying `protocol === 'sigcurve-handoff-v1'`).
+ */
+export function tryParseSuiteHandoffJson(payload: Uint8Array | string): SuiteHandoffPayload | null {
+  const text =
+    typeof payload === 'string'
+      ? payload
+      : new TextDecoder('utf-8', { fatal: false }).decode(payload);
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('{') || !trimmed.includes(SUITE_HANDOFF_PROTOCOL)) {
+    return null;
+  }
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || obj.protocol !== SUITE_HANDOFF_PROTOCOL) {
+      return null;
+    }
+    const checked = SuiteHandoffPayloadSchema.safeParse(obj);
+    return checked.success ? checked.data : null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultPlotKindForTable(table: DataTable): PlotKind {
@@ -204,8 +236,51 @@ export function previewImportFile(
     isText ? payload : new TextDecoder('utf-8', { fatal: false }).decode(payload);
   const toBytes = () => (isText ? new TextEncoder().encode(payload) : payload);
 
-  if (lower.endsWith('.sigcurve.json') || lower.endsWith('.sigcurve') || lower.endsWith('.json')) {
+  if (
+    lower.endsWith('.sigcurve-handoff.json') ||
+    lower.endsWith('.sigcurve.json') ||
+    lower.endsWith('.sigcurve') ||
+    lower.endsWith('.json')
+  ) {
     const text = decodeText();
+    const trimmed = text.trimStart();
+    const isHandoffName = lower.endsWith('.sigcurve-handoff.json');
+    if (isHandoffName || (trimmed.startsWith('{') && trimmed.includes(SUITE_HANDOFF_PROTOCOL))) {
+      let rawObj: unknown;
+      try {
+        rawObj = JSON.parse(trimmed);
+      } catch (err) {
+        if (isHandoffName) {
+          throw new Error(
+            `Invalid .sigcurve-handoff.json file: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        rawObj = null;
+      }
+      if (
+        isHandoffName ||
+        (rawObj &&
+          typeof rawObj === 'object' &&
+          (rawObj as Record<string, unknown>).protocol === SUITE_HANDOFF_PROTOCOL)
+      ) {
+        const checked = SuiteHandoffPayloadSchema.safeParse(rawObj);
+        if (checked.success) {
+          const imported = importSuiteHandoffToWorkspace(checked.data);
+          return {
+            fileName,
+            detectedFormat: 'suite_handoff',
+            formatLabel: `${checked.data.sourceApp} Live Handoff (.sigcurve-handoff.json)`,
+            workspace: imported.workspace,
+            handoffPayload: checked.data,
+            tables: imported.workspace.tables,
+            warnings: [],
+            overflowWells: [],
+            rawText: text,
+          };
+        }
+        throw new Error(`Invalid .sigcurve-handoff.json payload: ${checked.error.message}`);
+      }
+    }
     const parsed = safeDeserializeWorkspace(text);
     if (parsed.success) {
       return {

@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect, type Page } from '@playwright/test';
+import {
+  BIOSUITE_BROADCAST_CHANNEL,
+  encodeSuiteHandoffHash,
+  SUITE_HANDOFF_PROTOCOL,
+  type SuiteHandoffPayload,
+} from '@sigcurve/stat-data';
 
 interface TestOptions {
   allowGitHubReleaseApi: boolean;
@@ -2657,5 +2663,198 @@ base.describe('1024x700 Toolbar, Corrupt Import Guard & Silent Standalone Web Pr
 
     await page.keyboard.press('Escape');
     expect(consoleErrors).toEqual([]);
+  });
+});
+
+// ============================================================================
+// 23. FlowCyto -> SigCurve 1-Click Live Handoff (#handoff=z1. + BroadcastChannel)
+// ============================================================================
+
+test.describe('FlowCyto -> SigCurve 1-Click Live Handoff (URL Hash & BroadcastChannel Re-Sync)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('auto-loads #handoff=z1. into Live Split View, strips hash, shows Linked badge, and preserves custom palette/title on live BroadcastChannel re-sync with ACK', async ({
+    page,
+  }) => {
+    const handoffId = 'flowcyto-e2e-live-01';
+    const payloadV1: SuiteHandoffPayload = {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      sourceApp: 'FlowCyto',
+      sourceVersion: '0.4.0',
+      handoffId,
+      sentAt: '2026-12-18T16:10:00.000Z',
+      studyTitle: 'CD8 Exhaustion Panel',
+      metricChannel: 'PE-Cy7-A',
+      tables: [
+        {
+          id: 'pct-parent',
+          title: 'CD8+ T cells (% Parent)',
+          yTitle: '% Parent',
+          yUnits: '%',
+          kind: 'column',
+          rowTitles: ['Veh_1.fcs', 'Veh_2.fcs', 'Veh_3.fcs', 'Drug_1.fcs', 'Drug_2.fcs', 'Drug_3.fcs'],
+          columns: [
+            { id: 'cd8', name: 'CD8+ T cells', values: [22.0, 24.0, 23.0, 27.5, 29.0, 28.2] },
+          ],
+        },
+        {
+          id: 'mfi-pd1',
+          title: 'PD-1 MFI',
+          yTitle: 'Median FI',
+          yUnits: 'a.u.',
+          kind: 'column',
+          rowTitles: ['Veh_1.fcs', 'Veh_2.fcs', 'Veh_3.fcs', 'Drug_1.fcs', 'Drug_2.fcs', 'Drug_3.fcs'],
+          columns: [
+            { id: 'pd1', name: 'PD-1', values: [1200, 1260, 1230, 1850, 1920, 1880] },
+          ],
+        },
+      ],
+      conditionAssignments: [
+        { sampleName: 'Veh_1.fcs', condition: 'Vehicle' },
+        { sampleName: 'Veh_2.fcs', condition: 'Vehicle' },
+        { sampleName: 'Veh_3.fcs', condition: 'Vehicle' },
+        { sampleName: 'Drug_1.fcs', condition: 'Drug' },
+        { sampleName: 'Drug_2.fcs', condition: 'Drug' },
+        { sampleName: 'Drug_3.fcs', condition: 'Drug' },
+      ],
+    };
+
+    const encodedToken = encodeSuiteHandoffHash(payloadV1);
+    expect(encodedToken.startsWith('z1.')).toBe(true);
+
+    // 1. Open SigCurve directly with `#handoff=z1.<encoded-flowcyto-payload>`
+    await page.goto(`/#handoff=${encodedToken}`);
+    await waitForDagSettled(page);
+
+    // Must strip `#handoff=...` cleanly so refreshes do not overwrite subsequent edits
+    expect(new URL(page.url()).hash).toBe('');
+
+    // Must auto-open in Live Split View with both DataGrid and PlotCanvas visible
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    await expect(page.getByTestId('split-pane-data')).toBeVisible();
+    await expect(page.getByTestId('split-pane-plot')).toBeVisible();
+    await expect(page.getByTestId('toolbar-split-btn')).toHaveAttribute('aria-pressed', 'true');
+
+    // Must show "Linked: FlowCyto" badge with sourceApp + sync timestamp tooltip
+    const badge = page.getByTestId('suite-handoff-badge');
+    await expect(badge).toBeVisible();
+    await expect(badge).toContainText('Linked: FlowCyto');
+    const badgeTitle = await badge.getAttribute('title');
+    expect(badgeTitle).toContain('FlowCyto');
+    expect(badgeTitle).toContain('2026-12-18T16:10:00.000Z');
+
+    // Both % Parent and MFI tables + plots must be created
+    const navTables = page.locator('[data-testid^="nav-tables-"]');
+    const navGraphs = page.locator('[data-testid^="nav-graphs-"]');
+    await expect(navTables).toHaveCount(2);
+    await expect(navGraphs).toHaveCount(2);
+    await expect(page.getByTestId('navigator-sidebar')).toContainText('% Parent');
+    await expect(page.getByTestId('navigator-sidebar')).toContainText('PD-1 MFI');
+    await expect(page.getByTestId('split-pane-data')).toContainText('27.5');
+
+    // Verify clean layout & zero toolbar overlap at both 1440x900 and 1024x700 with badge active
+    await assertCleanLayoutAndNoOverlap(page, 'Handoff Split 1440x900');
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await expect(badge).toBeVisible();
+    await assertCleanLayoutAndNoOverlap(page, 'Handoff Split 1024x700');
+    const badgeAndNeighborsOverlap = await page.evaluate(() => {
+      const ids = ['fixture-switcher', 'suite-handoff-badge', 'undo-btn'];
+      const rects = ids.map((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`);
+        return { id, r: el!.getBoundingClientRect() };
+      });
+      return rects[0]!.r.right > rects[1]!.r.left + 1 || rects[1]!.r.right > rects[2]!.r.left + 1;
+    });
+    expect(badgeAndNeighborsOverlap, 'suite-handoff-badge must not overlap neighbors at 1024x700').toBe(false);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // 2. Customize active plot palette (`nature_npg`) AND custom title
+    await page.getByTestId('inspector-tab-style').click();
+    await page.getByTestId('palette-nature_npg').click();
+    await expect(page.getByTestId('palette-nature_npg')).toHaveClass(/active/);
+
+    const customTitle = 'Custom Nature Figure — CD8+ Activation';
+    const quickTitleInput = page.getByTestId('inspector-quick-title');
+    await quickTitleInput.fill(customTitle);
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-pane-plot')).toContainText(customTitle);
+
+    const beforeStatText = (await page.getByTestId('split-live-stat').innerText()).trim();
+    expect(beforeStatText.length).toBeGreaterThan(0);
+
+    // 3. Send updated live BroadcastChannel('biosuite-handoff-v1') handoff with SAME handoffId
+    const payloadV2: SuiteHandoffPayload = {
+      ...payloadV1,
+      sentAt: '2026-12-18T16:12:00.000Z',
+      tables: [
+        {
+          ...payloadV1.tables[0]!,
+          columns: [
+            { id: 'cd8', name: 'CD8+ T cells', values: [22.0, 24.0, 23.0, 68.5, 71.2, 69.8] },
+          ],
+        },
+        {
+          ...payloadV1.tables[1]!,
+          columns: [
+            { id: 'pd1', name: 'PD-1', values: [1200, 1260, 1230, 5400, 5620, 5510] },
+          ],
+        },
+      ],
+    };
+
+    const ackReply = await page.evaluate(
+      async ({ channelName, payload }) => {
+        return await new Promise<Record<string, unknown> | null>((resolve) => {
+          const sender = new BroadcastChannel(channelName);
+          const timer = window.setTimeout(() => {
+            sender.close();
+            resolve(null);
+          }, 4000);
+          sender.onmessage = (ev) => {
+            const data = ev.data as Record<string, unknown> | null;
+            if (data && data.type === 'suite_handoff_ack') {
+              window.clearTimeout(timer);
+              sender.close();
+              resolve(data);
+            }
+          };
+          sender.postMessage({ type: 'suite_handoff', payload });
+        });
+      },
+      { channelName: BIOSUITE_BROADCAST_CHANNEL, payload: payloadV2 },
+    );
+
+    // Must reply immediately with { type: 'suite_handoff_ack', handoffId, ok: true }
+    expect(ackReply).toEqual({
+      type: 'suite_handoff_ack',
+      handoffId,
+      ok: true,
+    });
+
+    await waitForDagSettled(page);
+
+    // Toast confirms live re-sync with styles preserved
+    await expect(page.getByTestId('studio-toast')).toContainText(
+      'Synced live from FlowCyto (plot styles preserved)',
+    );
+
+    // Data & live stat/p-value updated in place
+    await expect(page.getByTestId('split-pane-data')).toContainText('68.5');
+    const afterStatText = (await page.getByTestId('split-live-stat').innerText()).trim();
+    expect(afterStatText).not.toBe(beforeStatText);
+
+    // Badge timestamp updated to V2
+    await expect(badge).toHaveAttribute('title', /2026-12-18T16:12:00\.000Z/);
+
+    // User's custom plot palette & custom plot title MUST be preserved 100%!
+    await expect(page.getByTestId('palette-nature_npg')).toHaveClass(/active/);
+    await expect(quickTitleInput).toHaveValue(customTitle);
+    await expect(page.getByTestId('split-pane-plot')).toContainText(customTitle);
+
+    // Undo reverts the live re-sync cleanly
+    await expect(page.getByTestId('undo-btn')).toBeEnabled();
+    await page.getByTestId('undo-btn').click();
+    await waitForDagSettled(page);
+    await expect(page.getByTestId('split-pane-data')).toContainText('27.5');
   });
 });

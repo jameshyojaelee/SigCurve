@@ -10,15 +10,18 @@ import {
 import {
   auditPublicationSvg,
   BIOTEK_GEN5_RAW_FIXTURE,
+  BIOSUITE_BROADCAST_CHANNEL,
   buildAiSubscriptionContextPack,
   decodeNotionEmbedPayload,
   detectInstrumentFile,
   encodeNotionEmbedPayload,
+  encodeSuiteHandoffHash,
   exportReproducibleCodeBundle,
   exportRoCrateElnArchive,
   exportSceneToSvg,
   FLOWCYTO_PZFX_HANDOFF_FIXTURE,
   importInstrumentToWorkspace,
+  importSuiteHandoffToWorkspace,
   QUANTSTUDIO_QPCR_RAW_FIXTURE,
   safeParseAiPatchResponse,
   SAMPLE_INSTRUMENT_FILES,
@@ -26,8 +29,10 @@ import {
   SAMPLE_TAPESTATION_TRACE_CSV,
   SAMPLE_TAPESTATION_XML,
   serializeWorkspace,
+  SUITE_HANDOFF_PROTOCOL,
   writePrismArchive,
   type InstrumentId,
+  type SuiteHandoffPayload,
 } from '@sigcurve/stat-data';
 import { App } from '../src/App';
 import { AnalysisView } from '../src/components/AnalysisView';
@@ -51,6 +56,7 @@ import {
   buildWorkspaceFromPreview,
   previewImportFile,
   rebuildQpcrPreview,
+  tryParseSuiteHandoffJson,
 } from '../src/store/importers';
 import {
   applyGuardrailFixToWorkspace,
@@ -60,9 +66,12 @@ import {
   computeLinkedFamilyIds,
   createBlankTable,
   extractPlotStyle,
+  extractSuiteHandoffFromLocation,
+  formatSuiteHandoffToast,
   SPLIT_RATIO_DEFAULT,
   StudioProvider,
 } from '../src/store/workspaceStore';
+import { SigCurveWsSyncClient } from '../src/store/wsSync';
 
 describe('SigCurve Web Studio — Fixtures, Store & Guardrails', () => {
   it('provides all 15 categorized biomedical & pharmacology fixtures with 0 DAG errors', () => {
@@ -648,5 +657,137 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     expect(modalAndCmdHtml).toContain('data-testid="cmdk-item-tool-import-instrument"');
     expect(modalAndCmdHtml).toContain('Import Lab Instrument File');
     expect(modalAndCmdHtml.toLowerCase()).not.toContain('prism magic');
+  });
+
+  it('supports FlowCyto -> SigCurve live handoff across WS, URL hash, .sigcurve-handoff.json, and TopToolbar Linked badge', () => {
+    const sampleHandoff: SuiteHandoffPayload = {
+      protocol: SUITE_HANDOFF_PROTOCOL,
+      sourceApp: 'FlowCyto',
+      sourceVersion: '0.4.0',
+      handoffId: 'flowcyto-study-unit-01',
+      sentAt: '2026-12-18T16:00:00.000Z',
+      studyTitle: 'TIL Checkpoint Panel',
+      metricChannel: 'PE-Cy7-A',
+      tables: [
+        {
+          id: 'pct-parent',
+          title: 'CD8+ T cells (% Parent)',
+          yTitle: '% Parent',
+          yUnits: '%',
+          kind: 'column',
+          rowTitles: ['Veh_1.fcs', 'Veh_2.fcs', 'Veh_3.fcs', 'Tx_1.fcs', 'Tx_2.fcs', 'Tx_3.fcs'],
+          columns: [
+            { id: 'cd8', name: 'CD8+ T cells', values: [22.1, 24.5, 23.2, 41.8, 44.2, 43.0] },
+          ],
+        },
+        {
+          id: 'mfi-pd1',
+          title: 'PD-1 MFI (PE-Cy7-A)',
+          yTitle: 'Median FI',
+          yUnits: 'a.u.',
+          kind: 'column',
+          rowTitles: ['Veh_1.fcs', 'Veh_2.fcs', 'Veh_3.fcs', 'Tx_1.fcs', 'Tx_2.fcs', 'Tx_3.fcs'],
+          columns: [
+            { id: 'pd1', name: 'PD-1', values: [1420, 1510, 1465, 3210, 3490, 3360] },
+          ],
+        },
+      ],
+      conditionAssignments: [
+        { sampleName: 'Veh_1.fcs', condition: 'Vehicle' },
+        { sampleName: 'Veh_2.fcs', condition: 'Vehicle' },
+        { sampleName: 'Veh_3.fcs', condition: 'Vehicle' },
+        { sampleName: 'Tx_1.fcs', condition: 'Anti-PD1' },
+        { sampleName: 'Tx_2.fcs', condition: 'Anti-PD1' },
+        { sampleName: 'Tx_3.fcs', condition: 'Anti-PD1' },
+      ],
+    };
+
+    // 1. URL hash / search extraction & clean URL computation
+    const token = encodeSuiteHandoffHash(sampleHandoff);
+    expect(token.startsWith('z1.')).toBe(true);
+    const fromHash = extractSuiteHandoffFromLocation({
+      pathname: '/SigCurve/',
+      search: '?theme=light',
+      hash: `#handoff=${token}`,
+    });
+    expect(fromHash).toEqual({
+      raw: `#handoff=${token}`,
+      source: 'hash',
+      cleanedRelativeUrl: '/SigCurve/?theme=light',
+    });
+    const fromSearch = extractSuiteHandoffFromLocation({
+      pathname: '/',
+      search: `?theme=dark&handoff=${token}`,
+      hash: '',
+    });
+    expect(fromSearch).toEqual({
+      raw: `?theme=dark&handoff=${token}`,
+      source: 'search',
+      cleanedRelativeUrl: '/?theme=dark',
+    });
+    expect(extractSuiteHandoffFromLocation({ pathname: '/', search: '', hash: '' })).toBeNull();
+
+    // 2. .sigcurve-handoff.json & generic JSON detection in previewImportFile + tryParseSuiteHandoffJson
+    const rawJson = JSON.stringify(sampleHandoff);
+    expect(tryParseSuiteHandoffJson(rawJson)?.handoffId).toBe(sampleHandoff.handoffId);
+    expect(tryParseSuiteHandoffJson(new TextEncoder().encode(rawJson))?.sourceApp).toBe('FlowCyto');
+    expect(tryParseSuiteHandoffJson('{"not":"handoff"}')).toBeNull();
+
+    const preview = previewImportFile('flowcyto-til.sigcurve-handoff.json', rawJson);
+    expect(preview.detectedFormat).toBe('suite_handoff');
+    expect(preview.formatLabel).toContain('FlowCyto');
+    expect(preview.handoffPayload?.handoffId).toBe(sampleHandoff.handoffId);
+    expect(preview.tables.length).toBe(2);
+
+    const genericJsonPreview = previewImportFile('export.json', rawJson);
+    expect(genericJsonPreview.detectedFormat).toBe('suite_handoff');
+    expect(() => previewImportFile('broken.sigcurve-handoff.json', '{"protocol":"sigcurve-handoff-v1"}')).toThrow();
+
+    // 3. Toast copy formatting + in-place live re-sync preservation
+    const created = importSuiteHandoffToWorkspace(sampleHandoff);
+    expect(formatSuiteHandoffToast(created)).toBe('Received live handoff from FlowCyto — 2 tables plotted');
+    const updated = importSuiteHandoffToWorkspace(
+      { ...sampleHandoff, sentAt: '2026-12-18T16:05:00.000Z' },
+      created.workspace,
+    );
+    expect(updated.mode).toBe('updated');
+    expect(formatSuiteHandoffToast(updated)).toBe('Synced live from FlowCyto (plot styles preserved)');
+
+    // 4. SigCurveWsSyncClient suite_handoff validation & callback dispatch
+    const receivedHandoffs: SuiteHandoffPayload[] = [];
+    const logs: string[] = [];
+    const client = new SigCurveWsSyncClient(
+      'ws://127.0.0.1:47841',
+      {
+        onStatusChange: () => {},
+        onWorkspaceReceived: () => {},
+        onSuiteHandoff: (payload) => receivedHandoffs.push(payload),
+        onLog: (entry) => logs.push(entry.eventType),
+      },
+      { autoReconnect: false },
+    );
+    const dispatch = (msg: unknown) =>
+      (client as unknown as { handleMessage: (raw: string) => void }).handleMessage(
+        JSON.stringify(msg),
+      );
+    dispatch({ type: 'suite_handoff', payload: sampleHandoff });
+    expect(receivedHandoffs).toHaveLength(1);
+    expect(receivedHandoffs[0]?.handoffId).toBe(sampleHandoff.handoffId);
+    dispatch({ type: 'suite_handoff', payload: { protocol: SUITE_HANDOFF_PROTOCOL, bad: true } });
+    expect(receivedHandoffs).toHaveLength(1);
+    expect(logs).toContain('suite_handoff');
+    expect(logs).toContain('suite_handoff_invalid');
+    expect(BIOSUITE_BROADCAST_CHANNEL).toBe('biosuite-handoff-v1');
+
+    // 5. TopToolbar renders Linked: FlowCyto badge ONLY when workspace carries handoff metadata
+    const linkedHtml = renderToStaticMarkup(<App initialWorkspace={created.workspace} />);
+    expect(linkedHtml).toContain('data-testid="suite-handoff-badge"');
+    expect(linkedHtml).toContain('Linked: FlowCyto');
+    expect(linkedHtml).toContain('2026-12-18T16:00:00.000Z');
+
+    const unlinkedHtml = renderToStaticMarkup(
+      <App initialWorkspace={buildStudioFixture('dose-response-4pl')} />,
+    );
+    expect(unlinkedHtml).not.toContain('data-testid="suite-handoff-badge"');
   });
 });

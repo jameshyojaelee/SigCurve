@@ -7,6 +7,7 @@
  */
 
 import { safeParseWorkspace, type SigCurveWorkspace } from '@sigcurve/stat-core';
+import { SuiteHandoffPayloadSchema, type SuiteHandoffPayload } from '@sigcurve/stat-data';
 
 export const DEFAULT_WS_BRIDGE_URL = 'ws://127.0.0.1:47841';
 
@@ -23,6 +24,7 @@ export interface WsSyncLogEntry {
 export interface WsSyncCallbacks {
   onStatusChange: (state: WsSyncState) => void;
   onWorkspaceReceived: (workspace: SigCurveWorkspace, source: string) => void;
+  onSuiteHandoff?: (payload: SuiteHandoffPayload) => void;
   onSelectNode?: (target: { section?: string; id?: string }) => void;
   onLog?: (entry: WsSyncLogEntry) => void;
 }
@@ -133,6 +135,25 @@ export class SigCurveWsSyncClient {
 
     if (type === 'ping') {
       this.send({ type: 'pong', timestamp: new Date().toISOString() });
+      return;
+    }
+
+    // Handle authenticated BioSuite live handoff (e.g. FlowCyto -> SigCurve)
+    if (type === 'suite_handoff') {
+      const candidate =
+        parsed.payload && typeof parsed.payload === 'object' ? parsed.payload : parsed;
+      const checked = SuiteHandoffPayloadSchema.safeParse(candidate);
+      if (checked.success) {
+        const count = checked.data.tables.length;
+        this.log(
+          'in',
+          'suite_handoff',
+          `Received live handoff from ${checked.data.sourceApp} ("${checked.data.studyTitle}", ${count} table${count === 1 ? '' : 's'})`,
+        );
+        this.callbacks.onSuiteHandoff?.(checked.data);
+      } else {
+        this.log('in', 'suite_handoff_invalid', 'Rejected malformed suite_handoff payload');
+      }
       return;
     }
 

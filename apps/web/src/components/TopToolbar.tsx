@@ -49,6 +49,12 @@ const WORKFLOW_STEPS: ReadonlyArray<{
   },
 ];
 
+function formatHandoffSyncTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
   const s = useStudio();
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
@@ -242,6 +248,19 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             );
           })}
         </select>
+
+        {s.handoffMeta && (
+          <span
+            className="sc-handoff-pill"
+            data-testid="suite-handoff-badge"
+            role="status"
+            aria-label={`Linked to ${s.handoffMeta.sourceApp}`}
+            title={`Linked live with ${s.handoffMeta.sourceApp}${s.handoffMeta.sourceVersion ? ` v${s.handoffMeta.sourceVersion}` : ''} · Last synced ${formatHandoffSyncTime(s.handoffMeta.lastSyncedAt)} (${s.handoffMeta.lastSyncedAt})${s.handoffMeta.studyTitle ? ` · ${s.handoffMeta.studyTitle}` : ''}`}
+          >
+            <span className="sc-handoff-dot" aria-hidden="true" />
+            <span className="sc-handoff-label">Linked: {s.handoffMeta.sourceApp}</span>
+          </span>
+        )}
 
         <span className="sc-divider-v" />
 

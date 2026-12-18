@@ -40,12 +40,20 @@ import {
 } from '@sigcurve/stat-core';
 import {
   applyAiPatchToWorkspace,
+  BIOSUITE_BROADCAST_CHANNEL,
+  decodeSuiteHandoffHash,
   detectInstrumentFile,
+  getWorkspaceHandoffMeta,
   importInstrumentToWorkspace,
+  importSuiteHandoffToWorkspace,
   safeDeserializeWorkspace,
   safeParseAiPatchResponse,
   serializeWorkspace,
+  SuiteHandoffPayloadSchema,
+  type ImportSuiteHandoffResult,
   type InstrumentImportResult,
+  type SuiteHandoffPayload,
+  type WorkspaceHandoffMeta,
 } from '@sigcurve/stat-data';
 import { computeClient } from '../workers/computeClient';
 import {
@@ -60,6 +68,7 @@ import {
   buildWorkspaceFromPreview,
   createStarterPlotForTable,
   previewImportFile,
+  tryParseSuiteHandoffJson,
   type DryRunImportPreview,
 } from './importers';
 import {
@@ -683,6 +692,64 @@ export function getInitialFontPreset(): FontPreset {
     return saved;
   }
   return 'native';
+}
+
+export type SuiteHandoffChannel = 'ws' | 'broadcast' | 'url-hash' | 'file';
+
+export interface ExtractedUrlHandoff {
+  raw: string;
+  source: 'hash' | 'search';
+  cleanedRelativeUrl: string;
+}
+
+/**
+ * Inspect a browser Location-like object (`pathname`, `search`, `hash`) for a
+ * `#handoff=z1....` or `?handoff=z1....` live handoff parameter and compute the
+ * clean replacement URL with the handoff token stripped.
+ */
+export function extractSuiteHandoffFromLocation(loc: {
+  pathname?: string;
+  search?: string;
+  hash?: string;
+}): ExtractedUrlHandoff | null {
+  const pathname = loc.pathname || '/';
+  const search = loc.search || '';
+  const hash = loc.hash || '';
+
+  const rawHash = hash.replace(/^#/, '');
+  if (rawHash) {
+    const hashParams = new URLSearchParams(rawHash);
+    if (hashParams.has('handoff') && (hashParams.get('handoff') ?? '').trim().length > 0) {
+      return {
+        raw: hash,
+        source: 'hash',
+        cleanedRelativeUrl: `${pathname}${search}`,
+      };
+    }
+  }
+
+  if (search) {
+    const searchParams = new URLSearchParams(search);
+    const paramVal = searchParams.get('handoff');
+    if (paramVal && paramVal.trim().length > 0) {
+      searchParams.delete('handoff');
+      const nextSearch = searchParams.toString();
+      return {
+        raw: search,
+        source: 'search',
+        cleanedRelativeUrl: `${pathname}${nextSearch ? `?${nextSearch}` : ''}${hash}`,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function formatSuiteHandoffToast(result: ImportSuiteHandoffResult): string {
+  if (result.mode === 'updated') {
+    return `Synced live from ${result.sourceApp} (plot styles preserved)`;
+  }
+  return `Received live handoff from ${result.sourceApp} — ${result.tablesCount} table${result.tablesCount === 1 ? '' : 's'} plotted`;
 }
 
 export function isNotionEmbedMode(): boolean {
@@ -1348,6 +1415,11 @@ export interface StudioContextValue {
   wsLogs: readonly WsSyncLogEntry[];
   reconnectWs: () => void;
   syncWorkspaceToWs: () => boolean;
+  handoffMeta: WorkspaceHandoffMeta | null;
+  receiveSuiteHandoff: (
+    payload: SuiteHandoffPayload,
+    channel?: SuiteHandoffChannel,
+  ) => ImportSuiteHandoffResult;
 
   // Workspace mutations
   loadFixture: (fixtureId: string) => void;
@@ -1479,20 +1551,72 @@ function isExplicitWorkspaceOrPrismFile(fileName: string): boolean {
   );
 }
 
-function loadInitialWorkspace(): { workspace: SigCurveWorkspace; fixtureId: string } {
+interface InitialWorkspaceLoad {
+  workspace: SigCurveWorkspace;
+  fixtureId: string;
+  bootHandoff?: {
+    result: ImportSuiteHandoffResult;
+    cleanedRelativeUrl: string;
+  };
+  bootHandoffError?: {
+    message: string;
+    cleanedRelativeUrl: string;
+  };
+}
+
+function loadInitialWorkspace(): InitialWorkspaceLoad {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
-    const fixtureParam = params.get('fixture');
-    if (fixtureParam && STUDIO_FIXTURES.some((f) => f.id === fixtureParam)) {
-      return { workspace: buildStudioFixture(fixtureParam), fixtureId: fixtureParam };
-    }
-    if (params.get('embed') !== 'notion') {
-      const saved = readStorage(STORAGE_WS_KEY);
-      if (saved) {
-        const parsed = safeDeserializeWorkspace(saved);
-        if (parsed.success && parsed.data.tables.length > 0) {
-          return { workspace: parsed.data, fixtureId: 'custom' };
+    const isEmbed = params.get('embed') === 'notion';
+
+    // Channel 3: One-click Web New-Tab `#handoff=z1.<base64url>` or `?handoff=z1.<base64url>`
+    if (!isEmbed) {
+      const extracted = extractSuiteHandoffFromLocation(window.location);
+      if (extracted) {
+        try {
+          const payload = decodeSuiteHandoffHash(extracted.raw);
+          const imported = importSuiteHandoffToWorkspace(payload);
+          return {
+            workspace: imported.workspace,
+            fixtureId: 'custom',
+            bootHandoff: {
+              result: imported,
+              cleanedRelativeUrl: extracted.cleanedRelativeUrl,
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const fallback = loadInitialWorkspaceWithoutHandoff(params, isEmbed);
+          return {
+            ...fallback,
+            bootHandoffError: {
+              message: msg,
+              cleanedRelativeUrl: extracted.cleanedRelativeUrl,
+            },
+          };
         }
+      }
+    }
+
+    return loadInitialWorkspaceWithoutHandoff(params, isEmbed);
+  }
+  return { workspace: buildStudioFixture('showcase-multipanel'), fixtureId: 'showcase-multipanel' };
+}
+
+function loadInitialWorkspaceWithoutHandoff(
+  params: URLSearchParams,
+  isEmbed: boolean,
+): InitialWorkspaceLoad {
+  const fixtureParam = params.get('fixture');
+  if (fixtureParam && STUDIO_FIXTURES.some((f) => f.id === fixtureParam)) {
+    return { workspace: buildStudioFixture(fixtureParam), fixtureId: fixtureParam };
+  }
+  if (!isEmbed) {
+    const saved = readStorage(STORAGE_WS_KEY);
+    if (saved) {
+      const parsed = safeDeserializeWorkspace(saved);
+      if (parsed.success && parsed.data.tables.length > 0) {
+        return { workspace: parsed.data, fixtureId: 'custom' };
       }
     }
   }
@@ -1506,7 +1630,7 @@ export function StudioProvider({
   children: ReactNode;
   initialWorkspace?: SigCurveWorkspace;
 }) {
-  const initial = useMemo(() => {
+  const initial = useMemo<InitialWorkspaceLoad>(() => {
     if (initialWorkspace) return { workspace: initialWorkspace, fixtureId: 'custom' };
     return loadInitialWorkspace();
   }, [initialWorkspace]);
@@ -1567,7 +1691,9 @@ export function StudioProvider({
   const [activeModal, setActiveModal] = useState<ModalId>(null);
   const [pendingImportPreview, setPendingImportPreview] = useState<DryRunImportPreview | null>(null);
   const [openDrawer, setOpenDrawer] = useState<'none' | 'navigator' | 'inspector'>('none');
-  const [splitView, setSplitViewState] = useState<boolean>(() => getInitialSplitView());
+  const [splitView, setSplitViewState] = useState<boolean>(() =>
+    initial.bootHandoff ? true : getInitialSplitView(),
+  );
   const [splitRatio, setSplitRatioState] = useState<number>(() => getInitialSplitRatio());
   const [assistantOpen, setAssistantOpen] = useState<boolean>(false);
   const [assistantTab, setAssistantTab] = useState<AssistantTab>('auto-analyze');
@@ -1591,6 +1717,11 @@ export function StudioProvider({
   workspaceRef.current = workspace;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const receiveSuiteHandoffRef = useRef<
+    (payload: SuiteHandoffPayload, channel?: SuiteHandoffChannel) => ImportSuiteHandoffResult
+  >(() => {
+    throw new Error('receiveSuiteHandoff called before initialization');
+  });
 
   const pushAgentFeed = useCallback((tool: string, summary: string, timestamp?: string) => {
     const entry: AgentFeedEntry = {
@@ -1671,6 +1802,150 @@ export function StudioProvider({
     [notify],
   );
 
+  const receiveSuiteHandoff = useCallback(
+    (
+      payload: SuiteHandoffPayload,
+      channel: SuiteHandoffChannel = 'file',
+    ): ImportSuiteHandoffResult => {
+      const validated = SuiteHandoffPayloadSchema.parse(payload);
+      const prevWs = workspaceRef.current;
+      const result = importSuiteHandoffToWorkspace(validated, prevWs);
+
+      lastUndoCoalesceRef.current = null;
+      setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), prevWs]);
+      setFuture([]);
+      workspaceRef.current = result.workspace;
+      setWorkspace(result.workspace);
+      setActiveFixtureId('custom');
+
+      const toastMessage = formatSuiteHandoffToast(result);
+
+      if (result.mode === 'created') {
+        setDismissedGuardrails(new Set());
+        setResolvedTables(Object.fromEntries(result.workspace.tables.map((t) => [t.id, t])));
+        const firstPlot = result.workspace.plots[0];
+        const firstTable = result.workspace.tables[0];
+        setSection(firstPlot ? 'graphs' : 'tables');
+        setActiveId(firstPlot?.id ?? firstTable?.id ?? '');
+        setSelectedElement(null);
+        setPendingImportPreview(null);
+        setActiveModal(null);
+        if (result.workspace.tables.length > 0) {
+          setSplitViewState(true);
+          writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+        }
+        runEvaluation(result.workspace);
+        pushAgentFeed(`handoff:${channel}`, toastMessage, validated.sentAt);
+        notify(toastMessage);
+      } else {
+        setLastReactiveEditAt((n) => n + 1);
+        runEvaluation(result.workspace);
+        pushAgentFeed(
+          `handoff:${channel}`,
+          `Synced live update from ${result.sourceApp}`,
+          validated.sentAt,
+        );
+        notify(toastMessage);
+      }
+
+      return result;
+    },
+    [notify, pushAgentFeed, runEvaluation],
+  );
+  receiveSuiteHandoffRef.current = receiveSuiteHandoff;
+
+  // Channel 3 post-boot cleanup: strip `#handoff=...` / `?handoff=...` so refreshes never overwrite edits,
+  // persist Live Split View, notify the user, and listen for live `hashchange` handoffs.
+  useEffect(() => {
+    if (typeof window === 'undefined' || isNotionEmbedMode()) return;
+
+    if (initial.bootHandoff) {
+      const { result, cleanedRelativeUrl } = initial.bootHandoff;
+      writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+      try {
+        window.history.replaceState(null, '', cleanedRelativeUrl);
+      } catch {
+        // Ignore SecurityError in sandboxed contexts
+      }
+      const msg = formatSuiteHandoffToast(result);
+      pushAgentFeed('handoff:url-hash', msg);
+      notify(msg);
+    } else if (initial.bootHandoffError) {
+      try {
+        window.history.replaceState(null, '', initial.bootHandoffError.cleanedRelativeUrl);
+      } catch {
+        // Ignore
+      }
+      notify(`Handoff link invalid: ${initial.bootHandoffError.message}`);
+    }
+
+    const onHashChange = () => {
+      const extracted = extractSuiteHandoffFromLocation(window.location);
+      if (!extracted) return;
+      try {
+        const payload = decodeSuiteHandoffHash(extracted.raw);
+        receiveSuiteHandoffRef.current(payload, 'url-hash');
+      } catch (err) {
+        notify(`Handoff link invalid: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        try {
+          window.history.replaceState(null, '', extracted.cleanedRelativeUrl);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Channel 2: Same-Origin Web-to-Web BroadcastChannel('biosuite-handoff-v1') live receiver + ACK
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      isNotionEmbedMode() ||
+      typeof BroadcastChannel === 'undefined'
+    ) {
+      return;
+    }
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(BIOSUITE_BROADCAST_CHANNEL);
+    } catch {
+      return;
+    }
+    channel.onmessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      const msg = data as Record<string, unknown>;
+      if (msg.type !== 'suite_handoff') return;
+      const parsed = SuiteHandoffPayloadSchema.safeParse(msg.payload);
+      if (!parsed.success) return;
+      try {
+        receiveSuiteHandoffRef.current(parsed.data, 'broadcast');
+        channel.postMessage({
+          type: 'suite_handoff_ack',
+          handoffId: parsed.data.handoffId,
+          ok: true,
+        });
+      } catch (err) {
+        channel.postMessage({
+          type: 'suite_handoff_ack',
+          handoffId: parsed.data.handoffId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+    return () => {
+      channel.close();
+    };
+  }, []);
+
   // Persist workspace to localStorage (debounced 400ms, skipped in Notion embed mode)
   useEffect(() => {
     if (typeof window === 'undefined' || isNotionEmbedMode()) return;
@@ -1696,6 +1971,11 @@ export function StudioProvider({
         void (async () => {
           for (const entry of entries) {
             const { name, bytes } = await readOpenedDesktopFile(entry);
+            const handoffPayload = tryParseSuiteHandoffJson(bytes);
+            if (handoffPayload) {
+              receiveSuiteHandoffRef.current(handoffPayload, 'file');
+              continue;
+            }
             if (!isExplicitWorkspaceOrPrismFile(name)) {
               const detected = detectInstrumentFile(bytes, name);
               if (detected && detected.matched && detected.confidence >= 0.7) {
@@ -1766,6 +2046,9 @@ export function StudioProvider({
           pushAgentFeed(toolLabel, feedSummary, latestProv?.timestamp);
           notify(`Live sync received from ${source}`);
         },
+        onSuiteHandoff: (payload) => {
+          receiveSuiteHandoffRef.current(payload, 'ws');
+        },
         onSelectNode: ({ section: sec, id }) => {
           if (
             sec &&
@@ -1783,6 +2066,7 @@ export function StudioProvider({
             entry.direction === 'in' &&
             entry.eventType !== 'workspace_sync' &&
             entry.eventType !== 'workspace' &&
+            entry.eventType !== 'suite_handoff' &&
             entry.eventType !== 'select' &&
             entry.eventType !== 'select_node'
           ) {
@@ -2997,6 +3281,11 @@ export function StudioProvider({
       const first = list[0];
       try {
         const bytes = new Uint8Array(await first.arrayBuffer());
+        const handoffPayload = tryParseSuiteHandoffJson(bytes);
+        if (handoffPayload) {
+          receiveSuiteHandoff(handoffPayload, 'file');
+          return;
+        }
         if (!isExplicitWorkspaceOrPrismFile(first.name)) {
           const detected = detectInstrumentFile(bytes, first.name);
           if (detected && detected.matched && detected.confidence >= 0.7) {
@@ -3012,7 +3301,7 @@ export function StudioProvider({
         notify(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [notify, openInstrumentImport],
+    [notify, openInstrumentImport, receiveSuiteHandoff],
   );
 
   const toggleStrictOffline = useCallback(
@@ -3081,6 +3370,11 @@ export function StudioProvider({
 
   const integrityAudit = useMemo<StudyIntegrityAudit>(
     () => auditStudyIntegrity(workspace),
+    [workspace],
+  );
+
+  const handoffMeta = useMemo<WorkspaceHandoffMeta | null>(
+    () => getWorkspaceHandoffMeta(workspace),
     [workspace],
   );
 
@@ -3363,6 +3657,8 @@ export function StudioProvider({
       wsLogs,
       reconnectWs,
       syncWorkspaceToWs,
+      handoffMeta,
+      receiveSuiteHandoff,
       loadFixture,
       replaceWorkspace,
       openInstrumentImport,
@@ -3460,6 +3756,8 @@ export function StudioProvider({
       wsLogs,
       reconnectWs,
       syncWorkspaceToWs,
+      handoffMeta,
+      receiveSuiteHandoff,
       loadFixture,
       replaceWorkspace,
       openInstrumentImport,
