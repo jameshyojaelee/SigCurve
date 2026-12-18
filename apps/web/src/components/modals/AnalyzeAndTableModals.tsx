@@ -5,6 +5,7 @@ import {
   listEquations,
   type AnalysisSpec,
   type EquationId,
+  type SubcolumnFormat,
   type TableKind,
 } from '@sigcurve/stat-core';
 import { useStudio } from '../../store/workspaceStore';
@@ -329,7 +330,7 @@ function AnalysisGlyph({ kind, active }: { kind: AnalysisPresetOption['glyph']; 
 
 export function AnalyzeDialog({ close }: { close: () => void }) {
   const s = useStudio();
-  const defaultSource = s.activeTable?.id ?? s.workspace.tables[0]?.id ?? '';
+  const defaultSource = s.activeTransform?.id ?? s.activeTable?.id ?? s.workspace.tables[0]?.id ?? '';
   const [sourceId, setSourceId] = useState(defaultSource);
 
   const selectedTable = useMemo(
@@ -374,10 +375,16 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
     if (spec.kind === 'nonlinear_regression') {
       const targetEq = selectedPreset === 'nlreg_4pl' ? customEquationId : spec.equationId;
       spec = { ...spec, equationId: canonicalizeEquationId(targetEq) };
+    } else if (spec.kind === 'reml_mixed' && selectedTable?.kind === 'column') {
+      spec = {
+        ...spec,
+        design: 'one_way_rm',
+        postHoc: { method: 'tukey', family: 'all_pairs', alpha: spec.alpha ?? 0.05 },
+      };
     }
     s.addAnalysis(sourceId, preset.label, spec);
     close();
-  }, [sourceId, preset, selectedPreset, customEquationId, s, close]);
+  }, [sourceId, preset, selectedPreset, customEquationId, selectedTable?.kind, s, close]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -420,6 +427,12 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
           if (spec.kind === 'nonlinear_regression') {
             const targetEq = opt.id === 'nlreg_4pl' ? customEquationId : spec.equationId;
             spec = { ...spec, equationId: canonicalizeEquationId(targetEq) };
+          } else if (spec.kind === 'reml_mixed' && selectedTable?.kind === 'column') {
+            spec = {
+              ...spec,
+              design: 'one_way_rm',
+              postHoc: { method: 'tukey', family: 'all_pairs', alpha: spec.alpha ?? 0.05 },
+            };
           }
           s.addAnalysis(sourceId, opt.label, spec);
           close();
@@ -742,13 +755,25 @@ export function NewTableModal({ close }: { close: () => void }) {
   const s = useStudio();
   const [kind, setKind] = useState<TableKind>('column');
   const [name, setName] = useState('');
+  const [prefillSampleData, setPrefillSampleData] = useState(false);
+  const [replicateCount, setReplicateCount] = useState(3);
+  const [subcolumnFormat, setSubcolumnFormat] =
+    useState<Exclude<SubcolumnFormat, 'mean_ci_n'>>('replicates');
+
+  const supportsSubcolumnFormat = kind === 'xy' || kind === 'grouped';
+  const supportsReplicates =
+    (supportsSubcolumnFormat && subcolumnFormat === 'replicates') || kind === 'nested';
 
   const handleCreate = useCallback(
     (targetKind: TableKind = kind) => {
-      s.createTable(targetKind, name);
+      s.createTable(targetKind, name, {
+        prefillSampleData,
+        replicateCount,
+        subcolumnFormat,
+      });
       close();
     },
-    [s, kind, name, close],
+    [s, kind, name, prefillSampleData, replicateCount, subcolumnFormat, close],
   );
 
   useEffect(() => {
@@ -846,6 +871,81 @@ export function NewTableModal({ close }: { close: () => void }) {
             </button>
           );
         })}
+      </div>
+
+      {/* Prism Table Entry Options: Subcolumn Format, Replicates 1..6 & Blank vs Sample Toggle */}
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          padding: '10px 12px',
+          borderRadius: 6,
+          background: 'var(--panel)',
+          border: '1px solid var(--edge)',
+          fontSize: 12,
+        }}
+      >
+        {supportsSubcolumnFormat && (
+          <div className="sc-spread" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <strong style={{ color: 'var(--ink)' }}>Y Subcolumns</strong>
+            <select
+              className="sc-select"
+              aria-label="Y subcolumn entry format"
+              data-testid="new-table-subcol-format"
+              value={subcolumnFormat}
+              onChange={(e) =>
+                setSubcolumnFormat(e.target.value as Exclude<SubcolumnFormat, 'mean_ci_n'>)
+              }
+            >
+              <option value="replicates">Replicates (side-by-side)</option>
+              <option value="mean_sd_n">Mean ± SD, N</option>
+              <option value="mean_sem_n">Mean ± SEM, N</option>
+            </select>
+          </div>
+        )}
+
+        {supportsReplicates && (
+          <div className="sc-spread" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <strong style={{ color: 'var(--ink)' }}>
+              {kind === 'nested' ? 'Biological Replicates / Donors' : 'Replicate Subcolumns'}
+            </strong>
+            <select
+              className="sc-select"
+              aria-label="Replicate count"
+              data-testid="new-table-replicates-select"
+              value={replicateCount}
+              onChange={(e) => setReplicateCount(Number(e.target.value))}
+            >
+              {[1, 2, 3, 4, 5, 6].map((n) => (
+                <option key={n} value={n}>
+                  {n} {kind === 'nested' ? (n === 1 ? 'donor' : 'donors') : n === 1 ? 'replicate' : 'replicates'}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            cursor: 'pointer',
+            color: 'var(--text)',
+          }}
+        >
+          <input
+            type="checkbox"
+            data-testid="new-table-prefill-checkbox"
+            checked={prefillSampleData}
+            onChange={(e) => setPrefillSampleData(e.target.checked)}
+          />
+          <span>Pre-fill sample data</span>
+          <span style={{ color: 'var(--mute)', fontSize: 11 }}>
+            (unchecked creates blank cells ready to paste)
+          </span>
+        </label>
       </div>
     </Modal>
   );

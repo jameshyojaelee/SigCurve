@@ -354,7 +354,9 @@ export function andersonDarling(
   const a2Star = a2 * (1 + 0.75 / n + 2.25 / (n * n));
 
   let pValue: number;
-  if (a2Star >= 0.6) {
+  if (a2Star >= 13) {
+    pValue = 0;
+  } else if (a2Star >= 0.6) {
     pValue = Math.exp(1.2937 - 5.709 * a2Star + 0.0186 * a2Star * a2Star);
   } else if (a2Star >= 0.34) {
     pValue = Math.exp(0.9177 - 4.279 * a2Star - 1.38 * a2Star * a2Star);
@@ -563,23 +565,41 @@ export function bartlettTest(
     return { chi2: NaN, df, pValue: NaN, passed: false };
   }
 
-  let totalDf = 0;
-  let pooledNum = 0;
-  let sumDfLogVar = 0;
-  let sumInvDf = 0;
+  const dfis = new Float64Array(k);
+  const m2s = new Float64Array(k);
+  const vars = new Float64Array(k);
+  let zeroVarCount = 0;
 
   for (let i = 0; i < k; i++) {
     const g = cleaned[i]!;
     const dfi = g.length - 1;
     const { m2 } = welfordMeanM2(g);
     const vari = m2 / dfi;
-    if (vari <= 0) {
-      // Zero variance in one group -> Bartlett statistic is degenerate
-      return { chi2: Infinity, df, pValue: 0, passed: false };
-    }
+    dfis[i] = dfi;
+    m2s[i] = m2;
+    vars[i] = vari;
+    if (vari <= 0) zeroVarCount++;
+  }
+
+  if (zeroVarCount === k) {
+    // All groups have zero variance -> Bartlett statistic is 0/0 (matches R bartlett.test -> NaN)
+    return { chi2: NaN, df, pValue: NaN, passed: false };
+  }
+  if (zeroVarCount > 0) {
+    // Some (not all) groups have zero variance -> degenerate infinite chi2
+    return { chi2: Infinity, df, pValue: 0, passed: false };
+  }
+
+  let totalDf = 0;
+  let pooledNum = 0;
+  let sumDfLogVar = 0;
+  let sumInvDf = 0;
+
+  for (let i = 0; i < k; i++) {
+    const dfi = dfis[i]!;
     totalDf += dfi;
-    pooledNum += m2;
-    sumDfLogVar += dfi * Math.log(vari);
+    pooledNum += m2s[i]!;
+    sumDfLogVar += dfi * Math.log(vars[i]!);
     sumInvDf += 1 / dfi;
   }
 

@@ -93,20 +93,21 @@ export function decodeInstrumentText(input: string | Uint8Array): string {
     const decoder = new TextDecoder('utf-16be');
     return decoder.decode(input.subarray(2));
   }
-  // UTF-8 BOM (EF BB BF)
-  if (input.length >= 3 && input[0] === 0xef && input[1] === 0xbb && input[2] === 0xbf) {
-    return new TextDecoder('utf-8').decode(input.subarray(3));
-  }
+  // UTF-8 BOM (EF BB BF) — strip BOM then decode with strict UTF-8 + windows-1252 fallback
+  const payload =
+    input.length >= 3 && input[0] === 0xef && input[1] === 0xbb && input[2] === 0xbf
+      ? input.subarray(3)
+      : input;
 
   // Try strict UTF-8 first; on invalid byte sequences (e.g. Latin-1 / Windows-1252 `0xB5` `µ`
   // or `0xB0` `°` from Agilent TapeStation, NanoDrop, or plate readers), fall back to windows-1252.
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(input);
+    return new TextDecoder('utf-8', { fatal: true }).decode(payload);
   } catch {
     try {
-      return new TextDecoder('windows-1252').decode(input);
+      return new TextDecoder('windows-1252').decode(payload);
     } catch {
-      return new TextDecoder('utf-8').decode(input);
+      return new TextDecoder('utf-8').decode(payload);
     }
   }
 }
@@ -121,26 +122,116 @@ export function slugifyInstrumentId(raw: string, fallback = 'item'): string {
 }
 
 /**
+ * Biological, chemical, and experimental prefixes whose trailing number is part of the
+ * entity identity (e.g., `IL-6`, `MCF-7`, `HT-29`, `Caco-2`, `PC-3`, `SK-BR-3`, `CASP-3`,
+ * `CD-4`, `miR-21`, `Day 0`, `Compound 1`, `pH 6`) rather than a replicate index.
+ */
+const PROTECTED_BIO_PREFIX_RE =
+  /^(?:day|days|week|weeks|wk|month|months|mo|year|years|yr|hour|hours|hr|hrs|min|mins|sec|time|tp|timepoint|dose|conc|concentration|compound|cmpd|drug|agent|inhibitor|agonist|antagonist|ph|temp|temperature|stage|grade|phase|type|class|tier|level|cycle|passage|clone|strain|cohort|arm|cluster|patient|donor|subject|animal|mouse|mice|rat|plate|batch|lot|lane|run|exp|expt|panel|channel|probe|site|region|zone|layer|bin|ifn|tnf|tgf|il|cd|casp|mir|let|mmp|bcl|cdk|her|pd|tlr|cxcl|ccl|fgf|egf|vegf|igf|bmp|wnt|notch|stat|jak|mapk|erk|akt|nfkb|hla|mcf|ht|caco|pc|sk-br|bt|du|hep|hepg|hek|nih|hct|sw|colo|lovo|sh|mda|mda-mb|raw|thp|cho|bhk|vero|cos|hela|jurkat|k562|pc12|c2c12|3t3|b16|4t1|cyclin|apo|histone|hsp|cyp|abc|slc|gata|sox|oct|klf|myc|fox|pax|hox|tbx|smad|sirt|hdac|dnmt|parp|atm|atr|chk|wee|plk|aurk|pik3|mtor|pten|tp|rb|brca|kras|nras|hras|braf|egfr|erbb|fgfr|vegfr|pdgfr|met|alk|ros|ret|kit|flt)$/i;
+
+const PROTECTED_BIO_ENTITY_RE =
+  /^(?:il|cd|casp|mir|let|mmp|bcl|cdk|her|pd|tlr|cxcl|ccl|ifn|tnf|tgf|hla|mcf|ht|caco|pc|sk-br|mda-mb|hek|hct|thp|bhk|ph)$/i;
+
+function isSepChar(ch: string): boolean {
+  return ch === '_' || ch === '-' || ch === ' ' || ch === '\t';
+}
+
+/**
  * Split a sample label like `Control_1`, `TRIzol-3`, `WT Rep 2`, or `DonorA (4)` into
  * its base condition group name (`Control`, `TRIzol`, `WT`, `DonorA`) and replicate suffix.
+ *
+ * Strictly O(N) linear scan (zero catastrophic regex backtracking) and guards biological
+ * identifiers (`IL-6`, `MCF-7`, `HT-29`, `Caco-2`, `PC-3`, `SK-BR-3`, `CASP-3`, `CD-4`,
+ * `miR-21`, `Day 0/7`, `Compound 1/2`, `pH 5/6`) against accidental truncation.
  */
 export function inferReplicateGroupName(sampleName: string): string {
   const trimmed = sampleName.trim();
-  if (!trimmed) return 'Sample';
+  if (!trimmed || trimmed.length > 512) return trimmed || 'Sample';
 
-  // Pattern 1: trailing parenthesized replicate number, e.g. "Control (2)"
-  const paren = /^(.+?)\s*\(\s*(?:rep\s*)?\d+\s*\)$/i.exec(trimmed);
-  if (paren && paren[1].trim().length >= 2) {
-    return paren[1].trim();
+  // Pattern 1: trailing parenthesized replicate number, e.g. "Control (2)" or "Control (rep 2)"
+  if (trimmed.endsWith(')')) {
+    const openIdx = trimmed.lastIndexOf('(');
+    if (openIdx >= 2) {
+      const inside = trimmed.slice(openIdx + 1, -1).trim();
+      if (/^(?:(?:rep(?:licate)?|r|#)\s*)?\d{1,3}$/i.test(inside)) {
+        const prefix = trimmed.slice(0, openIdx).trim();
+        if (prefix.length >= 2) return prefix;
+      }
+    }
   }
 
-  // Pattern 2: separator + optional rep/r/# prefix + 1-2 digits, e.g. "Control_1", "WT-R2", "Prep Rep 3"
-  const sep = /^(.+?)[_\-\s]+(?:rep(?:licate)?|r|#)?\s*\d{1,2}$/i.exec(trimmed);
-  if (sep && sep[1].trim().length >= 2) {
-    return sep[1].trim();
+  // Scan trailing 1-2 ASCII digits right-to-left (strictly O(N))
+  let idx = trimmed.length - 1;
+  let digitCount = 0;
+  while (idx >= 0 && trimmed.charCodeAt(idx) >= 48 && trimmed.charCodeAt(idx) <= 57) {
+    idx--;
+    digitCount++;
+  }
+  if (digitCount < 1 || digitCount > 2 || idx < 2) {
+    return trimmed;
+  }
+  const numVal = Number.parseInt(trimmed.slice(idx + 1), 10);
+
+  // Skip optional whitespace directly before the trailing digits
+  let beforeDigits = idx;
+  while (beforeDigits >= 0 && (trimmed[beforeDigits] === ' ' || trimmed[beforeDigits] === '\t')) {
+    beforeDigits--;
+  }
+  if (beforeDigits < 1) return trimmed;
+
+  // Pattern 2: explicit replicate marker before digits (`rep`, `replicate`, `r`, `#`) preceded by separator
+  const lowerBefore = trimmed.slice(0, beforeDigits + 1).toLowerCase();
+  const explicitMarkers = ['replicate', 'rep', 'r', '#'] as const;
+  for (const marker of explicitMarkers) {
+    if (lowerBefore.endsWith(marker)) {
+      const markerStart = beforeDigits + 1 - marker.length;
+      if (markerStart >= 2 && isSepChar(trimmed[markerStart - 1])) {
+        let pEnd = markerStart - 1;
+        while (pEnd >= 0 && isSepChar(trimmed[pEnd])) pEnd--;
+        const prefix = trimmed.slice(0, pEnd + 1).trim();
+        if (prefix.length >= 2) {
+          return prefix;
+        }
+      }
+    }
   }
 
-  return trimmed;
+  // Pattern 3: bare separator + 1-2 digits (`Control_1`, `TRIzol-3`, `WT 2`)
+  if (!isSepChar(trimmed[idx])) {
+    return trimmed;
+  }
+  const primarySep = trimmed[idx];
+  let pEnd = idx;
+  while (pEnd >= 0 && isSepChar(trimmed[pEnd])) pEnd--;
+  const prefix = trimmed.slice(0, pEnd + 1).trim();
+  if (prefix.length < 2) return trimmed;
+
+  // Never strip `0` (replicates are 1-based; `Day 0`, `T-0`, `Conc_0` are baselines)
+  if (numVal === 0) return trimmed;
+
+  // Protect biological / condition identifiers
+  if (primarySep === '_' ) {
+    if (PROTECTED_BIO_ENTITY_RE.test(prefix)) return trimmed;
+    return prefix;
+  }
+
+  // Space or hyphen separator: protect known biological & experimental condition prefixes
+  if (PROTECTED_BIO_PREFIX_RE.test(prefix)) return trimmed;
+
+  // Hyphenated biological names (e.g. `SK-BR-3`, `IL-6`, `PC-3`, `HT-29`, `MCF-7`, `A-549`, `U-87`)
+  if (primarySep === '-') {
+    if (prefix.includes('-')) return trimmed;
+    if (prefix.length <= 2) return trimmed;
+    // Numbers > 12 after a hyphen are almost always catalog/cell-line/gene numbers, not replicate counts
+    if (numVal > 12) return trimmed;
+  }
+
+  // Space-separated numbers > 12 (e.g., `Day 14`, `Batch 24`) are unlikely to be replicate indices
+  if ((primarySep === ' ' || primarySep === '\t') && numVal > 12) {
+    return trimmed;
+  }
+
+  return prefix;
 }
 
 /**

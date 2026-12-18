@@ -123,7 +123,7 @@ export function generateMethodsParagraph(
     readonly options?: MethodsProseOptions;
   } = {},
 ): string {
-  const version = context.options?.softwareVersion ?? '0.1.0';
+  const version = context.options?.softwareVersion ?? '0.2.0';
   const includeExclusions = context.options?.includeExclusions ?? true;
   const includePresentation = context.options?.includeDataPresentation ?? true;
 
@@ -501,7 +501,7 @@ export function generateWorkspaceMethodsSection(
 
   // If no analyses ran yet, still report table exclusions & figure conventions cleanly
   if (paragraphs.length === 0) {
-    const version = options.softwareVersion ?? '0.1.0';
+    const version = options.softwareVersion ?? '0.2.0';
     const fallback: string[] = [
       `Data organization and visualization for "${workspace.name}" were performed using SigCurve (v${version}).`,
     ];

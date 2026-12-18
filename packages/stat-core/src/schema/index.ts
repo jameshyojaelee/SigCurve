@@ -125,7 +125,7 @@ export function createDefaultPlotSpec(options: CreateDefaultPlotSpecOptions): Pl
     brackets: [],
     legend: {
       visible: options.kind !== 'column',
-      position: 'top_right',
+      position: options.kind === 'roc' ? 'bottom_right' : 'top_right',
       frame: false,
     },
     annotations: [],

@@ -249,38 +249,58 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   };
 
   // Build live panel SceneDocuments (honoring non-destructive CVD simulation preview!)
+  const buildLayoutSceneWithCvd = useCallback(
+    (targetLayout: LayoutSpec, allowCvdPreview: boolean): SceneDocument => {
+      const preRendered = new Map<string, SceneDocument>();
+      for (const panel of targetLayout.panels) {
+        const plotSpec = s.workspace.plots.find((p) => p.id === panel.plotId);
+        if (!plotSpec) continue;
+        const tbl =
+          s.resolvedTables[plotSpec.sourceId] ??
+          s.workspace.tables.find((t) => t.id === plotSpec.sourceId);
+        if (!tbl) continue;
+        const linkedResults: AnalysisResult[] = [];
+        for (const aid of plotSpec.analysisIds) {
+          const res = s.snapshot.results[aid];
+          if (res) linkedResults.push(res);
+        }
+        const effectiveSpec = {
+          ...plotSpec,
+          widthMm: panel.widthMm,
+          heightMm: panel.heightMm,
+          cvdSimulation: allowCvdPreview
+            ? s.cvdPreview !== 'none'
+              ? s.cvdPreview
+              : plotSpec.cvdSimulation
+            : ('none' as const),
+        };
+        preRendered.set(panel.id, buildPlotScene(effectiveSpec, tbl, linkedResults));
+      }
+
+      return buildLayoutScene(
+        targetLayout,
+        { ...s.workspace, computedSnapshot: s.snapshot },
+        preRendered,
+      );
+    },
+    [s.workspace, s.resolvedTables, s.snapshot, s.cvdPreview],
+  );
+
   const layoutScene = useMemo<SceneDocument>(() => {
-    const preRendered = new Map<string, SceneDocument>();
     const activeLayout: LayoutSpec = drag
       ? {
           ...layout,
           panels: layout.panels.map((p) => (p.id === drag.panelId ? { ...p, ...drag.cur } : p)),
         }
       : layout;
+    return buildLayoutSceneWithCvd(activeLayout, true);
+  }, [layout, drag, buildLayoutSceneWithCvd]);
 
-    for (const panel of activeLayout.panels) {
-      const plotSpec = s.workspace.plots.find((p) => p.id === panel.plotId);
-      if (!plotSpec) continue;
-      const tbl =
-        s.resolvedTables[plotSpec.sourceId] ??
-        s.workspace.tables.find((t) => t.id === plotSpec.sourceId);
-      if (!tbl) continue;
-      const linkedResults: AnalysisResult[] = [];
-      for (const aid of plotSpec.analysisIds) {
-        const res = s.snapshot.results[aid];
-        if (res) linkedResults.push(res);
-      }
-      const effectiveSpec = {
-        ...plotSpec,
-        widthMm: panel.widthMm,
-        heightMm: panel.heightMm,
-        cvdSimulation: s.cvdPreview !== 'none' ? s.cvdPreview : plotSpec.cvdSimulation,
-      };
-      preRendered.set(panel.plotId, buildPlotScene(effectiveSpec, tbl, linkedResults));
-    }
-
-    return buildLayoutScene(activeLayout, { ...s.workspace, computedSnapshot: s.snapshot }, preRendered);
-  }, [layout, drag, s.workspace, s.resolvedTables, s.snapshot, s.cvdPreview]);
+  // Export scene ALWAYS builds with cvdSimulation: 'none' (never leaks CVD preview colors!)
+  const buildExportLayoutScene = useCallback(
+    (): SceneDocument => buildLayoutSceneWithCvd(layout, false),
+    [layout, buildLayoutSceneWithCvd],
+  );
 
   const svgMarkup = useMemo(
     () =>
@@ -500,7 +520,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
 
   const handleDownloadReproBundle = () => {
     try {
-      const figureSvg = exportSceneToSvg(layoutScene, { includeGeneratorComment: true });
+      const figureSvg = exportSceneToSvg(buildExportLayoutScene(), { includeGeneratorComment: true });
       const bundle = exportReproducibleCodeBundle(s.workspace, {
         layoutId: layout.id,
         title: layout.name || s.workspace.name,
@@ -1464,7 +1484,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 data-testid="composer-export-svg"
                 title="Download layered publication SVG figure at exact mm dimensions"
                 onClick={() => {
-                  downloadSceneExport(layoutScene, layout.name, 'svg');
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'svg');
                   s.notify('Exported Multi-Panel SVG');
                   setExportMenuOpen(false);
                 }}
@@ -1481,7 +1501,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 data-testid="composer-export-pdf"
                 title="Download print-ready multi-panel Vector PDF 1.4"
                 onClick={() => {
-                  downloadSceneExport(layoutScene, layout.name, 'pdf');
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'pdf');
                   s.notify('Exported Multi-Panel Vector PDF');
                   setExportMenuOpen(false);
                 }}
@@ -1498,7 +1518,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 data-testid="composer-export-png"
                 title="Download high-resolution 300 DPI multi-panel PNG raster"
                 onClick={() => {
-                  downloadSceneExport(layoutScene, layout.name, 'png300');
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'png300');
                   s.notify('Exported Multi-Panel PNG (300 DPI)');
                   setExportMenuOpen(false);
                 }}
@@ -1506,6 +1526,23 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 <span>PNG Raster</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
                   300 DPI
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-popover-item"
+                data-testid="composer-export-tiff"
+                title="Download 600 DPI Deflate-compressed multi-panel TIFF for journal print submission"
+                onClick={() => {
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'tiff600');
+                  s.notify('Exported Multi-Panel TIFF (600 DPI)');
+                  setExportMenuOpen(false);
+                }}
+              >
+                <span>TIFF Print</span>
+                <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                  600 DPI
                 </span>
               </button>
               <div className="sc-popover-sep" />
@@ -1520,7 +1557,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
               >
                 <span>Sync All Styles</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
-                  Magic
+                  Style
                 </span>
               </button>
               <button

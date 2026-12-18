@@ -17,8 +17,9 @@ pub const DEFAULT_WS_HOST: &str = "127.0.0.1";
 pub const DEFAULT_WS_PORT: u16 = 47841;
 pub const MAX_WS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WS_CLIENTS: usize = 16;
+pub const MAX_PRE_HANDSHAKE_CONNS: usize = 32;
 pub const WS_BROADCAST_CAPACITY: usize = 32;
-pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -75,19 +76,46 @@ pub fn is_allowed_host(host: Option<&str>, expected_port: u16) -> bool {
     false
 }
 
+fn configured_extra_allowed_origins() -> Vec<String> {
+    let raw = match std::env::var("SIGCURVE_ALLOWED_ORIGINS") {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('*')
+                && !s
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                && !s.contains('@')
+                && !s.contains('?')
+                && !s.contains('#')
+                && (s.starts_with("http://")
+                    || s.starts_with("https://")
+                    || s.starts_with("tauri://"))
+        })
+        .collect()
+}
+
 /// Strict WebSocket `Origin` header allowlist for the localhost `:47841` SigCurve canvas bridge.
 ///
-/// Allowed:
+/// Allowed by default:
 /// - `None` (no `Origin` header — non-browser CLI / MCP clients)
-/// - `http://localhost` or `http://localhost:<1..=65535>`
-/// - `http://127.0.0.1` or `http://127.0.0.1:<1..=65535>`
 /// - `tauri://localhost`
 /// - `http://tauri.localhost` (Tauri v2 Windows default WebView2 origin)
 /// - `https://tauri.localhost`
+/// - Exact origins explicitly listed in `extra_allowed_origins` (or `SIGCURVE_ALLOWED_ORIGINS`)
 ///
-/// Everything else (including `null`, `http://localhost.evil.com`, `https://evil.example`,
-/// paths, userinfo, control chars, or invalid ports) is strictly rejected.
+/// Wildcard `http://localhost:<any-port>` / `http://127.0.0.1:<any-port>` origins are REJECTED
+/// by default to prevent cross-origin localhost hijacking from unrelated local dev servers.
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
+    let env_extra = configured_extra_allowed_origins();
+    is_allowed_origin_with_extra(origin, &env_extra)
+}
+
+pub fn is_allowed_origin_with_extra(origin: Option<&str>, extra_allowed: &[String]) -> bool {
     let raw = match origin {
         None => return true,
         Some(v) => v,
@@ -112,50 +140,23 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
         return true;
     }
 
-    let rest = match lower.strip_prefix("http://") {
-        Some(r) => r,
-        None => return false,
-    };
-
-    // Reject any path component or trailing slash.
-    if rest.contains('/') {
-        return false;
-    }
-
-    let (host, port_opt) = match rest.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (rest, None),
-    };
-
-    if host != "localhost" && host != "127.0.0.1" {
-        return false;
-    }
-
-    match port_opt {
-        None => true,
-        Some(port_str) => {
-            if port_str.is_empty()
-                || port_str.starts_with('0')
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-            {
-                return false;
-            }
-            match port_str.parse::<u16>() {
-                Ok(port) => port >= 1,
-                Err(_) => false,
-            }
-        }
-    }
+    extra_allowed
+        .iter()
+        .any(|allowed| !allowed.is_empty() && !allowed.contains('*') && allowed.eq_ignore_ascii_case(&lower))
 }
 
 pub fn allowed_origin_patterns() -> Vec<String> {
-    vec![
-        "http://localhost:*".to_string(),
-        "http://127.0.0.1:*".to_string(),
+    let mut origins = vec![
         "tauri://localhost".to_string(),
         "http://tauri.localhost".to_string(),
         "https://tauri.localhost".to_string(),
-    ]
+    ];
+    for extra in configured_extra_allowed_origins() {
+        if !origins.contains(&extra) {
+            origins.push(extra);
+        }
+    }
+    origins
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +227,9 @@ impl WsBridgeHandle {
         let running = Arc::new(AtomicBool::new(true));
         let connected_clients = Arc::new(AtomicUsize::new(0));
         let next_client_id = Arc::new(AtomicU64::new(1));
-        let semaphore = Arc::new(Semaphore::new(max_clients));
+        let pre_handshake_cap = MAX_PRE_HANDSHAKE_CONNS.max(max_clients.saturating_mul(2));
+        let pre_handshake_semaphore = Arc::new(Semaphore::new(pre_handshake_cap));
+        let client_semaphore = Arc::new(Semaphore::new(max_clients));
         let (broadcast_tx, _) = broadcast::channel::<BroadcastEnvelope>(WS_BROADCAST_CAPACITY);
         let (shutdown_tx, mut shutdown_rx) = watch::channel::<bool>(false);
 
@@ -246,7 +249,7 @@ impl WsBridgeHandle {
                             Ok(pair) => pair,
                             Err(_) => continue,
                         };
-                        let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                        let pre_permit = match Arc::clone(&pre_handshake_semaphore).try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
                                 tokio::spawn(async move {
@@ -264,6 +267,7 @@ impl WsBridgeHandle {
                         };
                         let client_id = next_id_bg.fetch_add(1, Ordering::SeqCst);
                         let clients = Arc::clone(&clients_bg);
+                        let c_sem = Arc::clone(&client_semaphore);
                         let tx = tx_bg.clone();
                         let client_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
@@ -271,7 +275,8 @@ impl WsBridgeHandle {
                                 client_id,
                                 bound_port,
                                 stream,
-                                permit,
+                                pre_permit,
+                                c_sem,
                                 clients,
                                 tx,
                                 client_shutdown,
@@ -353,12 +358,20 @@ fn forbidden_response(reason: &str) -> ErrorResponse {
         .unwrap()
 }
 
+fn service_unavailable_response(reason: &str) -> ErrorResponse {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .body(Some(reason.to_string()))
+        .unwrap()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     client_id: u64,
     expected_port: u16,
     stream: tokio::net::TcpStream,
-    _permit: OwnedSemaphorePermit,
+    pre_handshake_permit: OwnedSemaphorePermit,
+    client_semaphore: Arc<Semaphore>,
     connected_clients: Arc<AtomicUsize>,
     broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -367,6 +380,11 @@ async fn handle_connection(
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
     ws_config.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
+
+    let acquired_client_permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let permit_slot = Arc::clone(&acquired_client_permit);
+    let client_sem_cb = Arc::clone(&client_semaphore);
 
     let handshake_fut = accept_hdr_async_with_config(
         stream,
@@ -407,7 +425,17 @@ async fn handle_connection(
                 return Err(forbidden_response("Forbidden Origin"));
             }
 
-            Ok(response)
+            // 3. Acquire a post-handshake active client slot only after Upgrade headers validate,
+            // so stalled raw TCP connections cannot exhaust active client permits.
+            match Arc::clone(&client_sem_cb).try_acquire_owned() {
+                Ok(p) => {
+                    if let Ok(mut guard) = permit_slot.lock() {
+                        *guard = Some(p);
+                    }
+                    Ok(response)
+                }
+                Err(_) => Err(service_unavailable_response("Too many WS bridge clients")),
+            }
         },
         Some(ws_config),
     );
@@ -422,10 +450,23 @@ async fn handle_connection(
         }
     };
 
+    // Release pre-handshake permit immediately once upgraded.
+    drop(pre_handshake_permit);
+
+    let _client_permit = match acquired_client_permit.lock().ok().and_then(|mut g| g.take()) {
+        Some(p) => p,
+        None => return,
+    };
+
     let _counter_guard = ClientCounterGuard::new(connected_clients);
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let mut rx = broadcast_tx.subscribe();
     let mut awaiting_pong = false;
+
+    // Persistent pinned read-idle sleep reset ONLY on inbound frames so outbound broadcasts
+    // never starve keepalive Pings on dead clients.
+    let idle_sleep = tokio::time::sleep(timeouts.read_idle);
+    tokio::pin!(idle_sleep);
 
     loop {
         tokio::select! {
@@ -437,9 +478,26 @@ async fn handle_connection(
                 .await;
                 break;
             }
-            incoming = tokio::time::timeout(timeouts.read_idle, ws_source.next()) => {
+            _ = &mut idle_sleep => {
+                if awaiting_pong {
+                    // Peer failed to answer keepalive ping within timeout window.
+                    break;
+                }
+                awaiting_pong = true;
+                let ping_res = tokio::time::timeout(
+                    timeouts.write,
+                    ws_sink.send(Message::Ping(Vec::new().into())),
+                )
+                .await;
+                if !matches!(ping_res, Ok(Ok(()))) {
+                    break;
+                }
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + timeouts.read_idle);
+            }
+            incoming = ws_source.next() => {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + timeouts.read_idle);
                 match incoming {
-                    Ok(Some(Ok(Message::Text(txt)))) => {
+                    Some(Ok(Message::Text(txt))) => {
                         awaiting_pong = false;
                         if txt.len() <= MAX_WS_PAYLOAD_BYTES {
                             let raw = txt.to_string();
@@ -493,7 +551,7 @@ async fn handle_connection(
                             }
                         }
                     }
-                    Ok(Some(Ok(Message::Ping(payload)))) => {
+                    Some(Ok(Message::Ping(payload))) => {
                         awaiting_pong = false;
                         let send_res = tokio::time::timeout(
                             timeouts.write,
@@ -504,27 +562,12 @@ async fn handle_connection(
                             break;
                         }
                     }
-                    Ok(Some(Ok(Message::Pong(_)))) => {
+                    Some(Ok(Message::Pong(_))) => {
                         awaiting_pong = false;
                     }
-                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-                    Ok(Some(Ok(_))) => {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {
                         awaiting_pong = false;
-                    }
-                    Err(_) => {
-                        if awaiting_pong {
-                            // Peer failed to answer keepalive ping within timeout window.
-                            break;
-                        }
-                        awaiting_pong = true;
-                        let ping_res = tokio::time::timeout(
-                            timeouts.write,
-                            ws_sink.send(Message::Ping(Vec::new().into())),
-                        )
-                        .await;
-                        if !matches!(ping_res, Ok(Ok(()))) {
-                            break;
-                        }
                     }
                 }
             }
@@ -573,18 +616,31 @@ mod tests {
     }
 
     #[test]
-    fn allows_valid_localhost_tauri_and_missing_origins() {
+    fn allows_valid_tauri_explicit_and_missing_origins_and_rejects_wildcard_localhost() {
         assert!(is_allowed_origin(None));
-        assert!(is_allowed_origin(Some("http://localhost")));
-        assert!(is_allowed_origin(Some("http://localhost:5173")));
-        assert!(is_allowed_origin(Some("http://localhost:47841")));
-        assert!(is_allowed_origin(Some("http://127.0.0.1")));
-        assert!(is_allowed_origin(Some("http://127.0.0.1:5173")));
         assert!(is_allowed_origin(Some("tauri://localhost")));
         assert!(is_allowed_origin(Some("http://tauri.localhost")));
         assert!(is_allowed_origin(Some("https://tauri.localhost")));
-        assert!(is_allowed_origin(Some("HTTP://LOCALHOST:3000")));
         assert!(is_allowed_origin(Some("HTTP://TAURI.LOCALHOST")));
+
+        // Wildcard localhost ports must be rejected by default to prevent cross-origin hijacking.
+        assert!(!is_allowed_origin(Some("http://localhost")));
+        assert!(!is_allowed_origin(Some("http://localhost:5173")));
+        assert!(!is_allowed_origin(Some("http://localhost:47841")));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1")));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1:5173")));
+        assert!(!is_allowed_origin(Some("HTTP://LOCALHOST:3000")));
+
+        // Explicitly configured origins are accepted when matched exactly.
+        let extra = vec!["http://localhost:5173".to_string()];
+        assert!(is_allowed_origin_with_extra(
+            Some("http://localhost:5173"),
+            &extra
+        ));
+        assert!(!is_allowed_origin_with_extra(
+            Some("http://localhost:8888"),
+            &extra
+        ));
     }
 
     #[test]
@@ -733,11 +789,20 @@ mod tests {
         let (mut win_ws, _) = connect_async(win_tauri_req).await.unwrap();
         let _ = win_ws.close(None).await;
 
-        // 7. Valid localhost browser origin and CLI (no Origin) connect and exchange events.
+        // 7. Wildcard localhost browser origin is rejected by default; Tauri origin and CLI (no Origin) connect and exchange events.
+        let mut wildcard_req = url.as_str().into_client_request().unwrap();
+        wildcard_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
+        assert!(
+            connect_async(wildcard_req).await.is_err(),
+            "wildcard http://localhost:5173 origin must be rejected by default"
+        );
+
         let mut browser_req = url.as_str().into_client_request().unwrap();
         browser_req
             .headers_mut()
-            .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
         let (mut browser_ws, _) = connect_async(browser_req).await.unwrap();
 
         let cli_req = url.as_str().into_client_request().unwrap();
@@ -808,16 +873,17 @@ mod tests {
             "connection exceeding max_clients cap must be rejected"
         );
 
-        // Close one connection, then open a stalled TCP socket (never completes WS handshake).
+        // Close one connection, then open 2 stalled TCP sockets (never complete WS handshake).
+        // Because pre-handshake connections use a separate semaphore, they must NOT starve active
+        // client slots for legitimate WebSocket clients.
         let _ = c1.close(None).await;
         drop(c1);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        let _stalled = TcpStream::connect(addr).await.unwrap();
-        // Wait past handshake timeout (200ms) so the stalled socket is evicted and permit freed.
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _stalled1 = TcpStream::connect(addr).await.unwrap();
+        let _stalled2 = TcpStream::connect(addr).await.unwrap();
 
-        // A valid client can now connect again.
+        // A valid client can immediately connect without being starved by stalled TCP sockets.
         let (mut c3, _) = connect_async(url.as_str()).await.unwrap();
         assert_eq!(bridge.status().connected_clients, 2);
 

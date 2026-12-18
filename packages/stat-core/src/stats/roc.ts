@@ -291,6 +291,21 @@ export function computeRocCurve(
     }
   }
 
+  if (!Number.isFinite(optimalCutoff.youdenJ) && uniqAsc.length > 0) {
+    const thr = uniqAsc[0]!;
+    const reportedThr = flip ? -thr : thr;
+    const tp = countGe(sortedPos, thr);
+    const fp = countGe(sortedNeg, thr);
+    const sens = tp / nCase;
+    const spec = (nControl - fp) / nControl;
+    optimalCutoff = {
+      threshold: reportedThr,
+      sensitivity: sens,
+      specificity: spec,
+      youdenJ: sens + spec - 1,
+    };
+  }
+
   return {
     id,
     name,
@@ -362,6 +377,21 @@ export function compareRocCurvesDeLongPaired(
   const varDiff = Math.max(0, dlA.variance + dlB.variance - 2 * covAB);
   const seDiff = Math.sqrt(varDiff);
   const aucDiff = dlA.auc - dlB.auc;
+  if (!Number.isFinite(aucDiff) || !Number.isFinite(seDiff)) {
+    return {
+      aucA: dlA.auc,
+      aucB: dlB.auc,
+      seA: dlA.se,
+      seB: dlB.se,
+      aucDiff: NaN,
+      seDiff: NaN,
+      z: NaN,
+      pValue: NaN,
+      significant: false,
+      stars: 'ns',
+      paired: true,
+    };
+  }
   const z = seDiff > 0 ? aucDiff / seDiff : aucDiff === 0 ? 0 : Math.sign(aucDiff) * Infinity;
   const pValue = Number.isFinite(z) ? Math.min(1, 2 * normalSf(Math.abs(z))) : z === 0 ? 1 : 0;
 
@@ -374,7 +404,7 @@ export function compareRocCurvesDeLongPaired(
     seDiff,
     z,
     pValue,
-    significant: pValue < alpha,
+    significant: Number.isFinite(pValue) && pValue < alpha,
     stars: formatSignificanceStars(pValue),
     paired: true,
   };
@@ -394,6 +424,21 @@ export function compareRocCurvesDeLongUnpaired(
   const dlB = computeDeLongComponents(controlsB, casesB);
   const seDiff = Math.sqrt(Math.max(0, dlA.variance + dlB.variance));
   const aucDiff = dlA.auc - dlB.auc;
+  if (!Number.isFinite(aucDiff) || !Number.isFinite(seDiff)) {
+    return {
+      aucA: dlA.auc,
+      aucB: dlB.auc,
+      seA: dlA.se,
+      seB: dlB.se,
+      aucDiff: NaN,
+      seDiff: NaN,
+      z: NaN,
+      pValue: NaN,
+      significant: false,
+      stars: 'ns',
+      paired: false,
+    };
+  }
   const z = seDiff > 0 ? aucDiff / seDiff : aucDiff === 0 ? 0 : Math.sign(aucDiff) * Infinity;
   const pValue = Number.isFinite(z) ? Math.min(1, 2 * normalSf(Math.abs(z))) : z === 0 ? 1 : 0;
 
@@ -406,10 +451,48 @@ export function compareRocCurvesDeLongUnpaired(
     seDiff,
     z,
     pValue,
-    significant: pValue < alpha,
+    significant: Number.isFinite(pValue) && pValue < alpha,
     stars: formatSignificanceStars(pValue),
     paired: false,
   };
+}
+
+function resolveCurveFlip(
+  controls: ArrayLike<number>,
+  cases: ArrayLike<number>,
+  direction: 'higher_is_positive' | 'lower_is_positive' | 'auto',
+): boolean {
+  if (direction === 'lower_is_positive') return true;
+  if (direction === 'auto') {
+    const prelim = computeDeLongComponents(controls, cases);
+    return Number.isFinite(prelim.auc) && prelim.auc < 0.5;
+  }
+  return false;
+}
+
+function extractFinitePairs(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+): { a: Float64Array; b: Float64Array } {
+  const len = Math.min(a.length, b.length);
+  const outA: number[] = [];
+  const outB: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const va = a[i]!;
+    const vb = b[i]!;
+    if (Number.isFinite(va) && Number.isFinite(vb)) {
+      outA.push(va);
+      outB.push(vb);
+    }
+  }
+  return { a: Float64Array.from(outA), b: Float64Array.from(outB) };
+}
+
+function applySign(arr: Float64Array, flip: boolean): Float64Array {
+  if (!flip) return arr;
+  const out = new Float64Array(arr.length);
+  for (let i = 0; i < arr.length; i++) out[i] = -arr[i]!;
+  return out;
 }
 
 /**
@@ -431,13 +514,14 @@ export function runRocAnalysis(
 ): RocAnalysisResult {
   const alpha = options.alpha ?? 0.05;
   const seMethod = options.seMethod ?? 'delong';
+  const direction = options.direction ?? 'higher_is_positive';
 
   const curves = curvesInput.map((c) =>
     computeRocCurve(c.controls, c.cases, {
       id: c.id,
       name: c.name,
       seMethod,
-      direction: options.direction,
+      direction,
       alpha,
     }),
   );
@@ -446,28 +530,39 @@ export function runRocAnalysis(
   if (curvesInput.length >= 2) {
     const a = curvesInput[0]!;
     const b = curvesInput[1]!;
-    const aCtrl = cleanFinite(a.controls);
-    const aCase = cleanFinite(a.cases);
-    const bCtrl = cleanFinite(b.controls);
-    const bCase = cleanFinite(b.cases);
+    const flipA = resolveCurveFlip(a.controls, a.cases, direction);
+    const flipB = resolveCurveFlip(b.controls, b.cases, direction);
 
     const isPaired =
       options.pairedComparison === true &&
-      aCtrl.length === bCtrl.length &&
-      aCase.length === bCase.length;
+      a.controls.length === b.controls.length &&
+      a.cases.length === b.cases.length;
 
     let cmp: DeLongComparisonResult;
     if (isPaired) {
-      const labels = new Int32Array(aCtrl.length + aCase.length);
-      labels.fill(1, aCtrl.length);
-      const sA = new Float64Array(aCtrl.length + aCase.length);
-      const sB = new Float64Array(bCtrl.length + bCase.length);
+      const ctrlPairs = extractFinitePairs(a.controls, b.controls);
+      const casePairs = extractFinitePairs(a.cases, b.cases);
+      const aCtrl = applySign(ctrlPairs.a, flipA);
+      const bCtrl = applySign(ctrlPairs.b, flipB);
+      const aCase = applySign(casePairs.a, flipA);
+      const bCase = applySign(casePairs.b, flipB);
+
+      const nCtrl = aCtrl.length;
+      const nCase = aCase.length;
+      const labels = new Int32Array(nCtrl + nCase);
+      labels.fill(1, nCtrl);
+      const sA = new Float64Array(nCtrl + nCase);
+      const sB = new Float64Array(nCtrl + nCase);
       sA.set(aCtrl, 0);
-      sA.set(aCase, aCtrl.length);
+      sA.set(aCase, nCtrl);
       sB.set(bCtrl, 0);
-      sB.set(bCase, bCtrl.length);
+      sB.set(bCase, nCtrl);
       cmp = compareRocCurvesDeLongPaired(labels, sA, sB, alpha);
     } else {
+      const aCtrl = applySign(cleanFinite(a.controls), flipA);
+      const aCase = applySign(cleanFinite(a.cases), flipA);
+      const bCtrl = applySign(cleanFinite(b.controls), flipB);
+      const bCase = applySign(cleanFinite(b.cases), flipB);
       cmp = compareRocCurvesDeLongUnpaired(aCtrl, aCase, bCtrl, bCase, alpha);
     }
 

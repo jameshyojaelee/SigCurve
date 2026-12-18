@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   countActiveExclusions,
   type AnalysisNode,
@@ -96,12 +96,104 @@ export function NavigatorSidebar() {
     layouts: false,
   });
   const [dragOver, setDragOver] = useState(false);
-  const [hoveredTableId, setHoveredTableId] = useState<string | null>(null);
-  const [focusedCloneId, setFocusedCloneId] = useState<string | null>(null);
+  const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
+  const [focusedActionId, setFocusedActionId] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ sec: StudioSection; id: string; draft: string } | null>(
+    null,
+  );
+  const [itemMenu, setItemMenu] = useState<{
+    sec: StudioSection;
+    id: string;
+    name: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+
+  useEffect(() => {
+    if (!itemMenu) return;
+    const onClose = () => setItemMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setItemMenu(null);
+    };
+    window.addEventListener('mousedown', onClose);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onClose);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [itemMenu]);
 
   const toggleGroup = (sec: StudioSection) => {
     setCollapsed((prev) => ({ ...prev, [sec]: !prev[sec] }));
+  };
+
+  // Smart '+' target: always use active table (or split table), falling back to tables[0]
+  const targetTableId = s.activeTable?.id ?? s.splitTable?.id ?? s.workspace.tables[0]?.id;
+
+  const openEntityMenu = (
+    sec: StudioSection,
+    id: string,
+    name: string,
+    clientX: number,
+    clientY: number,
+  ) => {
+    const maxX = typeof window !== 'undefined' ? Math.max(12, window.innerWidth - 236) : clientX;
+    const maxY = typeof window !== 'undefined' ? Math.max(12, window.innerHeight - 220) : clientY;
+    setItemMenu({
+      sec,
+      id,
+      name,
+      x: Math.max(12, Math.min(clientX, maxX)),
+      y: Math.max(12, Math.min(clientY, maxY)),
+    });
+  };
+
+  const countDownstreamForEntity = (sec: StudioSection, id: string): number => {
+    if (sec !== 'tables' && sec !== 'transforms') return 0;
+    const sources = new Set<string>([id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const tr of s.workspace.transforms) {
+        if (sources.has(tr.sourceId) && !sources.has(tr.id)) {
+          sources.add(tr.id);
+          grew = true;
+        }
+      }
+    }
+    const trCount = sources.size - 1;
+    const anCount = s.workspace.analyses.filter((a) => sources.has(a.sourceId)).length;
+    const plCount = s.workspace.plots.filter((p) => sources.has(p.sourceId)).length;
+    return trCount + anCount + plCount;
+  };
+
+  const commitInlineRename = () => {
+    if (!renaming) return;
+    if (renaming.draft.trim()) {
+      s.renameEntity(renaming.sec, renaming.id, renaming.draft);
+    }
+    setRenaming(null);
+  };
+
+  const deleteEntity = (sec: StudioSection, id: string) => {
+    switch (sec) {
+      case 'tables':
+        s.deleteTable(id);
+        break;
+      case 'transforms':
+        s.deleteTransform(id);
+        break;
+      case 'analyses':
+        s.deleteAnalysis(id);
+        break;
+      case 'graphs':
+        s.deletePlot(id);
+        break;
+      case 'layouts':
+        s.deleteLayout(id);
+        break;
+    }
   };
 
   const totalExclusions = s.workspace.tables.reduce((acc, t) => acc + countActiveExclusions(t), 0);
@@ -135,7 +227,7 @@ export function NavigatorSidebar() {
         description: nextBody || undefined,
         notes: [updatedNote, ...restNotes],
       };
-    });
+    }, undefined, undefined, { coalesceKey: 'workspace:experiment-info' });
   };
 
   const renderGroupHeader = (
@@ -191,70 +283,74 @@ export function NavigatorSidebar() {
   ) => {
     const active = s.section === sec && s.activeId === id;
     const familyLinked = s.hoveredFamilyIds.has(id);
-    return (
-      <button
-        key={id}
-        type="button"
-        className={`sc-nav-row ${active ? 'active' : ''} ${familyLinked ? 'sc-family-linked' : ''}`}
-        data-testid={`nav-${sec}-${id}`}
-        data-family-linked={familyLinked ? 'true' : undefined}
-        title={`${name} — hover to highlight linked Prism family`}
-        onMouseEnter={() => s.setHoveredEntity(id)}
-        onMouseLeave={() => s.setHoveredEntity(null)}
-        onClick={() => s.setSelection(sec, id)}
-      >
-        <Icon name={icon} size={14} />
-        <span className="sc-nav-row-label">{name}</span>
-        {warnCount && warnCount > 0 ? (
-          <span
-            className="sc-nav-row-meta"
-            style={{ color: 'var(--amber)', fontWeight: 600 }}
-            title={`${warnCount} excluded`}
-          >
-            {warnCount}×
-          </span>
-        ) : null}
-        {badge && <span className="sc-nav-row-meta">{badge}</span>}
-      </button>
-    );
-  };
+    const isRenaming = renaming?.sec === sec && renaming.id === id;
+    const showActions = hoveredRowId === id || focusedActionId === id || itemMenu?.id === id;
 
-  const renderTableItem = (t: DataTable) => {
-    const active = s.section === 'tables' && s.activeId === t.id;
-    const familyLinked = s.hoveredFamilyIds.has(t.id);
-    const warnCount = countActiveExclusions(t);
-    const showClone = hoveredTableId === t.id || focusedCloneId === t.id;
-    const badge = formatTableBadge(t);
+    if (isRenaming) {
+      return (
+        <div
+          key={id}
+          className="sc-nav-row-wrap"
+          style={{ display: 'flex', alignItems: 'center', marginBottom: 2, padding: '1px 4px' }}
+        >
+          <input
+            autoFocus
+            type="text"
+            className="sc-input"
+            data-testid="nav-inline-rename-input"
+            aria-label={`Rename ${name}`}
+            value={renaming.draft}
+            style={{ width: '100%', height: 24, fontSize: 12, padding: '0 6px' }}
+            onChange={(e) => setRenaming({ sec, id, draft: e.target.value })}
+            onBlur={commitInlineRename}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitInlineRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setRenaming(null);
+              }
+            }}
+          />
+        </div>
+      );
+    }
 
     return (
       <div
-        key={t.id}
+        key={id}
         className="sc-nav-row-wrap"
         style={{ position: 'relative', display: 'flex', alignItems: 'center', marginBottom: 2 }}
         onMouseEnter={() => {
-          setHoveredTableId(t.id);
-          s.setHoveredEntity(t.id);
+          setHoveredRowId(id);
+          s.setHoveredEntity(id);
         }}
         onMouseLeave={() => {
-          setHoveredTableId((cur) => (cur === t.id ? null : cur));
+          setHoveredRowId((cur) => (cur === id ? null : cur));
           s.setHoveredEntity(null);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openEntityMenu(sec, id, name, e.clientX, e.clientY);
         }}
       >
         <button
           type="button"
           className={`sc-nav-row ${active ? 'active' : ''} ${familyLinked ? 'sc-family-linked' : ''}`}
-          data-testid={`nav-tables-${t.id}`}
+          data-testid={`nav-${sec}-${id}`}
           data-family-linked={familyLinked ? 'true' : undefined}
-          title={`${t.name} — hover to highlight linked Prism family`}
-          style={{
-            marginBottom: 0,
-            paddingRight: showClone ? 30 : 8,
+          title={`${name} — hover for linked family, double-click to rename, right-click for actions`}
+          style={{ marginBottom: 0, paddingRight: showActions ? 30 : 8 }}
+          onClick={() => s.setSelection(sec, id)}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setRenaming({ sec, id, draft: name });
           }}
-          onClick={() => s.setSelection('tables', t.id)}
         >
-          <Icon name="table" size={14} />
-          <span className="sc-nav-row-label">{t.name}</span>
-          {warnCount > 0 && !showClone ? (
+          <Icon name={icon} size={14} />
+          <span className="sc-nav-row-label">{name}</span>
+          {warnCount && warnCount > 0 && !showActions ? (
             <span
               className="sc-nav-row-meta"
               style={{ color: 'var(--amber)', fontWeight: 600 }}
@@ -263,26 +359,27 @@ export function NavigatorSidebar() {
               {warnCount}×
             </span>
           ) : null}
-          {!showClone && <span className="sc-nav-row-meta">{badge}</span>}
+          {badge && !showActions && <span className="sc-nav-row-meta">{badge}</span>}
         </button>
 
         <button
           type="button"
-          className="sc-btn sc-btn-ghost sc-btn-icon sc-nav-clone-btn"
-          data-testid={`nav-clone-family-${t.id}`}
-          aria-label={`Clone Table + Analysis + Graph template for ${t.name}`}
-          title="Clone Table + Analysis + Graph template"
+          className="sc-btn sc-btn-ghost sc-btn-icon"
+          data-testid={`nav-item-menu-${id}`}
+          aria-label={`Actions for ${name}`}
+          title="Rename, Duplicate, or Delete"
           onFocus={() => {
-            setFocusedCloneId(t.id);
-            s.setHoveredEntity(t.id);
+            setFocusedActionId(id);
+            s.setHoveredEntity(id);
           }}
           onBlur={() => {
-            setFocusedCloneId((cur) => (cur === t.id ? null : cur));
+            setFocusedActionId((cur) => (cur === id ? null : cur));
             s.setHoveredEntity(null);
           }}
           onClick={(e) => {
             e.stopPropagation();
-            s.cloneFamilyTemplate(t.id);
+            const rect = e.currentTarget.getBoundingClientRect();
+            openEntityMenu(sec, id, name, rect.right + 4, rect.top);
           }}
           style={{
             position: 'absolute',
@@ -293,14 +390,179 @@ export function NavigatorSidebar() {
             height: 22,
             minWidth: 22,
             minHeight: 22,
-            opacity: showClone ? 1 : 0,
-            background: showClone ? 'var(--elev)' : 'transparent',
-            borderColor: showClone ? 'var(--edge)' : 'transparent',
+            opacity: showActions ? 1 : 0,
+            background: showActions ? 'var(--elev)' : 'transparent',
+            borderColor: showActions ? 'var(--edge)' : 'transparent',
+            color: 'var(--text)',
+            transition: 'opacity var(--dur-fast, 120ms) var(--ease-out)',
+          }}
+        >
+          <span style={{ fontSize: 12, lineHeight: 1 }}>⋯</span>
+        </button>
+      </div>
+    );
+  };
+
+  const renderTableItem = (t: DataTable) => {
+    const active = s.section === 'tables' && s.activeId === t.id;
+    const familyLinked = s.hoveredFamilyIds.has(t.id);
+    const warnCount = countActiveExclusions(t);
+    const isRenaming = renaming?.sec === 'tables' && renaming.id === t.id;
+    const showActions = hoveredRowId === t.id || focusedActionId === t.id || itemMenu?.id === t.id;
+    const badge = formatTableBadge(t);
+
+    if (isRenaming) {
+      return (
+        <div
+          key={t.id}
+          className="sc-nav-row-wrap"
+          style={{ display: 'flex', alignItems: 'center', marginBottom: 2, padding: '1px 4px' }}
+        >
+          <input
+            autoFocus
+            type="text"
+            className="sc-input"
+            data-testid="nav-inline-rename-input"
+            aria-label={`Rename ${t.name}`}
+            value={renaming.draft}
+            style={{ width: '100%', height: 24, fontSize: 12, padding: '0 6px' }}
+            onChange={(e) => setRenaming({ sec: 'tables', id: t.id, draft: e.target.value })}
+            onBlur={commitInlineRename}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitInlineRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setRenaming(null);
+              }
+            }}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={t.id}
+        className="sc-nav-row-wrap"
+        style={{ position: 'relative', display: 'flex', alignItems: 'center', marginBottom: 2 }}
+        onMouseEnter={() => {
+          setHoveredRowId(t.id);
+          s.setHoveredEntity(t.id);
+        }}
+        onMouseLeave={() => {
+          setHoveredRowId((cur) => (cur === t.id ? null : cur));
+          s.setHoveredEntity(null);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openEntityMenu('tables', t.id, t.name, e.clientX, e.clientY);
+        }}
+      >
+        <button
+          type="button"
+          className={`sc-nav-row ${active ? 'active' : ''} ${familyLinked ? 'sc-family-linked' : ''}`}
+          data-testid={`nav-tables-${t.id}`}
+          data-family-linked={familyLinked ? 'true' : undefined}
+          title={`${t.name} — hover for linked family, double-click to rename, right-click for actions`}
+          style={{
+            marginBottom: 0,
+            paddingRight: showActions ? 54 : 8,
+          }}
+          onClick={() => s.setSelection('tables', t.id)}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setRenaming({ sec: 'tables', id: t.id, draft: t.name });
+          }}
+        >
+          <Icon name="table" size={14} />
+          <span className="sc-nav-row-label">{t.name}</span>
+          {warnCount > 0 && !showActions ? (
+            <span
+              className="sc-nav-row-meta"
+              style={{ color: 'var(--amber)', fontWeight: 600 }}
+              title={`${warnCount} excluded`}
+            >
+              {warnCount}×
+            </span>
+          ) : null}
+          {!showActions && <span className="sc-nav-row-meta">{badge}</span>}
+        </button>
+
+        <button
+          type="button"
+          className="sc-btn sc-btn-ghost sc-btn-icon sc-nav-clone-btn"
+          data-testid={`nav-clone-family-${t.id}`}
+          aria-label={`Clone Table + Analysis + Graph template for ${t.name}`}
+          title="Clone Table + Analysis + Graph template"
+          onFocus={() => {
+            setFocusedActionId(t.id);
+            s.setHoveredEntity(t.id);
+          }}
+          onBlur={() => {
+            setFocusedActionId((cur) => (cur === t.id ? null : cur));
+            s.setHoveredEntity(null);
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            s.cloneFamilyTemplate(t.id);
+          }}
+          style={{
+            position: 'absolute',
+            right: 28,
+            top: '50%',
+            transform: 'translateY(-50%)',
+            width: 22,
+            height: 22,
+            minWidth: 22,
+            minHeight: 22,
+            opacity: showActions ? 1 : 0,
+            background: showActions ? 'var(--elev)' : 'transparent',
+            borderColor: showActions ? 'var(--edge)' : 'transparent',
             color: 'var(--text)',
             transition: 'opacity var(--dur-fast, 120ms) var(--ease-out)',
           }}
         >
           <Icon name="copy" size={11} />
+        </button>
+
+        <button
+          type="button"
+          className="sc-btn sc-btn-ghost sc-btn-icon"
+          data-testid={`nav-item-menu-${t.id}`}
+          aria-label={`More actions for ${t.name}`}
+          title="Rename, Clone Empty Template, Duplicate, or Delete"
+          onFocus={() => {
+            setFocusedActionId(t.id);
+            s.setHoveredEntity(t.id);
+          }}
+          onBlur={() => {
+            setFocusedActionId((cur) => (cur === t.id ? null : cur));
+            s.setHoveredEntity(null);
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            openEntityMenu('tables', t.id, t.name, rect.right + 4, rect.top);
+          }}
+          style={{
+            position: 'absolute',
+            right: 4,
+            top: '50%',
+            transform: 'translateY(-50%)',
+            width: 22,
+            height: 22,
+            minWidth: 22,
+            minHeight: 22,
+            opacity: showActions ? 1 : 0,
+            background: showActions ? 'var(--elev)' : 'transparent',
+            borderColor: showActions ? 'var(--edge)' : 'transparent',
+            color: 'var(--text)',
+            transition: 'opacity var(--dur-fast, 120ms) var(--ease-out)',
+          }}
+        >
+          <span style={{ fontSize: 12, lineHeight: 1 }}>⋯</span>
         </button>
       </div>
     );
@@ -325,7 +587,7 @@ export function NavigatorSidebar() {
               s.workspace.tables.map((t) => renderTableItem(t))
             ))}
 
-          {!hasTransforms && s.workspace.tables[0] && !collapsed.tables && (
+          {!hasTransforms && targetTableId && !collapsed.tables && (
             <button
               type="button"
               className="sc-btn sc-btn-ghost sc-btn-sm"
@@ -338,7 +600,7 @@ export function NavigatorSidebar() {
                 color: 'var(--mute)',
                 fontSize: 11.5,
               }}
-              onClick={() => s.addTransform(s.workspace.tables[0].id)}
+              onClick={() => s.addTransform(targetTableId)}
             >
               <Icon name="plus" size={11} />
               <span>Transform</span>
@@ -353,7 +615,7 @@ export function NavigatorSidebar() {
               'transforms',
               'Transforms',
               s.workspace.transforms.length,
-              s.workspace.tables[0] ? () => s.addTransform(s.workspace.tables[0].id) : undefined,
+              targetTableId ? () => s.addTransform(targetTableId) : undefined,
               'New Transform Pipeline',
             )}
             {!collapsed.transforms &&
@@ -388,7 +650,7 @@ export function NavigatorSidebar() {
             'graphs',
             'Graphs',
             s.workspace.plots.length,
-            s.workspace.tables[0] ? () => s.addPlot(s.workspace.tables[0].id) : undefined,
+            targetTableId ? () => s.addPlot(targetTableId) : undefined,
             'New Publication Graph',
           )}
           {!collapsed.graphs &&
@@ -610,6 +872,109 @@ export function NavigatorSidebar() {
           </button>
         </div>
       </div>
+
+      {/* Entity Overflow / Context Menu (Rename, Duplicate / Clone Empty Template, Delete) */}
+      {itemMenu && (
+        <div
+          className="sc-context-menu"
+          role="menu"
+          data-testid="nav-entity-menu"
+          style={{ left: itemMenu.x, top: itemMenu.y, minWidth: 220, zIndex: 90 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="sc-popover-label" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {itemMenu.name}
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            data-testid="nav-ctx-rename"
+            onClick={() => {
+              setRenaming({ sec: itemMenu.sec, id: itemMenu.id, draft: itemMenu.name });
+              setItemMenu(null);
+            }}
+          >
+            <span>Rename</span>
+          </button>
+
+          {itemMenu.sec === 'tables' ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-context-item"
+                data-testid="nav-ctx-clone-empty"
+                title="Duplicate this table and its linked analyses/graphs with X values preserved and Y cells cleared"
+                onClick={() => {
+                  s.cloneFamilyTemplate(itemMenu.id, { clearYData: true });
+                  setItemMenu(null);
+                }}
+              >
+                <span>Clone Empty Template (clear Y)</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-context-item"
+                data-testid="nav-ctx-clone-family"
+                onClick={() => {
+                  s.cloneFamilyTemplate(itemMenu.id);
+                  setItemMenu(null);
+                }}
+              >
+                <span>Clone Family with Data</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-context-item"
+                data-testid="nav-ctx-duplicate"
+                onClick={() => {
+                  s.duplicateEntity('tables', itemMenu.id);
+                  setItemMenu(null);
+                }}
+              >
+                <span>Duplicate Table Only</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              className="sc-context-item"
+              data-testid="nav-ctx-duplicate"
+              onClick={() => {
+                s.duplicateEntity(itemMenu.sec, itemMenu.id);
+                setItemMenu(null);
+              }}
+            >
+              <span>Duplicate</span>
+            </button>
+          )}
+
+          <div className="sc-popover-sep" />
+          {(() => {
+            const linked = countDownstreamForEntity(itemMenu.sec, itemMenu.id);
+            return (
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-context-item danger"
+                data-testid="nav-ctx-delete"
+                onClick={() => {
+                  deleteEntity(itemMenu.sec, itemMenu.id);
+                  setItemMenu(null);
+                }}
+              >
+                <span>
+                  {linked > 0 ? `Delete (+${linked} linked)` : 'Delete'}
+                </span>
+              </button>
+            );
+          })()}
+        </div>
+      )}
     </aside>
   );
 }

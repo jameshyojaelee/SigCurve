@@ -31,40 +31,85 @@ function colorToPsRgb(color: string | undefined, opacity = 1): string {
   return `${br.toFixed(3)} ${bg.toFixed(3)} ${bb.toFixed(3)}`;
 }
 
+const EPS_SUBSCRIPT_MAP: Record<string, string> = {
+  '₀': '0',
+  '₁': '1',
+  '₂': '2',
+  '₃': '3',
+  '₄': '4',
+  '₅': '5',
+  '₆': '6',
+  '₇': '7',
+  '₈': '8',
+  '₉': '9',
+  '₊': '+',
+  '₋': '-',
+  '₍': '(',
+  '₎': ')',
+  'ₐ': 'a',
+  'ₑ': 'e',
+  'ᵢ': 'i',
+  'ₙ': 'n',
+  'ₓ': 'x',
+};
+
+const EPS_SUPERSCRIPT_MAP: Record<string, string> = {
+  '⁰': '0',
+  '¹': '1',
+  '²': '2',
+  '³': '3',
+  '⁴': '4',
+  '⁵': '5',
+  '⁶': '6',
+  '⁷': '7',
+  '⁸': '8',
+  '⁹': '9',
+  '⁺': '+',
+  '⁻': '-',
+  'ⁿ': 'n',
+};
+
 function escapePsString(text: string): string {
-  const ascii = text
+  let mapped = text.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ]+/g, (run) => {
+    let body = '';
+    for (const ch of run) {
+      body += EPS_SUPERSCRIPT_MAP[ch] ?? ch;
+    }
+    return `^${body}`;
+  });
+  mapped = mapped.replace(/[₀₁₂₃₄₅₆₇₈₉₊₋₍₎ₐₑᵢₙₓ]/g, (ch) => EPS_SUBSCRIPT_MAP[ch] ?? ch);
+
+  const ascii = mapped
     .replaceAll('−', '-')
     .replaceAll('—', '-')
     .replaceAll('–', '-')
     .replaceAll('±', '+/-')
     .replaceAll('≤', '<=')
     .replaceAll('≥', '>=')
+    .replaceAll('≠', '!=')
+    .replaceAll('≈', '~=')
+    .replaceAll('∞', 'Inf')
     .replaceAll('×', 'x')
     .replaceAll('·', '.')
     .replaceAll('°', ' deg')
     .replaceAll('µ', 'u')
     .replaceAll('μ', 'u')
-    .replaceAll('α', 'a')
-    .replaceAll('β', 'b')
-    .replaceAll('γ', 'g')
-    .replaceAll('δ', 'd')
-    .replaceAll('Δ', 'd')
-    .replaceAll('ε', 'e')
-    .replaceAll('η', 'n')
-    .replaceAll('ρ', 'r')
-    .replaceAll('σ', 's')
-    .replaceAll('χ', 'X')
-    .replaceAll('⁰', '^0')
-    .replaceAll('¹', '^1')
-    .replaceAll('²', '^2')
-    .replaceAll('³', '^3')
-    .replaceAll('⁴', '^4')
-    .replaceAll('⁵', '^5')
-    .replaceAll('⁶', '^6')
-    .replaceAll('⁷', '^7')
-    .replaceAll('⁸', '^8')
-    .replaceAll('⁹', '^9')
-    .replaceAll('⁻', '^-')
+    .replaceAll('α', 'alpha')
+    .replaceAll('β', 'beta')
+    .replaceAll('γ', 'gamma')
+    .replaceAll('δ', 'delta')
+    .replaceAll('Δ', 'Delta')
+    .replaceAll('ε', 'eps')
+    .replaceAll('η', 'eta')
+    .replaceAll('κ', 'kappa')
+    .replaceAll('λ', 'lambda')
+    .replaceAll('π', 'pi')
+    .replaceAll('ρ', 'rho')
+    .replaceAll('σ', 'sigma')
+    .replaceAll('τ', 'tau')
+    .replaceAll('χ', 'chi')
+    .replaceAll('ω', 'omega')
+    .replaceAll('Ω', 'Ohm')
     .replace(/[^\x20-\x7E]/g, ' ');
   return ascii.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)');
 }
@@ -314,7 +359,7 @@ export function exportSceneToEps(doc: SceneDocument): string {
         if (hasClip) {
           const c = clipMap.get(node.clipId!)!;
           lines.push(
-            `gsave ${fmtPs(toX(c.x + ox))} ${fmtPs(toY(c.y + oy + c.height))} ${fmtPs(c.width * MM_TO_PT)} ${fmtPs(c.height * MM_TO_PT)} scRect clip newpath`,
+            `gsave ${fmtPs(toX(c.x + nextX))} ${fmtPs(toY(c.y + nextY + c.height))} ${fmtPs(c.width * MM_TO_PT)} ${fmtPs(c.height * MM_TO_PT)} scRect clip newpath`,
           );
         }
         for (const ch of node.children) {
@@ -327,7 +372,7 @@ export function exportSceneToEps(doc: SceneDocument): string {
   };
 
   for (const layer of doc.layers) {
-    lines.push(`% Layer: ${layer.id}`);
+    lines.push(`% Layer: ${layer.id.replace(/[\r\n\u2028\u2029]+/g, ' ')}`);
     for (const node of layer.nodes) {
       emitNode(node, 0, 0, 1);
     }

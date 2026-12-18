@@ -259,7 +259,16 @@ export function routFromResiduals(
   const p68 = quantileSorted(sortedAbs, P6827);
   const rsdr = p68 * (n / df);
 
-  if (rsdr <= 1e-15) {
+  const maxAbsRes = sortedAbs[n - 1] ?? 0;
+  let maxAbsData = maxAbsRes;
+  if (rawValues) {
+    for (let i = 0; i < n; i++) {
+      const av = Math.abs(rawValues[i]!);
+      if (av > maxAbsData) maxAbsData = av;
+    }
+  }
+  const scaleFloor = Math.max(1e-300, maxAbsData * 1e-12);
+  if (maxAbsRes <= scaleFloor) {
     return {
       n,
       numParams,
@@ -279,6 +288,7 @@ export function routFromResiduals(
       })),
     };
   }
+  const effRsdr = Math.max(rsdr, scaleFloor);
 
   // Sort indices ascending by |residual|
   const order = new Int32Array(n);
@@ -288,7 +298,7 @@ export function routFromResiduals(
   const tScores = new Float64Array(n);
   const pValues = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    const ti = absRes[i]! / rsdr;
+    const ti = absRes[i]! / effRsdr;
     tScores[i] = ti;
     pValues[i] = tTwoSidedP(ti, df);
   }

@@ -112,6 +112,229 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+type AxisScaleKind = 'linear' | 'log10' | 'log2' | 'ln';
+
+interface RenderedAxisDomain {
+  min: number;
+  max: number;
+  scale: AxisScaleKind;
+  reverse?: boolean;
+}
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '⁰': '0',
+  '¹': '1',
+  '²': '2',
+  '³': '3',
+  '⁴': '4',
+  '⁵': '5',
+  '⁶': '6',
+  '⁷': '7',
+  '⁸': '8',
+  '⁹': '9',
+  '⁻': '-',
+  '⁺': '+',
+};
+
+function parseRenderedTickNumber(raw: string): number | null {
+  const cleaned = raw.trim().replace(/−/g, '-').replace(/%$/, '').trim();
+  if (!cleaned) return null;
+
+  // Handle superscript forms: "10⁻⁶", "2×10⁻⁶", "e³"
+  const superMatch = cleaned.match(/^(?:([+-]?\d+(?:\.\d+)?)\s*[×x]\s*)?10([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)$/);
+  if (superMatch) {
+    const mantissa = superMatch[1] ? Number(superMatch[1]) : 1;
+    const expStr = superMatch[2]!
+      .split('')
+      .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+      .join('');
+    const exp = Number(expStr);
+    if (Number.isFinite(mantissa) && Number.isFinite(exp)) {
+      return mantissa * Math.pow(10, exp);
+    }
+  }
+  const lnSuperMatch = cleaned.match(/^e([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)$/);
+  if (lnSuperMatch) {
+    const expStr = lnSuperMatch[1]!
+      .split('')
+      .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+      .join('');
+    const exp = Number(expStr);
+    if (Number.isFinite(exp)) return Math.exp(exp);
+  }
+  const caretMatch = cleaned.match(/^(?:([+-]?\d+(?:\.\d+)?)\s*[×x]\s*)?10\^([+-]?\d+(?:\.\d+)?)$/);
+  if (caretMatch) {
+    const mantissa = caretMatch[1] ? Number(caretMatch[1]) : 1;
+    const exp = Number(caretMatch[2]);
+    if (Number.isFinite(mantissa) && Number.isFinite(exp)) {
+      return mantissa * Math.pow(10, exp);
+    }
+  }
+
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function forwardScale(v: number, scale: AxisScaleKind): number | null {
+  if (!Number.isFinite(v)) return null;
+  if (scale === 'linear') return v;
+  if (v <= 0) return null;
+  if (scale === 'log10') return Math.log10(v);
+  if (scale === 'log2') return Math.log2(v);
+  return Math.log(v);
+}
+
+function inverseScale(s: number, scale: AxisScaleKind): number {
+  if (scale === 'linear') return s;
+  if (scale === 'log10') return Math.pow(10, s);
+  if (scale === 'log2') return Math.pow(2, s);
+  return Math.exp(s);
+}
+
+function roundAxisValue(val: number, scale: AxisScaleKind): number {
+  if (!Number.isFinite(val)) return 0;
+  if (scale !== 'linear' || (Math.abs(val) > 0 && Math.abs(val) < 0.01) || Math.abs(val) >= 1e5) {
+    return Number(val.toPrecision(4));
+  }
+  return Math.round(val * 1000) / 1000;
+}
+
+function resolveAxisValueFromMm(
+  doc: SceneDocument | null,
+  plot: PlotSpec,
+  axis: 'x' | 'y',
+  posMm: number,
+  plotBox: { x: number; y: number; width: number; height: number },
+): number {
+  const axisSpec = axis === 'y' ? plot.yAxis : plot.xAxis;
+  const metaDomains = doc?.metadata as
+    | (NonNullable<SceneDocument['metadata']> & {
+        xDomain?: RenderedAxisDomain;
+        yDomain?: RenderedAxisDomain;
+      })
+    | undefined;
+  const metaDomain = axis === 'y' ? metaDomains?.yDomain : metaDomains?.xDomain;
+
+  if (
+    metaDomain &&
+    Number.isFinite(metaDomain.min) &&
+    Number.isFinite(metaDomain.max) &&
+    metaDomain.max !== metaDomain.min
+  ) {
+    const scale = metaDomain.scale ?? axisSpec.scale ?? 'linear';
+    const reverse = Boolean(metaDomain.reverse ?? axisSpec.reverse);
+    const sMin = forwardScale(metaDomain.min, scale);
+    const sMax = forwardScale(metaDomain.max, scale);
+    if (sMin !== null && sMax !== null && sMax !== sMin) {
+      const frac =
+        axis === 'y'
+          ? reverse
+            ? (posMm - plotBox.y) / Math.max(1e-6, plotBox.height)
+            : (plotBox.y + plotBox.height - posMm) / Math.max(1e-6, plotBox.height)
+          : reverse
+            ? (plotBox.x + plotBox.width - posMm) / Math.max(1e-6, plotBox.width)
+            : (posMm - plotBox.x) / Math.max(1e-6, plotBox.width);
+      return roundAxisValue(inverseScale(sMin + frac * (sMax - sMin), scale), scale);
+    }
+  }
+
+  // Fallback: recover exact axis scale directly from rendered numeric tick labels in layer-axes
+  const scale: AxisScaleKind = axisSpec.scale ?? 'linear';
+  const axesLayer = doc?.layers.find((l) => l.id === 'axes');
+  if (axesLayer) {
+    const samples: Array<{ pos: number; scaled: number }> = [];
+    for (const node of axesLayer.nodes) {
+      if (node.kind !== 'text') continue;
+      if (node.id === 'axis-x-title' || node.id === 'axis-y-title') continue;
+      const isTargetTick =
+        axis === 'y'
+          ? node.textAnchor === 'end' &&
+            node.dominantBaseline === 'central' &&
+            node.x < plotBox.x &&
+            node.y >= plotBox.y - 1 &&
+            node.y <= plotBox.y + plotBox.height + 1
+          : node.y > plotBox.y + plotBox.height &&
+            node.x >= plotBox.x - 1 &&
+            node.x <= plotBox.x + plotBox.width + 1;
+      if (!isTargetTick) continue;
+      const parsed = parseRenderedTickNumber(node.text);
+      if (parsed === null) continue;
+      const sc = forwardScale(parsed, scale);
+      if (sc === null) continue;
+      samples.push({ pos: axis === 'y' ? node.y : node.x, scaled: sc });
+    }
+    if (samples.length >= 2) {
+      samples.sort((a, b) => a.pos - b.pos);
+      const first = samples[0]!;
+      const last = samples[samples.length - 1]!;
+      if (Math.abs(last.pos - first.pos) > 0.5) {
+        const t = (posMm - first.pos) / (last.pos - first.pos);
+        const sVal = first.scaled + t * (last.scaled - first.scaled);
+        return roundAxisValue(inverseScale(sVal, scale), scale);
+      }
+    }
+  }
+
+  // Final fallback: explicit axis bounds or sensible defaults respecting scale & reverse
+  const fallbackMin = axisSpec.min ?? (scale === 'linear' ? (axis === 'y' ? 0 : -10) : 1e-9);
+  const fallbackMax = axisSpec.max ?? (scale === 'linear' ? (axis === 'y' ? 100 : -4) : 1e-4);
+  const sMin = forwardScale(fallbackMin, scale) ?? 0;
+  const sMax = forwardScale(fallbackMax, scale) ?? 100;
+  const reverse = Boolean(axisSpec.reverse);
+  const frac =
+    axis === 'y'
+      ? reverse
+        ? (posMm - plotBox.y) / Math.max(1e-6, plotBox.height)
+        : (plotBox.y + plotBox.height - posMm) / Math.max(1e-6, plotBox.height)
+      : reverse
+        ? (plotBox.x + plotBox.width - posMm) / Math.max(1e-6, plotBox.width)
+        : (posMm - plotBox.x) / Math.max(1e-6, plotBox.width);
+  return roundAxisValue(inverseScale(sMin + frac * (sMax - sMin), scale), scale);
+}
+
+interface RealComparisonEntry {
+  comparisonId: string;
+  groupAId: string;
+  groupBId: string;
+  pValue: number;
+  significant: boolean;
+}
+
+function collectRealComparisons(results: readonly AnalysisResult[]): RealComparisonEntry[] {
+  const out: RealComparisonEntry[] = [];
+  for (const res of results) {
+    if (res.kind === 'two_sample_test') {
+      if (Number.isFinite(res.pValue)) {
+        out.push({
+          comparisonId: `two-${res.groupAId}-${res.groupBId}`,
+          groupAId: res.groupAId,
+          groupBId: res.groupBId,
+          pValue: res.pValue,
+          significant: res.significant,
+        });
+      }
+    } else if (
+      res.kind === 'one_way_anova' ||
+      res.kind === 'two_way_anova' ||
+      res.kind === 'reml_mixed' ||
+      res.kind === 'nested_model'
+    ) {
+      for (const cmp of res.postHoc?.comparisons ?? []) {
+        if (Number.isFinite(cmp.adjustedPValue)) {
+          out.push({
+            comparisonId: cmp.id,
+            groupAId: cmp.groupAId,
+            groupBId: cmp.groupBId,
+            pValue: cmp.adjustedPValue,
+            significant: cmp.significant,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 interface BracketHitBox {
   id: string;
   x1Mm: number;
@@ -1001,7 +1224,7 @@ export function PlotCanvas({
                 comparisonId: finished.id,
                 groupAId: '',
                 groupBId: '',
-                labelMode: 'exact_p',
+                labelMode: p.defaultBracketLabelMode ?? 'exact_p',
                 visible: true,
                 yMmOffset: finished.curYMm,
                 xShiftMm: finished.curXShiftMm,
@@ -1038,16 +1261,13 @@ export function PlotCanvas({
         `Moved annotation to (${finished.curXMm.toFixed(1)}, ${finished.curYMm.toFixed(1)}) mm`,
       );
     } else if (finished.kind === 'refline') {
-      // Convert mm delta proportionally to data axis domain
-      const yMin = plot.yAxis.min ?? 0;
-      const yMax = plot.yAxis.max ?? 100;
-      const xMin = plot.xAxis.min ?? -10;
-      const xMax = plot.xAxis.max ?? -4;
-      const newVal =
-        finished.axis === 'y'
-          ? yMax - ((finished.curPosMm - plotBox.y) / plotBox.height) * (yMax - yMin)
-          : xMin + ((finished.curPosMm - plotBox.x) / plotBox.width) * (xMax - xMin);
-      const roundedVal = Math.round(newVal * 1000) / 1000;
+      const roundedVal = resolveAxisValueFromMm(
+        scene,
+        plot,
+        finished.axis,
+        finished.curPosMm,
+        plotBox,
+      );
       s.updatePlot(
         plot.id,
         (p) => ({
@@ -1172,7 +1392,7 @@ export function PlotCanvas({
                 comparisonId: sel.id!,
                 groupAId: '',
                 groupBId: '',
-                labelMode: 'exact_p',
+                labelMode: p.defaultBracketLabelMode ?? 'exact_p',
                 visible: true,
                 yMmOffset: nextY,
                 xShiftMm: nextX,
@@ -1215,8 +1435,8 @@ export function PlotCanvas({
       anchorYMm = drag.curYMm - 5;
       snapped = snapped || drag.lockX !== null || drag.lockY !== null;
     } else if (drag.kind === 'refline') {
-      const d = drag.curPosMm - drag.origPosMm;
-      text = `Δ ${drag.axis} ${fmtSignedMm(d)} mm`;
+      const liveVal = resolveAxisValueFromMm(scene, plot, drag.axis, drag.curPosMm, plotBox);
+      text = `${drag.axis.toUpperCase()} = ${fmtNum(liveVal, 4)}`;
       anchorXMm = drag.axis === 'y' ? plotBox.x + plotBox.width / 2 : drag.curPosMm;
       anchorYMm = drag.axis === 'y' ? drag.curPosMm - 2.4 : plotBox.y + 4;
       snapped = false;
@@ -1236,7 +1456,7 @@ export function PlotCanvas({
     const leftPx = Math.max(64, Math.min(sheetWidthPx - 64, anchorXMm * pxPerMm));
     const topPx = Math.max(28, Math.min(sheetHeightPx - 8, anchorYMm * pxPerMm));
     return { text, snapped, leftPx, topPx };
-  }, [drag, guides, hitGeom, plotBox, pxPerMm, sheetWidthPx, sheetHeightPx]);
+  }, [drag, guides, hitGeom, plot, plotBox, pxPerMm, scene, sheetWidthPx, sheetHeightPx]);
 
   const addSignificanceBracket = () => {
     const groupIds: string[] =
@@ -1254,17 +1474,66 @@ export function PlotCanvas({
       return;
     }
 
+    const existingOverrideIds = new Set(
+      plot.brackets.flatMap((b) => [b.id, b.comparisonId].filter((x): x is string => Boolean(x))),
+    );
     const existingPairs = new Set(
       plot.brackets.map((b) => `${b.groupAId}::${b.groupBId}`),
     );
-    let pair: [string, string] = [groupIds[0], groupIds[1]];
+    const renderedIds = new Set(hitGeom.brackets.map((b) => b.id));
+
+    const realComparisons = collectRealComparisons(linkedResults);
+    const nextReal =
+      realComparisons.find(
+        (c) =>
+          !existingOverrideIds.has(c.comparisonId) &&
+          !renderedIds.has(c.comparisonId) &&
+          !existingPairs.has(`${c.groupAId}::${c.groupBId}`) &&
+          !existingPairs.has(`${c.groupBId}::${c.groupAId}`),
+      ) ??
+      realComparisons.find(
+        (c) =>
+          !existingOverrideIds.has(c.comparisonId) &&
+          !existingPairs.has(`${c.groupAId}::${c.groupBId}`) &&
+          !existingPairs.has(`${c.groupBId}::${c.groupAId}`),
+      );
+
+    if (nextReal) {
+      const id = `br-${Date.now().toString(36)}`;
+      s.updatePlot(
+        plot.id,
+        (p) => ({
+          ...p,
+          autoBrackets: true,
+          brackets: [
+            ...p.brackets,
+            {
+              id,
+              comparisonId: nextReal.comparisonId,
+              groupAId: nextReal.groupAId,
+              groupBId: nextReal.groupBId,
+              pValue: nextReal.pValue,
+              labelMode: p.defaultBracketLabelMode ?? 'exact_p',
+              visible: true,
+            },
+          ],
+        }),
+        'Added significance bracket from analysis',
+      );
+      s.setSelectedElement({ kind: 'bracket', id });
+      s.focusInspectorSection('brackets');
+      return;
+    }
+
+    // No unshown real analysis comparison available: create an editable custom bracket (NEVER fabricate p = 0.01)
+    let pair: [string, string] = [groupIds[0]!, groupIds[1]!];
     outer: for (let i = 0; i < groupIds.length; i++) {
       for (let j = i + 1; j < groupIds.length; j++) {
         if (
           !existingPairs.has(`${groupIds[i]}::${groupIds[j]}`) &&
           !existingPairs.has(`${groupIds[j]}::${groupIds[i]}`)
         ) {
-          pair = [groupIds[i], groupIds[j]];
+          pair = [groupIds[i]!, groupIds[j]!];
           break outer;
         }
       }
@@ -1275,23 +1544,23 @@ export function PlotCanvas({
       plot.id,
       (p) => ({
         ...p,
-        autoBrackets: true,
         brackets: [
           ...p.brackets,
           {
             id,
             groupAId: pair[0],
             groupBId: pair[1],
-            pValue: 0.01,
-            labelMode: 'exact_p',
+            labelMode: 'custom',
+            customLabel: 'ns',
             visible: true,
           },
         ],
       }),
-      'Added significance bracket',
+      'Added editable custom bracket',
     );
     s.setSelectedElement({ kind: 'bracket', id });
     s.focusInspectorSection('brackets');
+    s.notify('Added editable bracket — run an analysis or edit label in Inspector');
   };
 
   const addTextAnnotation = () => {
@@ -1364,13 +1633,13 @@ export function PlotCanvas({
 
   const addReferenceLine = () => {
     const id = `ref-${Date.now().toString(36)}`;
-    const midY =
-      plot.yAxis.min !== undefined &&
-      plot.yAxis.min !== null &&
-      plot.yAxis.max !== undefined &&
-      plot.yAxis.max !== null
-        ? (plot.yAxis.min + plot.yAxis.max) / 2
-        : 50;
+    const midY = resolveAxisValueFromMm(
+      scene,
+      plot,
+      'y',
+      plotBox.y + plotBox.height / 2,
+      plotBox,
+    );
     s.updatePlot(
       plot.id,
       (p) => ({
@@ -1381,7 +1650,7 @@ export function PlotCanvas({
             id,
             axis: 'y',
             value: midY,
-            label: `Ref = ${midY}`,
+            label: `Ref = ${fmtNum(midY, 4)}`,
             color: '#0f766e',
             dashArray: '2 1.5',
             strokeWidthPt: 0.6,
@@ -1407,8 +1676,14 @@ export function PlotCanvas({
   };
 
   const handleExportFormat = (item: (typeof EXPORT_ITEMS)[number]) => {
-    if (!scene) return;
-    downloadSceneExport(scene, plot.name, item.format);
+    if (!sourceTable) return;
+    // ALWAYS export with true publication palette (cvdSimulation: 'none') so CVD preview never leaks
+    const exportSpec: PlotSpec =
+      plot.cvdSimulation && plot.cvdSimulation !== 'none'
+        ? { ...plot, cvdSimulation: 'none' }
+        : plot;
+    const exportDoc = buildPlotScene(exportSpec, sourceTable, linkedResults);
+    downloadSceneExport(exportDoc, plot.name, item.format);
     s.notify(item.toast);
     setExportMenuOpen(false);
   };

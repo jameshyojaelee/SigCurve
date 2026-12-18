@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import {
+  generateAndSaveMcpHttpToken,
   hasDuplicateHostHeader,
   hasDuplicateOriginHeader,
   isAllowedHost,
@@ -23,13 +24,22 @@ export interface HttpMcpServerOptions extends McpServerOptions {
   port?: number;
   host?: string;
   token?: string;
+  /** Explicit opt-in to disable Bearer token authentication (for local test harnesses only). */
+  insecureNoAuth?: boolean;
+  /** Custom path to save the auto-generated `0600` Bearer token (default: `~/.sigcurve/mcp-http.token`). */
+  tokenFilePath?: string;
+  /** Optional explicit allowlist of browser Origins beyond Tauri (`tauri://localhost`, `http(s)://tauri.localhost`). */
+  allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
+  maxConnections?: number;
 }
 
 export interface RunningHttpMcpServer {
   port: number;
   host: string;
   engine: SigCurveMcpEngine;
+  token?: string;
+  tokenPath?: string;
   close: () => Promise<void>;
 }
 
@@ -67,28 +77,47 @@ export async function startHttpMcpServer(
   }
 
   const maxBodyBytes = options.maxBodyBytes ?? 4_194_304;
+  const maxConnections = options.maxConnections ?? 64;
+  const allowedOrigins = options.allowedOrigins;
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'SIGCURVE_MCP_TOKEN');
-  const expectedToken =
+  let expectedToken =
     options.token !== undefined
       ? options.token
       : hasEnvToken
         ? process.env.SIGCURVE_MCP_TOKEN
         : undefined;
+  let tokenPath: string | undefined;
+
   if (expectedToken !== undefined && expectedToken.trim().length === 0) {
     throw new SecurityError('SIGCURVE_MCP_TOKEN must not be empty', 400);
+  }
+  if (expectedToken === undefined && !options.insecureNoAuth) {
+    const generated = generateAndSaveMcpHttpToken(options.tokenFilePath);
+    expectedToken = generated.token;
+    tokenPath = generated.tokenPath;
   }
 
   const engine = new SigCurveMcpEngine(options);
   const MAX_ISSUED_SESSIONS = 1024;
   const issuedSessions = new Set<string>();
   let boundPort = requestedPort;
+  let dispatchQueue: Promise<void> = Promise.resolve();
+
+  const enqueueDispatch = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = dispatchQueue.then(fn, fn);
+    dispatchQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
 
   const server = http.createServer((req, res) => {
     // 1. Strict Host & Origin checks (mitigate DNS rebinding & cross-site requests)
     if (
       hasDuplicateOriginHeader(req.rawHeaders) ||
       hasDuplicateHostHeader(req.rawHeaders) ||
-      !isAllowedOrigin(req.headers.origin) ||
+      !isAllowedOrigin(req.headers.origin, allowedOrigins) ||
       !isAllowedHost(req.headers.host, boundPort || undefined)
     ) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -212,6 +241,10 @@ export async function startHttpMcpServer(
     let totalBytes = 0;
     let aborted = false;
 
+    req.on('error', () => {
+      aborted = true;
+    });
+
     req.on('data', (chunk: Buffer) => {
       if (aborted) return;
       totalBytes += chunk.length;
@@ -227,53 +260,74 @@ export async function startHttpMcpServer(
       chunks.push(chunk);
     });
 
-    req.on('end', async () => {
-      if (aborted || res.writableEnded) return;
-      const bodyStr = Buffer.concat(chunks).toString('utf8');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bodyStr);
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: null,
-            error: { code: -32700, message: 'Parse error: invalid JSON' },
-          }),
-        );
-        return;
-      }
+    req.on('end', () => {
+      void (async () => {
+        try {
+          if (aborted || res.writableEnded || res.destroyed) return;
+          const bodyStr = Buffer.concat(chunks).toString('utf8');
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(bodyStr);
+          } catch {
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: null,
+                  error: { code: -32700, message: 'Parse error: invalid JSON' },
+                }),
+              );
+            }
+            return;
+          }
 
-      const resp = await engine.handleRequestAsync(parsed);
-      let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
-      if (
-        !activeSession &&
-        parsed &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed) &&
-        (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
-        (parsed as { method?: unknown }).method === 'initialize' &&
-        Object.prototype.hasOwnProperty.call(parsed, 'id') &&
-        (parsed as { id?: unknown }).id !== undefined &&
-        resp &&
-        !resp.error
-      ) {
-        activeSession = crypto.randomUUID();
-        if (issuedSessions.size >= MAX_ISSUED_SESSIONS) {
-          const oldest = issuedSessions.values().next().value;
-          if (oldest !== undefined) issuedSessions.delete(oldest);
+          // Serialize tool calls / engine mutations on a promise chain to avoid concurrent workspace races.
+          const resp = await enqueueDispatch(() => engine.handleRequestAsync(parsed));
+          if (aborted || res.writableEnded || res.destroyed) return;
+
+          let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
+          if (
+            !activeSession &&
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
+            (parsed as { method?: unknown }).method === 'initialize' &&
+            Object.prototype.hasOwnProperty.call(parsed, 'id') &&
+            (parsed as { id?: unknown }).id !== undefined &&
+            resp &&
+            !resp.error
+          ) {
+            activeSession = crypto.randomUUID();
+            if (issuedSessions.size >= MAX_ISSUED_SESSIONS) {
+              const oldest = issuedSessions.values().next().value;
+              if (oldest !== undefined) issuedSessions.delete(oldest);
+            }
+            issuedSessions.add(activeSession);
+          }
+          const headers: Record<string, string> = {};
+          if (resp) headers['Content-Type'] = 'application/json';
+          if (activeSession) headers['Mcp-Session-Id'] = activeSession;
+          res.writeHead(resp ? 200 : 202, headers);
+          res.end(resp ? JSON.stringify(resp) : '');
+        } catch {
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32603, message: 'Internal server error' },
+              }),
+            );
+          }
         }
-        issuedSessions.add(activeSession);
-      }
-      const headers: Record<string, string> = {};
-      if (resp) headers['Content-Type'] = 'application/json';
-      if (activeSession) headers['Mcp-Session-Id'] = activeSession;
-      res.writeHead(resp ? 200 : 202, headers);
-      res.end(resp ? JSON.stringify(resp) : '');
+      })();
     });
   });
 
+  server.maxConnections = maxConnections;
   server.headersTimeout = 5000;
   server.requestTimeout = 30_000;
 
@@ -290,6 +344,8 @@ export async function startHttpMcpServer(
     port: boundPort,
     host,
     engine,
+    ...(expectedToken !== undefined ? { token: expectedToken } : {}),
+    ...(tokenPath !== undefined ? { tokenPath } : {}),
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

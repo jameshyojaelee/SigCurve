@@ -27,17 +27,26 @@ export interface WsSyncCallbacks {
   onLog?: (entry: WsSyncLogEntry) => void;
 }
 
+export interface WsSyncOptions {
+  autoReconnect?: boolean;
+}
+
 export class SigCurveWsSyncClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private backoffMs = 1500;
   private disposed = false;
+  private hasConnectedOnce = false;
+  private autoReconnect: boolean;
   private seq = 0;
 
   constructor(
     private readonly url: string,
     private readonly callbacks: WsSyncCallbacks,
-  ) {}
+    options: WsSyncOptions = {},
+  ) {
+    this.autoReconnect = options.autoReconnect ?? true;
+  }
 
   private log(direction: WsSyncLogEntry['direction'], eventType: string, summary: string): void {
     this.callbacks.onLog?.({
@@ -66,10 +75,11 @@ export class SigCurveWsSyncClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        this.hasConnectedOnce = true;
         this.backoffMs = 1500;
         this.callbacks.onStatusChange('connected');
         this.log('system', 'connected', `Live canvas bridge online at ${this.url}`);
-        this.send({ type: 'hello', client: 'sigcurve-web-studio', version: '0.1.0' });
+        this.send({ type: 'hello', client: 'sigcurve-web-studio', version: '0.2.0' });
       };
 
       ws.onmessage = (ev) => {
@@ -84,13 +94,13 @@ export class SigCurveWsSyncClient {
       ws.onclose = () => {
         this.ws = null;
         this.callbacks.onStatusChange('disconnected');
-        if (!this.disposed) {
+        if (!this.disposed && (this.autoReconnect || this.hasConnectedOnce)) {
           this.scheduleReconnect();
         }
       };
     } catch {
       this.callbacks.onStatusChange('disconnected');
-      if (!this.disposed) {
+      if (!this.disposed && (this.autoReconnect || this.hasConnectedOnce)) {
         this.scheduleReconnect();
       }
     }

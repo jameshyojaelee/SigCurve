@@ -135,19 +135,21 @@ function SigPill({ significant, stars }: { significant?: boolean; stars?: Signif
 }
 
 /**
- * Converts a log10 molar concentration (e.g., LogIC50 = -7.12) into human-readable
- * concentration units (pM, nM, µM, mM, M) or scientific notation when non-molar.
+ * Converts a log10 value (e.g., LogIC50 = -7.12) into antilog concentration units.
+ * Only applies SI molar prefixes (fM–M) when `xUnits` explicitly declares Molar (M / mol/L);
+ * NEVER assumes Molar when `xUnits` is blank (renders clean unitless value instead).
  */
 function formatConcentrationFromLog10(log10Val: number, xUnits?: string): string {
   if (!Number.isFinite(log10Val)) return '—';
   const raw = Math.pow(10, log10Val);
   if (!Number.isFinite(raw) || raw <= 0) return '—';
-  const normalizedUnit = (xUnits ?? '').trim();
-  const isMolar =
-    normalizedUnit === '' ||
-    normalizedUnit === 'M' ||
-    normalizedUnit.toLowerCase() === 'mol/l' ||
-    normalizedUnit.toLowerCase() === 'molar';
+  const strippedUnit = (xUnits ?? '')
+    .trim()
+    .replace(/^log(?:10|₁₀)?\s*/i, '')
+    .replace(/^[([ ]+|[)\]]+$/g, '')
+    .trim();
+  const lower = strippedUnit.toLowerCase();
+  const isMolar = strippedUnit === 'M' || lower === 'mol/l' || lower === 'molar';
 
   if (isMolar && log10Val <= 1 && log10Val >= -16) {
     if (raw >= 1) return `${fmtNum(raw, 3)} M`;
@@ -158,7 +160,58 @@ function formatConcentrationFromLog10(log10Val: number, xUnits?: string): string
     return `${fmtNum(raw * 1e15, 3)} fM`;
   }
 
-  return `${fmtNum(raw, 3)}${normalizedUnit ? ` ${normalizedUnit}` : ''}`;
+  return `${fmtNum(raw, 3)}${strippedUnit ? ` ${strippedUnit}` : ''}`;
+}
+
+function computeGroupSpreadFromTable(
+  table: DataTable | undefined,
+  groupId: string,
+): { sd: number; sem: number } | null {
+  if (!table) return null;
+  const vals: number[] = [];
+  if (table.kind === 'column') {
+    const col = table.columns.find((c) => c.id === groupId);
+    if (!col) return null;
+    for (let r = 0; r < col.values.length; r++) {
+      const eff = getEffectiveCellValue(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r });
+      if (typeof eff === 'number' && Number.isFinite(eff)) vals.push(eff);
+    }
+  } else if (table.kind === 'grouped') {
+    const grp = table.groups.find((g) => g.id === groupId);
+    if (!grp) return null;
+    for (let sc = 0; sc < grp.subcolumns.length; sc++) {
+      const arr = grp.subcolumns[sc] ?? [];
+      for (let r = 0; r < arr.length; r++) {
+        const eff = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: sc, rowIndex: r });
+        if (typeof eff === 'number' && Number.isFinite(eff)) vals.push(eff);
+      }
+    }
+  } else if (table.kind === 'nested') {
+    const grp = table.groups.find((g) => g.id === groupId);
+    if (!grp) return null;
+    for (let repIdx = 0; repIdx < grp.replicates.length; repIdx++) {
+      const rep = grp.replicates[repIdx]!;
+      for (let r = 0; r < rep.values.length; r++) {
+        const eff = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: repIdx, rowIndex: r });
+        if (typeof eff === 'number' && Number.isFinite(eff)) vals.push(eff);
+      }
+    }
+  } else if (table.kind === 'xy') {
+    const ser = table.series.find((sr) => sr.id === groupId);
+    if (!ser) return null;
+    for (let sc = 0; sc < ser.subcolumns.length; sc++) {
+      const arr = ser.subcolumns[sc] ?? [];
+      for (let r = 0; r < arr.length; r++) {
+        const eff = getEffectiveCellValue(table, { columnId: ser.id, subcolumnIndex: sc, rowIndex: r });
+        if (typeof eff === 'number' && Number.isFinite(eff)) vals.push(eff);
+      }
+    }
+  }
+  if (vals.length < 2) return null;
+  const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const variance = vals.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / (vals.length - 1);
+  const sd = Math.sqrt(Math.max(0, variance));
+  return { sd, sem: sd / Math.sqrt(vals.length) };
 }
 
 function inferConcUnit(xUnits?: string, xTitle?: string): string {
@@ -600,7 +653,8 @@ function buildHeroKpis(
   selectedFitIndex: number,
   openDiagnostics: () => void,
 ): KpiItem[] {
-  const xUnits = sourceTable?.kind === 'xy' ? sourceTable.xUnits : undefined;
+  const xUnits =
+    sourceTable?.kind === 'xy' ? inferConcUnit(sourceTable.xUnits, sourceTable.xTitle) : undefined;
   const timeUnits = sourceTable?.kind === 'survival' ? sourceTable.timeUnits : undefined;
   const assumptionMeta = summarizeAssumptionBadge(diag);
 
@@ -1822,25 +1876,41 @@ function InterpolateUnknownsCard({
   xUnits?: string;
 }) {
   const s = useStudio();
-  const [open, setOpen] = useState(false);
+  const spec = analysis.spec.kind === 'nonlinear_regression' ? analysis.spec : null;
+  const savedInterp = spec?.interpolateUnknowns;
+  const [open, setOpen] = useState(() => Boolean(savedInterp && savedInterp.values.length > 0));
   const [seriesIdx, setSeriesIdx] = useState(selectedFitIndex);
-  const [direction, setDirection] = useState<'x_from_y' | 'y_from_x'>('x_from_y');
-  const [rawInput, setRawInput] = useState('');
-  const [initializedForId, setInitializedForId] = useState<string | null>(null);
+  const [direction, setDirection] = useState<'x_from_y' | 'y_from_x'>(
+    () => savedInterp?.direction ?? 'x_from_y',
+  );
+  const [rawInput, setRawInput] = useState(() =>
+    savedInterp && savedInterp.values.length > 0 ? savedInterp.values.join(', ') : '',
+  );
+  const [initializedForId, setInitializedForId] = useState<string | null>(() =>
+    savedInterp && savedInterp.values.length > 0 ? analysis.id : null,
+  );
 
   useEffect(() => {
     setSeriesIdx(Math.min(selectedFitIndex, Math.max(0, result.fits.length - 1)));
   }, [selectedFitIndex, result.fits.length]);
 
   useEffect(() => {
-    setOpen(false);
-    setDirection('x_from_y');
-    setRawInput('');
-    setInitializedForId(null);
+    const nextSaved =
+      analysis.spec.kind === 'nonlinear_regression' ? analysis.spec.interpolateUnknowns : undefined;
+    if (nextSaved && nextSaved.values.length > 0) {
+      setOpen(true);
+      setDirection(nextSaved.direction);
+      setRawInput(nextSaved.values.join(', '));
+      setInitializedForId(analysis.id);
+    } else {
+      setOpen(false);
+      setDirection('x_from_y');
+      setRawInput('');
+      setInitializedForId(null);
+    }
   }, [analysis.id]);
 
   const activeFit = result.fits[seriesIdx] ?? result.fits[0];
-  const spec = analysis.spec.kind === 'nonlinear_regression' ? analysis.spec : null;
   const eq = useMemo(() => (spec ? resolveNlregEquation(spec) : null), [spec]);
   const logX = useMemo(() => isLogXCurve(result, sourceTable), [result, sourceTable]);
   const concUnit = useMemo(
@@ -1848,12 +1918,42 @@ function InterpolateUnknownsCard({
     [xUnits, sourceTable],
   );
 
+  const persistInterpolation = (nextDir: 'x_from_y' | 'y_from_x', nextRaw: string) => {
+    if (!spec) return;
+    const nextVals = parseUnknownValues(nextRaw);
+    const prev = spec.interpolateUnknowns;
+    const sameValues =
+      prev !== undefined &&
+      prev.direction === nextDir &&
+      prev.values.length === nextVals.length &&
+      prev.values.every((v, idx) => v === nextVals[idx]);
+    if (nextVals.length === 0 && !prev) return;
+    if (sameValues) return;
+
+    s.updateAnalysisSpec(
+      analysis.id,
+      (cur) =>
+        cur.kind === 'nonlinear_regression'
+          ? {
+              ...cur,
+              interpolateUnknowns:
+                nextVals.length > 0 ? { direction: nextDir, values: nextVals } : undefined,
+            }
+          : cur,
+      nextVals.length > 0
+        ? `Updated unknown interpolation (${nextVals.length} value${nextVals.length === 1 ? '' : 's'})`
+        : 'Cleared unknown interpolation',
+    );
+  };
+
   const handleToggle = () => {
     setOpen((prev) => {
       const next = !prev;
       if (next && initializedForId !== analysis.id && rawInput.trim() === '') {
-        setRawInput(computeMidCurveSample(activeFit, direction));
+        const sample = computeMidCurveSample(activeFit, direction);
+        setRawInput(sample);
         setInitializedForId(analysis.id);
+        persistInterpolation(direction, sample);
       }
       return next;
     });
@@ -1994,10 +2094,13 @@ function InterpolateUnknownsCard({
               title="Interpolate unknown X concentration from measured Y response"
               onClick={() => {
                 if (direction !== 'x_from_y') {
+                  let nextRaw = rawInput;
                   if (rawInput.trim() === '' || rawInput === computeMidCurveSample(activeFit, 'y_from_x')) {
-                    setRawInput(computeMidCurveSample(activeFit, 'x_from_y'));
+                    nextRaw = computeMidCurveSample(activeFit, 'x_from_y');
+                    setRawInput(nextRaw);
                   }
                   setDirection('x_from_y');
+                  persistInterpolation('x_from_y', nextRaw);
                 }
               }}
             >
@@ -2009,10 +2112,13 @@ function InterpolateUnknownsCard({
               title="Predict Y response from given X values"
               onClick={() => {
                 if (direction !== 'y_from_x') {
+                  let nextRaw = rawInput;
                   if (rawInput.trim() === '' || rawInput === computeMidCurveSample(activeFit, 'x_from_y')) {
-                    setRawInput(computeMidCurveSample(activeFit, 'y_from_x'));
+                    nextRaw = computeMidCurveSample(activeFit, 'y_from_x');
+                    setRawInput(nextRaw);
                   }
                   setDirection('y_from_x');
+                  persistInterpolation('y_from_x', nextRaw);
                 }
               }}
             >
@@ -2050,7 +2156,11 @@ function InterpolateUnknownsCard({
                   type="button"
                   className="sc-chip"
                   title="Fill three mid-curve sample readings to preview interpolation"
-                  onClick={() => setRawInput(computeMidCurveSample(activeFit, direction))}
+                  onClick={() => {
+                    const sample = computeMidCurveSample(activeFit, direction);
+                    setRawInput(sample);
+                    persistInterpolation(direction, sample);
+                  }}
                 >
                   Mid-curve sample
                 </button>
@@ -2059,7 +2169,10 @@ function InterpolateUnknownsCard({
                     type="button"
                     className="sc-chip"
                     title="Clear all pasted unknown readings"
-                    onClick={() => setRawInput('')}
+                    onClick={() => {
+                      setRawInput('');
+                      persistInterpolation(direction, '');
+                    }}
                   >
                     Clear
                   </button>
@@ -2074,7 +2187,12 @@ function InterpolateUnknownsCard({
               aria-label="Unknown values to interpolate"
               placeholder={direction === 'x_from_y' ? '50, 75, 25' : '-8, -7, -6'}
               value={rawInput}
-              onChange={(e) => setRawInput(e.target.value)}
+              onChange={(e) => {
+                const nextRaw = e.target.value;
+                setRawInput(nextRaw);
+                persistInterpolation(direction, nextRaw);
+              }}
+              onBlur={() => persistInterpolation(direction, rawInput)}
             />
           </div>
 
@@ -2151,11 +2269,13 @@ function CompareFitsCard({
   result: NonlinearRegressionResult;
   sourceTable: DataTable | undefined;
 }) {
+  const s = useStudio();
   const spec = analysis.spec.kind === 'nonlinear_regression' ? analysis.spec : null;
   const eq = useMemo(() => (spec ? resolveNlregEquation(spec) : null), [spec]);
   const defaultParam = useMemo(() => {
-    if (spec?.compareWith?.mode === 'shared_parameters' && spec.compareWith.sharedParams?.length === 1) {
-      return spec.compareWith.sharedParams[0]!;
+    if (spec?.compareWith?.mode === 'shared_parameters' && spec.compareWith.sharedParams?.length) {
+      if (spec.compareWith.sharedParams.length === 1) return spec.compareWith.sharedParams[0]!;
+      return '__all__';
     }
     return pickDefaultCompareParam(eq, result.fits[0]);
   }, [spec, eq, result.fits]);
@@ -2254,6 +2374,21 @@ function CompareFitsCard({
 
       setLiveResult({ sharedLabel, comparison: cmp });
       setCompareError(null);
+      s.updateAnalysisSpec(
+        analysis.id,
+        (cur) =>
+          cur.kind === 'nonlinear_regression'
+            ? {
+                ...cur,
+                compareWith: {
+                  mode: 'shared_parameters',
+                  sharedParams: targetShared,
+                  method: 'extra_ss_f',
+                },
+              }
+            : cur,
+        `Compare curves (shared ${sharedLabel})`,
+      );
     } catch (err) {
       setCompareError(err instanceof Error ? err.message : String(err));
     }
@@ -2453,13 +2588,17 @@ function ResultsTabPanel({
                             p.ciStatus === 'lower_unbounded' ||
                             p.ciStatus === 'upper_unbounded';
                           const isLogPotency = /^log(ic50|ec50|ki|kd)$/i.test(p.name);
+                          const concUnit = inferConcUnit(
+                            xUnits,
+                            sourceTable?.kind === 'xy' ? sourceTable.xTitle : undefined,
+                          );
                           return (
                             <tr key={p.name}>
                               <td className="sc-mono" style={{ fontWeight: 600 }}>
                                 {p.name}
                                 {isLogPotency && (
                                   <span style={{ marginLeft: 6, fontWeight: 400, color: 'var(--mute)', fontFamily: 'var(--font-sans)' }}>
-                                    ({formatConcentrationFromLog10(p.value, xUnits)})
+                                    ({formatConcentrationFromLog10(p.value, concUnit)})
                                   </span>
                                 )}
                               </td>
@@ -2481,6 +2620,106 @@ function ResultsTabPanel({
                             </tr>
                           );
                         })}
+                        {(() => {
+                          const concUnit = inferConcUnit(
+                            xUnits,
+                            sourceTable?.kind === 'xy' ? sourceTable.xTitle : undefined,
+                          );
+                          const logPot = fit.parameters.find((p) => /^log(ic50|ec50|ki|kd)$/i.test(p.name));
+                          const antilogName = logPot ? logPot.name.replace(/^log/i, '') : null;
+                          const hasExplicitAntilog =
+                            antilogName !== null &&
+                            fit.parameters.some((p) => p.name.toLowerCase() === antilogName.toLowerCase());
+                          const topParam = fit.parameters.find((p) => p.name === 'Top');
+                          const bottomParam = fit.parameters.find((p) => p.name === 'Bottom');
+                          const hasExplicitSpan = fit.parameters.some((p) => p.name.toLowerCase() === 'span');
+                          const spanVal =
+                            topParam && bottomParam ? topParam.value - bottomParam.value : null;
+                          const spanSe =
+                            topParam?.se !== null &&
+                            topParam?.se !== undefined &&
+                            bottomParam?.se !== null &&
+                            bottomParam?.se !== undefined &&
+                            Number.isFinite(topParam.se) &&
+                            Number.isFinite(bottomParam.se)
+                              ? Math.hypot(topParam.se, bottomParam.se)
+                              : null;
+                          const spanHalfCi =
+                            spanSe !== null && fit.df > 0
+                              ? tQuantile(1 - (result.alpha ?? 0.05) / 2, fit.df) * spanSe
+                              : null;
+
+                          return (
+                            <>
+                              {logPot && antilogName && !hasExplicitAntilog && (
+                                <tr key={`derived-${antilogName}`} data-testid={`derived-row-${antilogName.toLowerCase()}`}>
+                                  <td className="sc-mono" style={{ fontWeight: 600, color: 'var(--fit)' }}>
+                                    {antilogName}
+                                    <span style={{ marginLeft: 6, fontWeight: 400, color: 'var(--mute)', fontFamily: 'var(--font-sans)' }}>
+                                      (10^{logPot.name})
+                                    </span>
+                                  </td>
+                                  <td className="num sc-mono" style={{ fontWeight: 600, color: 'var(--fit)' }}>
+                                    {formatConcentrationFromLog10(logPot.value, concUnit)}
+                                  </td>
+                                  <td className="num">—</td>
+                                  <td className="num sc-mono">
+                                    {logPot.ciLower !== null
+                                      ? formatConcentrationFromLog10(logPot.ciLower, concUnit)
+                                      : '−∞'}
+                                  </td>
+                                  <td className="num sc-mono">
+                                    {logPot.ciUpper !== null
+                                      ? formatConcentrationFromLog10(logPot.ciUpper, concUnit)
+                                      : '+∞'}
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`sc-badge ${
+                                        logPot.ciStatus === 'unbounded' ||
+                                        logPot.ciStatus === 'lower_unbounded' ||
+                                        logPot.ciStatus === 'upper_unbounded'
+                                          ? 'sc-badge-warn'
+                                          : 'sc-badge-fit'
+                                      }`}
+                                    >
+                                      {logPot.ciStatus === 'unbounded' ||
+                                      logPot.ciStatus === 'lower_unbounded' ||
+                                      logPot.ciStatus === 'upper_unbounded'
+                                        ? 'Unbounded'
+                                        : 'derived'}
+                                    </span>
+                                  </td>
+                                  <td>derived</td>
+                                </tr>
+                              )}
+                              {spanVal !== null && !hasExplicitSpan && (
+                                <tr key="derived-span" data-testid="derived-row-span">
+                                  <td className="sc-mono" style={{ fontWeight: 600 }}>
+                                    Span
+                                    <span style={{ marginLeft: 6, fontWeight: 400, color: 'var(--mute)', fontFamily: 'var(--font-sans)' }}>
+                                      (Top − Bottom)
+                                    </span>
+                                  </td>
+                                  <td className="num" style={{ fontWeight: 600 }}>
+                                    {fmtNum(spanVal, 5)}
+                                  </td>
+                                  <td className="num">{spanSe !== null ? fmtNum(spanSe, 4) : '—'}</td>
+                                  <td className="num">
+                                    {spanHalfCi !== null ? fmtNum(spanVal - spanHalfCi, 5) : '—'}
+                                  </td>
+                                  <td className="num">
+                                    {spanHalfCi !== null ? fmtNum(spanVal + spanHalfCi, 5) : '—'}
+                                  </td>
+                                  <td>
+                                    <span className="sc-badge">derived</span>
+                                  </td>
+                                  <td>derived</td>
+                                </tr>
+                              )}
+                            </>
+                          );
+                        })()}
                       </tbody>
                     </table>
                   </div>
@@ -2547,7 +2786,9 @@ function ResultsTabPanel({
         </div>
       );
 
-    case 'two_sample_test':
+    case 'two_sample_test': {
+      const spreadA = computeGroupSpreadFromTable(sourceTable, result.groupAId);
+      const spreadB = computeGroupSpreadFromTable(sourceTable, result.groupBId);
       return (
         <div className="sc-card">
           <div className="sc-card-head">
@@ -2563,8 +2804,11 @@ function ResultsTabPanel({
                   <th>Group</th>
                   <th className="num">n</th>
                   <th className="num">Estimate</th>
+                  <th className="num">SD</th>
+                  <th className="num">SEM</th>
                   <th className="num">{result.differenceLabel}</th>
                   <th className="num">95% CI</th>
+                  <th className="num">df</th>
                   <th className="num">Test Stat</th>
                   <th className="num">p-value</th>
                 </tr>
@@ -2574,11 +2818,16 @@ function ResultsTabPanel({
                   <td style={{ fontWeight: 600 }}>{result.groupAName}</td>
                   <td className="num">{result.nA}</td>
                   <td className="num">{fmtNum(result.estimateA, 4)}</td>
+                  <td className="num">{spreadA ? fmtNum(spreadA.sd, 4) : '—'}</td>
+                  <td className="num">{spreadA ? fmtNum(spreadA.sem, 4) : '—'}</td>
                   <td className="num" rowSpan={2}>
                     {fmtNum(result.difference, 4)}
                   </td>
                   <td className="num" rowSpan={2}>
                     [{fmtNum(result.ciLower, 4)}, {fmtNum(result.ciUpper, 4)}]
+                  </td>
+                  <td className="num" rowSpan={2}>
+                    {fmtDf(result.df)}
                   </td>
                   <td className="num" rowSpan={2}>
                     {result.statisticName} = {fmtNum(result.statistic, 4)}
@@ -2591,12 +2840,15 @@ function ResultsTabPanel({
                   <td style={{ fontWeight: 600 }}>{result.groupBName}</td>
                   <td className="num">{result.nB}</td>
                   <td className="num">{fmtNum(result.estimateB, 4)}</td>
+                  <td className="num">{spreadB ? fmtNum(spreadB.sd, 4) : '—'}</td>
+                  <td className="num">{spreadB ? fmtNum(spreadB.sem, 4) : '—'}</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </div>
       );
+    }
 
     case 'one_way_anova':
       return (

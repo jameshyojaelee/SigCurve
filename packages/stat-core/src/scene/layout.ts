@@ -7,6 +7,8 @@
 
 import {
   PT_TO_MM,
+  createMarkerNode,
+  type MarkerShape,
   type SceneClipRect,
   type SceneDocument,
   type SceneNode,
@@ -139,6 +141,198 @@ export function estimateTextWidthMm(text: string, fontSizePt: number, bold = fal
   return units * fontSizePt * PT_TO_MM * boldFactor;
 }
 
+/**
+ * Word-wrap a text string to fit within `maxWidthMm` (preserving explicit `\n` breaks).
+ */
+export function wrapTextToWidthMm(
+  text: string,
+  fontSizePt: number,
+  maxWidthMm: number,
+  options: { bold?: boolean; maxLines?: number; ellipsis?: boolean } = {},
+): string[] {
+  const bold = options.bold ?? false;
+  const maxLines = options.maxLines ?? 3;
+  const ellipsis = options.ellipsis ?? true;
+  const safeMaxW = Math.max(6, maxWidthMm);
+
+  const fitSingleLine = (line: string): string => {
+    if (!ellipsis || estimateTextWidthMm(line, fontSizePt, bold) <= safeMaxW) return line;
+    let len = line.length;
+    while (len > 1) {
+      const cand = `${line.slice(0, len).trimEnd()}…`;
+      if (estimateTextWidthMm(cand, fontSizePt, bold) <= safeMaxW) return cand;
+      len--;
+    }
+    return `${line.slice(0, 1)}…`;
+  };
+
+  const out: string[] = [];
+  const paragraphs = text.split('\n');
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) continue;
+    if (estimateTextWidthMm(trimmed, fontSizePt, bold) <= safeMaxW) {
+      out.push(trimmed);
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const next = current ? `${current} ${word}` : word;
+      if (!current || estimateTextWidthMm(next, fontSizePt, bold) <= safeMaxW) {
+        current = next;
+      } else {
+        out.push(current);
+        current = word;
+      }
+    }
+    if (current) out.push(current);
+  }
+
+  if (out.length === 0) return [''];
+  if (out.length <= maxLines) {
+    return out.map((l) => fitSingleLine(l));
+  }
+  const head = out.slice(0, maxLines - 1).map((l) => fitSingleLine(l));
+  const rest = out.slice(maxLines - 1).join(' ');
+  head.push(fitSingleLine(rest));
+  return head;
+}
+
+/**
+ * Compute title font size, wrapped lines, and required top margin so titles never
+ * overflow the artboard width (even on compact 57 mm Science 1-column panels).
+ */
+export function computeTitleLayout(
+  title: string | undefined,
+  widthMm: number,
+  typo: TypographySpec,
+): { lines: string[]; fontSizePt: number; marginTopMm: number } {
+  if (!title || !title.trim()) {
+    return { lines: [], fontSizePt: typo.titleSizePt, marginTopMm: 5.0 };
+  }
+  const clean = title.trim();
+  const availW = Math.max(16, widthMm - 3.0);
+  const fullW = estimateTextWidthMm(clean, typo.titleSizePt, true);
+  if (fullW <= availW) {
+    return { lines: [clean], fontSizePt: typo.titleSizePt, marginTopMm: 8.5 };
+  }
+  const minSinglePt = 6.5;
+  const shrunkPt = Math.max(minSinglePt, typo.titleSizePt * (availW / fullW));
+  if (estimateTextWidthMm(clean, shrunkPt, true) <= availW + 0.1) {
+    return { lines: [clean], fontSizePt: shrunkPt, marginTopMm: 8.2 };
+  }
+  // Wrap onto 2 balanced lines at 6.5 pt (or 6.0 pt on very narrow panels)
+  const wrapPt = widthMm < 65 ? 6.0 : 6.5;
+  const lines = wrapTextToWidthMm(clean, wrapPt, availW, { bold: true, maxLines: 2, ellipsis: true });
+  const marginTopMm = lines.length > 1 ? 11.0 : 8.2;
+  return { lines, fontSizePt: wrapPt, marginTopMm };
+}
+
+/**
+ * Render a plot title centered on the artboard (`doc.widthMm / 2`) with auto-shrink / 2-line wrap.
+ */
+export function renderPlotTitleToScene(
+  doc: SceneDocument,
+  title: string | undefined,
+  typo: TypographySpec,
+): void {
+  const layout = computeTitleLayout(title, doc.widthMm, typo);
+  if (layout.lines.length === 0) return;
+  const annLayer = getOrCreateLayer(doc, 'annotations');
+  const lineStep = layout.fontSizePt * PT_TO_MM * 1.25;
+  const firstY = layout.lines.length > 1 ? 3.5 : 4.4;
+  for (let i = 0; i < layout.lines.length; i++) {
+    annLayer.nodes.push({
+      kind: 'text',
+      id: i === 0 ? 'plot-title' : `plot-title-line-${i + 1}`,
+      x: doc.widthMm / 2,
+      y: firstY + i * lineStep,
+      text: layout.lines[i],
+      fontFamily: typo.fontFamily,
+      fontSizePt: layout.fontSizePt,
+      fontWeight: 'bold',
+      fill: typo.inkColor,
+      textAnchor: 'middle',
+      dataAttr: { role: 'plot-title' },
+    });
+  }
+}
+
+/**
+ * Compute categorical X-axis label rotation & margin expansion whenever any
+ * category label exceeds 90% of its horizontal slot width (`slotW * 0.90`).
+ */
+export function computeCategoryXLabelLayout(
+  labels: readonly string[],
+  approxPlotWidthMm: number,
+  fontSizePt: number,
+  maxHeightMm?: number,
+): { rotateDeg: number; extraBottomMm: number; extraLeftMm: number; tickFontSizePt: number } {
+  const n = Math.max(1, labels.length);
+  const slotW = Math.max(4, approxPlotWidthMm / n);
+  const maxLabelW = Math.max(0, ...labels.map((l) => estimateTextWidthMm(l, fontSizePt)));
+  if (maxLabelW <= slotW * 0.9) {
+    return { rotateDeg: 0, extraBottomMm: 0, extraLeftMm: 0, tickFontSizePt: fontSizePt };
+  }
+  const rotateDeg = -35;
+  const rad = (35 * Math.PI) / 180;
+  const sinA = Math.sin(rad);
+  const cosA = Math.cos(rad);
+  let tickFontSizePt = fontSizePt;
+  let scaledMaxW = maxLabelW;
+  let textH = tickFontSizePt * PT_TO_MM;
+  let rotH = scaledMaxW * sinA + textH * cosA;
+  if (maxHeightMm !== undefined && rotH > maxHeightMm * 0.32 && tickFontSizePt > 6.0) {
+    const targetPt = Math.max(6.0, tickFontSizePt * ((maxHeightMm * 0.32) / Math.max(1, rotH)));
+    tickFontSizePt = targetPt;
+    scaledMaxW = Math.max(0, ...labels.map((l) => estimateTextWidthMm(l, tickFontSizePt)));
+    textH = tickFontSizePt * PT_TO_MM;
+    rotH = scaledMaxW * sinA + textH * cosA;
+  }
+  const extraBottomMm = Math.min(18, Math.max(4.5, rotH - textH + 1.5));
+  const firstW = labels.length > 0 ? estimateTextWidthMm(labels[0], tickFontSizePt) : 0;
+  const firstLeftTail = firstW * cosA - slotW * 0.5;
+  const extraLeftMm = firstLeftTail > 0 ? Math.min(12, firstLeftTail + 1.2) : 0;
+  return { rotateDeg, extraBottomMm, extraLeftMm, tickFontSizePt };
+}
+
+/**
+ * Estimate number of vertical bracket tiers needed for a set of horizontal spans.
+ */
+export function estimateBracketTierCount(
+  spans: ReadonlyArray<{ left: number; right: number }>,
+  minHorizontalGapMm = 1.2,
+): number {
+  if (spans.length === 0) return 0;
+  const sorted = [...spans]
+    .map((s) => ({
+      left: Math.min(s.left, s.right),
+      right: Math.max(s.left, s.right),
+      span: Math.abs(s.right - s.left),
+    }))
+    .sort((a, b) => a.span - b.span || a.left - b.left);
+  const tierSpans: Array<Array<{ left: number; right: number }>> = [];
+  for (const s of sorted) {
+    let placedTier = -1;
+    for (let t = 0; t < tierSpans.length; t++) {
+      const collides = tierSpans[t].some(
+        (prev) => s.left < prev.right + minHorizontalGapMm && s.right > prev.left - minHorizontalGapMm,
+      );
+      if (!collides) {
+        placedTier = t;
+        break;
+      }
+    }
+    if (placedTier < 0) {
+      tierSpans.push([{ left: s.left, right: s.right }]);
+    } else {
+      tierSpans[placedTier].push({ left: s.left, right: s.right });
+    }
+  }
+  return tierSpans.length;
+}
+
 /** Format a numeric tick label crisply without floating point noise. */
 export function formatTickNumber(val: number): string {
   if (!Number.isFinite(val)) return '';
@@ -193,7 +387,8 @@ export function toSuperscript(s: string): string {
 export function niceNumber(range: number, round: boolean): number {
   if (!Number.isFinite(range) || range <= 0) return 1;
   const exp = Math.floor(Math.log10(range));
-  const frac = range / Math.pow(10, exp);
+  const pow10 = Math.pow(10, exp);
+  const frac = Number.isFinite(pow10) && pow10 > 0 ? range / pow10 : 1;
   let niceFrac: number;
   if (round) {
     if (frac < 1.5) niceFrac = 1;
@@ -208,7 +403,11 @@ export function niceNumber(range: number, round: boolean): number {
     else if (frac <= 5) niceFrac = 5;
     else niceFrac = 10;
   }
-  return niceFrac * Math.pow(10, exp);
+  const out = niceFrac * pow10;
+  if (!Number.isFinite(out) || out <= 0) {
+    return Math.min(Number.MAX_VALUE / 4, 5 * pow10);
+  }
+  return out;
 }
 
 /** Compute clean axis bounds and major tick values for a linear domain. */
@@ -220,26 +419,83 @@ export function computeNiceLinearTicks(
 ): { min: number; max: number; step: number; ticks: number[] } {
   let dMin = Number.isFinite(rawMin) ? rawMin : 0;
   let dMax = Number.isFinite(rawMax) ? rawMax : 1;
+  if (dMin > dMax) {
+    const tmp = dMin;
+    dMin = dMax;
+    dMax = tmp;
+  }
   if (includeZero) {
     if (dMin > 0) dMin = 0;
     if (dMax < 0) dMax = 0;
   }
-  if (Math.abs(dMax - dMin) < 1e-12) {
-    const pad = Math.abs(dMin) > 0 ? Math.abs(dMin) * 0.2 : 1;
-    dMin -= pad;
-    dMax += pad;
+
+  const fallbackInterpolated = (lo: number, hi: number): { min: number; max: number; step: number; ticks: number[] } => {
+    const n = Math.max(2, Math.min(targetTicks, 5));
+    const ticks: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1);
+      const v = lo * (1 - t) + hi * t;
+      const clean = Math.abs(v) < 1e-300 ? 0 : v;
+      if (ticks.length === 0 || ticks[ticks.length - 1] !== clean) {
+        ticks.push(clean);
+      }
+    }
+    const halfStep = (hi / 2 - lo / 2) / Math.max(1, n - 1);
+    const step = Number.isFinite(halfStep * 2) ? halfStep * 2 : halfStep;
+    return { min: lo, max: hi, step: Math.max(1e-300, step), ticks };
+  };
+
+  const halfSpan = dMax / 2 - dMin / 2;
+  if (halfSpan <= 0 || Math.abs(halfSpan) < 1e-12 * Math.max(1, Math.abs(dMin / 2), Math.abs(dMax / 2))) {
+    const pad = Math.abs(dMin) > 0 ? Math.min(Number.MAX_VALUE / 8, Math.abs(dMin) * 0.2) : 1;
+    const newMin = dMin >= 0 ? Math.max(0, dMin - pad) : dMin - pad;
+    const newMax = dMax + pad;
+    if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMin === newMax) {
+      return fallbackInterpolated(dMin, dMax === dMin ? dMax + 1 : dMax);
+    }
+    dMin = newMin;
+    dMax = newMax;
   }
-  const range = niceNumber(dMax - dMin, false);
-  const step = niceNumber(range / Math.max(2, targetTicks - 1), true);
-  const niceMin = Math.floor(dMin / step + 1e-9) * step;
-  const niceMax = Math.ceil(dMax / step - 1e-9) * step;
+
+  const rawSpan = dMax - dMin;
+  if (!Number.isFinite(rawSpan) || rawSpan > 1e305) {
+    return fallbackInterpolated(dMin, dMax);
+  }
+
+  const step = niceNumber(rawSpan / Math.max(2, targetTicks - 1), true);
+  if (!Number.isFinite(step) || step <= 0 || dMin + step === dMin || dMax - step === dMax) {
+    return fallbackInterpolated(dMin, dMax);
+  }
+
+  let niceMin = Math.floor(dMin / step + 1e-9) * step;
+  let niceMax = Math.ceil(dMax / step - 1e-9) * step;
+  if (dMin >= 0 && niceMin < 0) niceMin = 0;
+
+  if (
+    !Number.isFinite(niceMin) ||
+    !Number.isFinite(niceMax) ||
+    !Number.isFinite(niceMax - niceMin) ||
+    niceMax <= niceMin ||
+    niceMin + step === niceMin
+  ) {
+    return fallbackInterpolated(dMin, dMax);
+  }
+
   const ticks: number[] = [];
-  const count = Math.min(25, Math.round((niceMax - niceMin) / step) + 1);
+  const rawCount = Math.round((niceMax - niceMin) / step) + 1;
+  const count = Math.min(25, Math.max(2, rawCount));
   for (let i = 0; i < count; i++) {
     const v = niceMin + i * step;
+    if (!Number.isFinite(v)) continue;
     if (v <= niceMax + step * 1e-6) {
-      ticks.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10)));
+      const clean = Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10));
+      if (ticks.length === 0 || ticks[ticks.length - 1] !== clean) {
+        ticks.push(clean);
+      }
     }
+  }
+  if (ticks.length < 2) {
+    return fallbackInterpolated(dMin, dMax);
   }
   return { min: niceMin, max: niceMax, step, ticks };
 }
@@ -444,23 +700,45 @@ export function createAxisMapper(
     };
   }
 
-  const domSpan = Math.max(1e-12, domMax - domMin);
-  const toMm = (val: number): number => effStartMm + ((val - domMin) / domSpan) * spanMm;
+  const rawDomSpan = domMax - domMin;
+  const useHalfScale = !Number.isFinite(rawDomSpan);
+  const halfDomSpan = Math.max(1e-300, domMax / 2 - domMin / 2);
+  const domSpan = useHalfScale ? halfDomSpan : Math.max(1e-300, rawDomSpan);
+  const toMm = (val: number): number => {
+    if (!Number.isFinite(val)) return effStartMm;
+    const t = useHalfScale
+      ? (val / 2 - domMin / 2) / halfDomSpan
+      : (val - domMin) / domSpan;
+    const clampedT = Number.isFinite(t) ? Math.max(-10, Math.min(10, t)) : 0;
+    return effStartMm + clampedT * spanMm;
+  };
 
-  const majorValues = spec.explicitTicks ?? nice.ticks.filter((v) => v >= domMin - 1e-9 && v <= domMax + 1e-9);
-  const ticks: ComputedTick[] = majorValues.map((v) => ({
-    value: v,
-    positionMm: toMm(v),
-    label: formatCustomTick(v),
-    major: true,
-  }));
+  const tol = useHalfScale ? 0 : Math.max(1e-9, Math.abs(domSpan) * 1e-9);
+  const majorValues =
+    spec.explicitTicks ?? nice.ticks.filter((v) => v >= domMin - tol && v <= domMax + tol);
+  const ticks: ComputedTick[] = [];
+  let lastMajorPosMm: number | null = null;
+  for (const v of majorValues) {
+    const posMm = toMm(v);
+    if (!Number.isFinite(posMm)) continue;
+    if (lastMajorPosMm !== null && Math.abs(posMm - lastMajorPosMm) < 0.15) continue;
+    lastMajorPosMm = posMm;
+    ticks.push({
+      value: v,
+      positionMm: posMm,
+      label: formatCustomTick(v),
+      major: true,
+    });
+  }
 
   if (spec.showMinorTicks && majorValues.length >= 2) {
     for (let i = 0; i < majorValues.length - 1; i++) {
-      const mid = (majorValues[i] + majorValues[i + 1]) / 2;
+      const mid = majorValues[i] * 0.5 + majorValues[i + 1] * 0.5;
+      const posMm = toMm(mid);
+      if (!Number.isFinite(posMm)) continue;
       ticks.push({
         value: mid,
-        positionMm: toMm(mid),
+        positionMm: posMm,
         label: '',
         major: false,
       });
@@ -493,6 +771,7 @@ export function renderAxesToScene(
   options: {
     xCategories?: Array<{ label: string; xMm: number }>;
     rotateXLabelsDeg?: number;
+    xTickFontSizePt?: number;
     hideBottomAxisLine?: boolean;
   } = {},
 ): void {
@@ -690,36 +969,64 @@ export function renderAxesToScene(
     }
   }
 
-  // Y-axis title (rotated -90 deg)
+  // Y-axis title (rotated -90 deg), auto-shrunk / wrapped so it never pokes above y=0 or hits the plot title
   if (ySpec.label) {
     const labelText = ySpec.unit ? `${ySpec.label} (${ySpec.unit})` : ySpec.label;
-    const yTitleX = Math.max(
-      typo.axisTitleSizePt * PT_TO_MM * 1.1,
-      box.x - tickLen - maxYTickWidthMm - 3.2,
+    const topBound = Math.max(1.5, box.y - 0.5);
+    const botBound = Math.min(doc.heightMm - 1.5, box.y + box.height + 1.5);
+    const availH = Math.max(10, botBound - topBound);
+    const yTitleY = (topBound + botBound) / 2;
+
+    let yTitlePt = typo.axisTitleSizePt;
+    let yLines = [labelText];
+    const fullW = estimateTextWidthMm(labelText, yTitlePt, true);
+    if (fullW > availH) {
+      const shrunkPt = Math.max(6.0, yTitlePt * (availH / fullW));
+      if (estimateTextWidthMm(labelText, shrunkPt, true) <= availH + 0.2) {
+        yTitlePt = shrunkPt;
+      } else {
+        yTitlePt = 6.0;
+        yLines = wrapTextToWidthMm(labelText, yTitlePt, availH, { bold: true, maxLines: 2, ellipsis: true });
+      }
+    }
+
+    const lineStepMm = yTitlePt * PT_TO_MM * 1.15;
+    const halfSpanX = ((yLines.length - 1) * lineStepMm) / 2;
+    const baseTitleX = Math.max(
+      yTitlePt * PT_TO_MM * 0.7 + halfSpanX + 0.5,
+      box.x - tickLen - maxYTickWidthMm - 3.0,
     );
-    const yTitleY = box.y + box.height / 2;
-    axesLayer.nodes.push({
-      kind: 'text',
-      id: 'axis-y-title',
-      x: yTitleX,
-      y: yTitleY,
-      text: labelText,
-      fontFamily: typo.fontFamily,
-      fontSizePt: typo.axisTitleSizePt,
-      fontWeight: 'bold',
-      fill: typo.inkColor,
-      textAnchor: 'middle',
-      dominantBaseline: 'central',
-      rotateDeg: -90,
-      dataAttr: { role: 'axis-y-title' },
-    });
+
+    for (let li = 0; li < yLines.length; li++) {
+      const lineX = baseTitleX - halfSpanX + li * lineStepMm;
+      axesLayer.nodes.push({
+        kind: 'text',
+        id: li === 0 ? 'axis-y-title' : `axis-y-title-line-${li + 1}`,
+        x: lineX,
+        y: yTitleY,
+        text: yLines[li],
+        fontFamily: typo.fontFamily,
+        fontSizePt: yTitlePt,
+        fontWeight: 'bold',
+        fill: typo.inkColor,
+        textAnchor: 'middle',
+        dominantBaseline: 'central',
+        rotateDeg: -90,
+        dataAttr: { role: 'axis-y-title' },
+      });
+    }
   }
 
   // X ticks & labels (numeric or categorical)
-  const xTickBaselineY = bottomY + tickLen + typo.tickLabelSizePt * PT_TO_MM * 1.15 + 0.5;
+  const xTickFontPt = options.xTickFontSizePt ?? typo.tickLabelSizePt;
+  const xTickBaselineY = bottomY + tickLen + xTickFontPt * PT_TO_MM * 1.15 + 0.5;
+  let xLabelBottomY = xTickBaselineY;
   if (options.xCategories && options.xCategories.length > 0) {
     const rot = options.rotateXLabelsDeg ?? 0;
+    const rad = (Math.abs(rot) * Math.PI) / 180;
+    let maxCatW = 0;
     for (const cat of options.xCategories) {
+      maxCatW = Math.max(maxCatW, estimateTextWidthMm(cat.label, xTickFontPt));
       axesLayer.nodes.push({
         kind: 'line',
         x1: cat.xMm,
@@ -735,12 +1042,16 @@ export function renderAxesToScene(
         y: rot ? bottomY + tickLen + 1.4 : xTickBaselineY,
         text: cat.label,
         fontFamily: typo.fontFamily,
-        fontSizePt: typo.tickLabelSizePt,
+        fontSizePt: xTickFontPt,
         fill: typo.inkColor,
         textAnchor: rot < 0 ? 'end' : rot > 0 ? 'start' : 'middle',
         dominantBaseline: rot ? 'hanging' : 'auto',
         rotateDeg: rot || undefined,
       });
+    }
+    if (rot !== 0) {
+      xLabelBottomY =
+        bottomY + tickLen + 1.4 + maxCatW * Math.sin(rad) + xTickFontPt * PT_TO_MM * Math.cos(rad);
     }
   } else if (xAxis) {
     for (const t of xAxis.ticks) {
@@ -770,22 +1081,34 @@ export function renderAxesToScene(
     }
   }
 
-  // X-axis title
+  // X-axis title (auto-shrunk and centered within artboard bounds so it never overflows)
   if (xSpec.label) {
     const labelText = xSpec.unit ? `${xSpec.label} (${xSpec.unit})` : xSpec.label;
-    const extraOffset = options.rotateXLabelsDeg ? 6.5 : 4.2;
+    const extraOffset = options.rotateXLabelsDeg ? 2.4 : 4.2;
     const xTitleY = Math.min(
       doc.heightMm - 1.5,
-      xTickBaselineY + extraOffset,
+      xLabelBottomY + extraOffset,
+    );
+    const maxTitleW = Math.max(16, doc.widthMm - 3.0);
+    let xTitlePt = typo.axisTitleSizePt;
+    const rawW = estimateTextWidthMm(labelText, xTitlePt, true);
+    if (rawW > maxTitleW) {
+      xTitlePt = Math.max(6.0, xTitlePt * (maxTitleW / rawW));
+    }
+    const finalW = estimateTextWidthMm(labelText, xTitlePt, true);
+    const idealX = box.x + box.width / 2;
+    const clampedX = Math.max(
+      finalW / 2 + 1.2,
+      Math.min(doc.widthMm - finalW / 2 - 1.2, idealX),
     );
     axesLayer.nodes.push({
       kind: 'text',
       id: 'axis-x-title',
-      x: box.x + box.width / 2,
+      x: clampedX,
       y: xTitleY,
       text: labelText,
       fontFamily: typo.fontFamily,
-      fontSizePt: typo.axisTitleSizePt,
+      fontSizePt: xTitlePt,
       fontWeight: 'bold',
       fill: typo.inkColor,
       textAnchor: 'middle',
@@ -888,63 +1211,104 @@ export function layoutSignificanceBrackets(
     }))
     .sort((a, b) => a.span - b.span || a.left - b.left);
 
-  // Track placed horizontal spans with their yMm and vertical exclusion band
-  const placed: PlacedSignificanceBracket[] = [];
+  const runStackPass = (clearance: number, step: number): PlacedSignificanceBracket[] => {
+    const placed: PlacedSignificanceBracket[] = [];
+    for (const item of sorted) {
+      const label =
+        item.label ??
+        (item.pValue !== undefined
+          ? formatPValueLabel(item.pValue, item.labelStyle ?? 'stars')
+          : '*');
+      const tip = item.tipLengthMm ?? defaultTip;
 
-  for (const item of sorted) {
-    const label =
-      item.label ??
-      (item.pValue !== undefined
-        ? formatPValueLabel(item.pValue, item.labelStyle ?? 'stars')
-        : '*');
-    const tip = item.tipLengthMm ?? defaultTip;
+      let yMm: number;
+      let tier = 0;
 
-    let yMm: number;
-    let tier = 0;
-
-    if (item.overrideYMm !== undefined && Number.isFinite(item.overrideYMm)) {
-      yMm = Math.max(minTopY, item.overrideYMm);
-    } else {
-      // Start just above the data ceiling for this span
-      yMm = item.dataTopYMm - baseClearance;
-      // Bump upward (smaller yMm) until no horizontally overlapping placed bracket collides
-      let collides = true;
-      let guard = 0;
-      while (collides && guard < 24) {
-        collides = false;
-        for (const prev of placed) {
-          const horizOverlap =
-            item.left < prev.x2Mm + hGap && item.right > prev.x1Mm - hGap;
-          if (!horizOverlap) continue;
-          const vertOverlap = Math.abs(yMm - prev.yMm) < tierStep - 0.1;
-          if (vertOverlap || yMm > prev.yMm - tierStep + 0.1) {
-            if (yMm >= prev.yMm - tierStep + 0.1 && yMm <= prev.yMm + tierStep - 0.1) {
-              yMm = prev.yMm - tierStep;
-              tier++;
+      if (item.overrideYMm !== undefined && Number.isFinite(item.overrideYMm)) {
+        yMm = Math.max(minTopY, item.overrideYMm);
+      } else {
+        yMm = item.dataTopYMm - clearance;
+        let collides = true;
+        let guard = 0;
+        while (collides && guard < 24) {
+          collides = false;
+          for (const prev of placed) {
+            const horizOverlap =
+              item.left < prev.x2Mm + hGap && item.right > prev.x1Mm - hGap;
+            if (!horizOverlap) continue;
+            const vertOverlap = Math.abs(yMm - prev.yMm) < step - 0.1;
+            if (vertOverlap || (yMm >= prev.yMm - step + 0.1 && yMm <= prev.yMm + step - 0.1)) {
+              yMm = prev.yMm - step;
+              tier = Math.max(tier + 1, prev.tier + 1);
               collides = true;
               break;
             }
           }
+          guard++;
         }
-        guard++;
       }
-      yMm = Math.max(minTopY, yMm);
+
+      const labelXMm = (item.left + item.right) / 2 + (item.overrideLabelOffsetXMm ?? 0);
+      const labelYMm = yMm - 1.0;
+
+      placed.push({
+        id: item.id,
+        x1Mm: item.left,
+        x2Mm: item.right,
+        yMm,
+        tipLengthMm: tip,
+        label,
+        labelXMm,
+        labelYMm,
+        tier,
+      });
     }
+    return placed;
+  };
 
-    const labelXMm = (item.left + item.right) / 2 + (item.overrideLabelOffsetXMm ?? 0);
-    const labelYMm = yMm - 1.1;
+  let placed = runStackPass(baseClearance, tierStep);
 
-    placed.push({
-      id: item.id,
-      x1Mm: item.left,
-      x2Mm: item.right,
-      yMm,
-      tipLengthMm: tip,
-      label,
-      labelXMm,
-      labelYMm,
-      tier,
-    });
+  // If stacked brackets rose above minTopY, dynamically tighten tierStep & baseClearance
+  // rather than clamping upper tiers onto identical minTopY (which causes overlapping text).
+  const autoPlaced = placed.filter((_, idx) => sorted[idx].overrideYMm === undefined);
+  if (autoPlaced.length > 0) {
+    const minUnclampedY = Math.min(...autoPlaced.map((b) => b.yMm));
+    if (minUnclampedY < minTopY) {
+      const maxTier = Math.max(0, ...autoPlaced.map((b) => b.tier));
+      if (maxTier === 0) {
+        for (let i = 0; i < placed.length; i++) {
+          if (sorted[i].overrideYMm === undefined && placed[i].yMm < minTopY) {
+            placed[i].yMm = minTopY;
+            placed[i].labelYMm = minTopY - 1.0;
+          }
+        }
+      } else {
+        const tier0AnchorY = Math.min(
+          ...autoPlaced.filter((b) => b.tier === 0).map((b) => b.yMm),
+        );
+        const relaxedClearance = Math.min(baseClearance, 1.8);
+        const anchorBoost = baseClearance - relaxedClearance;
+        const availSpan = Math.max(0, tier0AnchorY + anchorBoost - minTopY);
+        const minSafeStep = 3.2;
+        const tightenedStep = Math.max(minSafeStep, Math.min(tierStep, availSpan / maxTier));
+        placed = runStackPass(relaxedClearance, tightenedStep);
+        // Never collapse distinct overlapping tiers onto the exact same Y coordinate:
+        // if even tightenedStep slightly exceeds minTopY, shift the entire auto stack down
+        // slightly (up to 1.2 mm) while preserving strict >= minSafeStep separation.
+        const newMinY = Math.min(
+          ...placed.filter((_, idx) => sorted[idx].overrideYMm === undefined).map((b) => b.yMm),
+        );
+        if (newMinY < minTopY) {
+          const shiftDown = Math.min(1.2, minTopY - newMinY);
+          for (let i = 0; i < placed.length; i++) {
+            if (sorted[i].overrideYMm === undefined) {
+              placed[i].yMm += shiftDown;
+              placed[i].labelYMm = placed[i].yMm - 1.0;
+            }
+          }
+        }
+      }
+    }
   }
 
   return placed;
@@ -1004,11 +1368,134 @@ export function renderSignificanceBracketsToScene(
 export interface LegendItem {
   label: string;
   color: string;
-  swatch: 'line' | 'circle' | 'square' | 'line-circle' | 'dashed';
+  swatch: 'line' | 'circle' | 'square' | 'line-circle' | 'dashed' | 'none';
+  markerShape?: MarkerShape;
   dashArray?: number[];
 }
 
-/** Render a clean legend box on the `legend` layer, supporting direct-manipulation overrides. */
+export interface ComputedLegendMetrics {
+  widthMm: number;
+  heightMm: number;
+  fontSizePt: number;
+  lineHeightMm: number;
+  itemGapMm: number;
+  padX: number;
+  padY: number;
+  swatchW: number;
+  wrappedItems: Array<{ item: LegendItem; lines: string[] }>;
+}
+
+/** Measure legend box width & height (supporting explicit `\n`, maxWidthMm wrapping, and maxHeightMm `+ N more` capping). */
+export function estimateLegendMetricsMm(
+  items: readonly LegendItem[],
+  fontSizePt: number,
+  options: { maxWidthMm?: number; maxHeightMm?: number } = {},
+): ComputedLegendMetrics {
+  const padX = 2.0;
+  const padY = 1.4;
+  const swatchW = 4.2;
+  const swatchGap = 1.8;
+  const chromeW = padX * 2 + swatchW + swatchGap;
+
+  let legFontPt = fontSizePt;
+  const computeWrapped = (pt: number) => {
+    const availTextW =
+      options.maxWidthMm !== undefined ? Math.max(8, options.maxWidthMm - chromeW) : Infinity;
+    return items.map((item) => {
+      const rawLines = item.label.split('\n').map((s) => s.trim()).filter((s) => s.length > 0);
+      const lines: string[] = [];
+      for (const rl of rawLines.length > 0 ? rawLines : [item.label]) {
+        if (Number.isFinite(availTextW) && estimateTextWidthMm(rl, pt) > availTextW) {
+          lines.push(...wrapTextToWidthMm(rl, pt, availTextW, { maxLines: 2, ellipsis: true }));
+        } else {
+          lines.push(rl);
+        }
+      }
+      return { item, lines };
+    });
+  };
+
+  let wrappedItems = computeWrapped(legFontPt);
+  let maxTextW = Math.max(
+    6,
+    ...wrappedItems.flatMap((w) => w.lines.map((l) => estimateTextWidthMm(l, legFontPt))),
+  );
+  if (
+    options.maxWidthMm !== undefined &&
+    chromeW + maxTextW > options.maxWidthMm &&
+    legFontPt > 6.0
+  ) {
+    const availTextW = Math.max(8, options.maxWidthMm - chromeW);
+    legFontPt = Math.max(6.0, legFontPt * (availTextW / Math.max(1, maxTextW)));
+    wrappedItems = computeWrapped(legFontPt);
+    maxTextW = Math.max(
+      6,
+      ...wrappedItems.flatMap((w) => w.lines.map((l) => estimateTextWidthMm(l, legFontPt))),
+    );
+  }
+
+  const lineHeightMm = Math.max(3.1, legFontPt * PT_TO_MM * 1.45);
+  const itemGapMm = 0.5;
+  const calcHeight = (list: ReadonlyArray<{ lines: string[] }>) =>
+    padY * 2 +
+    list.reduce((acc, w) => acc + w.lines.length, 0) * lineHeightMm +
+    Math.max(0, list.length - 1) * itemGapMm;
+
+  let heightMm = calcHeight(wrappedItems);
+
+  // Cap vertical legend height cleanly (e.g., 24-96 series 384-well plates) with a `+ N more` summary row
+  if (
+    options.maxHeightMm !== undefined &&
+    Number.isFinite(options.maxHeightMm) &&
+    heightMm > options.maxHeightMm &&
+    wrappedItems.length > 1
+  ) {
+    const budgetH = Math.max(padY * 2 + lineHeightMm, options.maxHeightMm);
+    const kept: Array<{ item: LegendItem; lines: string[] }> = [];
+    let usedH = padY * 2;
+    for (let i = 0; i < wrappedItems.length; i++) {
+      const entry = wrappedItems[i];
+      const entryH = entry.lines.length * lineHeightMm + (kept.length > 0 ? itemGapMm : 0);
+      const reserveMoreH = itemGapMm + lineHeightMm;
+      if (usedH + entryH + reserveMoreH <= budgetH) {
+        kept.push(entry);
+        usedH += entryH;
+      } else {
+        break;
+      }
+    }
+    const hiddenCount = wrappedItems.length - kept.length;
+    if (hiddenCount > 0) {
+      const moreLabel = `+ ${hiddenCount} more`;
+      kept.push({
+        item: { label: moreLabel, color: '#62626B', swatch: 'none' },
+        lines: [moreLabel],
+      });
+      wrappedItems = kept;
+      maxTextW = Math.max(
+        6,
+        ...wrappedItems.flatMap((w) => w.lines.map((l) => estimateTextWidthMm(l, legFontPt))),
+      );
+      heightMm = calcHeight(wrappedItems);
+    }
+  }
+
+  const widthMm = chromeW + maxTextW;
+
+  return {
+    widthMm,
+    heightMm,
+    fontSizePt: legFontPt,
+    lineHeightMm,
+    itemGapMm,
+    padX,
+    padY,
+    swatchW,
+    wrappedItems,
+  };
+}
+
+/** Render a clean legend box on the `legend` layer, supporting direct-manipulation overrides & viewBox clamping. */
 export function renderLegendToScene(
   doc: SceneDocument,
   items: readonly LegendItem[],
@@ -1019,21 +1506,30 @@ export function renderLegendToScene(
     overrideXMm?: number;
     overrideYMm?: number;
     frame?: boolean;
+    maxWidthMm?: number;
+    maxHeightMm?: number;
   } = {},
 ): void {
   if (items.length === 0) return;
   const layer = getOrCreateLayer(doc, 'legend');
   const pos = options.position ?? 'top-right';
-  const rowH = Math.max(3.6, typo.legendSizePt * PT_TO_MM * 1.65);
-  const swatchW = 4.2;
-  const padX = 2.0;
-  const padY = 1.6;
-  const maxTextW = Math.max(
-    8,
-    ...items.map((it) => estimateTextWidthMm(it.label, typo.legendSizePt)),
-  );
-  const legW = padX * 2 + swatchW + 1.8 + maxTextW;
-  const legH = padY * 2 + items.length * rowH;
+  const isInsideBox =
+    pos === 'top-right' || pos === 'top-left' || pos === 'bottom-right' || pos === 'bottom-left';
+  const defaultMaxW =
+    options.maxWidthMm ??
+    (isInsideBox ? Math.max(18, Math.min(doc.widthMm - 2.0, box.width - 2.0)) : Math.max(16, doc.widthMm - 2.0));
+  const defaultMaxH =
+    options.maxHeightMm ??
+    (isInsideBox
+      ? Math.max(10, Math.min(doc.heightMm - 2.0, box.height - 2.0))
+      : Math.max(10, doc.heightMm - 2.0));
+
+  const metrics = estimateLegendMetricsMm(items, typo.legendSizePt, {
+    maxWidthMm: defaultMaxW,
+    maxHeightMm: defaultMaxH,
+  });
+  const { widthMm: legW, heightMm: legH, fontSizePt: legFontPt, lineHeightMm, itemGapMm, padX, padY, swatchW, wrappedItems } =
+    metrics;
 
   let lx = box.x + box.width - legW - 1.5;
   let ly = box.y + 1.5;
@@ -1047,18 +1543,36 @@ export function renderLegendToScene(
     lx = box.x + 2.0;
     ly = box.y + box.height - legH - 1.5;
   } else if (pos === 'right') {
-    lx = box.x + box.width + 2.5;
+    lx = box.x + box.width + 2.0;
     ly = box.y;
   } else if (pos === 'top') {
     lx = box.x;
     ly = Math.max(1.5, box.y - legH - 1.2);
   }
 
-  if (options.overrideXMm !== undefined && Number.isFinite(options.overrideXMm)) {
-    lx = options.overrideXMm;
+  const hasOverrideX = options.overrideXMm !== undefined && Number.isFinite(options.overrideXMm);
+  const hasOverrideY = options.overrideYMm !== undefined && Number.isFinite(options.overrideYMm);
+  if (hasOverrideX) {
+    lx = options.overrideXMm!;
   }
-  if (options.overrideYMm !== undefined && Number.isFinite(options.overrideYMm)) {
-    ly = options.overrideYMm;
+  if (hasOverrideY) {
+    ly = options.overrideYMm!;
+  }
+
+  // Clamp inside plot box (for auto-placed inside legends) and strictly inside the document viewBox
+  const maxViewX = Math.max(1.0, doc.widthMm - legW - 1.0);
+  const maxViewY = Math.max(1.0, doc.heightMm - legH - 1.0);
+  if (isInsideBox && !hasOverrideX) {
+    const minBoxX = Math.min(box.x + 1.0, maxViewX);
+    lx = Math.max(minBoxX, Math.min(maxViewX, lx));
+  } else {
+    lx = Math.max(1.0, Math.min(maxViewX, lx));
+  }
+  if (isInsideBox && !hasOverrideY) {
+    const minBoxY = Math.min(box.y + 1.0, maxViewY);
+    ly = Math.max(minBoxY, Math.min(maxViewY, ly));
+  } else {
+    ly = Math.max(1.0, Math.min(maxViewY, ly));
   }
 
   const children: SceneNode[] = [];
@@ -1077,9 +1591,10 @@ export function renderLegendToScene(
     });
   }
 
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const cy = ly + padY + (i + 0.5) * rowH;
+  let cursorY = ly + padY;
+  for (let i = 0; i < wrappedItems.length; i++) {
+    const { item: it, lines } = wrappedItems[i];
+    const cy = cursorY + lineHeightMm * 0.5;
     const sx = lx + padX;
     if (it.swatch === 'line' || it.swatch === 'dashed' || it.swatch === 'line-circle') {
       children.push({
@@ -1094,15 +1609,19 @@ export function renderLegendToScene(
       });
     }
     if (it.swatch === 'circle' || it.swatch === 'line-circle') {
-      children.push({
-        kind: 'circle',
-        cx: sx + swatchW / 2,
-        cy,
-        r: Math.max(0.75, typo.markerRadiusMm * 0.9),
-        fill: it.color,
-        stroke: '#ffffff',
-        strokeWidth: 0.15,
-      });
+      children.push(
+        createMarkerNode(
+          it.markerShape ?? 'circle',
+          sx + swatchW / 2,
+          cy,
+          Math.max(0.75, typo.markerRadiusMm * 0.9),
+          {
+            fill: it.color,
+            stroke: '#FFFFFF',
+            strokeWidth: 0.15,
+          },
+        ),
+      );
     } else if (it.swatch === 'square') {
       const sz = 2.0;
       children.push({
@@ -1117,17 +1636,21 @@ export function renderLegendToScene(
       });
     }
 
-    children.push({
-      kind: 'text',
-      x: sx + swatchW + 1.8,
-      y: cy,
-      text: it.label,
-      fontFamily: typo.fontFamily,
-      fontSizePt: typo.legendSizePt,
-      fill: typo.inkColor,
-      textAnchor: 'start',
-      dominantBaseline: 'central',
-    });
+    for (let li = 0; li < lines.length; li++) {
+      children.push({
+        kind: 'text',
+        x: sx + swatchW + 1.8,
+        y: cursorY + (li + 0.5) * lineHeightMm,
+        text: lines[li],
+        fontFamily: typo.fontFamily,
+        fontSizePt: legFontPt,
+        fontStyle: it.swatch === 'none' ? 'italic' : undefined,
+        fill: it.swatch === 'none' ? typo.mutedColor : typo.inkColor,
+        textAnchor: 'start',
+        dominantBaseline: 'central',
+      });
+    }
+    cursorY += lines.length * lineHeightMm + itemGapMm;
   }
 
   layer.nodes.push({

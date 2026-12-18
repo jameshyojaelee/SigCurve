@@ -159,7 +159,7 @@ export function computeSphericityFromSSP(
   // ((dfErrorSubjects + 1) * q * epsilonGG - 2) / (q * (dfErrorSubjects - q * epsilonGG))
   const hfNum = (dfErrorSubjects + 1) * q * epsilonGG - 2;
   const hfDen = q * (dfErrorSubjects - q * epsilonGG);
-  const rawHF = hfDen > 0 ? hfNum / hfDen : 1;
+  const rawHF = hfDen > 0 ? hfNum / hfDen : epsilonGG;
   const epsilonHF = Math.max(epsilonGG, Math.min(1, rawHF));
 
   return { epsilonGG, epsilonHF };
@@ -177,8 +177,11 @@ export function oneWayAnova(
   const summaries: DescriptiveSummary[] = groups.map((g) =>
     computeDescriptive(g.values, { groupId: g.id, groupName: g.name, alpha }),
   );
-  const cleanGroups = groups.map((g) => cleanFinite(g.values));
-  const nonEmpty = cleanGroups.filter((g) => g.length > 0);
+  const cleanPairs = groups
+    .map((g) => ({ group: g, clean: cleanFinite(g.values) }))
+    .filter((entry) => entry.clean.length > 0);
+  const nonEmpty = cleanPairs.map((entry) => entry.clean);
+  const nonEmptyNamed = cleanPairs.map((entry) => entry.group);
   const k = nonEmpty.length;
 
   let N = 0;
@@ -258,7 +261,7 @@ export function oneWayAnova(
   ];
 
   const postHoc = options.postHoc
-    ? runPostHoc(groups, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha }, {
+    ? runPostHoc(nonEmptyNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha }, {
         msError: msWithin,
         dfError: df2,
       })
@@ -300,9 +303,11 @@ export function welchOneWayAnova(
   const summaries = groups.map((g) =>
     computeDescriptive(g.values, { groupId: g.id, groupName: g.name, alpha }),
   );
-  const valid = groups
-    .map((g) => cleanFinite(g.values))
-    .filter((a) => a.length >= 2);
+  const validPairs = groups
+    .map((g) => ({ group: g, clean: cleanFinite(g.values) }))
+    .filter((entry) => entry.clean.length >= 2);
+  const valid = validPairs.map((entry) => entry.clean);
+  const validNamed = validPairs.map((entry) => entry.group);
   const k = valid.length;
   const df1 = k - 1;
 
@@ -338,27 +343,22 @@ export function welchOneWayAnova(
   }
 
   if (hasZeroVar) {
-    let allEqual = true;
-    for (let i = 1; i < k; i++) {
-      if (means[i]! !== means[0]!) allEqual = false;
-    }
-    const stat = allEqual ? 0 : Infinity;
-    const pValue = allEqual ? 1 : 0;
+    // Welch's weights n_i / s_i^2 are undefined when any group has zero variance (matches R oneway.test -> NaN)
     return {
       kind: 'one_way_anova',
       method: 'welch',
       alpha,
       table: [
-        { source: 'Between Groups (Welch)', ss: NaN, df: df1, ms: NaN, f: stat, pValue },
+        { source: 'Between Groups (Welch)', ss: NaN, df: df1, ms: NaN, f: NaN, pValue: NaN },
       ],
       omnibus: {
-        statistic: stat,
+        statistic: NaN,
         statisticName: 'W',
         df1,
         df2: NaN,
-        pValue,
-        significant: pValue < alpha,
-        stars: formatSignificanceStars(pValue),
+        pValue: NaN,
+        significant: false,
+        stars: 'ns',
       },
       groupSummaries: summaries,
     };
@@ -391,7 +391,7 @@ export function welchOneWayAnova(
   const pValue = fSf(f, df1, df2);
 
   const postHoc = options.postHoc
-    ? runPostHoc(groups, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
+    ? runPostHoc(validNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
     : undefined;
 
   return {
@@ -428,9 +428,11 @@ export function brownForsytheOneWayAnova(
   const summaries = groups.map((g) =>
     computeDescriptive(g.values, { groupId: g.id, groupName: g.name, alpha }),
   );
-  const valid = groups
-    .map((g) => cleanFinite(g.values))
-    .filter((a) => a.length >= 2);
+  const validBfPairs = groups
+    .map((g) => ({ group: g, clean: cleanFinite(g.values) }))
+    .filter((entry) => entry.clean.length >= 2);
+  const valid = validBfPairs.map((entry) => entry.clean);
+  const validBfNamed = validBfPairs.map((entry) => entry.group);
   const k = valid.length;
   const df1 = k - 1;
 
@@ -499,7 +501,7 @@ export function brownForsytheOneWayAnova(
   }
 
   const postHoc = options.postHoc
-    ? runPostHoc(groups, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
+    ? runPostHoc(validBfNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
     : undefined;
 
   return {
@@ -536,9 +538,11 @@ export function kruskalWallis(
   const summaries = groups.map((g) =>
     computeDescriptive(g.values, { groupId: g.id, groupName: g.name, alpha }),
   );
-  const valid = groups
-    .map((g) => cleanFinite(g.values))
-    .filter((a) => a.length > 0);
+  const validKwPairs = groups
+    .map((g) => ({ group: g, clean: cleanFinite(g.values) }))
+    .filter((entry) => entry.clean.length > 0);
+  const valid = validKwPairs.map((entry) => entry.clean);
+  const validKwNamed = validKwPairs.map((entry) => entry.group);
   const k = valid.length;
   let N = 0;
   for (const a of valid) N += a.length;
@@ -588,13 +592,13 @@ export function kruskalWallis(
 
   const postHoc = options.postHoc
     ? options.postHoc.method === 'dunn'
-      ? dunnTest(groups, {
+      ? dunnTest(validKwNamed, {
           alpha: options.postHoc.alpha ?? alpha,
           family: options.postHoc.family,
           controlGroupId: options.postHoc.controlGroupId,
           selectedPairs: options.postHoc.selectedPairs,
         })
-      : runPostHoc(groups, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
+      : runPostHoc(validKwNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
     : undefined;
 
   return {
@@ -1130,23 +1134,47 @@ export function twoWayAnovaType3(
   const fitNoB = qrSolveLeastSquares(dropColumns(X, colsB), yVec);
   const fitNoAB = qrSolveLeastSquares(dropColumns(X, colsAB), yVec);
 
-  const ssA = Math.max(0, fitNoA.rss - ssRes);
-  const dfA = Math.max(1, fullFit.rank - fitNoA.rank);
-  const msA = ssA / dfA;
-  const fA = msRes > 0 ? msA / msRes : msA === 0 ? 0 : Infinity;
-  const pA = dfRes > 0 && Number.isFinite(fA) ? fSf(fA, dfA, dfRes) : fA === Infinity ? 0 : 1;
+  const rankDiffA = fullFit.rank - fitNoA.rank;
+  const dfA = Math.max(0, rankDiffA);
+  const ssA = dfA > 0 ? Math.max(0, fitNoA.rss - ssRes) : 0;
+  const msA = dfA > 0 ? ssA / dfA : NaN;
+  const fA = dfA > 0 ? (msRes > 0 ? msA / msRes : msA === 0 ? 0 : Infinity) : NaN;
+  const pA =
+    dfA > 0 && dfRes > 0
+      ? Number.isFinite(fA)
+        ? fSf(fA, dfA, dfRes)
+        : fA === Infinity
+          ? 0
+          : 1
+      : NaN;
 
-  const ssB = Math.max(0, fitNoB.rss - ssRes);
-  const dfB = Math.max(1, fullFit.rank - fitNoB.rank);
-  const msB = ssB / dfB;
-  const fB = msRes > 0 ? msB / msRes : msB === 0 ? 0 : Infinity;
-  const pB = dfRes > 0 && Number.isFinite(fB) ? fSf(fB, dfB, dfRes) : fB === Infinity ? 0 : 1;
+  const rankDiffB = fullFit.rank - fitNoB.rank;
+  const dfB = Math.max(0, rankDiffB);
+  const ssB = dfB > 0 ? Math.max(0, fitNoB.rss - ssRes) : 0;
+  const msB = dfB > 0 ? ssB / dfB : NaN;
+  const fB = dfB > 0 ? (msRes > 0 ? msB / msRes : msB === 0 ? 0 : Infinity) : NaN;
+  const pB =
+    dfB > 0 && dfRes > 0
+      ? Number.isFinite(fB)
+        ? fSf(fB, dfB, dfRes)
+        : fB === Infinity
+          ? 0
+          : 1
+      : NaN;
 
-  const ssAB = Math.max(0, fitNoAB.rss - ssRes);
-  const dfAB = Math.max(1, fullFit.rank - fitNoAB.rank);
-  const msAB = ssAB / dfAB;
-  const fAB = msRes > 0 ? msAB / msRes : msAB === 0 ? 0 : Infinity;
-  const pAB = dfRes > 0 && Number.isFinite(fAB) ? fSf(fAB, dfAB, dfRes) : fAB === Infinity ? 0 : 1;
+  const rankDiffAB = fullFit.rank - fitNoAB.rank;
+  const dfAB = Math.max(0, rankDiffAB);
+  const ssAB = dfAB > 0 ? Math.max(0, fitNoAB.rss - ssRes) : 0;
+  const msAB = dfAB > 0 ? ssAB / dfAB : NaN;
+  const fAB = dfAB > 0 ? (msRes > 0 ? msAB / msRes : msAB === 0 ? 0 : Infinity) : NaN;
+  const pAB =
+    dfAB > 0 && dfRes > 0
+      ? Number.isFinite(fAB)
+        ? fSf(fAB, dfAB, dfRes)
+        : fAB === Infinity
+          ? 0
+          : 1
+      : NaN;
 
   const effects: TwoWayAnovaEffect[] = [
     {
@@ -1157,8 +1185,8 @@ export function twoWayAnovaType3(
       ms: msAB,
       f: fAB,
       pValue: pAB,
-      partialEtaSquared: ssAB + ssRes > 0 ? ssAB / (ssAB + ssRes) : 0,
-      significant: pAB < alpha,
+      partialEtaSquared: dfAB > 0 ? (ssAB + ssRes > 0 ? ssAB / (ssAB + ssRes) : 0) : NaN,
+      significant: Number.isFinite(pAB) && pAB < alpha,
       stars: formatSignificanceStars(pAB),
     },
     {
@@ -1169,8 +1197,8 @@ export function twoWayAnovaType3(
       ms: msA,
       f: fA,
       pValue: pA,
-      partialEtaSquared: ssA + ssRes > 0 ? ssA / (ssA + ssRes) : 0,
-      significant: pA < alpha,
+      partialEtaSquared: dfA > 0 ? (ssA + ssRes > 0 ? ssA / (ssA + ssRes) : 0) : NaN,
+      significant: Number.isFinite(pA) && pA < alpha,
       stars: formatSignificanceStars(pA),
     },
     {
@@ -1181,8 +1209,8 @@ export function twoWayAnovaType3(
       ms: msB,
       f: fB,
       pValue: pB,
-      partialEtaSquared: ssB + ssRes > 0 ? ssB / (ssB + ssRes) : 0,
-      significant: pB < alpha,
+      partialEtaSquared: dfB > 0 ? (ssB + ssRes > 0 ? ssB / (ssB + ssRes) : 0) : NaN,
+      significant: Number.isFinite(pB) && pB < alpha,
       stars: formatSignificanceStars(pB),
     },
     {
@@ -1342,7 +1370,7 @@ export function rmTwoWayMixedAnova(
   const withinLevels = [...input.withinLevels];
   const W = withinLevels.length;
 
-  const validSubjects = input.subjects.filter(
+  const completeSubjects = input.subjects.filter(
     (s) =>
       s.withinValues.length === W &&
       s.withinValues.every((v) => Number.isFinite(v)),
@@ -1350,17 +1378,22 @@ export function rmTwoWayMixedAnova(
 
   const betweenLevels = input.betweenLevels
     ? [...input.betweenLevels]
-    : Array.from(new Set(validSubjects.map((s) => s.betweenGroup)));
+    : Array.from(new Set(completeSubjects.map((s) => s.betweenGroup)));
   const G = betweenLevels.length;
-  const N = validSubjects.length;
 
   const grpIdxMap = new Map<string, number>();
   betweenLevels.forEach((lv, i) => grpIdxMap.set(lv, i));
 
-  // Cell summaries
+  // Filter subjects to those belonging to declared betweenLevels
+  const validSubjects = completeSubjects.filter((s) => grpIdxMap.has(s.betweenGroup));
+  const N = validSubjects.length;
+
+  // Cell summaries & per-between-group subject counts
   const cellSummaries: TwoWayAnovaResult['cellSummaries'] = [];
+  let hasEmptyBetweenGroup = false;
   for (let g = 0; g < G; g++) {
     const gSubjs = validSubjects.filter((s) => s.betweenGroup === betweenLevels[g]!);
+    if (gSubjs.length === 0) hasEmptyBetweenGroup = true;
     for (let w = 0; w < W; w++) {
       const vals = gSubjs.map((s) => s.withinValues[w]!);
       const rowLabel = input.method === 'rm_row' ? withinLevels[w]! : betweenLevels[g]!;
@@ -1378,7 +1411,7 @@ export function rmTwoWayMixedAnova(
     }
   }
 
-  if (G < 2 || W < 2 || N <= G) {
+  if (G < 2 || W < 2 || N <= G || hasEmptyBetweenGroup) {
     return {
       kind: 'two_way_anova',
       method: input.method,

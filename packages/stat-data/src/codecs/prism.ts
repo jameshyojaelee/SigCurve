@@ -73,6 +73,7 @@ interface PrismTableContentJson {
   columnFactorName?: string;
   rowLabels?: string[];
   rowTitles?: string[];
+  matchedRows?: boolean;
   columns?: Array<{
     id?: string;
     title?: string;
@@ -117,7 +118,9 @@ function safeUnzipEntries(
   maxUncompressedBytes = MAX_ZIP_UNCOMPRESSED_BYTES,
 ): Record<string, Uint8Array> {
   let plannedBytes = 0;
+  let plannedCompressedBytes = 0;
   let entryCount = 0;
+  const archiveCompressedBytes = bytes.byteLength;
   const entries = unzipSync(bytes, {
     filter(file) {
       assertSafeArchiveEntryPath(file.name);
@@ -129,6 +132,7 @@ function safeUnzipEntries(
         throw new Error('Archive security error: entry decompressed size exceeds safety limit');
       }
       plannedBytes += file.originalSize;
+      plannedCompressedBytes += file.size;
       if (plannedBytes > maxUncompressedBytes) {
         throw new Error('Archive security error: total decompressed size exceeds safety limit');
       }
@@ -138,6 +142,13 @@ function safeUnzipEntries(
         file.originalSize / file.size > MAX_ZIP_RATIO
       ) {
         throw new Error('Archive security error: suspicious decompression ratio (ZIP bomb protection)');
+      }
+      if (
+        plannedBytes >= RATIO_CHECK_MIN_BYTES &&
+        ((plannedCompressedBytes > 0 && plannedBytes / plannedCompressedBytes > MAX_ZIP_RATIO) ||
+          (archiveCompressedBytes > 0 && plannedBytes / archiveCompressedBytes > MAX_ZIP_RATIO))
+      ) {
+        throw new Error('Archive security error: suspicious archive decompression ratio (ZIP bomb protection)');
       }
       return true;
     },
@@ -428,16 +439,19 @@ function reconstructTableFromPrismParts(
     }
 
     case 'parts_of_whole': {
-      const slices: PartsOfWholeTable['slices'] = grid.rows.map((r, i) => ({
-        id: `slice-${i}`,
-        label: r[0] || `Slice ${i + 1}`,
-        value: parseLocaleNumber(r[1], '.'),
-      }));
+      const slices: PartsOfWholeTable['slices'] = grid.rows.map((r, i) => {
+        const ds = content?.dataSets?.[i];
+        return {
+          id: ds?.id ?? `slice-${i}`,
+          label: r[0] || ds?.name || ds?.title || `Slice ${i + 1}`,
+          value: parseLocaleNumber(r[1], '.'),
+        };
+      });
       return {
         id: uid,
         name: title,
         kind: 'parts_of_whole',
-        valueTitle: content?.yTitle,
+        valueTitle: content?.yTitle ?? (grid.headers[1] && grid.headers[1] !== 'Value' ? grid.headers[1] : undefined),
         valueUnits: content?.yUnits,
         slices,
         exclusions,
@@ -487,6 +501,8 @@ function reconstructTableFromPrismParts(
         kind: 'column',
         yTitle: content?.yTitle,
         yUnits: content?.yUnits,
+        ...(content?.matchedRows ? { matchedRows: true } : {}),
+        ...(content?.rowTitles && content.rowTitles.length > 0 ? { rowTitles: content.rowTitles } : {}),
         columns,
         exclusions,
       };
@@ -509,26 +525,60 @@ export function readPrismArchive(
   const tables: DataTable[] = [];
   const seenTableUids = new Set<string>();
 
-  // 1. Traverse data/sheets/*/sheet.json
-  const sheetPaths = Object.keys(entries)
+  // 1. Traverse data/sheets/*/sheet.json, honoring document.json sheet order when present
+  const discoveredSheetPaths = Object.keys(entries)
     .filter((p) => /^data\/sheets\/[^/]+\/sheet\.json$/i.test(p))
-    .sort();
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
-  for (const sheetPath of sheetPaths) {
+  const orderedSheetPaths: string[] = [];
+  const addedSheetPaths = new Set<string>();
+  if (Array.isArray(docJson?.sheets)) {
+    for (const ref of docJson.sheets) {
+      const candidate =
+        ref.path ?? (ref.uid ? `data/sheets/${ref.uid}/sheet.json` : undefined);
+      if (candidate && entries[candidate] && !addedSheetPaths.has(candidate)) {
+        orderedSheetPaths.push(candidate);
+        addedSheetPaths.add(candidate);
+      }
+    }
+  }
+  for (const p of discoveredSheetPaths) {
+    if (!addedSheetPaths.has(p)) {
+      orderedSheetPaths.push(p);
+      addedSheetPaths.add(p);
+    }
+  }
+
+  const SAFE_TABLE_UID_RE = /^[A-Za-z0-9._-]+$/;
+
+  for (const sheetPath of orderedSheetPaths) {
     const sheet = parseJsonEntry<PrismSheetJson>(entries, sheetPath);
     if (!sheet) continue;
     const tableUid = sheet.tableUid ?? sheet.table_uid ?? sheet.dataTableUid ?? sheet.tableId;
     if (!tableUid) continue;
+    if (
+      !SAFE_TABLE_UID_RE.test(tableUid) ||
+      tableUid === '.' ||
+      tableUid === '..' ||
+      tableUid.includes('..')
+    ) {
+      warnings.push(`Skipped sheet "${sheetPath}" with unsafe tableUid "${tableUid}".`);
+      continue;
+    }
     seenTableUids.add(tableUid);
 
     const content = parseJsonEntry<PrismTableContentJson>(entries, `data/tables/${tableUid}/content.json`);
     const csvEntry = entries[`data/tables/${tableUid}/data.csv`];
+    if (!content && !csvEntry) {
+      warnings.push(`Skipped sheet "${sheetPath}" because table "${tableUid}" data files were missing.`);
+      continue;
+    }
     const csvText = csvEntry ? strFromU8(csvEntry) : undefined;
     const title = sheet.title ?? sheet.name ?? content?.title ?? tableUid;
 
     tables.push(
       reconstructTableFromPrismParts(
-        tableUid,
+        content?.uid ?? tableUid,
         title,
         { ...content, tableType: content?.tableType ?? sheet.tableType },
         csvText,
@@ -725,6 +775,7 @@ function serializeTableToPrismParts(table: DataTable): {
       prismTableType = 'PartsOfWhole';
       headers.push('Label', table.valueTitle ?? 'Value');
       for (const sl of table.slices) {
+        dataSets.push({ id: sl.id, name: sl.label, title: sl.label, subcolumns: 1 });
         rows.push([sl.label, sl.value]);
       }
       break;
@@ -769,11 +820,16 @@ function serializeTableToPrismParts(table: DataTable): {
     ...('subcolumnCount' in table ? { subcolumnCount: table.subcolumnCount } : {}),
     ...('xTitle' in table && table.xTitle ? { xTitle: table.xTitle } : {}),
     ...('xUnits' in table && table.xUnits ? { xUnits: table.xUnits } : {}),
+    ...('timeTitle' in table && table.timeTitle ? { xTitle: table.timeTitle } : {}),
+    ...('timeUnits' in table && table.timeUnits ? { xUnits: table.timeUnits } : {}),
     ...('yTitle' in table && table.yTitle ? { yTitle: table.yTitle } : {}),
     ...('yUnits' in table && table.yUnits ? { yUnits: table.yUnits } : {}),
+    ...('valueTitle' in table && table.valueTitle ? { yTitle: table.valueTitle } : {}),
+    ...('valueUnits' in table && table.valueUnits ? { yUnits: table.valueUnits } : {}),
     ...('rowFactorName' in table && table.rowFactorName ? { rowFactorName: table.rowFactorName } : {}),
     ...('columnFactorName' in table && table.columnFactorName ? { columnFactorName: table.columnFactorName } : {}),
     ...('rowLabels' in table ? { rowLabels: table.rowLabels } : {}),
+    ...('matchedRows' in table && table.matchedRows ? { matchedRows: true } : {}),
     ...(table.rowTitles ? { rowTitles: table.rowTitles } : {}),
     dataSets,
     exclusions: table.exclusions,
@@ -795,10 +851,17 @@ export function writePrismArchive(input: SigCurveWorkspace | readonly DataTable[
 
   const files: Zippable = {};
   const sheetRefs: NonNullable<PrismDocumentJson['sheets']> = [];
+  const usedUids = new Set<string>();
 
   for (let i = 0; i < tables.length; i++) {
     const tbl = tables[i];
-    const tableUid = tbl.id.replace(/[^a-zA-Z0-9_-]/g, '_') || `table_${i}`;
+    const baseUid = tbl.id.replace(/[^a-zA-Z0-9_-]/g, '_') || `table_${i}`;
+    let tableUid = baseUid;
+    let suffix = 2;
+    while (usedUids.has(tableUid)) {
+      tableUid = `${baseUid}_${suffix++}`;
+    }
+    usedUids.add(tableUid);
     const sheetUid = `sheet_${i}_${tableUid}`;
     const { content, csv, prismTableType } = serializeTableToPrismParts(tbl);
 

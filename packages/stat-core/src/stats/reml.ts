@@ -169,6 +169,7 @@ export function fitRemlRandomIntercept(
     sigma2E: number;
     C: Matrix; // (X^T V^{-1} X)^{-1}
     valid: boolean;
+    wasSingular: boolean;
   }
 
   const evalProfile = (thetaRaw: number): ProfileEval => {
@@ -207,6 +208,7 @@ export function fitRemlRandomIntercept(
         sigma2E: NaN,
         C: matZeros(p, p),
         valid: false,
+        wasSingular: true,
       };
     }
 
@@ -239,12 +241,12 @@ export function fitRemlRandomIntercept(
       0.5 * (df * LN_2PI + logDetV + logDetXtViX + df * Math.log(sigma2E) + df);
 
     const C = choleskyInverse(chol.L);
-    return { nll, beta, sigma2E, C, valid: Number.isFinite(nll) };
+    return { nll, beta, sigma2E, C, valid: Number.isFinite(nll), wasSingular: chol.wasSingular };
   };
 
   // Multi-start grid over theta >= 0 to guarantee finding the global optimum
   const grid = [
-    0, 1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.2, 0.5, 1, 2, 5, 15, 50, 200, 1000, 1e4,
+    0, 1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.2, 0.5, 1, 2, 5, 15, 50, 200, 1000, 1e4, 1e5, 1e6,
   ];
   let bestIdx = 0;
   let bestNll = Infinity;
@@ -260,10 +262,32 @@ export function fitRemlRandomIntercept(
 
   let bestTheta = grid[bestIdx]!;
 
-  // Refine with Brent in u = ln(1 + theta) space around best grid bracket
-  const loTheta = bestIdx > 0 ? grid[bestIdx - 1]! : 0;
-  const hiTheta =
-    bestIdx < grid.length - 1 ? grid[bestIdx + 1]! : grid[bestIdx]! * 100;
+  // Refine with Brent in u = ln(1 + theta) space around best grid bracket, dynamically
+  // bracketing upward up to theta = 1e14 for extreme high-ICC fits.
+  let loTheta = bestIdx > 0 ? grid[bestIdx - 1]! : 0;
+  let hiTheta =
+    bestIdx < grid.length - 1 ? grid[bestIdx + 1]! : grid[bestIdx]! * 10;
+
+  if (bestIdx === grid.length - 1) {
+    let prevTheta = grid[bestIdx - 1]!;
+    let curTheta = bestTheta;
+    let nextTheta = curTheta * 10;
+    while (nextTheta <= 1e14) {
+      const nextEv = evalProfile(nextTheta);
+      if (nextEv.valid && nextEv.nll < bestNll) {
+        prevTheta = curTheta;
+        curTheta = nextTheta;
+        bestNll = nextEv.nll;
+        bestTheta = curTheta;
+        nextTheta = curTheta * 10;
+      } else {
+        break;
+      }
+    }
+    loTheta = prevTheta;
+    hiTheta = Math.min(1e14, nextTheta);
+  }
+
   const uLo = Math.log1p(loTheta);
   const uHi = Math.log1p(hiTheta);
 
@@ -349,14 +373,14 @@ export function fitRemlRandomIntercept(
     bestNll = boundEval.nll;
   } else if (bestTheta > 0) {
     // Polish with exact analytical score root (achieves ~1e-14 accuracy vs ~1e-7 for f-only Brent)
-    const span = Math.max(1e-5, bestTheta * 1e-3);
+    const span = Math.max(1e-5, bestTheta * 1e-2);
     let rLo = Math.max(0, bestTheta - span);
     let rHi = bestTheta + span;
     let gLo = evalProfileGrad(rLo);
     let gHi = evalProfileGrad(rHi);
-    for (let expand = 0; expand < 12 && gLo * gHi > 0; expand++) {
+    for (let expand = 0; expand < 20 && gLo * gHi > 0; expand++) {
       rLo = Math.max(0, rLo * 0.5);
-      rHi = rHi * 1.5 + 1e-4;
+      rHi = Math.min(1e15, rHi * 2 + 1e-4);
       gLo = evalProfileGrad(rLo);
       gHi = evalProfileGrad(rHi);
     }
@@ -631,6 +655,43 @@ export function fitRemlOneWayRM(
     counts[ci] = counts[ci]! + 1;
   }
 
+  // Guard rank-deficient or underdetermined designs (N <= K, K < 2, or empty condition) cleanly
+  if (K < 2 || N <= K || counts.some((c) => c === 0)) {
+    return {
+      kind: 'reml_mixed',
+      design: 'one_way_rm',
+      dfMethod,
+      alpha,
+      converged: false,
+      singularBoundary: true,
+      iterations: 0,
+      remlLogLik: NaN,
+      aic: NaN,
+      bic: NaN,
+      varianceComponents: [],
+      fixedEffects: [
+        {
+          source: factorName,
+          f: NaN,
+          dfNum: Math.max(0, K - 1),
+          dfDen: NaN,
+          pValue: NaN,
+          significant: false,
+          stars: 'ns',
+        },
+      ],
+      marginalMeans: levels.map((lv, j) => ({
+        id: lv,
+        label: levelNames[j]!,
+        estimate: NaN,
+        se: NaN,
+        df: NaN,
+        ciLower: NaN,
+        ciUpper: NaN,
+      })),
+    };
+  }
+
   const fit = fitRemlRandomIntercept(y, X, subjs);
 
   // Omnibus contrast L ((K - 1) x K): mu_j - mu_0 = 0 for j = 1..K-1
@@ -808,6 +869,67 @@ export function fitRemlTwoWayRM(
     rowIdxArr[i] = a;
     colIdxArr[i] = b;
     cellCounts[cell] = cellCounts[cell]! + 1;
+  }
+
+  // Detect rank-deficient empty-cell or underdetermined designs instead of Cholesky-jittering zero columns
+  if (R < 2 || C < 2 || N <= P || cellCounts.some((c) => c === 0)) {
+    const marginalMeans: RemlMixedResult['marginalMeans'] = [];
+    for (let a = 0; a < R; a++) {
+      for (let b = 0; b < C; b++) {
+        marginalMeans.push({
+          id: `${rowLevels[a]!}::${colLevels[b]!}`,
+          label: `${rowLevels[a]!} / ${colLevels[b]!}`,
+          estimate: NaN,
+          se: NaN,
+          df: NaN,
+          ciLower: NaN,
+          ciUpper: NaN,
+        });
+      }
+    }
+    return {
+      kind: 'reml_mixed',
+      design: options.design,
+      dfMethod,
+      alpha,
+      converged: false,
+      singularBoundary: true,
+      iterations: 0,
+      remlLogLik: NaN,
+      aic: NaN,
+      bic: NaN,
+      varianceComponents: [],
+      fixedEffects: [
+        {
+          source: `${rowFactorName} × ${colFactorName}`,
+          f: NaN,
+          dfNum: Math.max(0, (R - 1) * (C - 1)),
+          dfDen: NaN,
+          pValue: NaN,
+          significant: false,
+          stars: 'ns',
+        },
+        {
+          source: rowFactorName,
+          f: NaN,
+          dfNum: Math.max(0, R - 1),
+          dfDen: NaN,
+          pValue: NaN,
+          significant: false,
+          stars: 'ns',
+        },
+        {
+          source: colFactorName,
+          f: NaN,
+          dfNum: Math.max(0, C - 1),
+          dfDen: NaN,
+          pValue: NaN,
+          significant: false,
+          stars: 'ns',
+        },
+      ],
+      marginalMeans,
+    };
   }
 
   // Build exact Type III contrast matrices on cell means mu_{a, b}:
@@ -1006,7 +1128,9 @@ export function fitRemlTwoWayRM(
     }
 
     const cholX = choleskyWithJitter(XtViX);
-    if (!cholX) return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, C: matZeros(P, P), valid: false };
+    if (!cholX || cholX.wasSingular) {
+      return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, C: matZeros(P, P), valid: false };
+    }
     const beta = choleskySolve(cholX.L, XtViy);
     const logDetX = choleskyLogDet(cholX.L);
 
@@ -1036,6 +1160,7 @@ export function fitRemlTwoWayRM(
   ];
   let bestU: Float64Array = Float64Array.from([0, 0, 0]);
   let bestFx = evalMulti([0, 0, 0]).nll;
+  let bestConverged = true;
   let totalIters = 0;
 
   for (const s of starts) {
@@ -1044,7 +1169,7 @@ export function fitRemlTwoWayRM(
       s,
       {
         lower: [0, 0, 0],
-        upper: [12, 12, 12],
+        upper: [32, 32, 32],
         tol: 1e-9,
         maxIter: 600,
       },
@@ -1053,6 +1178,7 @@ export function fitRemlTwoWayRM(
     if (res.fx < bestFx) {
       bestFx = res.fx;
       bestU = res.x;
+      bestConverged = res.converged;
     }
   }
 
@@ -1161,7 +1287,7 @@ export function fitRemlTwoWayRM(
     design: 'two_way_rm_both',
     dfMethod,
     alpha,
-    converged: finalMulti.valid,
+    converged: finalMulti.valid && bestConverged,
     singularBoundary,
     iterations: totalIters,
     remlLogLik,
@@ -1288,6 +1414,40 @@ function buildTwoWayRemlPostHoc(
       comps.push(...res.comparisons);
     }
     return { method: spec.method, family: 'within_rows', alpha: effAlpha, comparisons: comps };
+  }
+
+  if (family === 'within_columns') {
+    const comps = [];
+    for (let b = 0; b < C; b++) {
+      const stats: GroupStatsInput[] = rowLevels.map((rowLv, a) => ({
+        id: rowLv,
+        name: rowLv,
+        n: cellCounts[a * C + b]!,
+        mean: beta[a * C + b]!,
+        variance: varE,
+      }));
+      const covSlice: number[][] = Array.from({ length: R }, (_, i) =>
+        Array.from({ length: R }, (_, j) => covBeta.data[(i * C + b) * P + (j * C + b)]!),
+      );
+      const res = runPostHoc(
+        stats,
+        { ...spec, family: 'all_pairs', alpha: effAlpha },
+        {
+          msError: varE,
+          dfError,
+          sliceLabel: colLevels[b]!,
+          covMatrix: covSlice,
+          pairDf: (i, j) => {
+            const c = new Float64Array(P);
+            c[i * C + b] = 1;
+            c[j * C + b] = -1;
+            return dfFn(c);
+          },
+        },
+      );
+      comps.push(...res.comparisons);
+    }
+    return { method: spec.method, family: 'within_columns', alpha: effAlpha, comparisons: comps };
   }
 
   const allStats: GroupStatsInput[] = [];

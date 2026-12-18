@@ -14,10 +14,15 @@
 import {
   DEFAULT_TYPOGRAPHY,
   computeBeeswarmOffsetsMm,
+  computeCategoryXLabelLayout,
+  computeTitleLayout,
   createAxisMapper,
+  estimateBracketTierCount,
+  estimateLegendMetricsMm,
   layoutSignificanceBrackets,
   renderAxesToScene,
   renderLegendToScene,
+  renderPlotTitleToScene,
   renderSignificanceBracketsToScene,
   type SceneAxisSpec,
   type LegendItem,
@@ -166,33 +171,54 @@ export function buildSuperPlotScene(input: SuperPlotRenderInput): SceneDocument 
       }
     }
   }
+  // Track unique biological replicate labels up front so we can size outside_right legend margin
+  const bioRegistry = new Map<string, { idx: number; label: string }>();
+  for (const cond of input.conditions) {
+    for (const rep of cond.replicates) {
+      if (!bioRegistry.has(rep.label)) {
+        bioRegistry.set(rep.label, { idx: bioRegistry.size, label: rep.label });
+      }
+    }
+  }
+
+  const legendItems: LegendItem[] = [...bioRegistry.values()].map((reg) => ({
+    label: reg.label,
+    color: bioColors[reg.idx % bioColors.length],
+    swatch: 'circle',
+    markerShape: bioShapes[reg.idx % bioShapes.length],
+  }));
+
   const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
   const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
   const span = Math.max(1e-6, rawMax - rawMin);
-  const bracketHeadroom = (input.brackets?.length ?? 0) > 0 ? 0.24 : 0.1;
 
-  const hasLegendRight = input.showLegend !== false && input.legendPosition === 'right';
-  const marginLeft = input.yAxis?.label ? 15.5 : 11.5;
-  const marginRight = hasLegendRight ? 22 : 4.5;
-  const marginTop = input.title ? 8.5 : 5.0;
-  const marginBottom = input.xLabel ? 14.5 : 10.0;
+  const hasLegendRight = input.showLegend !== false && input.legendPosition === 'right' && legendItems.length > 0;
+  const titleLayout = computeTitleLayout(input.title, widthMm, typo);
+  const baseMarginLeft = input.yAxis?.label ? 15.5 : 11.5;
+  const estLegW = hasLegendRight ? estimateLegendMetricsMm(legendItems, typo.legendSizePt).widthMm : 0;
+  const minPlotW = Math.min(24, widthMm * 0.42);
+  const maxMarginRight = Math.max(14, widthMm - baseMarginLeft - minPlotW);
+  const marginRight = hasLegendRight
+    ? Math.min(maxMarginRight, Math.max(18, estLegW + 4.0))
+    : 4.5;
+
+  const approxPlotW = Math.max(20, widthMm - baseMarginLeft - marginRight);
+  const catLayout = computeCategoryXLabelLayout(
+    input.conditions.map((c) => c.label),
+    approxPlotW,
+    typo.tickLabelSizePt,
+    heightMm,
+  );
+  const marginLeft = Math.min(widthMm * 0.36, baseMarginLeft + catLayout.extraLeftMm);
+  const marginTop = titleLayout.marginTopMm;
+  const marginBottom = (input.xLabel ? 14.5 : 10.0) + catLayout.extraBottomMm;
 
   const box: PlotBoxMm = {
     x: marginLeft,
     y: marginTop,
     width: Math.max(20, widthMm - marginLeft - marginRight),
-    height: Math.max(20, heightMm - marginTop - marginBottom),
+    height: Math.max(18, heightMm - marginTop - marginBottom),
   };
-  doc.metadata = { ...doc.metadata, plotBoxMm: box };
-
-  const yAxis = createAxisMapper(
-    rawMin,
-    rawMax + span * bracketHeadroom,
-    box.y + box.height,
-    box.y,
-    { includeZero: input.yAxis?.includeZero ?? false, ...input.yAxis },
-    5,
-  );
 
   const nCond = Math.max(1, input.conditions.length);
   const slotW = box.width / nCond;
@@ -200,6 +226,53 @@ export function buildSuperPlotScene(input: SuperPlotRenderInput): SceneDocument 
     label: c.label,
     xMm: box.x + (idx + 0.5) * slotW,
   }));
+
+  // Allocate physical-mm headroom for stacked significance brackets
+  const bracketSpans = (input.brackets ?? [])
+    .filter(
+      (b) =>
+        b.groupAIndex >= 0 &&
+        b.groupAIndex < condCenters.length &&
+        b.groupBIndex >= 0 &&
+        b.groupBIndex < condCenters.length,
+    )
+    .map((b) => ({
+      left: condCenters[b.groupAIndex].xMm,
+      right: condCenters[b.groupBIndex].xMm,
+    }));
+  const bracketTiers = estimateBracketTierCount(bracketSpans);
+  const neededHeadroomMm =
+    bracketTiers > 0
+      ? 2.4 + Math.max(0, bracketTiers - 1) * 4.2 + typo.annotationSizePt * PT_TO_MM + 1.4
+      : 0;
+  const headroomFrac =
+    bracketTiers > 0
+      ? Math.min(0.55, Math.max(0.22, neededHeadroomMm / Math.max(14, box.height)))
+      : 0.08;
+  const extraAboveMax =
+    bracketTiers > 0
+      ? span * (headroomFrac / Math.max(0.35, 1 - headroomFrac))
+      : span * 0.08;
+  const yMinIn = rawMin >= 0 ? Math.max(0, rawMin) : rawMin;
+
+  const yAxis = createAxisMapper(
+    yMinIn,
+    rawMax + extraAboveMax,
+    box.y + box.height,
+    box.y,
+    { includeZero: input.yAxis?.includeZero ?? false, ...input.yAxis },
+    5,
+  );
+  doc.metadata = {
+    ...doc.metadata,
+    plotBoxMm: box,
+    yDomain: {
+      min: yAxis.domainMin,
+      max: yAxis.domainMax,
+      scale: yAxis.scale,
+      reverse: input.yAxis?.reverse,
+    },
+  };
 
   renderAxesToScene(
     doc,
@@ -209,37 +282,17 @@ export function buildSuperPlotScene(input: SuperPlotRenderInput): SceneDocument 
     { label: input.xLabel },
     input.yAxis ?? {},
     typo,
-    { xCategories: condCenters },
+    {
+      xCategories: condCenters,
+      rotateXLabelsDeg: catLayout.rotateDeg,
+      xTickFontSizePt: catLayout.tickFontSizePt,
+    },
   );
-
-  if (input.title) {
-    getOrCreateLayer(doc, 'annotations').nodes.push({
-      kind: 'text',
-      id: 'plot-title',
-      x: box.x + box.width / 2,
-      y: 4.5,
-      text: input.title,
-      fontFamily: typo.fontFamily,
-      fontSizePt: typo.titleSizePt,
-      fontWeight: 'bold',
-      fill: typo.inkColor,
-      textAnchor: 'middle',
-    });
-  }
+  renderPlotTitleToScene(doc, input.title, typo);
 
   const pointsLayer = getOrCreateLayer(doc, 'data-points');
   const errorLayer = getOrCreateLayer(doc, 'error-bars');
   const fitLayer = getOrCreateLayer(doc, 'fit-curves');
-
-  // Track unique biological replicate labels for consistent colors/shapes & legend
-  const bioRegistry = new Map<string, { idx: number; label: string }>();
-  for (const cond of input.conditions) {
-    for (const rep of cond.replicates) {
-      if (!bioRegistry.has(rep.label)) {
-        bioRegistry.set(rep.label, { idx: bioRegistry.size, label: rep.label });
-      }
-    }
-  }
 
   const swarmHalfW = Math.min(slotW * 0.34, 7.5);
   const techR = ((input.techDotSizePt ?? 2.5) * 0.5) * PT_TO_MM;
@@ -501,16 +554,12 @@ export function buildSuperPlotScene(input: SuperPlotRenderInput): SceneDocument 
   }
 
   // Biological replicate legend
-  if (input.showLegend !== false && bioRegistry.size > 0) {
-    const legendItems: LegendItem[] = [...bioRegistry.values()].map((reg) => ({
-      label: reg.label,
-      color: bioColors[reg.idx % bioColors.length],
-      swatch: 'circle',
-    }));
+  if (input.showLegend !== false && legendItems.length > 0) {
     renderLegendToScene(doc, legendItems, box, typo, {
       position: input.legendPosition ?? 'top-right',
       overrideXMm: input.legendOverrideMm?.x,
       overrideYMm: input.legendOverrideMm?.y,
+      maxWidthMm: hasLegendRight ? Math.max(12, marginRight - 3.0) : undefined,
     });
   }
 

@@ -11,10 +11,20 @@ export interface XmlElement {
   attrs: Record<string, string>;
   children: XmlElement[];
   text: string;
+  /** Ordered mixed-content nodes (text chunks and child elements) preserving document order. */
+  nodes?: Array<string | XmlElement>;
+}
+
+/** Illegal XML 1.0 control characters (everything below 0x20 except Tab, LF, CR). */
+// eslint-disable-next-line no-control-regex
+const ILLEGAL_XML_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
+
+export function stripIllegalXmlChars(value: string): string {
+  return value.replace(ILLEGAL_XML_CTRL_RE, '');
 }
 
 export function escapeXml(value: string): string {
-  return value
+  return stripIllegalXmlChars(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -82,25 +92,74 @@ export function parseXml(xml: string, options: { maxNodes?: number; maxDepth?: n
 
   const parseAttrs = (attrSrc: string): Record<string, string> => {
     const attrs: Record<string, string> = {};
-    const attrRe = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-    let m: RegExpExecArray | null;
-    while ((m = attrRe.exec(attrSrc)) !== null) {
-      attrs[m[1]] = decodeXmlEntities(m[2] ?? m[3] ?? '');
+    const lenA = attrSrc.length;
+    let i = 0;
+    while (i < lenA) {
+      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
+      if (i >= lenA) break;
+      const c0 = attrSrc.charCodeAt(i);
+      const isNameStart =
+        (c0 >= 65 && c0 <= 90) ||
+        (c0 >= 97 && c0 <= 122) ||
+        c0 === 95;
+      if (!isNameStart) {
+        i++;
+        continue;
+      }
+      const startName = i;
+      i++;
+      while (i < lenA) {
+        const cc = attrSrc.charCodeAt(i);
+        if (
+          (cc >= 65 && cc <= 90) ||
+          (cc >= 97 && cc <= 122) ||
+          (cc >= 48 && cc <= 57) ||
+          cc === 95 || cc === 58 || cc === 46 || cc === 45
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      const name = attrSrc.slice(startName, i);
+      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
+      if (i >= lenA || attrSrc[i] !== '=') {
+        continue;
+      }
+      i++; // skip '='
+      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
+      if (i >= lenA) break;
+      const quote = attrSrc[i];
+      if (quote === '"' || quote === "'") {
+        i++;
+        const valStart = i;
+        const valEnd = attrSrc.indexOf(quote, valStart);
+        if (valEnd === -1) break;
+        attrs[name] = decodeXmlEntities(attrSrc.slice(valStart, valEnd));
+        i = valEnd + 1;
+      }
     }
     return attrs;
+  };
+
+  const appendText = (el: XmlElement, chunk: string): void => {
+    if (!chunk) return;
+    el.text += chunk;
+    if (!el.nodes) el.nodes = [];
+    el.nodes.push(chunk);
   };
 
   while (pos < len) {
     const lt = src.indexOf('<', pos);
     if (lt === -1) {
       if (stack.length > 0 && pos < len) {
-        stack[stack.length - 1].text += decodeXmlEntities(src.slice(pos));
+        appendText(stack[stack.length - 1], decodeXmlEntities(src.slice(pos)));
       }
       break;
     }
 
     if (lt > pos && stack.length > 0) {
-      stack[stack.length - 1].text += decodeXmlEntities(src.slice(pos, lt));
+      appendText(stack[stack.length - 1], decodeXmlEntities(src.slice(pos, lt)));
     }
 
     // Comment <!-- ... -->
@@ -116,7 +175,7 @@ export function parseXml(xml: string, options: { maxNodes?: number; maxDepth?: n
       const end = src.indexOf(']]>', lt + 9);
       if (end === -1) throw new Error('Malformed XML: unterminated CDATA');
       if (stack.length > 0) {
-        stack[stack.length - 1].text += src.slice(lt + 9, end);
+        appendText(stack[stack.length - 1], src.slice(lt + 9, end));
       }
       pos = end + 3;
       continue;
@@ -182,12 +241,18 @@ export function parseXml(xml: string, options: { maxNodes?: number; maxDepth?: n
       attrs: attrStr ? parseAttrs(attrStr) : {},
       children: [],
       text: '',
+      nodes: [],
     };
 
     if (stack.length > 0) {
-      stack[stack.length - 1].children.push(elem);
+      const parent = stack[stack.length - 1];
+      parent.children.push(elem);
+      if (!parent.nodes) parent.nodes = [];
+      parent.nodes.push(elem);
     } else if (!root) {
       root = elem;
+    } else {
+      throw new Error(`Malformed XML: multiple root elements (<${root.tag}> and <${elem.tag}>)`);
     }
 
     if (!selfClosing) {
@@ -225,8 +290,15 @@ export function findAllDescendants(el: XmlElement, tag: string, out: XmlElement[
   return out;
 }
 
-/** Return direct text plus concatenated child text (useful for Prism `<d>` or OOXML `<si>` nodes). */
+/** Return direct text plus child text in document order (useful for Prism `<Title>`/`<d>` or OOXML `<si>` nodes). */
 export function getAllText(el: XmlElement): string {
+  if (el.nodes && el.nodes.length > 0) {
+    let out = '';
+    for (const node of el.nodes) {
+      out += typeof node === 'string' ? node : getAllText(node);
+    }
+    return out;
+  }
   if (el.children.length === 0) return el.text;
   let out = el.text;
   for (const c of el.children) {

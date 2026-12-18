@@ -411,10 +411,10 @@ function mergeChatgptMarkdownConfig(existingContent: string | null): string {
     MD_START_MARKER,
     '## SigCurve Local MCP & CLI Connector',
     '',
-    `- **Streamable HTTP MCP Endpoint**: \`${SIGCURVE_MCP_URL}\``,
-    '- **Start MCP HTTP Server**: `npx sigcurve mcp --http --port 47842`',
+    `- **Streamable HTTP MCP Endpoint**: \`${SIGCURVE_MCP_URL}\` (Bearer token required; auto-generated at \`~/.sigcurve/mcp-http.token\` or set \`SIGCURVE_MCP_TOKEN\`)`,
+    '- **Start MCP HTTP Server**: `sigcurve mcp --http --port 47842` (or `node <SigCurve-app>/resources/cli/index.mjs mcp --http --port 47842`)',
     `- **Live Canvas Bridge**: \`${SIGCURVE_WS_URL}\` (\`SIGCURVE_WS_PORT=${SIGCURVE_WS_PORT}\`, localhost-only, strict Origin/Host validation)`,
-    '- **CLI Quickstart**: `npx sigcurve inspect <file.sigcurve.json> --json`',
+    '- **CLI Quickstart**: `sigcurve inspect <file.sigcurve.json> --json`',
     MD_END_MARKER,
   ].join('\n');
 
@@ -540,13 +540,24 @@ export function runGitInit(targetDir: string): {
   }
 
   let gitConfigUpdated = false;
-  const gitConfigPath = path.join(absDir, '.git', 'config');
-  if (fs.existsSync(gitConfigPath) && fs.lstatSync(gitConfigPath).isFile()) {
-    const cfg = fs.readFileSync(gitConfigPath, 'utf8');
-    if (!cfg.includes('[diff "sigcurve"]')) {
-      const driverBlock = '\n[diff "sigcurve"]\n\tcommand = sigcurve diff\n';
-      atomicWrite(gitConfigPath, cfg.trimEnd() + '\n' + driverBlock, 0o644);
-      gitConfigUpdated = true;
+  const gitDir = path.join(absDir, '.git');
+  const gitConfigPath = path.join(gitDir, 'config');
+  if (fs.existsSync(gitDir)) {
+    const gitDirStat = fs.lstatSync(gitDir);
+    if (gitDirStat.isSymbolicLink()) {
+      throw new Error(`Refusing to operate on symbolic link .git directory: "${gitDir}"`);
+    }
+    if (gitDirStat.isDirectory()) {
+      ensureNoSymlinkSubdirs(absDir, gitConfigPath);
+      const gitCfgStat = assertNotSymlink(gitConfigPath);
+      if (gitCfgStat && gitCfgStat.isFile()) {
+        const cfg = fs.readFileSync(gitConfigPath, 'utf8');
+        if (!cfg.includes('[diff "sigcurve"]')) {
+          const driverBlock = '\n[diff "sigcurve"]\n\tcommand = sigcurve diff\n';
+          atomicWrite(gitConfigPath, cfg.trimEnd() + '\n' + driverBlock, 0o644);
+          gitConfigUpdated = true;
+        }
+      }
     }
   }
 

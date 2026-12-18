@@ -361,6 +361,8 @@ function parseTableElement(
 
     case 'parts_of_whole': {
       const firstY = yColEls[0];
+      const yTitleEl = firstY ? findChild(firstY, 'Title') : undefined;
+      const valueTitle = yTitleEl ? getAllText(yTitleEl).trim() || undefined : undefined;
       const sub = firstY ? findChild(firstY, 'Subcolumn') : undefined;
       const parsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
       const slices = parsed.values.map((v, r) => {
@@ -373,6 +375,7 @@ function parseTableElement(
         id: tableId,
         name: title,
         kind: 'parts_of_whole',
+        ...(valueTitle ? { valueTitle } : {}),
         slices,
         exclusions,
         metadata: baseMetadata,
@@ -558,16 +561,29 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       const rt = rowTitlesXml(table.rowTitles);
       if (rt) parts.push(rt);
 
+      const xSubcols: CellValue[][] = [table.xValues];
+      if (table.xFormat !== 'numbers') {
+        if (table.xError) xSubcols.push(table.xError);
+        if (table.xErrorUpper) xSubcols.push(table.xErrorUpper);
+      }
       parts.push(
-        '    <XColumn Width="90" Decimals="4" Subcolumns="1">',
+        `    <XColumn Width="90" Decimals="4" Subcolumns="${xSubcols.length}">`,
         `      <Title>${escapeXml(table.xTitle ?? 'X')}</Title>`,
-        '      <Subcolumn>',
-        ...table.xValues.map((v, r) =>
-          serializeDataCell(v, isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r })),
-        ),
-        '      </Subcolumn>',
-        '    </XColumn>',
       );
+      for (let xsci = 0; xsci < xSubcols.length; xsci++) {
+        const vals = xSubcols[xsci];
+        parts.push('      <Subcolumn>');
+        for (let r = 0; r < vals.length; r++) {
+          parts.push(
+            serializeDataCell(
+              vals[r],
+              isCellExcluded(table, { columnId: '__x__', subcolumnIndex: xsci, rowIndex: r }),
+            ),
+          );
+        }
+        parts.push('      </Subcolumn>');
+      }
+      parts.push('    </XColumn>');
 
       for (const s of table.series) {
         const scLen = Math.max(1, s.subcolumns.length);
@@ -621,7 +637,15 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         `  <Table ID="${idAttr}" XFormat="none" YFormat="${yFmt}" Replicates="${subCount}" TableType="TwoWay" EVFormat="AsteriskAfterNumber">`,
         titleXml,
       ];
-      const rt = rowTitlesXml(table.rowLabels);
+      const maxRows = Math.max(
+        table.rowLabels.length,
+        ...table.groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
+      );
+      const effectiveRowLabels = Array.from(
+        { length: maxRows },
+        (_, r) => table.rowLabels[r] ?? `Row ${r + 1}`,
+      );
+      const rt = rowTitlesXml(effectiveRowLabels);
       if (rt) parts.push(rt);
       for (const grp of table.groups) {
         parts.push(
@@ -631,7 +655,7 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         for (let sci = 0; sci < subCount; sci++) {
           const sc = grp.subcolumns[sci] ?? [];
           parts.push('      <Subcolumn>');
-          for (let r = 0; r < table.rowLabels.length; r++) {
+          for (let r = 0; r < maxRows; r++) {
             parts.push(
               serializeDataCell(sc[r] ?? null, isCellExcluded(table, { columnId: grp.id, subcolumnIndex: sci, rowIndex: r })),
             );
@@ -798,7 +822,7 @@ export function writePzfx(
   const tables = Array.isArray(input) ? input : (input as SigCurveWorkspace).tables;
   const notes = Array.isArray(input) ? [] : ((input as SigCurveWorkspace).notes ?? []);
   const program = options.programName ?? 'SigCurve';
-  const version = options.programVersion ?? '0.1.0';
+  const version = options.programVersion ?? '0.2.0';
 
   const parts: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',

@@ -440,7 +440,7 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     const archive = exportRoCrateElnArchive({ ...ws, computedSnapshot: evaluated.snapshot });
     expect(archive.filename.endsWith('.eln')).toBe(true);
     expect(Array.from(archive.bytes.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
-    expect(archive.files).toContain('ro-crate-metadata.json');
+    expect(archive.files.some((f) => f.endsWith('/ro-crate-metadata.json'))).toBe(true);
   });
 
   it('maintains comfortable >= 4.5 mm clearance between Kaplan-Meier risk-table arm labels and t=0 counts', () => {

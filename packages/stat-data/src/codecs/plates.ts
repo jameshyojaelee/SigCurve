@@ -17,7 +17,13 @@ import type {
   GroupedTable,
   XYTable,
 } from '@sigcurve/stat-core/schema';
-import { detectCsvDelimiter, parseLocaleNumber, parseRfc4180 } from './csv.js';
+import {
+  detectCsvDelimiter,
+  detectDecimalSeparator,
+  parseLocaleNumber,
+  parseRfc4180,
+  type DecimalSeparator,
+} from './csv.js';
 import { readXlsxWorkbook, type XlsxCellValue } from './xlsx.js';
 
 export type InstrumentFormat =
@@ -165,6 +171,7 @@ function reshapeWellPairsToPlateRead(
   name: string,
   wavelength: string | undefined,
   entries: ReadonlyArray<{ well: string; rawToken: string; numValue?: number | null }>,
+  decimalSep: DecimalSeparator = '.',
 ): ParsedPlateRead | null {
   const rowSet = new Set<string>();
   const colSet = new Set<number>();
@@ -211,7 +218,7 @@ function reshapeWellPairsToPlateRead(
       } else if (typeof item.numValue === 'number' && Number.isFinite(item.numValue)) {
         rowVals.push(item.numValue);
       } else {
-        rowVals.push(parseLocaleNumber(rawTok, '.'));
+        rowVals.push(parseLocaleNumber(rawTok, decimalSep));
       }
     }
     matrix.push(rowVals);
@@ -282,7 +289,12 @@ function plateReadToGroupedTable(
 export function parseBiotekGen5(text: string, options: { now?: string } = {}): PlateImportResult {
   const now = options.now ?? new Date().toISOString();
   const delim = detectCsvDelimiter(text);
-  const rawLines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const rawLines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  const sampleRows = rawLines
+    .filter((l) => l.trim() !== '')
+    .slice(0, 120)
+    .map((l) => parseRfc4180(l, delim)[0] ?? []);
+  const decimalSep = detectDecimalSeparator(sampleRows, delim);
   const metadata: Record<string, string> = {};
   const reads: ParsedPlateRead[] = [];
   const allOverflows: PlateOverflowWell[] = [];
@@ -342,7 +354,7 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
             overflowWells.push(ov);
             allOverflows.push(ov);
           } else {
-            rowVals.push(parseLocaleNumber(rawTok, '.'));
+            rowVals.push(parseLocaleNumber(rawTok, decimalSep));
           }
         }
         matrix.push(rowVals);
@@ -413,7 +425,7 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
           const dataSlice = cells.slice(1, 1 + colLabels.length);
           const hasAnySignal = dataSlice.some((tok) => {
             const t = tok.trim();
-            return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, '.') !== null;
+            return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, decimalSep) !== null;
           });
           if (!hasAnySignal) {
             i++;
@@ -501,7 +513,12 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
 
 export function parseSoftMaxPro(text: string, options: { now?: string } = {}): PlateImportResult {
   const now = options.now ?? new Date().toISOString();
-  const rawLines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const rawLines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  const sampleRows = rawLines
+    .filter((l) => l.trim() !== '')
+    .slice(0, 120)
+    .map((l) => l.split('\t'));
+  const decimalSep = detectDecimalSeparator(sampleRows, '\t');
   const metadata: Record<string, string> = {};
   const reads: ParsedPlateRead[] = [];
   const allOverflows: PlateOverflowWell[] = [];
@@ -590,7 +607,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
             const rawTok = (cells[wh.colIdx] ?? '').trim();
             if (rawTok) {
               entries.push({ well: wh.well, rawToken: rawTok });
-              if (OVERFLOW_TOKEN_RE.test(rawTok) || parseLocaleNumber(rawTok, '.') !== null) {
+              if (OVERFLOW_TOKEN_RE.test(rawTok) || parseLocaleNumber(rawTok, decimalSep) !== null) {
                 finiteSignals++;
               }
             }
@@ -604,7 +621,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
                 : rowInBlock > 0
                   ? `${plateName} #${rowInBlock + 1}`
                   : plateName;
-            const reshaped = reshapeWellPairsToPlateRead(readLabel, rowWl, entries);
+            const reshaped = reshapeWellPairsToPlateRead(readLabel, rowWl, entries, decimalSep);
             if (reshaped) {
               if (reshaped.overflowWells.length > 0) {
                 allOverflows.push(...reshaped.overflowWells);
@@ -660,7 +677,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
         const dataSlice = cells.slice(dataColStart, dataColStart + colLabels.length);
         const hasSignal = dataSlice.some((tok) => {
           const t = tok.trim();
-          return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, '.') !== null;
+          return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, decimalSep) !== null;
         });
         if (!hasSignal && !cur.startsWith('\t')) {
           break;
@@ -682,7 +699,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
             overflowWells.push(ov);
             allOverflows.push(ov);
           } else {
-            rowVals.push(parseLocaleNumber(rawTok, '.'));
+            rowVals.push(parseLocaleNumber(rawTok, decimalSep));
           }
         }
         matrix.push(rowVals);
@@ -725,7 +742,12 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
 export function parseTecanMagellan(text: string, options: { now?: string } = {}): PlateImportResult {
   const now = options.now ?? new Date().toISOString();
   const delim = detectCsvDelimiter(text);
-  const rawLines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const rawLines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  const sampleRows = rawLines
+    .filter((l) => l.trim() !== '')
+    .slice(0, 120)
+    .map((l) => parseRfc4180(l, delim)[0] ?? []);
+  const decimalSep = detectDecimalSeparator(sampleRows, delim);
   const metadata: Record<string, string> = {};
   const reads: ParsedPlateRead[] = [];
   const tables: DataTable[] = [];
@@ -779,7 +801,7 @@ export function parseTecanMagellan(text: string, options: { now?: string } = {})
             overflowWells.push(ov);
             allOverflows.push(ov);
           } else {
-            rowVals.push(parseLocaleNumber(rawTok, '.'));
+            rowVals.push(parseLocaleNumber(rawTok, decimalSep));
           }
         }
         matrix.push(rowVals);
@@ -811,11 +833,11 @@ export function parseTecanMagellan(text: string, options: { now?: string } = {})
       }));
       while (i < rawLines.length && rawLines[i].trim() !== '') {
         const rCells = parseRfc4180(rawLines[i], delim)[0] ?? [];
-        const xVal = parseLocaleNumber(rCells[0], '.');
+        const xVal = parseLocaleNumber(rCells[0], decimalSep);
         if (xVal === null) break;
         xValues.push(xVal);
         for (let s = 0; s < seriesMap.length; s++) {
-          seriesMap[s].subcolumns[0].push(parseLocaleNumber(rCells[s + 1], '.'));
+          seriesMap[s].subcolumns[0].push(parseLocaleNumber(rCells[s + 1], decimalSep));
         }
         i++;
       }
@@ -857,7 +879,7 @@ export function parseTecanMagellan(text: string, options: { now?: string } = {})
 // ---------------------------------------------------------------------------
 
 export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
-  const rawLines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const rawLines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const metadata: Record<string, string> = {};
   const results: QuantStudioWellResult[] = [];
   const amplificationData: QuantStudioAmpPoint[] = [];
@@ -868,6 +890,7 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
   let section: 'header' | 'results' | 'amplification' | 'other' = 'header';
   let sectionHeaders: string[] = [];
   let sectionDelim: '\t' | ',' | ';' = '\t';
+  let sectionDecSep: DecimalSeparator = '.';
 
   const findColIdx = (headers: string[], candidates: RegExp[]): number => {
     for (const re of candidates) {
@@ -906,8 +929,16 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
 
     if (section === 'results') {
       if (sectionHeaders.length === 0) {
-        sectionDelim = rawLine.includes('\t') ? '\t' : rawLine.includes(',') ? ',' : ';';
+        sectionDelim = rawLine.includes('\t') ? '\t' : rawLine.includes(';') ? ';' : ',';
         sectionHeaders = (parseRfc4180(rawLine, sectionDelim)[0] ?? []).map((h) => h.trim());
+        const peekRows: string[][] = [];
+        for (let p = i + 1; p < rawLines.length && peekRows.length < 40; p++) {
+          const pt = rawLines[p].trim();
+          if (!pt) continue;
+          if (/^\[[^\]]+\]$/.test(pt)) break;
+          peekRows.push(parseRfc4180(rawLines[p], sectionDelim)[0] ?? []);
+        }
+        sectionDecSep = detectDecimalSeparator(peekRows, sectionDelim);
         continue;
       }
       const row = parseRfc4180(rawLine, sectionDelim)[0] ?? [];
@@ -929,7 +960,7 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
       const reporter = repIdx >= 0 ? (row[repIdx] ?? '').trim() : undefined;
       const rawCt = ctIdx >= 0 ? (row[ctIdx] ?? '').trim() : '';
       const undetermined = /^undetermined$/i.test(rawCt) || rawCt === '';
-      const ct = undetermined ? null : parseLocaleNumber(rawCt, '.');
+      const ct = undetermined ? null : parseLocaleNumber(rawCt, sectionDecSep);
 
       if (undetermined && wellPosition) undeterminedWells.push(wellPosition);
       if (sampleName) samplesSet.add(sampleName);
@@ -947,8 +978,16 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
       });
     } else if (section === 'amplification') {
       if (sectionHeaders.length === 0) {
-        sectionDelim = rawLine.includes('\t') ? '\t' : rawLine.includes(',') ? ',' : ';';
+        sectionDelim = rawLine.includes('\t') ? '\t' : rawLine.includes(';') ? ';' : ',';
         sectionHeaders = (parseRfc4180(rawLine, sectionDelim)[0] ?? []).map((h) => h.trim());
+        const peekRows: string[][] = [];
+        for (let p = i + 1; p < rawLines.length && peekRows.length < 40; p++) {
+          const pt = rawLines[p].trim();
+          if (!pt) continue;
+          if (/^\[[^\]]+\]$/.test(pt)) break;
+          peekRows.push(parseRfc4180(rawLines[p], sectionDelim)[0] ?? []);
+        }
+        sectionDecSep = detectDecimalSeparator(peekRows, sectionDelim);
         continue;
       }
       const row = parseRfc4180(rawLine, sectionDelim)[0] ?? [];
@@ -958,14 +997,14 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
       const rnIdx = findColIdx(sectionHeaders, [/^Rn$/i]);
       const drnIdx = findColIdx(sectionHeaders, [/^Delta Rn$/i, /^ΔRn$/i]);
 
-      const cycle = cycIdx >= 0 ? parseLocaleNumber(row[cycIdx], '.') : null;
+      const cycle = cycIdx >= 0 ? parseLocaleNumber(row[cycIdx], sectionDecSep) : null;
       if (cycle === null) continue;
       amplificationData.push({
         well: wellIdx >= 0 ? (row[wellIdx] ?? '').trim() : '',
         cycle,
         targetName: targetIdx >= 0 ? (row[targetIdx] ?? '').trim() : '',
-        rn: rnIdx >= 0 ? parseLocaleNumber(row[rnIdx], '.') : null,
-        deltaRn: drnIdx >= 0 ? parseLocaleNumber(row[drnIdx], '.') : null,
+        rn: rnIdx >= 0 ? parseLocaleNumber(row[rnIdx], sectionDecSep) : null,
+        deltaRn: drnIdx >= 0 ? parseLocaleNumber(row[drnIdx], sectionDecSep) : null,
       });
     }
   }
@@ -989,6 +1028,11 @@ export function computeLivakDdCt(
   options: LivakDdCtOptions,
 ): LivakDdCtResult {
   const efficiency = options.efficiency ?? 2.0;
+  if (!Number.isFinite(efficiency) || efficiency <= 0) {
+    throw new Error(
+      `Invalid PCR amplification efficiency (${efficiency}): must be a finite positive number (e.g. 2.0 for 100% efficiency).`,
+    );
+  }
   const excludeNtc = options.excludeNtc !== false;
   const outputMode = options.outputMode ?? 'fold_change';
   const warnings: string[] = [];
@@ -1070,6 +1114,7 @@ export function computeLivakDdCt(
     return c.foldChange;
   };
 
+  const effBaseLabel = Math.abs(efficiency - 2.0) < 1e-9 ? '2' : String(Number(efficiency.toFixed(3)));
   const yTitle =
     outputMode === 'log2_fold_change'
       ? 'Log₂ Fold Change'
@@ -1077,7 +1122,7 @@ export function computeLivakDdCt(
         ? 'ΔCt'
         : outputMode === 'delta_delta_ct'
           ? 'ΔΔCt'
-          : 'Relative Expression (2⁻ΔΔCt)';
+          : `Relative Expression (${effBaseLabel}⁻ΔΔCt)`;
 
   const sampleList = qpcr.samples.filter(
     (s) => !excludeNtc || s.toUpperCase() !== 'NTC',
@@ -1098,6 +1143,7 @@ export function computeLivakDdCt(
     })),
     exclusions: [],
     metadata: {
+      targetGene: target,
       referenceGene: options.referenceGene,
       calibratorSample: options.calibratorSample,
       efficiency,
@@ -1292,8 +1338,14 @@ function findQuantStudioResultsSheet(wb: ReturnType<typeof readXlsxWorkbook>): {
       const hasTarget = trimmed.some((h) => /^Target(?:\s*Name)?$/i.test(h));
       const hasCt = trimmed.some((h) => /^C[rR]?[tTqQ](?:\s*Value)?$/i.test(h));
       const hasWell = trimmed.some((h) => /^Well(?:\s*Position)?$/i.test(h));
+      const hasQpcrCompanion = trimmed.some((h) =>
+        /^(?:Task|Reporter|Quencher|Quantity|C[rR]?[tTqQ]\s*(?:Mean|SD|Threshold)|Omit|Amp\s*Status)$/i.test(h),
+      );
+      const hasAuxSheet = wb.sheets.some((s) =>
+        /^(?:amplification\s+data|sample\s+setup|multicomponent\s+data)$/i.test(s.name.trim()),
+      );
 
-      if (hasSample && hasTarget && hasCt && (hasWell || hasVendorCue || /^results$/i.test(sheet.name.trim()))) {
+      if (hasSample && hasTarget && hasCt && (hasWell || hasVendorCue || hasQpcrCompanion || hasAuxSheet)) {
         return {
           sheetName: sheet.name,
           headerRowIdx: r,
@@ -1458,7 +1510,11 @@ export function detectTecanXlsx(bytes: Uint8Array, filename?: string): XlsxInstr
       }
     }
 
-    if (!hasMagellanSheet && !hasVendorMeta && !hasCornerGrid && !(hasCycleTable && hasVendorMeta)) {
+    const hasStructuralPlateData = hasCornerGrid || hasCycleTable || hasWellPositions;
+    if (!hasStructuralPlateData) {
+      return { matched: false, confidence: 0, summary: '' };
+    }
+    if (!hasMagellanSheet && !hasVendorMeta && !hasCornerGrid) {
       return { matched: false, confidence: 0, summary: '' };
     }
 

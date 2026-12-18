@@ -992,6 +992,51 @@ button.sc-magic-pill:hover:not(:disabled) {
   }
 }
 
+@media (max-width: 1120px) {
+  .sc-toolbar {
+    gap: 4px;
+    padding: 0 8px;
+  }
+  .sc-toolbar-left,
+  .sc-toolbar-center,
+  .sc-toolbar-right {
+    gap: 3px;
+  }
+  .sc-toolbar-label-secondary {
+    display: none;
+  }
+  .sc-toolbar-switcher {
+    max-width: 116px;
+    min-width: 84px;
+  }
+  .sc-workflow-step {
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+  .sc-toolbar .sc-btn:not(.sc-btn-icon) {
+    padding: 0 6px;
+  }
+  .sc-toolbar-split-btn,
+  .sc-toolbar-assistant-btn {
+    padding: 0 6px;
+    gap: 4px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .sc-brand-label {
+    display: none;
+  }
+  .sc-toolbar .sc-divider-v {
+    display: none;
+  }
+  .sc-toolbar-switcher {
+    max-width: 104px;
+    min-width: 72px;
+  }
+}
+
 .sc-brand {
   display: inline-flex;
   align-items: center;

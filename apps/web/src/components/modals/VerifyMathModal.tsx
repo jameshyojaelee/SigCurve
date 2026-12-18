@@ -29,7 +29,7 @@ export function VerifyMathModal({ close }: { close: () => void }) {
     setRunning(true);
     setError(null);
     try {
-      const res = await computeClient.runSelfTest({ engineVersion: '0.1.0' });
+      const res = await computeClient.runSelfTest({ engineVersion: '0.2.0' });
       setReport(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -83,6 +83,7 @@ const FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
   'require',
   'import',
   'this',
+  ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase()),
 ]);
 
 const BUILTIN_FUNCTIONS: Readonly<Record<string, BuiltinFnSpec>> = Object.freeze(

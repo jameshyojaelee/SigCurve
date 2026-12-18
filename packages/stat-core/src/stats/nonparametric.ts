@@ -619,11 +619,21 @@ function wilcoxonSignedRankCore(
     }
   }
 
+  let hlSigmaW = sigmaW;
+  if (options.zeroHandling === 'pratt') {
+    // hodgesLehmannOneSample inverts on nzDiffs with muW = nr*(nr+1)/4, so sigmaW must match nzDiffs
+    const nzAbsForHl = new Float64Array(nr);
+    for (let i = 0; i < nr; i++) nzAbsForHl[i] = Math.abs(nzDiffs[i]!);
+    const nzTieForHl = computeRanks(nzAbsForHl).tieCorrectionSum;
+    const varNz = (nr * (nr + 1) * (2 * nr + 1)) / 24 - nzTieForHl / 48;
+    hlSigmaW = Math.sqrt(Math.max(0, varNz));
+  }
+
   const hl = hodgesLehmannOneSample(nzDiffs, {
     alpha: options.alpha,
     tail: options.tail,
     exactPmf,
-    sigmaW,
+    sigmaW: hlSigmaW,
     continuityCorrection: options.continuityCorrection,
   });
 

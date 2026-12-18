@@ -182,6 +182,13 @@ export interface SceneLayer {
   nodes: SceneNode[];
 }
 
+export interface SceneAxisDomainMeta {
+  min: number;
+  max: number;
+  scale: 'linear' | 'log10' | 'log2' | 'ln';
+  reverse?: boolean;
+}
+
 export interface SceneMetadata {
   title?: string;
   description?: string;
@@ -191,6 +198,9 @@ export interface SceneMetadata {
   dpiHint?: number;
   /** Physical plot frame bounds in mm for interactive UI hit-testing & snap guides */
   plotBoxMm?: { x: number; y: number; width: number; height: number };
+  /** Rendered axis domains for interactive UI hit-testing (e.g. ref-line drag) */
+  xDomain?: SceneAxisDomainMeta;
+  yDomain?: SceneAxisDomainMeta;
   /** Rendered panel boxes for multi-panel layouts */
   panels?: Array<{
     panelId: string;
@@ -309,6 +319,18 @@ export function createMarkerNode(
     }
     case 'cross': {
       const d = r * 0.85;
+      const fillColor = style.fill && style.fill !== 'none' ? style.fill : undefined;
+      const isWhiteStroke =
+        typeof style.stroke === 'string' &&
+        /^#(?:fff|ffffff)$/i.test(style.stroke.trim());
+      const strokeColor =
+        fillColor ??
+        (!isWhiteStroke && style.stroke && style.stroke !== 'none'
+          ? style.stroke
+          : '#111114');
+      const strokeW = fillColor
+        ? Math.max(0.35, r * 0.45)
+        : Math.max(style.strokeWidth ?? 0, Math.max(0.22, r * 0.36));
       return {
         kind: 'path',
         commands: [
@@ -319,12 +341,27 @@ export function createMarkerNode(
         ],
         ...style,
         fill: 'none',
-        stroke: style.stroke ?? style.fill ?? '#111114',
-        strokeWidth: style.strokeWidth ?? Math.max(0.22, r * 0.36),
+        fillOpacity: undefined,
+        stroke: strokeColor,
+        strokeWidth: strokeW,
+        strokeOpacity: style.strokeOpacity ?? style.fillOpacity,
+        strokeLinecap: style.strokeLinecap ?? 'round',
       };
     }
     case 'plus': {
       const d = r * 0.95;
+      const fillColor = style.fill && style.fill !== 'none' ? style.fill : undefined;
+      const isWhiteStroke =
+        typeof style.stroke === 'string' &&
+        /^#(?:fff|ffffff)$/i.test(style.stroke.trim());
+      const strokeColor =
+        fillColor ??
+        (!isWhiteStroke && style.stroke && style.stroke !== 'none'
+          ? style.stroke
+          : '#111114');
+      const strokeW = fillColor
+        ? Math.max(0.35, r * 0.45)
+        : Math.max(style.strokeWidth ?? 0, Math.max(0.22, r * 0.36));
       return {
         kind: 'path',
         commands: [
@@ -335,8 +372,11 @@ export function createMarkerNode(
         ],
         ...style,
         fill: 'none',
-        stroke: style.stroke ?? style.fill ?? '#111114',
-        strokeWidth: style.strokeWidth ?? Math.max(0.22, r * 0.36),
+        fillOpacity: undefined,
+        stroke: strokeColor,
+        strokeWidth: strokeW,
+        strokeOpacity: style.strokeOpacity ?? style.fillOpacity,
+        strokeLinecap: style.strokeLinecap ?? 'round',
       };
     }
   }

@@ -94,6 +94,15 @@ export function invOnePlusPow10(exponent: number): number {
   return sigmoid(-exponent * Math.LN10);
 }
 
+/** Stable log10(2^(1/S) - 1) avoiding expm1 overflow for small S (< ~9.77e-4). */
+function log10TwoPowInvSMinus1(s: number): number {
+  if (!(s > 0)) return Number.NaN;
+  const t = Math.LN2 / s;
+  if (t > 35) return t / Math.LN10;
+  const v = Math.expm1(t);
+  return v > 0 ? Math.log10(v) : Number.NaN;
+}
+
 /** Stable 1 / (1 + 10^exponent)^S for S > 0. */
 export function invOnePlusPow10PowS(exponent: number, s: number): number {
   if (!(s > 0)) return Number.NaN;
@@ -421,20 +430,10 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       }
       return seeds;
     },
-    derivedParameters: (p) => {
-      const s = p.S!;
-      const hill = p.HillSlope!;
-      const twoPowInvSMinus1 = Math.expm1(Math.LN2 / s);
-      const logXb =
-        s > 0 && Math.abs(hill) > 1e-12 && twoPowInvSMinus1 > 0
-          ? p.LogEC50! + Math.log10(twoPowInvSMinus1) / hill
-          : Number.NaN;
-      return {
-        EC50: Math.pow(10, p.LogEC50!),
-        Span: p.Top! - p.Bottom!,
-        LogXb: logXb,
-      };
-    },
+    derivedParameters: (p) => ({
+      EC50: Math.pow(10, p.LogEC50!),
+      Span: p.Top! - p.Bottom!,
+    }),
   },
   {
     id: 'dose_response_4pl_log_inhibitor',
@@ -500,20 +499,10 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
         [base[0]!, base[1]!, s.xQ75],
       ];
     },
-    derivedParameters: (p) => {
-      const s = p.S!;
-      const hill = p.HillSlope!;
-      const twoPowInvSMinus1 = Math.expm1(Math.LN2 / s);
-      const logXb =
-        s > 0 && Math.abs(hill) > 1e-12 && twoPowInvSMinus1 > 0
-          ? p.LogEC50! + Math.log10(twoPowInvSMinus1) / hill
-          : Number.NaN;
-      return {
-        EC50: Math.pow(10, p.LogEC50!),
-        Span: p.Top! - p.Bottom!,
-        LogXb: logXb,
-      };
-    },
+    derivedParameters: (p) => ({
+      EC50: Math.pow(10, p.LogEC50!),
+      Span: p.Top! - p.Bottom!,
+    }),
   },
   {
     id: 'dose_response_3pl_log_inhibitor',
@@ -767,10 +756,9 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       const hill = p[3]!;
       const s = p[4]!;
       if (!(s > 0) || Math.abs(hill) < 1e-12) return Number.NaN;
-      // 2^(1/S) - 1 = expm1(ln(2) / S), accurate even for large S
-      const twoPowInvSMinus1 = Math.expm1(Math.LN2 / s);
-      if (!(twoPowInvSMinus1 > 0)) return Number.NaN;
-      const logXb = logEC50 + Math.log10(twoPowInvSMinus1) / hill;
+      const log10Term = log10TwoPowInvSMinus1(s);
+      if (!Number.isFinite(log10Term)) return Number.NaN;
+      const logXb = logEC50 + log10Term / hill;
       return bottom + (top - bottom) * invOnePlusPow10PowS((logXb - x) * hill, s);
     },
     initialGuess: (x, y, ov) => {
@@ -798,10 +786,10 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
     derivedParameters: (p) => {
       const s = p.S!;
       const hill = p.HillSlope!;
-      const twoPowInvSMinus1 = Math.expm1(Math.LN2 / s);
+      const log10Term = log10TwoPowInvSMinus1(s);
       const logXb =
-        s > 0 && Math.abs(hill) > 1e-12 && twoPowInvSMinus1 > 0
-          ? p.LogEC50! + Math.log10(twoPowInvSMinus1) / hill
+        s > 0 && Math.abs(hill) > 1e-12 && Number.isFinite(log10Term)
+          ? p.LogEC50! + log10Term / hill
           : Number.NaN;
       return {
         EC50: Math.pow(10, p.LogEC50!),
@@ -2064,9 +2052,16 @@ export function listEquations(category?: EquationCategory): readonly EquationDef
  * Build a validated custom `EquationDefinition` using the safe recursive-descent AST parser.
  */
 export function createCustomEquation(spec: CustomEquationSpec): EquationDefinition {
-  const indep = spec.independentVar ?? 'x';
-  const indepVars = indep === 'x' || indep === 'X' ? ['x', 'X'] : [indep];
   const parsed = parseExpression(spec.expression);
+  let indep = spec.independentVar;
+  if (!indep && parsed.lhs) {
+    const fnArgMatch = /^[A-Za-z_][A-Za-z0-9_]*\(([A-Za-z_][A-Za-z0-9_]*)\)$/.exec(parsed.lhs);
+    if (fnArgMatch?.[1]) {
+      indep = fnArgMatch[1];
+    }
+  }
+  indep = indep ?? 'x';
+  const indepVars = indep === 'x' || indep === 'X' ? ['x', 'X'] : [indep];
   const discovered = extractParameterNames(parsed, indepVars);
   const paramNames =
     spec.parameterOrder && spec.parameterOrder.length > 0
@@ -2074,7 +2069,8 @@ export function createCustomEquation(spec: CustomEquationSpec): EquationDefiniti
       : discovered;
 
   const parameters: ParameterSpec[] = paramNames.map((name) => {
-    const b = spec.bounds?.[name];
+    const b =
+      spec.bounds && Object.hasOwn(spec.bounds, name) ? spec.bounds[name] : undefined;
     return {
       name,
       description: `Custom parameter ${name}`,
@@ -2094,17 +2090,24 @@ export function createCustomEquation(spec: CustomEquationSpec): EquationDefiniti
     evaluate: evaluator,
     initialGuess: (_x, _y, overrides) =>
       paramNames.map((name) => {
-        if (overrides && overrides[name] !== undefined && Number.isFinite(overrides[name]!)) {
+        if (
+          overrides &&
+          Object.hasOwn(overrides, name) &&
+          overrides[name] !== undefined &&
+          Number.isFinite(overrides[name]!)
+        ) {
           return overrides[name]!;
         }
         if (
           spec.initialGuesses &&
+          Object.hasOwn(spec.initialGuesses, name) &&
           spec.initialGuesses[name] !== undefined &&
           Number.isFinite(spec.initialGuesses[name]!)
         ) {
           return spec.initialGuesses[name]!;
         }
-        const b = spec.bounds?.[name];
+        const b =
+          spec.bounds && Object.hasOwn(spec.bounds, name) ? spec.bounds[name] : undefined;
         if (b?.min !== undefined && b?.max !== undefined) {
           return 0.5 * (b.min + b.max);
         }

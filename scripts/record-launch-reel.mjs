@@ -359,7 +359,7 @@ function scene(f, { assets, grabs }) {
       lerp(target, [marker[0] + 14, marker[1] + 13], 57, 76);
     cursor(p, 12, 94, 34);
   } else if (act === 1) {
-    text('SuperPlot + Magic', 96, 226, 49, 650);
+    text('SuperPlot + Style Copy', 96, 226, 49, 650);
     text('Three donors per condition', 96, 275, 29, 500, mute);
     const w = 480;
     image(slide('workflow', 108), 96, 313, w);

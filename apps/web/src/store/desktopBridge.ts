@@ -227,6 +227,23 @@ function uint8ToBase64(bytes: Uint8Array): string {
 }
 
 /**
+ * Open the native OS "Save As..." dialog via Tauri Desktop IPC (`save_file_with_dialog`),
+ * remembering the user's last export directory. Returns the saved file path or `null` if cancelled.
+ */
+export async function saveFileWithDesktopDialog(
+  filename: string,
+  bytes: Uint8Array,
+  mimeType: string,
+): Promise<string | null> {
+  if (!isDesktopRuntime()) return null;
+  return invokeDesktop<string | null>('save_file_with_dialog', {
+    suggestedFilename: filename,
+    mimeType,
+    base64Content: uint8ToBase64(bytes),
+  });
+}
+
+/**
  * Creates a standards-compatible `fetch` adapter that routes `https://api.notion.com`
  * requests through the Tauri native Rust `notion_api_request` proxy (honoring Strict
  * Offline Mode, HTTPS-only host allowlist, and multipart FormData PNG uploads).

@@ -170,9 +170,22 @@ function findQpcrHeader(text: string, rows: readonly string[][]): QpcrHeaderMatc
     const hasPos = headers.some((h) => /^pos(?:ition)?$/i.test(h));
     const hasName = headers.some((h) => /^name$/i.test(h));
     const hasCp = headers.some((h) => /^cp$/i.test(h));
+    const hasNonQpcrCol = headers.some((h) => /\b(time_?h|time\s*\(?h|plasma|pk|dose|auc|cmax)\b/i.test(h));
 
-    if (hasPos && hasName && hasCp) {
-      return { dialect: 'lightcycler_480', rowIndex: r, headers, confidence: 0.95 };
+    if (hasPos && hasName && hasCp && !hasNonQpcrCol) {
+      // Confirm LightCycler structure: Pos column has plate well coords (e.g. A1..P24) or LightCycler metadata/columns exist
+      const posIdx = headers.findIndex((h) => /^pos(?:ition)?$/i.test(h));
+      const hasLcCue =
+        /lightcycler|roche|qpcr/i.test(text.slice(0, 2000)) ||
+        headers.some((h) => /^(?:include|color|filter|status|standard|call|conc|target|gene|sample)$/i.test(h));
+      const sampleDataRows = rows.slice(r + 1, r + 15).filter((row) => row.some((c) => c.trim() !== ''));
+      const hasWellPos =
+        posIdx >= 0 &&
+        sampleDataRows.length > 0 &&
+        sampleDataRows.some((row) => WELL_ID_RE.test((row[posIdx] ?? '').trim()));
+      if (hasLcCue || hasWellPos) {
+        return { dialect: 'lightcycler_480', rowIndex: r, headers, confidence: 0.95 };
+      }
     }
 
     // Bio-Rad CFX Amplification Curve (`["", "Cycle", "A1", "A2", ...]`) or Melt Curve (`["", "Temperature", "A1", "A2", ...]`)
@@ -187,11 +200,12 @@ function findQpcrHeader(text: string, rows: readonly string[][]): QpcrHeaderMatc
         if (wellCols.length < 2) continue;
         const nextRow = rows[r + 1];
         if (!nextRow) continue;
-        const x0 = parseLocaleNumber(nextRow[xIdx], '.');
+        const decSep = detectDecimalSeparator(rows.slice(r + 1, r + 40), detectCsvDelimiter(text));
+        const x0 = parseLocaleNumber(nextRow[xIdx], decSep);
         if (x0 === null) continue;
         const hasNumY = headers
           .slice(xIdx + 1)
-          .some((_, off) => parseLocaleNumber(nextRow[xIdx + 1 + off], '.') !== null);
+          .some((_, off) => parseLocaleNumber(nextRow[xIdx + 1 + off], decSep) !== null);
         if (!hasNumY) continue;
         return {
           dialect: isCycle ? 'biorad_cfx_amp' : 'biorad_cfx_melt',
@@ -519,10 +533,12 @@ export function parseBioRadCfx(
   for (let i = 0; i < dataRows.length; i++) {
     const row = dataRows[i];
     const well = wellCol >= 0 ? (row[wellCol] ?? '').trim() : `W${i + 1}`;
-    const rawSample =
-      (sampleCol >= 0 ? row[sampleCol] : '')?.trim() ||
-      (bioSetCol >= 0 ? row[bioSetCol] : '')?.trim() ||
-      '';
+    const rawSampleCell = sampleCol >= 0 ? (row[sampleCol] ?? '').trim() : '';
+    const rawBioSet = bioSetCol >= 0 ? (row[bioSetCol] ?? '').trim() : '';
+    // Honor Bio-Rad CFX Biological Set Name as the experimental condition group when populated
+    // (while keeping NTC/No Template labels from Sample column intact).
+    const sampleCellIsNtc = /^ntc\b/i.test(rawSampleCell) || /^no\s*template/i.test(rawSampleCell);
+    const rawSample = (!sampleCellIsNtc && rawBioSet) ? rawBioSet : (rawSampleCell || rawBioSet || '');
     const rawTarget = targetCol >= 0 ? (row[targetCol] ?? '').trim() : '';
     const content = contentCol >= 0 ? (row[contentCol] ?? '').trim() : 'Unkn';
     const fluor = fluorCol >= 0 ? (row[fluorCol] ?? '').trim() : undefined;
@@ -976,7 +992,67 @@ export function parseBioRadCfx(
     }
   }
 
-  // Single-target (or unnormalized) fallback: plot Raw Cq/Cp ColumnTable
+  // Multi-target fallback (when ΔΔCt could not be computed, e.g. missing calibrator ref Ct):
+  // NEVER pool distinct genes into a single ColumnTable — plot `rawCqTable` (GroupedTable: rows=Target Gene, groups=Sample)!
+  if (targets.length > 1) {
+    warnings.push(
+      `Could not compute Livak 2⁻ΔΔCt across ${targets.length} targets; displaying unnormalized Raw ${metricName} grouped by Target Gene and Sample.`,
+    );
+    ws.tables.push(rawCqTable);
+    ws.analyses.push({
+      id: 'an-cfx-raw-grouped-desc',
+      name: `Raw ${metricName} Descriptive Statistics`,
+      sourceId: rawCqTableId,
+      spec: { kind: 'descriptive', alpha: 0.05, ciLevel: 0.95 },
+      enabled: true,
+    });
+    const plotId = 'plot-cfx-raw-grouped';
+    const plot = createDefaultPlotSpec({
+      id: plotId,
+      name: `qPCR Raw ${metricName} by Target`,
+      title: `${instrumentTitle} Raw ${metricName}`,
+      sourceId: rawCqTableId,
+      kind: 'grouped',
+      representation: 'points_mean_sd',
+      errorBar: 'sd',
+      palette: 'okabe_ito',
+      journalPreset: 'nature-1.5col',
+      widthMm: 115,
+      heightMm: 70,
+      xTitle: 'Target Gene',
+      yTitle: metricName,
+      analysisIds: ['an-cfx-raw-grouped-desc'],
+    });
+    plot.legend = { visible: true, position: 'outside_right', frame: false };
+    ws.plots.push(plot);
+
+    ws.provenance.push({
+      id: 'prov-import-cfx-raw-grouped',
+      timestamp: now,
+      actor: 'importer',
+      action: 'import_instrument',
+      targetId: rawCqTableId,
+      summary: `Imported ${instrumentTitle} Raw ${metricName} (${targets.length} targets × ${nonEmptyRawGroups.length} sample(s))`,
+    });
+
+    const evalRes = evaluateWorkspace(ws, { now });
+    ws.computedSnapshot = evalRes.snapshot;
+
+    return {
+      instrumentId: 'biorad_cfx',
+      displayName: 'Bio-Rad CFX qPCR',
+      category: 'qpcr',
+      recipeLabel: `${instrumentTitle} · Raw ${metricName} (Multi-Target)`,
+      summary: `Parsed raw ${metricName} across ${targets.length} targets and ${nonEmptyRawGroups.length} sample(s) (${totalAutoExcluded} excluded).`,
+      workspace: ws,
+      primaryTableId: rawCqTableId,
+      primaryPlotId: plotId,
+      autoExcludedCount: totalAutoExcluded,
+      warnings,
+    };
+  }
+
+  // Single-target fallback: plot Raw Cq/Cp ColumnTable
   if (targets.length === 1) {
     warnings.push(
       `Only one target ("${targets[0] ?? 'Target'}") detected; displaying raw ${metricName} values without ΔΔCt reference normalization.`,

@@ -1009,7 +1009,7 @@ export function extractWorkspaceExperimentSummary(
     integrityLabel = `Verified (${activeExclusions} documented exclusion${activeExclusions === 1 ? '' : 's'})`;
   }
 
-  const softwareVersion = snapshot?.engineVersion ?? '0.1.0';
+  const softwareVersion = snapshot?.engineVersion ?? '0.2.0';
   const software = options.software ?? `SigCurve v${softwareVersion}`;
   const dateIso = (options.createdAt ?? evaluatedWorkspace.updatedAt ?? new Date().toISOString()).slice(
     0,
@@ -1056,6 +1056,36 @@ export function extractWorkspaceExperimentSummary(
   };
 }
 
+const MAX_NOTION_EMBED_URL_CHARS = 2000;
+
+function escapeNotionMdCell(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').replaceAll('|', '\\|').trim();
+}
+
+/**
+ * Strictly validate an external Notion URL (`https://` only, no whitespace or ASCII control chars).
+ */
+function assertSafeHttpsUrl(raw: string, label: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (!raw || /[\s\x00-\x1F\x7F]/.test(raw)) {
+    throw new Error(`Invalid Notion ${label}: URL must not contain whitespace or control characters`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid Notion ${label}: malformed URL`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Invalid Notion ${label}: only https:// URLs are allowed (got "${parsed.protocol}")`);
+  }
+  return raw;
+}
+
+function escapeMarkdownLinkTarget(url: string): string {
+  return url.replaceAll('(', '%28').replaceAll(')', '%29');
+}
+
 /**
  * Export a Notion-pasteable Markdown + LaTeX Electronic Lab Notebook report.
  */
@@ -1084,7 +1114,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     '| :--- | :--- | ---: |',
   );
   for (const t of ws.tables) {
-    lines.push(`| ${t.name} | \`${t.kind}\` | ${countActiveExclusions(t)} |`);
+    lines.push(`| ${escapeNotionMdCell(t.name)} | \`${t.kind}\` | ${countActiveExclusions(t)} |`);
   }
 
   const analysisRows = summarizeAnalysisRows(ws);
@@ -1097,7 +1127,9 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
       '| :--- | :--- | :--- |',
     );
     for (const row of analysisRows) {
-      lines.push(`| ${row.analysis} | \`${row.kind}\` | ${row.headline} |`);
+      lines.push(
+        `| ${escapeNotionMdCell(row.analysis)} | \`${row.kind}\` | ${escapeNotionMdCell(row.headline)} |`,
+      );
     }
     const equations = analysisRows.filter((r) => r.latex);
     if (equations.length > 0) {
@@ -1121,7 +1153,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     );
     for (const { table, ex } of exEntries) {
       lines.push(
-        `| ${table} | ${ex.cellRef.columnId}[${ex.cellRef.subcolumnIndex}, ${ex.cellRef.rowIndex}] | \`${ex.source}\` | ${ex.reason} |`,
+        `| ${escapeNotionMdCell(table)} | ${escapeNotionMdCell(ex.cellRef.columnId)}[${ex.cellRef.subcolumnIndex}, ${ex.cellRef.rowIndex}] | \`${ex.source}\` | ${escapeNotionMdCell(ex.reason)} |`,
       );
     }
     lines.push('');
@@ -1143,7 +1175,13 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
   }
 
   if (input.embedUrl) {
-    lines.push('## Interactive Figure Embed', '', `[Open Live SigCurve Embed](${input.embedUrl})`, '');
+    const safeUrl = assertSafeHttpsUrl(input.embedUrl, 'embedUrl');
+    lines.push(
+      '## Interactive Figure Embed',
+      '',
+      `[Open Live SigCurve Embed](${escapeMarkdownLinkTarget(safeUrl)})`,
+      '',
+    );
   }
 
   return lines.join('\n');
@@ -1280,12 +1318,13 @@ function makeImageBlock(img: { fileUploadId?: string; externalUrl?: string; capt
       },
     };
   }
+  const safeExternalUrl = assertSafeHttpsUrl(img.externalUrl ?? '', 'image.external.url');
   return {
     object: 'block',
     type: 'image',
     image: {
       type: 'external',
-      external: { url: img.externalUrl ?? '' },
+      external: { url: safeExternalUrl },
       caption,
     },
   };
@@ -1358,10 +1397,20 @@ export function buildNotionBlocks(
   }
 
   if (input.embedUrl) {
-    blocks.push(
-      makeHeading(2, 'Interactive Figure'),
-      { object: 'block', type: 'embed', embed: { url: input.embedUrl } },
-    );
+    const safeEmbedUrl = assertSafeHttpsUrl(input.embedUrl, 'embedUrl');
+    if (safeEmbedUrl.length <= MAX_NOTION_EMBED_URL_CHARS) {
+      blocks.push(
+        makeHeading(2, 'Interactive Figure'),
+        { object: 'block', type: 'embed', embed: { url: safeEmbedUrl } },
+      );
+    } else {
+      blocks.push(
+        makeCallout(
+          `Interactive SigCurve embed URL omitted (${safeEmbedUrl.length} chars exceeds Notion API's ${MAX_NOTION_EMBED_URL_CHARS}-character embed.url limit).`,
+          'ℹ️',
+        ),
+      );
+    }
   }
 
   return blocks;
@@ -1599,12 +1648,22 @@ export function buildNotionDatabaseRowPayload(
     }
   }
 
-  // 6. Optional live interactive embed
+  // 6. Optional live interactive embed (Notion API v2022-06-28 enforces embed.url <= 2000 chars)
   if (options.embedUrl) {
-    blocks.push(
-      makeHeading(2, 'Interactive Figure'),
-      { object: 'block', type: 'embed', embed: { url: options.embedUrl } },
-    );
+    const safeEmbedUrl = assertSafeHttpsUrl(options.embedUrl, 'embedUrl');
+    if (safeEmbedUrl.length <= MAX_NOTION_EMBED_URL_CHARS) {
+      blocks.push(
+        makeHeading(2, 'Interactive Figure'),
+        { object: 'block', type: 'embed', embed: { url: safeEmbedUrl } },
+      );
+    } else {
+      blocks.push(
+        makeCallout(
+          `Interactive SigCurve embed URL omitted (${safeEmbedUrl.length} chars exceeds Notion API's ${MAX_NOTION_EMBED_URL_CHARS}-character embed.url limit).`,
+          'ℹ️',
+        ),
+      );
+    }
   }
 
   const { firstChunk, remainingChunks } = paginateNotionBlocks(blocks);
@@ -1653,6 +1712,7 @@ export async function uploadPngToNotion(options: {
 
   const createRes = await fetchFn(`${base}/v1/file_uploads`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${token}`,
       'Notion-Version': NOTION_API_VERSION,
@@ -1680,6 +1740,7 @@ export async function uploadPngToNotion(options: {
 
   const sendRes = await fetchFn(`${base}/v1/file_uploads/${encodeURIComponent(created.id)}/send`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${token}`,
       'Notion-Version': NOTION_API_VERSION,
@@ -1759,6 +1820,12 @@ export async function publishWorkspaceToNotion(
     fetchFn,
   });
 
+  if (input.embedUrl && input.embedUrl.length > MAX_NOTION_EMBED_URL_CHARS) {
+    warnings.push(
+      `Omitted Notion embed block: embedUrl (${input.embedUrl.length} chars) exceeds Notion's ${MAX_NOTION_EMBED_URL_CHARS}-character limit.`,
+    );
+  }
+
   const jsonHeaders = {
     Authorization: `Bearer ${token}`,
     'Notion-Version': NOTION_API_VERSION,
@@ -1791,6 +1858,7 @@ export async function publishWorkspaceToNotion(
 
     const res = await fetchFn(`${base}/v1/pages`, {
       method: 'POST',
+      redirect: 'error',
       headers: jsonHeaders,
       body: JSON.stringify(built.payload),
     });
@@ -1807,6 +1875,7 @@ export async function publishWorkspaceToNotion(
   for (const chunk of remainingChunks) {
     const patchRes = await fetchFn(`${base}/v1/blocks/${encodeURIComponent(pageId)}/children`, {
       method: 'PATCH',
+      redirect: 'error',
       headers: jsonHeaders,
       body: JSON.stringify({ children: chunk }),
     });
@@ -1867,6 +1936,12 @@ export async function publishNotionDatabaseRow(
     uploadedImages,
   });
 
+  if (options.embedUrl && options.embedUrl.length > MAX_NOTION_EMBED_URL_CHARS) {
+    warnings.push(
+      `Omitted Notion embed block: embedUrl (${options.embedUrl.length} chars) exceeds Notion's ${MAX_NOTION_EMBED_URL_CHARS}-character limit.`,
+    );
+  }
+
   const jsonHeaders = {
     Authorization: `Bearer ${token}`,
     'Notion-Version': NOTION_API_VERSION,
@@ -1875,6 +1950,7 @@ export async function publishNotionDatabaseRow(
 
   const res = await fetchFn(`${base}/v1/pages`, {
     method: 'POST',
+    redirect: 'error',
     headers: jsonHeaders,
     body: JSON.stringify(built.payload),
   });
@@ -1888,6 +1964,7 @@ export async function publishNotionDatabaseRow(
   for (const chunk of built.remainingChunks) {
     const patchRes = await fetchFn(`${base}/v1/blocks/${encodeURIComponent(pageId)}/children`, {
       method: 'PATCH',
+      redirect: 'error',
       headers: jsonHeaders,
       body: JSON.stringify({ children: chunk }),
     });

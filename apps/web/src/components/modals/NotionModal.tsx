@@ -6,6 +6,7 @@ import {
   type DataTable,
 } from '@sigcurve/stat-core';
 import {
+  buildNotionBlocks,
   buildNotionDatabaseRowPayload,
   buildNotionEmbedUrl,
   buildNotionPagePayload,
@@ -238,7 +239,7 @@ export function NotionModal({ close, initialEln, initialNotionTab }: NotionModal
 
   const isWebOrigin =
     typeof window !== 'undefined' &&
-    /^https?:\/\//i.test(window.location.origin) &&
+    /^https:\/\//i.test(window.location.origin) &&
     !/tauri\.localhost$/i.test(window.location.hostname);
   const origin = isWebOrigin
     ? window.location.origin + window.location.pathname
@@ -530,34 +531,59 @@ export function NotionModal({ close, initialEln, initialNotionTab }: NotionModal
     try {
       if (targetId.trim()) validTarget = validateNotionId(targetId);
     } catch {
-      // fallback
+      // fallback to placeholder UUID
     }
-    const payload =
-      targetType === 'databaseId'
-        ? buildNotionDatabaseRowPayload(wsWithSnapshot, {
-            databaseId: validTarget,
-            title,
-            notes: notes.trim() || undefined,
-            methodsParagraph,
-            embedUrl,
-            includeCodeToggles,
-          })
-        : buildNotionPagePayload(
-            { workspace: wsWithSnapshot, title, notes: notes.trim() || undefined, methodsParagraph, embedUrl },
-            {
-              parentPageId:
-                targetType === 'parentPageId'
-                  ? (validTarget ?? '00000000-0000-0000-0000-000000000000')
-                  : undefined,
-              databaseId: undefined,
-            },
-          );
+    const placeholderUuid = '00000000-0000-0000-0000-000000000000';
+    let payload: unknown;
+    if (targetType === 'databaseId') {
+      payload = buildNotionDatabaseRowPayload(wsWithSnapshot, {
+        databaseId: validTarget,
+        title,
+        notes: notes.trim() || undefined,
+        methodsParagraph,
+        embedUrl,
+        includeCodeToggles,
+      });
+    } else if (targetType === 'appendToPageId') {
+      const allBlocks = buildNotionBlocks({
+        workspace: wsWithSnapshot,
+        title,
+        notes: notes.trim() || undefined,
+        methodsParagraph,
+        embedUrl,
+      });
+      const firstChunk = allBlocks.slice(0, 100);
+      const remainingChunks: typeof allBlocks[] = [];
+      for (let i = 100; i < allBlocks.length; i += 100) {
+        remainingChunks.push(allBlocks.slice(i, i + 100));
+      }
+      const blockId = validTarget ?? placeholderUuid;
+      payload = {
+        endpoint: `PATCH /v1/blocks/${blockId}/children`,
+        block_id: blockId,
+        payload: { children: firstChunk },
+        remainingChunks,
+        totalBlocks: allBlocks.length,
+      };
+    } else {
+      payload = buildNotionPagePayload(
+        { workspace: wsWithSnapshot, title, notes: notes.trim() || undefined, methodsParagraph, embedUrl },
+        {
+          parentPageId: validTarget ?? placeholderUuid,
+          databaseId: undefined,
+        },
+      );
+    }
     triggerFileDownload(
       slugFilename(s.workspace.name, 'notion.json'),
       JSON.stringify(payload, null, 2),
       'application/json',
     );
-    s.notify('Downloaded Notion API blocks JSON');
+    s.notify(
+      targetType === 'appendToPageId'
+        ? 'Downloaded Notion append-blocks JSON'
+        : 'Downloaded Notion API blocks JSON',
+    );
   };
 
   const handleImportNotionTable = () => {
@@ -585,11 +611,14 @@ export function NotionModal({ close, initialEln, initialNotionTab }: NotionModal
   const handleDownloadObsidianBundle = () => {
     if (!obsidianBundle) return;
     triggerFileDownload(obsidianBundle.filename, obsidianBundle.markdown, 'text/markdown;charset=utf-8');
-    const svgAttachment = obsidianBundle.attachments['figure.svg'];
-    if (typeof svgAttachment === 'string') {
-      triggerFileDownload('figure.svg', svgAttachment, 'image/svg+xml;charset=utf-8');
+    const svgEntry = Object.entries(obsidianBundle.attachments).find(([k]) => k.endsWith('.svg'));
+    if (svgEntry && typeof svgEntry[1] === 'string') {
+      const svgName = svgEntry[0].split('/').pop() || 'figure.svg';
+      triggerFileDownload(svgName, svgEntry[1], 'image/svg+xml;charset=utf-8');
+      s.notify(`Downloaded Obsidian bundle (${obsidianBundle.filename} + ${svgName})`);
+    } else {
+      s.notify(`Downloaded Obsidian bundle (${obsidianBundle.filename})`);
     }
-    s.notify(`Downloaded Obsidian bundle (${obsidianBundle.filename} + figure.svg)`);
   };
 
   const handleDownloadRoCrateEln = () => {

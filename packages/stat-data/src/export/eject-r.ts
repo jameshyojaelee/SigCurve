@@ -39,8 +39,12 @@ function rSafeLabel(s: string): string {
     .replaceAll('−', '-');
 }
 
+function rComment(s: string): string {
+  return s.replace(/[\r\n\u2028\u2029]+/g, ' ');
+}
+
 function rStr(s: string): string {
-  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n')}"`;
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r\n|\r|\n/g, '\\n')}"`;
 }
 
 function rNum(v: number | null | undefined): string {
@@ -49,14 +53,23 @@ function rNum(v: number | null | undefined): string {
 }
 
 function rVecStr(arr: readonly string[]): string {
+  if (arr.length === 0) return 'character(0)';
   return `c(${arr.map(rStr).join(', ')})`;
 }
 
+function rVecUniqueLevels(arr: readonly string[]): string {
+  const uniq = Array.from(new Set(arr));
+  if (uniq.length === 0) return 'character(0)';
+  return `unique(${rVecStr(uniq)})`;
+}
+
 function rVecNum(arr: readonly (number | null | undefined)[]): string {
+  if (arr.length === 0) return 'numeric(0)';
   return `c(${arr.map(rNum).join(', ')})`;
 }
 
 function rVecBool(arr: readonly boolean[]): string {
+  if (arr.length === 0) return 'logical(0)';
   return `c(${arr.map((b) => (b ? 'TRUE' : 'FALSE')).join(', ')})`;
 }
 
@@ -64,6 +77,54 @@ function buildInlineDataFrameR(table: DataTable): string[] {
   const lines: string[] = [];
   switch (table.kind) {
     case 'xy': {
+      const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+      if (isSummary) {
+        const xs: (number | null)[] = [];
+        const ys: (number | null)[] = [];
+        const errs: (number | null)[] = [];
+        const errUppers: (number | null)[] = [];
+        const ns: (number | null)[] = [];
+        const seriesNames: string[] = [];
+        const excluded: boolean[] = [];
+        const isAsymCi =
+          table.subcolumnFormat === 'mean_ci_n' &&
+          table.series.some((s) => s.subcolumns.length >= 4);
+
+        for (const s of table.series) {
+          for (let r = 0; r < table.xValues.length; r++) {
+            const x = table.xValues[r];
+            const mean = s.subcolumns[0]?.[r];
+            if (x === null || mean === null || mean === undefined) continue;
+            xs.push(x);
+            ys.push(mean);
+            errs.push(s.subcolumns[1]?.[r] ?? null);
+            if (isAsymCi) {
+              errUppers.push(s.subcolumns[2]?.[r] ?? null);
+              ns.push(s.subcolumns[3]?.[r] ?? null);
+            } else {
+              ns.push(s.subcolumns[2]?.[r] ?? null);
+            }
+            seriesNames.push(s.name);
+            excluded.push(isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r }));
+          }
+        }
+        lines.push(
+          `# Pre-summarized XY table (${table.subcolumnFormat}): subcolumns are summary statistics, not raw replicates`,
+          'df_raw <- data.frame(',
+          `  x = ${rVecNum(xs)},`,
+          `  y = ${rVecNum(ys)},`,
+          ...(isAsymCi
+            ? [`  ci_lower = ${rVecNum(errs)},`, `  ci_upper = ${rVecNum(errUppers)},`]
+            : [`  err = ${rVecNum(errs)},`]),
+          `  n = ${rVecNum(ns)},`,
+          `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(table.series.map((s) => s.name))}),`,
+          `  excluded = ${rVecBool(excluded)}`,
+          ')',
+          'df <- df_raw[!df_raw$excluded, , drop = FALSE]',
+        );
+        break;
+      }
+
       const xs: (number | null)[] = [];
       const ys: (number | null)[] = [];
       const seriesNames: string[] = [];
@@ -89,7 +150,7 @@ function buildInlineDataFrameR(table: DataTable): string[] {
         'df_raw <- data.frame(',
         `  x = ${rVecNum(xs)},`,
         `  y = ${rVecNum(ys)},`,
-        `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecStr(table.series.map((s) => s.name))}),`,
+        `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(table.series.map((s) => s.name))}),`,
         `  replicate = ${rVecNum(reps)},`,
         `  excluded = ${rVecBool(excluded)}`,
         ')',
@@ -115,7 +176,7 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df_raw <- data.frame(',
-        `  group = factor(${rVecStr(groups)}, levels = ${rVecStr(table.columns.map((c) => c.name))}),`,
+        `  group = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(table.columns.map((c) => c.name))}),`,
         `  value = ${rVecNum(vals)},`,
         `  subject = factor(${rVecNum(rowIds)}),`,
         `  excluded = ${rVecBool(excluded)}`,
@@ -126,6 +187,41 @@ function buildInlineDataFrameR(table: DataTable): string[] {
     }
 
     case 'grouped': {
+      const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+      if (isSummary) {
+        const rows: string[] = [];
+        const groups: string[] = [];
+        const vals: (number | null)[] = [];
+        const errs: (number | null)[] = [];
+        const ns: (number | null)[] = [];
+        const excluded: boolean[] = [];
+        for (const g of table.groups) {
+          for (let r = 0; r < table.rowLabels.length; r++) {
+            const mean = g.subcolumns[0]?.[r];
+            if (mean === null || mean === undefined) continue;
+            rows.push(table.rowLabels[r]);
+            groups.push(g.name);
+            vals.push(mean);
+            errs.push(g.subcolumns[1]?.[r] ?? null);
+            ns.push(g.subcolumns[2]?.[r] ?? null);
+            excluded.push(isCellExcluded(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r }));
+          }
+        }
+        lines.push(
+          `# Pre-summarized Grouped table (${table.subcolumnFormat})`,
+          'df_raw <- data.frame(',
+          `  row_factor = factor(${rVecStr(rows)}, levels = ${rVecUniqueLevels(table.rowLabels)}),`,
+          `  col_factor = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(table.groups.map((g) => g.name))}),`,
+          `  value = ${rVecNum(vals)},`,
+          `  err = ${rVecNum(errs)},`,
+          `  n = ${rVecNum(ns)},`,
+          `  excluded = ${rVecBool(excluded)}`,
+          ')',
+          'df <- df_raw[!df_raw$excluded, , drop = FALSE]',
+        );
+        break;
+      }
+
       const rows: string[] = [];
       const groups: string[] = [];
       const subjects: string[] = [];
@@ -147,8 +243,8 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df_raw <- data.frame(',
-        `  row_factor = factor(${rVecStr(rows)}, levels = ${rVecStr(table.rowLabels)}),`,
-        `  col_factor = factor(${rVecStr(groups)}, levels = ${rVecStr(table.groups.map((g) => g.name))}),`,
+        `  row_factor = factor(${rVecStr(rows)}, levels = ${rVecUniqueLevels(table.rowLabels)}),`,
+        `  col_factor = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(table.groups.map((g) => g.name))}),`,
         `  subject = factor(${rVecStr(subjects)}),`,
         `  value = ${rVecNum(vals)},`,
         `  excluded = ${rVecBool(excluded)}`,
@@ -178,7 +274,7 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df_raw <- data.frame(',
-        `  condition = factor(${rVecStr(groups)}, levels = ${rVecStr(table.groups.map((g) => g.name))}),`,
+        `  condition = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(table.groups.map((g) => g.name))}),`,
         `  bio_replicate = factor(${rVecStr(reps)}),`,
         `  value = ${rVecNum(vals)},`,
         `  excluded = ${rVecBool(excluded)}`,
@@ -204,7 +300,7 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df <- data.frame(',
-        `  arm = factor(${rVecStr(arms)}, levels = ${rVecStr(table.arms.map((a) => a.name))}),`,
+        `  arm = factor(${rVecStr(arms)}, levels = ${rVecUniqueLevels(table.arms.map((a) => a.name))}),`,
         `  time = ${rVecNum(times)},`,
         `  status = ${rVecNum(statuses)}`,
         ')',
@@ -227,8 +323,8 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df <- data.frame(',
-        `  outcome = factor(${rVecStr(rows)}, levels = ${rVecStr(table.rowLabels)}),`,
-        `  group = factor(${rVecStr(cols)}, levels = ${rVecStr(table.columns.map((c) => c.name))}),`,
+        `  outcome = factor(${rVecStr(rows)}, levels = ${rVecUniqueLevels(table.rowLabels)}),`,
+        `  group = factor(${rVecStr(cols)}, levels = ${rVecUniqueLevels(table.columns.map((c) => c.name))}),`,
         `  count = ${rVecNum(counts)}`,
         ')',
         'ct_mat <- xtabs(count ~ outcome + group, data = df)',
@@ -241,7 +337,7 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       const vals = table.slices.map((s) => s.value);
       lines.push(
         'df <- data.frame(',
-        `  slice = factor(${rVecStr(labels)}, levels = ${rVecStr(labels)}),`,
+        `  slice = factor(${rVecStr(labels)}, levels = ${rVecUniqueLevels(labels)}),`,
         `  value = ${rVecNum(vals)}`,
         ')',
       );
@@ -249,16 +345,19 @@ function buildInlineDataFrameR(table: DataTable): string[] {
     }
 
     case 'multiple_variables': {
-      const colLines = table.columns.map((col, idx) => {
-        const safeCol = col.name.replace(/[^A-Za-z0-9_]/g, '_') || `col_${idx + 1}`;
-        const vec =
-          col.kind === 'numeric'
-            ? rVecNum(col.values.map((v) => (typeof v === 'number' ? v : null)))
-            : rVecStr(col.values.map((v) => (v === null || v === undefined ? '' : String(v))));
-        const comma = idx < table.columns.length - 1 ? ',' : '';
-        return `  ${safeCol} = ${vec}${comma}`;
-      });
-      lines.push('df <- data.frame(', ...colLines, ')');
+      if (table.columns.length === 0) {
+        lines.push('df <- data.frame()');
+      } else {
+        const colLines = table.columns.map((col, idx) => {
+          const colName = col.name || `col_${idx + 1}`;
+          const vec =
+            col.kind === 'numeric'
+              ? rVecNum(col.values.map((v) => (typeof v === 'number' ? v : null)))
+              : rVecStr(col.values.map((v) => (v === null || v === undefined ? '' : String(v))));
+          return `  ${rStr(colName)} = ${vec},`;
+        });
+        lines.push('df <- data.frame(', ...colLines, '  check.names = FALSE', ')');
+      }
       break;
     }
   }
@@ -397,11 +496,17 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
   if (table.kind === 'survival') {
     lines.push(
       'library(survival)',
-      'km_fit <- survfit(Surv(time, status) ~ arm, data = df, conf.type = "log-log")',
-      'print(km_fit)',
-      'lr_test <- survdiff(Surv(time, status) ~ arm, data = df)',
-      'lr_p <- pchisq(lr_test$chisq, df = length(lr_test$n) - 1, lower.tail = FALSE)',
-      'cat(sprintf("Log-rank (Mantel-Cox) chi2 = %.4f, p = %.4g\\n", lr_test$chisq, lr_p))',
+      'if (nrow(df) > 0) {',
+      '  km_fit <- survfit(Surv(time, status) ~ arm, data = df, conf.type = "log-log")',
+      '  print(km_fit)',
+      '  if (nlevels(droplevels(df$arm)) >= 2) {',
+      '    lr_test <- survdiff(Surv(time, status) ~ arm, data = df)',
+      '    lr_p <- pchisq(lr_test$chisq, df = length(lr_test$n) - 1, lower.tail = FALSE)',
+      '    cat(sprintf("Log-rank (Mantel-Cox) chi2 = %.4f, p = %.4g\\n", lr_test$chisq, lr_p))',
+      '  } else {',
+      '    cat("Single survival arm present; log-rank comparison skipped.\\n")',
+      '  }',
+      '}',
     );
     return lines;
   }
@@ -420,9 +525,14 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
   }
 
   if (table.kind === 'grouped') {
+    const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+    if (isSummary) {
+      lines.push('print(df)');
+      return lines;
+    }
     if (spec?.kind === 'reml_mixed') {
       lines.push(
-        'if (requireNamespace("nlme", quietly = TRUE)) {',
+        'if (nrow(df) > 0 && requireNamespace("nlme", quietly = TRUE)) {',
         '  reml_fit <- nlme::lme(value ~ row_factor * col_factor, random = ~ 1 | subject, data = df, method = "REML", na.action = na.omit)',
         '  print(anova(reml_fit))',
         '  if (requireNamespace("emmeans", quietly = TRUE)) {',
@@ -432,12 +542,14 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       );
     } else {
       lines.push(
-        'options(contrasts = c("contr.sum", "contr.poly"))',
-        'fit_lm <- lm(value ~ row_factor * col_factor, data = df)',
-        'if (requireNamespace("car", quietly = TRUE)) {',
-        '  print(car::Anova(fit_lm, type = 3))',
-        '} else {',
-        '  print(summary(aov(fit_lm)))',
+        'if (nrow(df) > 0 && nlevels(droplevels(df$row_factor)) >= 2 && nlevels(droplevels(df$col_factor)) >= 2) {',
+        '  options(contrasts = c("contr.sum", "contr.poly"))',
+        '  fit_lm <- lm(value ~ row_factor * col_factor, data = df)',
+        '  if (requireNamespace("car", quietly = TRUE)) {',
+        '    print(car::Anova(fit_lm, type = 3))',
+        '  } else {',
+        '    print(summary(aov(fit_lm)))',
+        '  }',
         '}',
       );
     }
@@ -447,8 +559,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
   if (table.kind === 'column') {
     if (spec?.kind === 'roc') {
       lines.push(
-        'if (requireNamespace("pROC", quietly = TRUE)) {',
-        '  lvls <- levels(df$group)',
+        'if (nrow(df) > 0 && nlevels(droplevels(df$group)) >= 2 && requireNamespace("pROC", quietly = TRUE)) {',
+        '  lvls <- levels(droplevels(df$group))',
         '  roc_obj <- pROC::roc(response = df$group, predictor = df$value, levels = lvls[1:2], direction = "<", quiet = TRUE)',
         '  cat(sprintf("ROC AUC = %.4f (95%% CI: %.4f - %.4f)\\n", as.numeric(pROC::auc(roc_obj)), pROC::ci.auc(roc_obj)[1], pROC::ci.auc(roc_obj)[3]))',
         '}',
@@ -456,36 +568,44 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
     } else if (spec?.kind === 'two_sample_test') {
       if (spec.method === 'ratio_paired_t') {
         lines.push(
-          'lvls <- levels(df$group)',
-          'g1 <- df[df$group == lvls[1], ]',
-          'g2 <- df[df$group == lvls[2], ]',
-          'paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
-          'res_t <- t.test(log(paired$value_b), log(paired$value_a), paired = TRUE)',
-          'cat(sprintf("Ratio paired t-test: geom. mean ratio = %.4f, t = %.4f, p = %.4g\\n", exp(unname(res_t$estimate)), unname(res_t$statistic), res_t$p.value))',
+          'lvls <- levels(droplevels(df$group))',
+          'if (length(lvls) >= 2) {',
+          '  g1 <- df[df$group == lvls[1], ]',
+          '  g2 <- df[df$group == lvls[2], ]',
+          '  paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
+          '  res_t <- t.test(log(paired$value_b), log(paired$value_a), paired = TRUE)',
+          '  cat(sprintf("Ratio paired t-test: geom. mean ratio = %.4f, t = %.4f, p = %.4g\\n", exp(unname(res_t$estimate)), unname(res_t$statistic), res_t$p.value))',
+          '}',
         );
       } else if (spec.method === 'paired_t') {
         lines.push(
-          'lvls <- levels(df$group)',
-          'g1 <- df[df$group == lvls[1], ]',
-          'g2 <- df[df$group == lvls[2], ]',
-          'paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
-          'res_t <- t.test(paired$value_b, paired$value_a, paired = TRUE)',
-          'print(res_t)',
+          'lvls <- levels(droplevels(df$group))',
+          'if (length(lvls) >= 2) {',
+          '  g1 <- df[df$group == lvls[1], ]',
+          '  g2 <- df[df$group == lvls[2], ]',
+          '  paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
+          '  res_t <- t.test(paired$value_b, paired$value_a, paired = TRUE)',
+          '  print(res_t)',
+          '}',
         );
       } else {
         lines.push(
-          'lvls <- levels(df$group)',
-          'res_t <- t.test(value ~ group, data = df[df$group %in% lvls[1:2], ], var.equal = FALSE)',
-          'print(res_t)',
+          'lvls <- levels(droplevels(df$group))',
+          'if (length(lvls) >= 2) {',
+          '  res_t <- t.test(value ~ group, data = df[df$group %in% lvls[1:2], ], var.equal = FALSE)',
+          '  print(res_t)',
+          '}',
         );
       }
     } else {
       lines.push(
-        'fit_aov <- aov(value ~ group, data = df)',
-        'print(summary(fit_aov))',
-        'print(TukeyHSD(fit_aov))',
-        'if (requireNamespace("emmeans", quietly = TRUE)) {',
-        '  print(emmeans::emmeans(fit_aov, pairwise ~ group, adjust = "tukey"))',
+        'if (nrow(df) > 0 && nlevels(droplevels(df$group)) >= 2) {',
+        '  fit_aov <- aov(value ~ group, data = df)',
+        '  print(summary(fit_aov))',
+        '  print(TukeyHSD(fit_aov))',
+        '  if (requireNamespace("emmeans", quietly = TRUE)) {',
+        '    print(emmeans::emmeans(fit_aov, pairwise ~ group, adjust = "tukey"))',
+        '  }',
         '}',
       );
     }
@@ -520,11 +640,28 @@ function buildPlotBlockR(
     '    theme(axis.line = element_line(linewidth = 0.45, lineend = "square"),',
     '          axis.ticks = element_line(linewidth = 0.45))',
     '}',
+    'mean_sd_df <- function(x) {',
+    '  x <- x[is.finite(x)]',
+    '  m <- if (length(x) > 0) mean(x) else NA_real_',
+    '  s <- if (length(x) > 1) stats::sd(x) else 0',
+    '  data.frame(y = m, ymin = m - s, ymax = m + s)',
+    '}',
   ];
 
   if (table.kind === 'xy') {
+    const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+    const isAsymCi =
+      table.subcolumnFormat === 'mean_ci_n' &&
+      table.series.some((s) => s.subcolumns.length >= 4);
     lines.push(
       'p <- ggplot(df, aes(x = x, y = y, color = series)) +',
+      ...(isSummary
+        ? [
+            isAsymCi
+              ? '  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.12, linewidth = 0.45) +'
+              : '  geom_errorbar(aes(ymin = y - ifelse(is.na(err), 0, err), ymax = y + ifelse(is.na(err), 0, err)), width = 0.12, linewidth = 0.45) +',
+          ]
+        : []),
       '  geom_point(size = 1.6, alpha = 0.85) +',
       '  geom_line(data = pred_grid, aes(x = x, y = y_fit, color = series), linewidth = 0.7) +',
       '  scale_color_manual(values = palette_hex) +',
@@ -533,13 +670,22 @@ function buildPlotBlockR(
     );
   } else if (table.kind === 'survival') {
     lines.push(
-      'km_df <- data.frame(',
-      '  time = km_fit$time,',
-      '  surv = km_fit$surv * 100,',
-      '  lower = km_fit$lower * 100,',
-      '  upper = km_fit$upper * 100,',
-      '  arm = factor(rep(sub("^arm=", "", names(km_fit$strata)), km_fit$strata), levels = levels(df$arm))',
-      ')',
+      'if (nrow(df) > 0) {',
+      '  arm_vec <- if (!is.null(km_fit$strata)) {',
+      '    rep(sub("^arm=", "", names(km_fit$strata)), km_fit$strata)',
+      '  } else {',
+      '    rep(as.character(df$arm[1]), length(km_fit$time))',
+      '  }',
+      '  km_df <- data.frame(',
+      '    time = km_fit$time,',
+      '    surv = km_fit$surv * 100,',
+      '    lower = km_fit$lower * 100,',
+      '    upper = km_fit$upper * 100,',
+      '    arm = factor(arm_vec, levels = levels(df$arm))',
+      '  )',
+      '} else {',
+      '  km_df <- data.frame(time = numeric(0), surv = numeric(0), lower = numeric(0), upper = numeric(0), arm = factor(character(0)))',
+      '}',
       'p <- ggplot(km_df, aes(x = time, y = surv, color = arm, fill = arm)) +',
       '  geom_step(linewidth = 0.7) +',
       '  scale_color_manual(values = palette_hex) +',
@@ -554,22 +700,35 @@ function buildPlotBlockR(
       '  geom_jitter(aes(color = bio_replicate), width = 0.16, height = 0, size = 1.2, alpha = 0.35) +',
       '  geom_point(data = bio_means, aes(color = bio_replicate, shape = bio_replicate), size = 3.0, stroke = 0.6) +',
       '  stat_summary(data = bio_means, fun = mean, geom = "crossbar", width = 0.42, linewidth = 0.5, color = "#111114") +',
-      '  stat_summary(data = bio_means, fun.data = mean_sdl, fun.args = list(mult = 1), geom = "errorbar", width = 0.2, linewidth = 0.45, color = "#111114") +',
+      '  stat_summary(data = bio_means, fun.data = mean_sd_df, geom = "errorbar", width = 0.2, linewidth = 0.45, color = "#111114") +',
       '  scale_color_manual(values = palette_hex) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || 'Treatment')}, y = ${rStr(yLabel)}, color = NULL, shape = NULL) +`,
       '  pub_theme',
     );
   } else if (table.kind === 'grouped') {
-    lines.push(
-      'pd <- position_dodge(width = 0.72)',
-      'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
-      '  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.72), size = 1.5, alpha = 0.85) +',
-      '  stat_summary(fun = mean, geom = "crossbar", width = 0.45, linewidth = 0.45, position = pd) +',
-      '  stat_summary(fun.data = mean_sdl, fun.args = list(mult = 1), geom = "errorbar", width = 0.22, linewidth = 0.4, position = pd) +',
-      '  scale_color_manual(values = palette_hex) +',
-      `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
-      '  pub_theme',
-    );
+    const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+    if (isSummary) {
+      lines.push(
+        'pd <- position_dodge(width = 0.72)',
+        'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
+        '  geom_point(position = pd, size = 2.2) +',
+        '  geom_errorbar(aes(ymin = value - ifelse(is.na(err), 0, err), ymax = value + ifelse(is.na(err), 0, err)), width = 0.22, linewidth = 0.45, position = pd) +',
+        '  scale_color_manual(values = palette_hex) +',
+        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
+        '  pub_theme',
+      );
+    } else {
+      lines.push(
+        'pd <- position_dodge(width = 0.72)',
+        'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
+        '  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.72), size = 1.5, alpha = 0.85) +',
+        '  stat_summary(fun = mean, geom = "crossbar", width = 0.45, linewidth = 0.45, position = pd) +',
+        '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.4, position = pd) +',
+        '  scale_color_manual(values = palette_hex) +',
+        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
+        '  pub_theme',
+      );
+    }
   } else if (table.kind === 'contingency') {
     lines.push(
       'p <- ggplot(df, aes(x = group, y = count, fill = outcome)) +',
@@ -577,6 +736,34 @@ function buildPlotBlockR(
       '  scale_fill_manual(values = palette_hex) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = "Count", fill = NULL) +`,
       '  pub_theme',
+    );
+  } else if (table.kind === 'parts_of_whole') {
+    const valLabel = rSafeLabel(table.valueTitle || yLabel || 'Value');
+    lines.push(
+      'p <- ggplot(df, aes(x = slice, y = value, fill = slice)) +',
+      '  geom_col(width = 0.65) +',
+      '  scale_fill_manual(values = rep(palette_hex, length.out = max(1, nrow(df)))) +',
+      `  labs(title = ${rStr(title)}, x = "", y = ${rStr(valLabel)}, fill = NULL) +`,
+      '  pub_theme + theme(legend.position = "none")',
+    );
+  } else if (table.kind === 'multiple_variables') {
+    lines.push(
+      'num_cols <- names(df)[vapply(df, is.numeric, logical(1))]',
+      'if (length(num_cols) >= 2 && nrow(df) > 0) {',
+      '  plot_df <- data.frame(x_var = df[[num_cols[1]]], y_var = df[[num_cols[2]]])',
+      '  p <- ggplot(plot_df, aes(x = x_var, y = y_var)) +',
+      '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
+      `    labs(title = ${rStr(title)}, x = num_cols[1], y = num_cols[2]) +`,
+      '    pub_theme',
+      '} else if (length(num_cols) == 1 && nrow(df) > 0) {',
+      '  plot_df <- data.frame(idx = seq_len(nrow(df)), y_var = df[[num_cols[1]]])',
+      '  p <- ggplot(plot_df, aes(x = idx, y = y_var)) +',
+      '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
+      `    labs(title = ${rStr(title)}, x = "Observation", y = num_cols[1]) +`,
+      '    pub_theme',
+      '} else {',
+      `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
+      '}',
     );
   } else {
     // Column default: `points_mean_sd` (individual observations overlaid on Mean ± SD)
@@ -594,7 +781,7 @@ function buildPlotBlockR(
         'p <- ggplot(df, aes(x = group, y = value, color = group)) +',
         '  geom_jitter(width = 0.16, height = 0, size = 1.8, alpha = 0.85) +',
         '  stat_summary(fun = mean, geom = "crossbar", width = 0.44, linewidth = 0.5, color = "#111114") +',
-        '  stat_summary(fun.data = mean_sdl, fun.args = list(mult = 1), geom = "errorbar", width = 0.22, linewidth = 0.45, color = "#111114") +',
+        '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.45, color = "#111114") +',
         '  scale_color_manual(values = palette_hex) +',
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}) +`,
         '  pub_theme + theme(legend.position = "none")',
@@ -646,17 +833,17 @@ export function ejectToRScript(
 
   const header: string[] = [
     '# =============================================================================',
-    `# SigCurve Reproducible R Script — ${workspace.name}`,
-    `# Table: ${table.name} (${table.kind})`,
-    ...(analysis ? [`# Analysis: ${analysis.name} (${analysis.spec.kind})`] : []),
-    `# Palette: ${pal.name} | Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
+    `# SigCurve Reproducible R Script — ${rComment(workspace.name)}`,
+    `# Table: ${rComment(table.name)} (${table.kind})`,
+    ...(analysis ? [`# Analysis: ${rComment(analysis.name)} (${analysis.spec.kind})`] : []),
+    `# Palette: ${rComment(pal.name)} | Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
     `# Packages: ${allPkgs.join(', ')}`,
     `# Install: install.packages(${rVecStr(allPkgs)})`,
-    `# Run: Rscript analysis.R [${outFile}]`,
+    `# Run: Rscript analysis.R [${rComment(outFile)}]`,
     ...(activeExclusions.length > 0
       ? [
           `# Non-destructive exclusions (${activeExclusions.length}): ${activeExclusions
-            .map((e) => `[${e.cellRef.columnId}, sub ${e.cellRef.subcolumnIndex}, row ${e.cellRef.rowIndex}: ${e.reason}]`)
+            .map((e) => `[${rComment(e.cellRef.columnId)}, sub ${e.cellRef.subcolumnIndex}, row ${e.cellRef.rowIndex}: ${rComment(e.reason)}]`)
             .join('; ')}`,
         ]
       : ['# Active exclusions: none']),
@@ -693,7 +880,7 @@ export function exportTidyDataFrameSnippet(
       `[${arr.map((b) => (b ? 'True' : 'False')).join(', ')}]`;
 
     const lines: string[] = [
-      `# SigCurve Tidy DataFrame — ${table.name} (${table.kind})`,
+      `# SigCurve Tidy DataFrame — ${rComment(table.name)} (${table.kind})`,
       'import numpy as np',
       'import pandas as pd',
       '',
@@ -905,7 +1092,7 @@ export function exportTidyDataFrameSnippet(
       .replace(/^df <- data\.frame\(/, 'df <- tibble::tibble('),
   );
   const headerLines = [
-    `# SigCurve Tidy Tibble — ${table.name} (${table.kind})`,
+    `# SigCurve Tidy Tibble — ${rComment(table.name)} (${table.kind})`,
     'library(tibble)',
     '',
   ];

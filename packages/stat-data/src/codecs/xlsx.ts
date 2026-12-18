@@ -24,6 +24,7 @@ import {
   findChildren,
   getAllText,
   parseXml,
+  type XmlElement,
 } from './xml.js';
 
 export type XlsxCellValue = string | number | boolean | null;
@@ -41,6 +42,9 @@ const MAX_XLSX_BYTES = 100 * 1024 * 1024;
 const MAX_XLSX_ENTRIES = 10_000;
 const MAX_XLSX_RATIO = 200;
 const RATIO_CHECK_MIN_BYTES = 1024 * 1024;
+const MAX_EXCEL_ROW = 1_048_576;
+const MAX_EXCEL_COL = 16_384;
+const MAX_XLSX_MATERIALIZED_CELLS = 5_000_000;
 
 /** Convert 0-based column index to Excel column letters (0 -> 'A', 25 -> 'Z', 26 -> 'AA'). */
 export function colIndexToLetters(index: number): string {
@@ -56,15 +60,16 @@ export function colIndexToLetters(index: number): string {
 
 /** Convert Excel cell reference (e.g., `AB12`) to 0-based `{ row, col }`. */
 export function parseCellReference(ref: string): { row: number; col: number } | null {
-  const m = /^([A-Za-z]+)(\d+)$/.exec(ref.trim());
+  const m = /^([A-Za-z]{1,3})(\d{1,7})$/.exec(ref.trim());
   if (!m) return null;
   const colLetters = m[1].toUpperCase();
   const rowNum = Number.parseInt(m[2], 10);
-  if (!Number.isFinite(rowNum) || rowNum < 1) return null;
+  if (!Number.isFinite(rowNum) || rowNum < 1 || rowNum > MAX_EXCEL_ROW) return null;
   let col = 0;
   for (let i = 0; i < colLetters.length; i++) {
     col = col * 26 + (colLetters.charCodeAt(i) - 64);
   }
+  if (col < 1 || col > MAX_EXCEL_COL) return null;
   return { row: rowNum - 1, col: col - 1 };
 }
 
@@ -85,7 +90,9 @@ function safeUnzipXlsx(
   maxUncompressedBytes = MAX_XLSX_BYTES,
 ): Record<string, Uint8Array> {
   let plannedBytes = 0;
+  let plannedCompressedBytes = 0;
   let entryCount = 0;
+  const archiveCompressedBytes = bytes.byteLength;
   const entries = unzipSync(bytes, {
     filter(file) {
       assertSafeXlsxPath(file.name);
@@ -97,6 +104,7 @@ function safeUnzipXlsx(
         throw new Error('XLSX security error: entry decompressed size exceeds limit');
       }
       plannedBytes += file.originalSize;
+      plannedCompressedBytes += file.size;
       if (plannedBytes > maxUncompressedBytes) {
         throw new Error('XLSX security error: decompressed workbook exceeds size limit');
       }
@@ -106,6 +114,13 @@ function safeUnzipXlsx(
         file.originalSize / file.size > MAX_XLSX_RATIO
       ) {
         throw new Error('XLSX security error: suspicious decompression ratio (ZIP bomb protection)');
+      }
+      if (
+        plannedBytes >= RATIO_CHECK_MIN_BYTES &&
+        ((plannedCompressedBytes > 0 && plannedBytes / plannedCompressedBytes > MAX_XLSX_RATIO) ||
+          (archiveCompressedBytes > 0 && plannedBytes / archiveCompressedBytes > MAX_XLSX_RATIO))
+      ) {
+        throw new Error('XLSX security error: suspicious archive decompression ratio (ZIP bomb protection)');
       }
       return true;
     },
@@ -118,13 +133,48 @@ function safeUnzipXlsx(
       throw new Error('XLSX security error: decompressed workbook exceeds size limit');
     }
   }
+  if (
+    total >= RATIO_CHECK_MIN_BYTES &&
+    archiveCompressedBytes > 0 &&
+    total / archiveCompressedBytes > MAX_XLSX_RATIO
+  ) {
+    throw new Error('XLSX security error: suspicious archive decompression ratio (ZIP bomb protection)');
+  }
   return entries;
 }
 
 function normalizeZipPath(baseDir: string, target: string): string {
-  const clean = target.replace(/^\/+/, '');
-  if (clean.startsWith('xl/')) return clean;
-  return baseDir ? `${baseDir}/${clean}` : clean;
+  const raw = target.replace(/\\/g, '/');
+  const rawParts = raw.startsWith('/')
+    ? raw.replace(/^\/+/, '').split('/')
+    : raw.startsWith('xl/')
+      ? raw.split('/')
+      : (baseDir ? `${baseDir}/${raw}` : raw).split('/');
+  const resolved: string[] = [];
+  for (const seg of rawParts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  return resolved.join('/');
+}
+
+function extractSharedStringText(si: XmlElement): string {
+  const rChildren = findChildren(si, 'r');
+  if (rChildren.length > 0) {
+    return rChildren
+      .map((r) => {
+        const t = findChild(r, 't');
+        return t ? getAllText(t) : '';
+      })
+      .join('');
+  }
+  const tChild = findChild(si, 't');
+  if (tChild) return getAllText(tChild);
+  return getAllText(si);
 }
 
 /**
@@ -142,7 +192,7 @@ export function readXlsxWorkbook(
   if (entries['xl/sharedStrings.xml']) {
     const sstRoot = parseXml(strFromU8(entries['xl/sharedStrings.xml']));
     for (const si of findChildren(sstRoot, 'si')) {
-      sharedStrings.push(getAllText(si));
+      sharedStrings.push(extractSharedStringText(si));
     }
   }
 
@@ -215,7 +265,7 @@ export function readXlsxWorkbook(
               : '';
           } else if (cellType === 'inlineStr') {
             const isEl = findChild(cEl, 'is');
-            value = isEl ? getAllText(isEl) : '';
+            value = isEl ? extractSharedStringText(isEl) : '';
           } else if (cellType === 'str' || cellType === 'e') {
             const vEl = findChild(cEl, 'v');
             value = vEl ? getAllText(vEl) : '';
@@ -245,6 +295,15 @@ export function readXlsxWorkbook(
       }
     }
 
+    if (maxRow >= 0 && maxCol >= 0) {
+      const cellCount = (maxRow + 1) * (maxCol + 1);
+      if (cellCount > MAX_XLSX_MATERIALIZED_CELLS) {
+        throw new Error(
+          `XLSX security error: worksheet "${def.name}" bounds (${maxRow + 1}x${maxCol + 1} = ${cellCount} cells) exceed safe materialization limit (${MAX_XLSX_MATERIALIZED_CELLS})`,
+        );
+      }
+    }
+
     const rows: XlsxCellValue[][] = [];
     for (let r = 0; r <= maxRow; r++) {
       const colMap = rowMap.get(r);
@@ -263,17 +322,29 @@ export function readXlsxWorkbook(
 }
 
 function sanitizeSheetName(name: string, index: number, used: Set<string>): string {
-  // Excel rules: max 31 chars, forbidden chars \ / ? * [ ] :
-  let clean = name.replace(/[\\/?*[\]:]/g, '_').trim() || `Sheet${index + 1}`;
-  clean = clean.slice(0, 31);
+  // Excel rules: max 31 chars, forbidden chars \ / ? * [ ] :, no leading/trailing apostrophe
+  let clean = name
+    .replace(/[\\/?*[\]:]/g, '_')
+    .trim()
+    .replace(/^'+|'+$/g, '')
+    .trim();
+  if (!clean) clean = `Sheet${index + 1}`;
+  clean = clean.slice(0, 31).replace(/^'+|'+$/g, '').trim() || `Sheet${index + 1}`;
   if (!used.has(clean.toLowerCase())) {
     used.add(clean.toLowerCase());
     return clean;
   }
-  const suffix = `_${index + 1}`;
-  const dedup = clean.slice(0, 31 - suffix.length) + suffix;
-  used.add(dedup.toLowerCase());
-  return dedup;
+  let counter = index + 1;
+  while (true) {
+    const suffix = `_${counter}`;
+    const base = clean.slice(0, 31 - suffix.length).replace(/^'+|'+$/g, '') || 'Sheet';
+    const dedup = `${base}${suffix}`;
+    if (!used.has(dedup.toLowerCase())) {
+      used.add(dedup.toLowerCase());
+      return dedup;
+    }
+    counter++;
+  }
 }
 
 /**

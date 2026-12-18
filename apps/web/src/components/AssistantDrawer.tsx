@@ -162,6 +162,58 @@ function mapElnFormatToTab(fmt: string | undefined): ElnTabId {
   }
 }
 
+function formatLlmConnectionError(
+  rawMessage: string,
+  status: number | undefined,
+  mode: 'ollama' | 'byok',
+  model: string,
+  isDesktop: boolean,
+): string {
+  const lower = rawMessage.toLowerCase();
+  if (mode === 'ollama') {
+    if (
+      status === 404 ||
+      (lower.includes('model') && (lower.includes('not found') || lower.includes('does not exist')))
+    ) {
+      return `Ollama model "${model}" is not installed. Run \`ollama pull ${model}\` in a terminal, then retry.`;
+    }
+    if (
+      lower.includes('tcp connect') ||
+      lower.includes('connection refused') ||
+      lower.includes('econnrefused') ||
+      lower.includes('error sending request') ||
+      lower.includes('failed to fetch') ||
+      lower.includes('networkerror') ||
+      lower.includes('load failed')
+    ) {
+      return isDesktop
+        ? 'Cannot connect to local Ollama at 127.0.0.1:11434. Start it with `ollama serve` (or open the Ollama app) and try again.'
+        : 'Cannot reach local Ollama from the browser at 127.0.0.1:11434. Start Ollama with `OLLAMA_ORIGINS=* ollama serve`, use SigCurve Desktop, or copy the Context Pack above.';
+    }
+    if (lower.includes('timed out') || lower.includes('timeout')) {
+      return `Ollama timed out waiting for "${model}". Cold-loading a large model can take a minute — retry once warm or try \`ollama pull llama3.2\`.`;
+    }
+    if (status !== undefined) {
+      return `Local Ollama returned HTTP ${status}: ${rawMessage.slice(0, 180)}`;
+    }
+    return `Local Ollama error: ${rawMessage}`;
+  }
+
+  if (status === 401 || status === 403) {
+    return `Provider rejected credentials (HTTP ${status}). Verify your memory-only API key and try again.`;
+  }
+  if (status === 429) {
+    return 'Provider rate limit exceeded (HTTP 429). Wait a moment and retry.';
+  }
+  if (status === 404) {
+    return `Model "${model}" was not found (HTTP 404). Check the model ID and retry.`;
+  }
+  if (status !== undefined) {
+    return `Provider returned HTTP ${status}: ${rawMessage.slice(0, 180)}`;
+  }
+  return rawMessage;
+}
+
 export function AssistantDrawer({
   open,
   onClose,
@@ -195,6 +247,21 @@ export function AssistantDrawer({
   const [llmReplyPreview, setLlmReplyPreview] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const llmRequestIdRef = useRef(0);
+  const llmAbortRef = useRef<AbortController | null>(null);
+
+  const handleCancelLlm = () => {
+    llmRequestIdRef.current += 1;
+    if (llmAbortRef.current) {
+      llmAbortRef.current.abort();
+      llmAbortRef.current = null;
+    }
+    setLlmBusy(false);
+    setLlmStatus({
+      tone: 'warn',
+      text: 'Request cancelled.',
+    });
+  };
 
   const flashCopied = (key: string) => {
     setCopiedKey(key);
@@ -348,13 +415,10 @@ export function AssistantDrawer({
       return;
     }
 
-    if (!s.isDesktop) {
+    if (llmMode === 'byok' && !s.isDesktop) {
       setLlmStatus({
         tone: 'warn',
-        text:
-          llmMode === 'ollama'
-            ? 'Run SigCurve Desktop to call local Ollama (127.0.0.1:11434) without browser CORS, or copy the Context Pack above.'
-            : 'Run SigCurve Desktop for the memory-only Cloud BYOK proxy, or copy the Context Pack above.',
+        text: 'Run SigCurve Desktop for the memory-only Cloud BYOK proxy, or copy the Context Pack above.',
       });
       return;
     }
@@ -367,6 +431,11 @@ export function AssistantDrawer({
       return;
     }
 
+    const activeModel =
+      llmMode === 'ollama'
+        ? ollamaModel.trim() || 'llama3.2'
+        : byokModel.trim() || BYOK_DEFAULT_MODELS[byokProvider];
+
     const pack =
       subContextPack ??
       buildAiSubscriptionContextPack(wsWithSnapshot, {
@@ -376,79 +445,119 @@ export function AssistantDrawer({
         userGoal: subGoal.trim() || undefined,
       });
 
+    const reqId = llmRequestIdRef.current + 1;
+    llmRequestIdRef.current = reqId;
+    if (llmAbortRef.current) {
+      llmAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    llmAbortRef.current = controller;
+
     setLlmBusy(true);
     try {
-      let req: {
-        provider: 'ollama' | ByokProvider;
-        url: string;
-        method: string;
-        headers: Record<string, string>;
-        body: string;
-      };
+      let res: NotionProxyResponse;
 
-      if (llmMode === 'ollama') {
-        req = {
-          provider: 'ollama',
-          url: 'http://127.0.0.1:11434/api/chat',
+      if (llmMode === 'ollama' && !s.isDesktop) {
+        const fetchRes = await fetch('http://127.0.0.1:11434/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: ollamaModel.trim() || 'llama3.2',
+            model: activeModel,
             stream: false,
             messages: [{ role: 'user', content: pack.prompt }],
           }),
-        };
-      } else if (byokProvider === 'anthropic') {
-        req = {
-          provider: 'anthropic',
-          url: 'https://api.anthropic.com/v1/messages',
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': byokApiKey.trim(),
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model: byokModel.trim() || BYOK_DEFAULT_MODELS.anthropic,
-            max_tokens: 1024,
-            messages: [{ role: 'user', content: pack.prompt }],
-          }),
-        };
-      } else if (byokProvider === 'openai') {
-        req = {
-          provider: 'openai',
-          url: 'https://api.openai.com/v1/chat/completions',
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${byokApiKey.trim()}`,
-          },
-          body: JSON.stringify({
-            model: byokModel.trim() || BYOK_DEFAULT_MODELS.openai,
-            messages: [{ role: 'user', content: pack.prompt }],
-          }),
+          signal: controller.signal,
+        });
+        const text = await fetchRes.text();
+        res = {
+          ok: fetchRes.ok,
+          status: fetchRes.status,
+          text,
+          headers: Object.fromEntries(fetchRes.headers.entries()),
         };
       } else {
-        const model = byokModel.trim() || BYOK_DEFAULT_MODELS.gemini;
-        req = {
-          provider: 'gemini',
-          url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': byokApiKey.trim(),
-          },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: pack.prompt }] }],
-          }),
+        let req: {
+          provider: 'ollama' | ByokProvider;
+          url: string;
+          method: string;
+          headers: Record<string, string>;
+          body: string;
         };
+
+        if (llmMode === 'ollama') {
+          req = {
+            provider: 'ollama',
+            url: 'http://127.0.0.1:11434/api/chat',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: activeModel,
+              stream: false,
+              messages: [{ role: 'user', content: pack.prompt }],
+            }),
+          };
+        } else if (byokProvider === 'anthropic') {
+          req = {
+            provider: 'anthropic',
+            url: 'https://api.anthropic.com/v1/messages',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': byokApiKey.trim(),
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify({
+              model: activeModel,
+              max_tokens: 4096,
+              messages: [{ role: 'user', content: pack.prompt }],
+            }),
+          };
+        } else if (byokProvider === 'openai') {
+          req = {
+            provider: 'openai',
+            url: 'https://api.openai.com/v1/chat/completions',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${byokApiKey.trim()}`,
+            },
+            body: JSON.stringify({
+              model: activeModel,
+              messages: [{ role: 'user', content: pack.prompt }],
+            }),
+          };
+        } else {
+          req = {
+            provider: 'gemini',
+            url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': byokApiKey.trim(),
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: pack.prompt }] }],
+            }),
+          };
+        }
+
+        res = await invokeDesktop<NotionProxyResponse>('llm_api_request', { req });
       }
 
-      const res = await invokeDesktop<NotionProxyResponse>('llm_api_request', { req });
+      if (llmRequestIdRef.current !== reqId) return;
+
       if (!res.ok) {
+        let detail = res.text;
+        try {
+          const errJson = JSON.parse(res.text) as { error?: string | { message?: string } };
+          if (typeof errJson.error === 'string') detail = errJson.error;
+          else if (errJson.error?.message) detail = errJson.error.message;
+        } catch {
+          // keep raw text
+        }
         setLlmStatus({
           tone: 'warn',
-          text: `Provider returned HTTP ${res.status}: ${res.text.slice(0, 140)}`,
+          text: formatLlmConnectionError(detail, res.status, llmMode, activeModel, s.isDesktop),
         });
         return;
       }
@@ -476,7 +585,7 @@ export function AssistantDrawer({
         // Keep raw text fallback
       }
 
-      setLlmReplyPreview(replyText.slice(0, 500));
+      setLlmReplyPreview(replyText);
       const check = safeParseAiPatchResponse(replyText);
       if (check.ok) {
         setPatchText(replyText);
@@ -487,17 +596,26 @@ export function AssistantDrawer({
         });
       } else {
         setLlmStatus({
-          tone: 'success',
-          text: 'Reply received (no JSON patch block detected — inspect preview below).',
+          tone: 'warn',
+          text: `Reply did not contain a valid sigcurve-patch-v1 block (${check.error}). Inspect the full reply below.`,
         });
       }
     } catch (err) {
+      if (llmRequestIdRef.current !== reqId) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setLlmStatus({ tone: 'warn', text: 'Request cancelled.' });
+        return;
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
       setLlmStatus({
         tone: 'warn',
-        text: err instanceof Error ? err.message : String(err),
+        text: formatLlmConnectionError(rawMsg, undefined, llmMode, activeModel, s.isDesktop),
       });
     } finally {
-      setLlmBusy(false);
+      if (llmRequestIdRef.current === reqId) {
+        llmAbortRef.current = null;
+        setLlmBusy(false);
+      }
     }
   };
 
@@ -1858,17 +1976,30 @@ export function AssistantDrawer({
                           value={ollamaModel}
                           onChange={(e) => setOllamaModel(e.target.value)}
                         />
-                        <button
-                          type="button"
-                          className="sc-btn sc-btn-primary sc-btn-sm"
-                          data-testid="assistant-ollama-run-btn"
-                          title="Send workspace context pack to local Ollama on 127.0.0.1:11434"
-                          disabled={llmBusy}
-                          onClick={() => void handleRunLocalOrByok()}
-                          style={{ width: '100%' }}
-                        >
-                          {llmBusy ? 'Querying Ollama…' : 'Ask Local Ollama'}
-                        </button>
+                        <div className="sc-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-primary sc-btn-sm"
+                            data-testid="assistant-ollama-run-btn"
+                            title="Send workspace context pack to local Ollama on 127.0.0.1:11434"
+                            disabled={llmBusy}
+                            onClick={() => void handleRunLocalOrByok()}
+                            style={{ flex: 1 }}
+                          >
+                            {llmBusy ? 'Querying Ollama…' : 'Ask Local Ollama'}
+                          </button>
+                          {llmBusy && (
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm"
+                              data-testid="assistant-llm-cancel-btn"
+                              title="Abort the in-flight request"
+                              onClick={handleCancelLlm}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </>
                     ) : (
                       <>
@@ -1912,40 +2043,80 @@ export function AssistantDrawer({
                           value={byokApiKey}
                           onChange={(e) => setByokApiKey(e.target.value)}
                         />
-                        <button
-                          type="button"
-                          className="sc-btn sc-btn-primary sc-btn-sm"
-                          data-testid="assistant-byok-run-btn"
-                          title="Run opt-in Cloud BYOK request via Desktop proxy (blocked when Offline)"
-                          disabled={llmBusy || s.strictOffline}
-                          onClick={() => void handleRunLocalOrByok()}
-                          style={{ width: '100%' }}
-                        >
-                          {s.strictOffline
-                            ? 'Blocked (Strict Offline)'
-                            : llmBusy
-                              ? 'Querying Provider…'
-                              : 'Run Cloud BYOK'}
-                        </button>
+                        <div className="sc-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-primary sc-btn-sm"
+                            data-testid="assistant-byok-run-btn"
+                            title="Run opt-in Cloud BYOK request via Desktop proxy (blocked when Offline)"
+                            disabled={llmBusy || s.strictOffline}
+                            onClick={() => void handleRunLocalOrByok()}
+                            style={{ flex: 1 }}
+                          >
+                            {s.strictOffline
+                              ? 'Blocked (Strict Offline)'
+                              : llmBusy
+                                ? 'Querying Provider…'
+                                : 'Run Cloud BYOK'}
+                          </button>
+                          {llmBusy && (
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm"
+                              data-testid="assistant-llm-cancel-btn"
+                              title="Abort the in-flight request"
+                              onClick={handleCancelLlm}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </>
                     )}
 
                     {llmStatus && (
                       <div
                         className={`sc-badge ${llmStatus.tone === 'success' ? 'sc-badge-success' : 'sc-badge-warn'}`}
-                        style={{ whiteSpace: 'normal' }}
+                        data-testid="assistant-llm-status"
+                        style={{ whiteSpace: 'normal', lineHeight: 1.4 }}
                       >
                         {llmStatus.text}
                       </div>
                     )}
 
                     {llmReplyPreview && (
-                      <pre
-                        className="sc-code-pre"
-                        style={{ maxHeight: 110, padding: 8, fontSize: 10.5, whiteSpace: 'pre-wrap' }}
-                      >
-                        {llmReplyPreview}
-                      </pre>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div className="sc-spread" style={{ gap: 6 }}>
+                          <span style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                            Full Model Reply ({llmReplyPreview.length.toLocaleString()} chars)
+                          </span>
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-ghost sc-btn-sm"
+                            style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                            onClick={() => {
+                              void copyToClipboard(llmReplyPreview);
+                              s.notify('Copied full model reply');
+                            }}
+                          >
+                            Copy Reply
+                          </button>
+                        </div>
+                        <pre
+                          className="sc-code-pre"
+                          data-testid="assistant-llm-reply-preview"
+                          style={{
+                            maxHeight: 220,
+                            overflowY: 'auto',
+                            padding: 8,
+                            fontSize: 10.5,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {llmReplyPreview}
+                        </pre>
+                      </div>
                     )}
                   </div>
                 )}

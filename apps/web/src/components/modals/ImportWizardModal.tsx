@@ -64,6 +64,159 @@ function isExplicitWorkspaceOrPrismFile(fileName: string): boolean {
   );
 }
 
+function isZipContainerBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)
+  );
+}
+
+function hasUtf16Bom(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+  );
+}
+
+function validateImportPayload(fileName: string, payload: Uint8Array | string): string | null {
+  if (typeof payload === 'string') {
+    if (payload.trim().length === 0) {
+      return `"${fileName}" is empty (0 bytes). Choose a file containing numeric measurements.`;
+    }
+    if (payload.includes('\u0000')) {
+      return `"${fileName}" contains binary NUL bytes and cannot be imported as a scientific table.`;
+    }
+    return null;
+  }
+
+  if (payload.byteLength === 0) {
+    return `"${fileName}" is empty (0 bytes). Choose a non-empty lab export or table file.`;
+  }
+
+  const lower = fileName.toLowerCase();
+  const expectsZip = lower.endsWith('.xlsx') || lower.endsWith('.prism');
+  if (isZipContainerBytes(payload)) {
+    return null;
+  }
+  if (expectsZip) {
+    return `"${fileName}" is not a valid ZIP-based ${lower.endsWith('.prism') ? '.prism' : '.xlsx'} archive.`;
+  }
+
+  // Allow UTF-16 BOM text exports (e.g. QuantStudio), otherwise reject binary garbage / NUL bytes
+  if (!hasUtf16Bom(payload)) {
+    const sampleLen = Math.min(payload.byteLength, 4096);
+    let controlCount = 0;
+    for (let i = 0; i < sampleLen; i++) {
+      const b = payload[i]!;
+      if (b === 0x00) {
+        return `"${fileName}" appears to be binary or corrupted (contains NUL bytes) and cannot be imported.`;
+      }
+      if (b < 0x09 || b === 0x0b || b === 0x0c || (b >= 0x0e && b <= 0x1f)) {
+        controlCount++;
+      }
+    }
+    if (sampleLen > 0 && controlCount / sampleLen > 0.05) {
+      return `"${fileName}" appears to be binary or non-text data and cannot be imported as a table.`;
+    }
+    // Check UTF-8 / Windows-1252 whitespace-only files
+    let decoded = '';
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(payload);
+    } catch {
+      // Non-UTF-8 non-ZIP: allow Latin-1 / Windows-1252 text only if printable characters dominate
+      let nonPrintableHigh = 0;
+      for (let i = 0; i < sampleLen; i++) {
+        const b = payload[i]!;
+        if (b >= 0x80 && b <= 0x9f) nonPrintableHigh++;
+      }
+      if (sampleLen >= 16 && nonPrintableHigh / sampleLen > 0.15) {
+        return `"${fileName}" is not valid UTF-8 text or a supported archive and cannot be imported.`;
+      }
+      decoded = new TextDecoder('latin1').decode(payload);
+    }
+    if (decoded.trim().length === 0) {
+      return `"${fileName}" contains only whitespace and no data rows.`;
+    }
+  }
+
+  return null;
+}
+
+function countFiniteNumericCells(tables: readonly DataTable[]): number {
+  let count = 0;
+  for (const tbl of tables) {
+    switch (tbl.kind) {
+      case 'xy':
+        for (const x of tbl.xValues) {
+          if (typeof x === 'number' && Number.isFinite(x)) count++;
+        }
+        for (const ser of tbl.series) {
+          for (const sc of ser.subcolumns) {
+            for (const v of sc) {
+              if (typeof v === 'number' && Number.isFinite(v)) count++;
+            }
+          }
+        }
+        break;
+      case 'column':
+        for (const col of tbl.columns) {
+          for (const v of col.values) {
+            if (typeof v === 'number' && Number.isFinite(v)) count++;
+          }
+        }
+        break;
+      case 'grouped':
+        for (const grp of tbl.groups) {
+          for (const sc of grp.subcolumns) {
+            for (const v of sc) {
+              if (typeof v === 'number' && Number.isFinite(v)) count++;
+            }
+          }
+        }
+        break;
+      case 'nested':
+        for (const grp of tbl.groups) {
+          for (const rep of grp.replicates) {
+            for (const v of rep.values) {
+              if (typeof v === 'number' && Number.isFinite(v)) count++;
+            }
+          }
+        }
+        break;
+      case 'contingency':
+        for (const col of tbl.columns) {
+          for (const v of col.counts) {
+            if (typeof v === 'number' && Number.isFinite(v)) count++;
+          }
+        }
+        break;
+      case 'survival':
+        for (const arm of tbl.arms) {
+          for (const t of arm.times) {
+            if (typeof t === 'number' && Number.isFinite(t)) count++;
+          }
+        }
+        break;
+      case 'parts_of_whole':
+        for (const sl of tbl.slices) {
+          if (typeof sl.value === 'number' && Number.isFinite(sl.value)) count++;
+        }
+        break;
+      case 'multiple_variables':
+        for (const col of tbl.columns) {
+          for (const v of col.values) {
+            if (typeof v === 'number' && Number.isFinite(v)) count++;
+          }
+        }
+        break;
+    }
+  }
+  return count;
+}
+
 const TIDY_KIND_LABELS: Record<TidyTargetKind, string> = {
   xy: 'XY (Dose / Kinetics)',
   column: 'Column (1-Way Groups)',
@@ -194,7 +347,11 @@ export function ImportWizardModal({ close }: { close: () => void }) {
 
   const [preview, setPreview] = useState<DryRunImportPreview | null>(() => {
     const p = s.pendingImportPreview;
-    if (p?.detectedFormat === 'csv' && p.rawText && initialTidy?.isTidyLongFormat) {
+    if (!p) return null;
+    if (p.tables.length > 0 && countFiniteNumericCells(p.tables) === 0) {
+      return null;
+    }
+    if (p.detectedFormat === 'csv' && p.rawText && initialTidy?.isTidyLongFormat) {
       try {
         const baseName = p.fileName.replace(/\.[^.]+$/, '') || 'Tidy Import';
         const pivoted = pivotTidyCsvToPrismTable(p.rawText, {
@@ -213,7 +370,13 @@ export function ImportWizardModal({ close }: { close: () => void }) {
     }
     return p;
   });
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => {
+    const p = s.pendingImportPreview;
+    if (p && p.tables.length > 0 && countFiniteNumericCells(p.tables) === 0) {
+      return `"${p.fileName}" parsed to 0 finite numeric values. Verify the file contains numeric measurements.`;
+    }
+    return null;
+  });
   const [dragOver, setDragOver] = useState(false);
   const [instrumentPreview, setInstrumentPreview] = useState<InstrumentPreviewState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -253,6 +416,19 @@ export function ImportWizardModal({ close }: { close: () => void }) {
   const applyPreview = (next: DryRunImportPreview) => {
     setError(null);
     setInstrumentPreview(null);
+
+    if (next.tables.length > 0 && countFiniteNumericCells(next.tables) === 0) {
+      setPreview(null);
+      setWideFallbackTables([]);
+      setTidyDetect(null);
+      setTidyMapping(null);
+      setTidyEnabled(false);
+      setError(
+        `"${next.fileName}" parsed to 0 finite numeric values. Verify the file contains numeric measurements before importing.`,
+      );
+      return;
+    }
+
     setWideFallbackTables(next.tables);
 
     if (next.detectedFormat === 'csv' && next.rawText) {
@@ -263,7 +439,13 @@ export function ImportWizardModal({ close }: { close: () => void }) {
       if (canTidy && det.isTidyLongFormat) {
         setTidyEnabled(true);
         try {
-          setPreview(pivotWithMapping(next, det.mapping));
+          const pivotedPreview = pivotWithMapping(next, det.mapping);
+          if (countFiniteNumericCells(pivotedPreview.tables) === 0) {
+            setTidyEnabled(false);
+            setPreview(next);
+          } else {
+            setPreview(pivotedPreview);
+          }
         } catch (err) {
           setTidyEnabled(false);
           setPreview(next);
@@ -339,6 +521,19 @@ export function ImportWizardModal({ close }: { close: () => void }) {
     explicitAdapterId?: InstrumentId,
   ) => {
     setError(null);
+
+    const validationError = validateImportPayload(fileName, payload);
+    if (validationError) {
+      setPreview(null);
+      setInstrumentPreview(null);
+      setWideFallbackTables([]);
+      setTidyDetect(null);
+      setTidyMapping(null);
+      setTidyEnabled(false);
+      setError(validationError);
+      return;
+    }
+
     if (!explicitAdapterId && isExplicitWorkspaceOrPrismFile(fileName)) {
       applyPreview(previewImportFile(fileName, payload));
       return;
@@ -431,6 +626,8 @@ export function ImportWizardModal({ close }: { close: () => void }) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       inspectPayload(file.name, bytes);
     } catch (err) {
+      setPreview(null);
+      setInstrumentPreview(null);
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -536,10 +733,14 @@ export function ImportWizardModal({ close }: { close: () => void }) {
     close();
   };
 
+  const canCommitPreview = Boolean(
+    preview && preview.tables.length > 0 && countFiniteNumericCells(preview.tables) > 0 && !error,
+  );
+
   const steps: Array<{ num: 1 | 2 | 3; label: string; state: 'done' | 'active' | 'pending' }> = [
     { num: 1, label: '1. Drop File', state: preview ? 'done' : 'active' },
     { num: 2, label: '2. Preview', state: activeStep === 2 ? 'active' : 'pending' },
-    { num: 3, label: '3. Import', state: preview && preview.tables.length > 0 ? 'pending' : 'pending' },
+    { num: 3, label: '3. Import', state: canCommitPreview ? 'pending' : 'pending' },
   ];
 
   return (
@@ -567,7 +768,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
           <button
             type="button"
             className="sc-btn"
-            disabled={!preview || preview.tables.length === 0}
+            disabled={!canCommitPreview}
             data-testid="import-append-btn"
             title="Add the previewed tables and starter plot into your current workspace"
             onClick={appendToCurrentWorkspace}
@@ -577,7 +778,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
           <button
             type="button"
             className="sc-btn sc-btn-primary"
-            disabled={!preview || preview.tables.length === 0}
+            disabled={!canCommitPreview}
             data-testid="import-commit-btn"
             title="Replace the workspace with the previewed tables and linked graphs"
             onClick={commitAsNewWorkspace}
@@ -783,7 +984,16 @@ export function ImportWizardModal({ close }: { close: () => void }) {
         </div>
       </div>
 
-      {error && <div className="sc-badge sc-badge-error">{error}</div>}
+      {error && (
+        <div
+          className="sc-badge sc-badge-error"
+          role="alert"
+          data-testid="import-error-banner"
+          style={{ whiteSpace: 'normal', padding: '8px 10px', lineHeight: 1.4 }}
+        >
+          {error}
+        </div>
+      )}
 
       {/* Compact Dry-Run Preview Card */}
       {preview && (

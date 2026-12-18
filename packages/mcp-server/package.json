@@ -1,6 +1,6 @@
 {
   "name": "@sigcurve/mcp-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "SigCurve MCP server (STDIO & Streamable HTTP :47842) and origin-hardened localhost :47841 WebSocket canvas bridge",
   "license": "MIT",
   "repository": {
@@ -37,8 +37,8 @@
     "start": "node ./dist/index.js"
   },
   "dependencies": {
-    "@sigcurve/stat-core": "0.1.0",
-    "@sigcurve/stat-data": "0.1.0"
+    "@sigcurve/stat-core": "0.2.0",
+    "@sigcurve/stat-data": "0.2.0"
   },
   "files": ["dist", "LICENSE", "README.md"]
 }

@@ -656,8 +656,9 @@
             <path d="M8 11V7a4 4 0 0 1 8 0v4" />
           </svg>
           <span>
-            Strict Offline Privacy by default: your <code>.sigcurve.json</code>, <code>.pzfx</code>,
-            <code>.prism</code>, <code>.xlsx</code>, and <code>.csv</code> datasets never leave your machine.
+            Strict Offline Privacy by default: open <code>.sigcurve</code>, <code>.sigcurve.json</code>, <code>.pzfx</code>,
+            <code>.prism</code>, <code>.xlsx</code>, <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xml</code>
+            files from all 11 bench instruments via OS &ldquo;Open With&rdquo; and export via native &ldquo;Save As…&rdquo; folder dialogs — your data never leaves your machine.
           </span>
         </div>
       </section>
@@ -668,6 +669,7 @@
       <span>
         <a href="https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
         <a href="https://github.com/jameshyojaelee/SigCurve/releases/latest">Release notes</a> ·
+        <a href="https://github.com/jameshyojaelee/SigCurve/blob/main/THIRD_PARTY_NOTICES.md">Third-Party Notices</a> ·
         <a href="https://github.com/jameshyojaelee/SigCurve">GitHub Repository</a>
       </span>
     </footer>
@@ -695,8 +697,8 @@
               body: 'Drag the <strong>SigCurve</strong> icon onto the <strong>Applications</strong> folder.',
             },
             {
-              title: 'First launch only',
-              body: '<strong>Right-click → Open</strong> SigCurve (unsigned MIT open-source build). On macOS Sequoia, allow once under <em>System Settings → Privacy &amp; Security</em>.',
+              title: 'First launch (macOS Sequoia+)',
+              body: 'Unsigned MIT build: open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>, or clear quarantine in Terminal with <code>xattr -cr /Applications/SigCurve.app</code>.',
             },
           ],
         },
@@ -724,8 +726,8 @@
               body: 'If Windows SmartScreen appears, click <strong>More info</strong> and then <strong>Run anyway</strong>.',
             },
             {
-              title: 'Open your projects',
-              body: 'Launch <strong>SigCurve</strong> and double-click any <code>.sigcurve</code>, <code>.pzfx</code>, <code>.prism</code>, or <code>.xlsx</code> file.',
+              title: 'Open &amp; Save As anywhere',
+              body: 'Launch <strong>SigCurve</strong>, use OS &ldquo;Open With&rdquo; on <code>.sigcurve</code>, <code>.sigcurve.json</code>, <code>.pzfx</code>, <code>.prism</code>, <code>.xlsx</code>, <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, or <code>.xml</code> (all 11 bench instruments), and export directly to any folder via native <strong>Save As…</strong>.',
             },
           ],
         },
@@ -759,7 +761,7 @@
             },
             {
               title: 'Portable AppImage',
-              body: 'Run <code>chmod +x SigCurve-Linux-x64.AppImage &amp;&amp; ./SigCurve-Linux-x64.AppImage</code>.',
+              body: 'Run <code>chmod +x SigCurve-Linux-x64.AppImage &amp;&amp; ./SigCurve-Linux-x64.AppImage</code>. On Ubuntu 22.04/24.04 or containers without FUSE2, pass <code>--appimage-extract-and-run</code> (or install <code>sudo apt install libfuse2t64</code>).',
             },
             {
               title: 'Wayland & NVIDIA ready',

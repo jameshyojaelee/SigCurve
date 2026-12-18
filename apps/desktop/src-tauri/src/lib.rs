@@ -4,16 +4,19 @@ pub mod vault;
 pub mod ws_bridge;
 
 use agent_installer::{
-    detect_targets, install_targets, AgentTarget, AgentTargetStatus, InstallReport,
+    detect_targets, install_targets_with_resource_dir, AgentTarget, AgentTargetStatus,
+    InstallReport,
 };
+use base64::Engine as _;
 use integrations::{
     execute_llm_request, execute_notion_request, IntegrationState, LlmApiRequest, LlmApiResponse,
     NotionApiRequest, NotionApiResponse,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use vault::{VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
@@ -127,7 +130,10 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         return true;
     }
 
-    const FORBIDDEN_SENSITIVE_SUBDIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".config"];
+    const FORBIDDEN_SENSITIVE_SUBDIRS: &[&str] = &[
+        ".ssh", ".gnupg", ".aws", ".config", ".kube", ".docker", ".claude", ".cursor", ".codex",
+        ".gemini", "library", "appdata",
+    ];
     for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
         let tilde_prefix = format!("~/{sub}");
         if lower == tilde_prefix || lower.starts_with(&format!("{tilde_prefix}/")) {
@@ -264,12 +270,186 @@ pub fn is_supported_sigcurve_file(path: &Path) -> bool {
         || name.ends_with(".csv")
         || name.ends_with(".tsv")
         || name.ends_with(".xlsx")
+        || name.ends_with(".txt")
+        || name.ends_with(".xml")
+}
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Sanitizes a suggested filename for native OS Save-As dialogs by stripping path separators,
+/// NUL bytes, and control characters.
+pub fn sanitize_suggested_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0' && *c != ':' && *c != '*' && *c != '?' && *c != '"' && *c != '<' && *c != '>' && *c != '|')
+        .collect::<String>();
+    let trimmed = base.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        "sigcurve-export".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Atomically writes exported bytes to a user-chosen destination path, refusing paths containing
+/// NUL bytes, symlink targets (live or dangling), and directories.
+pub fn write_export_file_safe(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let raw_str = target.to_string_lossy();
+    if raw_str.is_empty() || raw_str.contains('\0') {
+        return Err("refusing export path that is empty or contains NUL bytes".to_string());
+    }
+    if (bytes.len() as u64) > MAX_OPENED_FILE_BYTES {
+        return Err(format!(
+            "export payload exceeds maximum allowed size of {MAX_OPENED_FILE_BYTES} bytes"
+        ));
+    }
+
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write export to symlink target: {}",
+                    target.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to write export to non-regular file: {}",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect export destination {}: {e}",
+                target.display()
+            ))
+        }
+    }
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("export path has no parent directory: {}", target.display()))?;
+    if !parent.exists() {
+        return Err(format!(
+            "export destination folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    if matches!(fs::symlink_metadata(parent), Ok(m) if !m.file_type().is_dir() && !m.file_type().is_symlink()) {
+        return Err(format!(
+            "export parent is not a directory: {}",
+            parent.display()
+        ));
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to stage export file: {e}")),
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create staging export file: {e}")),
+        }
+    };
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing export file: {err}"));
+    }
+
+    // Re-check target is not a symlink right before rename.
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "refusing to replace symlink or non-regular file: {}",
+                target.display()
+            ));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to finalize export file: {err}"));
+    }
+
+    Ok(fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()))
+}
+
+fn export_dialog_filters(filename: &str, mime_type: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    let lower = filename.to_ascii_lowercase();
+    let mime = mime_type.to_ascii_lowercase();
+    if lower.ends_with(".svg") || mime.contains("svg") {
+        vec![("SVG Vector Image", vec!["svg"])]
+    } else if lower.ends_with(".pdf") || mime.contains("pdf") {
+        vec![("PDF Document", vec!["pdf"])]
+    } else if lower.ends_with(".eps") || mime.contains("postscript") {
+        vec![("EPS Vector Image", vec!["eps"])]
+    } else if lower.ends_with(".png") || mime.contains("png") {
+        vec![("PNG Image", vec!["png"])]
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") || mime.contains("tiff") {
+        vec![("TIFF Image", vec!["tiff", "tif"])]
+    } else if lower.ends_with(".sigcurve.json") || lower.ends_with(".sigcurve") {
+        vec![("SigCurve Workspace", vec!["sigcurve.json", "sigcurve", "json"])]
+    } else if lower.ends_with(".pzfx") {
+        vec![("GraphPad Prism XML", vec!["pzfx"])]
+    } else if lower.ends_with(".prism") {
+        vec![("GraphPad Prism Archive", vec!["prism"])]
+    } else if lower.ends_with(".xlsx") || mime.contains("spreadsheetml") {
+        vec![("Excel Workbook", vec!["xlsx"])]
+    } else if lower.ends_with(".csv") || mime.contains("text/csv") {
+        vec![("CSV Table", vec!["csv"])]
+    } else if lower.ends_with(".tsv") || mime.contains("tab-separated") {
+        vec![("TSV Table", vec!["tsv"])]
+    } else if lower.ends_with(".eln") {
+        vec![("RO-Crate ELN Archive", vec!["eln"])]
+    } else if lower.ends_with(".zip") || mime.contains("zip") {
+        vec![("ZIP Archive", vec!["zip"])]
+    } else if lower.ends_with(".md") || mime.contains("markdown") {
+        vec![("Markdown Document", vec!["md"])]
+    } else if lower.ends_with(".tex") {
+        vec![("LaTeX Source", vec!["tex"])]
+    } else if lower.ends_with(".ipynb") {
+        vec![("Jupyter Notebook", vec!["ipynb"])]
+    } else if lower.ends_with(".qmd") {
+        vec![("Quarto Document", vec!["qmd"])]
+    } else if lower.ends_with(".json") || mime.contains("json") {
+        vec![("JSON File", vec!["json"])]
+    } else {
+        vec![]
+    }
 }
 
 pub struct DesktopState {
     ws_bridge: Mutex<Option<WsBridgeHandle>>,
     vault_root: Mutex<PathBuf>,
     opened_files: Mutex<Vec<PathBuf>>,
+    last_export_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for DesktopState {
@@ -278,6 +458,7 @@ impl Default for DesktopState {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(default_vault_root()),
             opened_files: Mutex::new(Vec::new()),
+            last_export_dir: Mutex::new(None),
         }
     }
 }
@@ -289,7 +470,24 @@ impl DesktopState {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(valid),
             opened_files: Mutex::new(Vec::new()),
+            last_export_dir: Mutex::new(None),
         })
+    }
+
+    pub fn get_last_export_dir(&self) -> Option<PathBuf> {
+        self.last_export_dir
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|p| p.is_dir())
+    }
+
+    pub fn set_last_export_dir(&self, dir: PathBuf) {
+        if dir.is_dir() {
+            if let Ok(mut guard) = self.last_export_dir.lock() {
+                *guard = Some(dir);
+            }
+        }
     }
 
     pub fn get_vault_root(&self) -> Result<String, String> {
@@ -604,21 +802,83 @@ pub mod commands {
         config_dir: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<Vec<InstallReport>, String> {
+        install_agent_configs_ipc_with_resource_dir(targets, config_dir, dry_run, None)
+    }
+
+    pub fn install_agent_configs_ipc_with_resource_dir(
+        targets: Vec<AgentTarget>,
+        config_dir: Option<String>,
+        dry_run: Option<bool>,
+        resource_dir: Option<&Path>,
+    ) -> Result<Vec<InstallReport>, String> {
         if config_dir.is_some() {
             return Err("custom config_dir override is not permitted over IPC".to_string());
         }
-        install_targets(&targets, dry_run.unwrap_or(false)).map_err(|e| e.to_string())
+        install_targets_with_resource_dir(&targets, dry_run.unwrap_or(false), resource_dir)
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command]
     pub fn install_agent_configs(
+        app_handle: tauri::AppHandle,
         window: tauri::WebviewWindow,
         targets: Vec<AgentTarget>,
         config_dir: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<Vec<InstallReport>, String> {
+        use tauri::Manager;
         require_main_window(&window)?;
-        install_agent_configs_ipc(targets, config_dir, dry_run)
+        let resource_dir = app_handle.path().resource_dir().ok();
+        install_agent_configs_ipc_with_resource_dir(
+            targets,
+            config_dir,
+            dry_run,
+            resource_dir.as_deref(),
+        )
+    }
+
+    /// Native OS "Save As..." file picker command.
+    /// Opens inside `DesktopState::last_export_dir` (when set), writes bytes atomically while
+    /// refusing symlinks and NUL bytes, remembers the chosen parent folder, and returns
+    /// `Ok(Some(saved_absolute_path))` or `Ok(None)` if the user cancelled.
+    #[tauri::command]
+    pub async fn save_file_with_dialog(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+        suggested_filename: String,
+        mime_type: String,
+        base64_content: String,
+    ) -> Result<Option<String>, String> {
+        require_main_window(&window)?;
+        let clean_name = sanitize_suggested_filename(&suggested_filename);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_content.trim())
+            .map_err(|e| format!("invalid base64 export payload: {e}"))?;
+        if (bytes.len() as u64) > MAX_OPENED_FILE_BYTES {
+            return Err(format!(
+                "export payload exceeds maximum allowed size of {MAX_OPENED_FILE_BYTES} bytes"
+            ));
+        }
+
+        let mut dialog = rfd::AsyncFileDialog::new().set_file_name(&clean_name);
+        if let Some(last_dir) = state.get_last_export_dir() {
+            dialog = dialog.set_directory(last_dir);
+        }
+        for (label, exts) in export_dialog_filters(&clean_name, &mime_type) {
+            dialog = dialog.add_filter(label, &exts);
+        }
+
+        let picked = dialog.save_file().await;
+        let Some(file_handle) = picked else {
+            return Ok(None);
+        };
+
+        let target_path = file_handle.path().to_path_buf();
+        let written = write_export_file_safe(&target_path, &bytes)?;
+        if let Some(parent) = written.parent() {
+            state.set_last_export_dir(parent.to_path_buf());
+        }
+        Ok(Some(written.display().to_string()))
     }
 
     #[tauri::command]
@@ -827,6 +1087,7 @@ pub fn run() {
                 commands::llm_api_request,
                 commands::get_opened_files,
                 commands::read_opened_file,
+                commands::save_file_with_dialog,
                 commands::get_platform_info,
             ])
             .build(tauri::generate_context!())
@@ -867,7 +1128,7 @@ mod tests {
         let conf: serde_json::Value = serde_json::from_str(raw).unwrap();
 
         assert_eq!(conf["productName"].as_str(), Some("SigCurve"));
-        assert_eq!(conf["version"].as_str(), Some("0.1.0"));
+        assert_eq!(conf["version"].as_str(), Some("0.2.0"));
         assert_eq!(conf["identifier"].as_str(), Some("org.sigcurve.desktop"));
 
         assert_eq!(
@@ -1096,6 +1357,7 @@ mod tests {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(etc_link),
             opened_files: Mutex::new(Vec::new()),
+            last_export_dir: Mutex::new(None),
         };
         assert!(raw_etc_state.open_pinned_vault(false).is_err());
         assert!(raw_etc_state.open_pinned_vault(true).is_err());
@@ -1117,12 +1379,20 @@ mod tests {
     fn opened_files_allowlist_blocks_arbitrary_reads_symlinks_and_oversized_reads() {
         let dir = tempfile::tempdir().unwrap();
         let pzfx_path = dir.path().join("dose_response.pzfx");
+        let txt_path = dir.path().join("quantstudio_qpcr.txt");
+        let xml_path = dir.path().join("tapestation_run.xml");
         let secret_path = dir.path().join("other.pzfx");
-        let unsupported_path = dir.path().join("notes.txt");
+        let unsupported_path = dir.path().join("notes.exe");
 
         fs::write(&pzfx_path, b"<GraphPadPrismFile/>").unwrap();
+        fs::write(&txt_path, b"Well\tTarget\tCT\nA1\tGAPDH\t18.2\n").unwrap();
+        fs::write(&xml_path, b"<TapeStation/>").unwrap();
         fs::write(&secret_path, b"UNOPENED_SECRET").unwrap();
         fs::write(&unsupported_path, b"not supported").unwrap();
+
+        assert!(is_supported_sigcurve_file(&txt_path));
+        assert!(is_supported_sigcurve_file(&xml_path));
+        assert!(!is_supported_sigcurve_file(&unsupported_path));
 
         let state = DesktopState::default();
 
@@ -1130,6 +1400,8 @@ mod tests {
             .read_opened_file(&secret_path.display().to_string())
             .is_err());
         assert!(state.allowlist_opened_file(&unsupported_path).is_err());
+        assert!(state.allowlist_opened_file(&txt_path).is_ok());
+        assert!(state.allowlist_opened_file(&xml_path).is_ok());
 
         #[cfg(unix)]
         {
@@ -1145,8 +1417,9 @@ mod tests {
                 .is_err());
         }
 
+        let state_startup = DesktopState::default();
         let registered = register_startup_file_args(
-            &state,
+            &state_startup,
             &[
                 "--debug".to_string(),
                 unsupported_path.display().to_string(),
@@ -1156,22 +1429,58 @@ mod tests {
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].name, "dose_response.pzfx");
 
-        let list = state.get_opened_files().unwrap();
+        let list = state_startup.get_opened_files().unwrap();
         assert_eq!(list.len(), 1);
 
-        let bytes = state.read_opened_file(&list[0].path).unwrap();
+        let bytes = state_startup.read_opened_file(&list[0].path).unwrap();
         assert_eq!(bytes, b"<GraphPadPrismFile/>");
-        assert!(state
+        assert!(state_startup
             .read_opened_file(&secret_path.display().to_string())
             .is_err());
 
         // Size limit cap rejects files exceeding max_bytes.
-        assert!(state.read_opened_file_with_limit(&list[0].path, 4).is_err());
+        assert!(state_startup
+            .read_opened_file_with_limit(&list[0].path, 4)
+            .is_err());
         assert_eq!(
-            state
+            state_startup
                 .read_opened_file_with_limit(&list[0].path, 64)
                 .unwrap(),
             b"<GraphPadPrismFile/>"
         );
+    }
+
+    #[test]
+    fn save_export_helper_remembers_last_dir_and_blocks_symlinks_and_nul_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("figure1.svg");
+        let written = write_export_file_safe(&out_file, b"<svg/>").unwrap();
+        assert_eq!(fs::read(&written).unwrap(), b"<svg/>");
+
+        let state = DesktopState::default();
+        assert!(state.get_last_export_dir().is_none());
+        state.set_last_export_dir(written.parent().unwrap().to_path_buf());
+        assert_eq!(
+            state.get_last_export_dir().unwrap(),
+            written.parent().unwrap()
+        );
+
+        assert_eq!(
+            sanitize_suggested_filename("../../evil/fig\0ure.svg"),
+            "figure.svg"
+        );
+        assert!(write_export_file_safe(Path::new("/tmp/bad\0name.svg"), b"x").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let victim = outside.path().join("victim.svg");
+            fs::write(&victim, b"KEEP").unwrap();
+            let link_path = dir.path().join("link.svg");
+            symlink(&victim, &link_path).unwrap();
+            assert!(write_export_file_safe(&link_path, b"PWN").is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+        }
     }
 }

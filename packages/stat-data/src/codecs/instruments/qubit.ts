@@ -76,21 +76,24 @@ function normalizeUnitDisplay(unit: string): string {
     .replace(/um\b/gi, 'µM');
 }
 
-function convertToNgPerUl(value: number, unit: string): { value: number; converted: boolean; unit: string } {
+function convertToNgPerUl(
+  value: number,
+  unit: string,
+): { value: number; converted: boolean; unit: string; isMassUnit: boolean } {
   const norm = unit.trim().toLowerCase().replace(/µ|μ/g, 'u');
   if (!norm || norm === 'ng/ul' || norm === 'ug/ml') {
-    return { value, converted: false, unit: 'ng/µL' };
+    return { value, converted: false, unit: 'ng/µL', isMassUnit: true };
   }
   if (norm === 'ng/ml' || norm === 'pg/ul') {
-    return { value: value * 0.001, converted: true, unit: 'ng/µL' };
+    return { value: value * 0.001, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
   if (norm === 'ug/ul' || norm === 'mg/ml') {
-    return { value: value * 1000, converted: true, unit: 'ng/µL' };
+    return { value: value * 1000, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
   if (norm === 'pg/ml') {
-    return { value: value * 1e-6, converted: true, unit: 'ng/µL' };
+    return { value: value * 1e-6, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
-  return { value, converted: false, unit: normalizeUnitDisplay(unit) };
+  return { value, converted: false, unit: normalizeUnitDisplay(unit), isMassUnit: false };
 }
 
 interface QubitHeaderMatch {
@@ -115,13 +118,15 @@ function findQubitHeader(rows: readonly string[][]): QubitHeaderMatch | null {
     if (/\b(A?260\/A?280|RINe|DIN|OCR|ECAR)\b/i.test(joined)) continue;
 
     const hasOrigConc = headers.some((h) => /original\s+sample\s+conc/i.test(h));
-    const hasTubeConc = headers.some((h) => /qubit\s*®?\s*tube\s+conc|assay\s+conc/i.test(h));
+    const hasQubitTubeConc = headers.some((h) => /qubit\s*®?\s*tube\s+conc/i.test(h));
+    const hasAssayConc = headers.some((h) => /\bassay\s+conc\b/i.test(h));
+    const hasTubeConc = hasQubitTubeConc || (hasAssayConc && headers.some((h) => /qubit|std\s*1\s*rfu|standard\s*1|sample\s*volume|original\s+sample/i.test(h)));
     const hasAssayName = headers.some((h) => /^assay(\s+name)?$/i.test(h));
     const hasQubitCue = headers.some((h) => /qubit/i.test(h));
     const hasStdRfu = headers.some((h) => /std\s*1\s*rfu|standard\s*1/i.test(h));
     const hasDilution = headers.some((h) => /dilution\s*factor|sample\s*volume/i.test(h));
 
-    if (hasOrigConc || hasTubeConc || (hasAssayName && (hasStdRfu || hasDilution || hasQubitCue))) {
+    if (hasOrigConc || hasTubeConc || (hasAssayName && (hasStdRfu || hasQubitCue))) {
       return {
         rowIndex: r,
         headers,
@@ -169,6 +174,9 @@ export function detectQubit(
   }
 
   const dataRowCount = rows.slice(hdr.rowIndex + 1).filter((r) => r.some((c) => c.trim() !== '')).length;
+  if (dataRowCount === 0) {
+    return { matched: false, confidence: 0, summary: 'Qubit header found with no measurement rows.' };
+  }
   return {
     matched: true,
     confidence,
@@ -212,7 +220,12 @@ export function parseQubit(
   ]);
   const origConcCol = findColumnIndex(headers, [/original\s+sample\s+conc\.?(?:\s*\(|$)/i, /original\s+sample\s+conc/i]);
   const origUnitCol = findColumnIndex(headers, [/original\s+sample\s+conc\.?\s*units?/i, /^units?$/i]);
-  const tubeConcCol = findColumnIndex(headers, [/qubit\s*®?\s*tube\s+conc\.?(?:\s*\(|$)/i, /tube\s+conc/i]);
+  const tubeConcCol = findColumnIndex(headers, [
+    /qubit\s*®?\s*tube\s+conc\.?(?:\s*\(|$)/i,
+    /tube\s+conc/i,
+    /assay\s+conc\.?(?:\s*\(|$)/i,
+    /assay\s+conc/i,
+  ]);
   const tubeUnitCol = findColumnIndex(headers, [/tube\s+conc\.?\s*units?/i]);
   const assayCol = findColumnIndex(headers, [/^assay(\s+name)?$/i]);
   const infoCol = findColumnIndex(headers, [/extended\s*info/i, /flag|status|note|comment|alert/i]);
@@ -240,6 +253,8 @@ export function parseQubit(
   const warnings: string[] = [];
   const assayNames = new Set<string>();
   let convertedUnitCount = 0;
+  let massUnitCount = 0;
+  const nonMassUnits = new Set<string>();
   let resolvedUnit = headerUnit;
 
   for (let i = 0; i < dataRows.length; i++) {
@@ -279,12 +294,21 @@ export function parseQubit(
     }
 
     const conv = convertToNgPerUl(parsedNum, rawUnit || headerUnit);
-    if (conv.converted) convertedUnitCount++;
-    resolvedUnit = conv.unit;
+    if (conv.isMassUnit) {
+      massUnitCount++;
+      if (conv.converted) convertedUnitCount++;
+      resolvedUnit = 'ng/µL';
+    } else {
+      nonMassUnits.add(conv.unit);
+      if (massUnitCount === 0) {
+        resolvedUnit = conv.unit;
+      }
+    }
+    const rounded = conv.value === 0 ? 0 : Number(conv.value.toPrecision(6));
     parsedRows.push({
       sampleName,
       assayName,
-      value: Number(conv.value.toFixed(4)),
+      value: rounded,
       flagLabel: null,
       rawFlagText: null,
     });
@@ -294,18 +318,30 @@ export function parseQubit(
     throw new Error('Qubit CSV contained no sample rows after header.');
   }
 
+  if (massUnitCount > 0 && nonMassUnits.size > 0) {
+    resolvedUnit = 'ng/µL';
+    warnings.push(
+      `Incompatible mass (ng/µL) and non-mass/molar (${[...nonMassUnits].join(', ')}) concentration units detected in the same Qubit export; molar values cannot be converted to ng/µL without fragment molecular weight.`,
+    );
+  }
   if (convertedUnitCount > 0) {
-    warnings.push(`Normalized ${convertedUnitCount} measurement(s) to ${resolvedUnit}.`);
+    warnings.push(`Normalized ${convertedUnitCount} measurement(s) to ng/µL.`);
   }
 
   const grouping = groupSampleLabels(parsedRows.map((r) => r.sampleName));
   const groupColsMap = new Map<string, { id: string; name: string; values: CellValue[]; sampleNames: string[] }>();
+  const usedIds = new Set<string>();
   const columnsOrder: string[] = [];
 
   if (grouping.grouped) {
     for (const grp of grouping.groupOrder) {
-      const id = `col-${slugifyInstrumentId(grp, `grp-${columnsOrder.length + 1}`)}`;
-      const uniqueId = groupColsMap.has(id) ? `${id}-${columnsOrder.length + 1}` : id;
+      const baseId = `col-${slugifyInstrumentId(grp, `grp-${columnsOrder.length + 1}`)}`;
+      let uniqueId = baseId;
+      let suffix = 2;
+      while (usedIds.has(uniqueId)) {
+        uniqueId = `${baseId}-${suffix++}`;
+      }
+      usedIds.add(uniqueId);
       groupColsMap.set(grp, { id: uniqueId, name: grp, values: [], sampleNames: [] });
       columnsOrder.push(grp);
     }

@@ -1,6 +1,6 @@
 {
   "name": "@sigcurve/stat-data",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "SigCurve lossless file codecs (.sigcurve.json, .pzfx, .prism, .xlsx, CSV), plate/qPCR importers, vector/raster exporters, R/Python code ejection, Notion publisher, catalogs, and fixtures",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@sigcurve/stat-core": "0.1.0",
+    "@sigcurve/stat-core": "0.2.0",
     "fflate": "^0.8.2",
     "zod": "^3.24.3"
   },

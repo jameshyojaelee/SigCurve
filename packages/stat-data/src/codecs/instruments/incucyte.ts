@@ -125,7 +125,7 @@ function extractIncucyteGrid(input: string | Uint8Array): IncucyteExtraction | n
       .join('\n');
     const hasVendorCue = /\bincucyte\b/i.test(preamble);
     const hasMetricCue =
-      /\b(confluence|phase\s*object|phase|green|red|orange|nir|gcu|rcu|live[-\s]?cell|cell\s*count|object\s*count)\b/i.test(
+      /\b(confluence|phase\s*object|phase\s*area|green\s*(?:object|calibrated|fluorescence|intensity|area|count|confluence)|red\s*(?:object|calibrated|fluorescence|intensity|area|count|confluence)|orange\s*(?:object|fluorescence|intensity)|nir\s*(?:object|fluorescence|intensity)|gcu|rcu|live[-\s]?cell|cell\s*count|object\s*count)\b/i.test(
         preamble,
       );
 
@@ -145,6 +145,10 @@ function extractIncucyteGrid(input: string | Uint8Array): IncucyteExtraction | n
   return null;
 }
 
+const INCUCYTE_WELL_TAG_RE = /^[A-P](?:2[0-4]|1\d|0?[1-9])$/i;
+const INCUCYTE_BIO_PROTEIN_PREFIX_RE =
+  /\b(cyclin|apo|ifn|hla|annexin|vitamin|collagen|laminin|integrin|tubulin|actin|myosin|keratin|histone|caspase|interferon|complement|factor|isoform|subtype|clade|serotype|strain|variant|class|type|group|chain|subunit|complex|receptor|channel|kinase|cdk|gata|sox|pax|hox|wnt|bmp|fgf|tgf|tnf|il|cd)$/i;
+
 /**
  * Strip `, Image N` suffixes and well coordinate tags like `(A1)`, `[B12]`, `, C3`, `_D4`
  * or replicate tags from an Incucyte column header to infer the condition/well group name.
@@ -157,20 +161,29 @@ function inferIncucyteConditionName(header: string): { groupName: string; wellTa
   const baseHeader = imgMatch && imgMatch[1].trim().length >= 1 ? imgMatch[1].trim() : trimmed;
   const imgTag = imgMatch ? imgMatch[2].trim() : undefined;
 
-  const parenWell = /^(.+?)\s*[\(\[]\s*([A-P]\d{1,2})\s*[\)\]]$/i.exec(baseHeader);
+  const parenWell = /^(.+?)\s*[\(\[]\s*([A-P](?:2[0-4]|1\d|0?[1-9]))\s*[\)\]]$/i.exec(baseHeader);
   if (parenWell && parenWell[1].trim().length >= 1) {
     const wt = parenWell[2].toUpperCase();
     return { groupName: parenWell[1].trim(), wellTag: imgTag ? `${wt} ${imgTag}` : wt };
   }
 
-  const sepWell = /^(.+?)[,_\-\s]+([A-P]\d{1,2})$/i.exec(baseHeader);
+  // Only strip unparenthesized well coordinates after `,` or `_` (or space/hyphen if not a biological protein/gene prefix like `Cyclin D1`, `Apo E3`, `IFN A2`)
+  const sepWell = /^(.+?)([,_\-\s]+)([A-P](?:2[0-4]|1\d|0?[1-9]))$/i.exec(baseHeader);
   if (sepWell && sepWell[1].trim().length >= 2) {
-    const wt = sepWell[2].toUpperCase();
-    return { groupName: sepWell[1].trim(), wellTag: imgTag ? `${wt} ${imgTag}` : wt };
+    const prefix = sepWell[1].trim();
+    const sep = sepWell[2];
+    const wt = sepWell[3].toUpperCase();
+    const isDelimitedWell = sep.includes(',') || sep.includes('_');
+    if (isDelimitedWell || !INCUCYTE_BIO_PROTEIN_PREFIX_RE.test(prefix)) {
+      // For space-separated single-digit tags like "Apo E3" or "Cyclin D1", be extra conservative
+      if (isDelimitedWell || sepWell[3].length >= 3 || /^0/.test(sepWell[3].slice(1))) {
+        return { groupName: prefix, wellTag: imgTag ? `${wt} ${imgTag}` : wt };
+      }
+    }
   }
 
   // If the remaining base header is a pure well coordinate (e.g., "B2" from "B2, Image 1"), group by well
-  if (/^[A-P]\d{1,2}$/i.test(baseHeader)) {
+  if (INCUCYTE_WELL_TAG_RE.test(baseHeader)) {
     return { groupName: baseHeader.toUpperCase(), wellTag: imgTag ?? baseHeader.toUpperCase() };
   }
 
@@ -207,13 +220,14 @@ export function detectIncucyte(input: string | Uint8Array, filename?: string): I
   const hasWellPattern = extracted.dataColumnIndices.some((ci) => {
     const h = (extracted.rows[extracted.headerRowIndex][ci] ?? '').trim();
     return (
-      /[\(\[,_\-\s][A-P]\d{1,2}[\)\]]?$/i.test(h) ||
-      /^[A-P]\d{1,2}(?:,|\s|$)/i.test(h) ||
+      /[\(\[]\s*[A-P](?:2[0-4]|1\d|0?[1-9])\s*[\)\]]$/i.test(h) ||
+      /[,_]\s*[A-P](?:2[0-4]|1\d|0?[1-9])$/i.test(h) ||
+      /^[A-P](?:2[0-4]|1\d|0?[1-9])(?:,|\s+image|\s*$)/i.test(h) ||
       /,\s*image\s*#?\d+$/i.test(h)
     );
   });
 
-  if (!extracted.hasVendorCue && !extracted.hasMetricCue && !filenameCue && extracted.dateTimeIdx < 0 && !hasWellPattern) {
+  if (!extracted.hasVendorCue && !extracted.hasMetricCue && !filenameCue && !hasWellPattern) {
     return { matched: false, confidence: 0, summary: '' };
   }
 

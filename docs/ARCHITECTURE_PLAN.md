@@ -2,13 +2,13 @@
 
 > **Status:** Phase 0 Architecture & Engineering Specification (Awaiting Approval Before Scaffolding)  
 > **License:** MIT · **Runtime:** 100% Local-First, Zero-Telemetry, Offline-Capable  
-> **Suite Siblings:** [`pStash`](file:///Users/hyojaelee/Projects/pStash) (molecular biology) · [`FlowCyto`](file:///Users/hyojaelee/Projects/FlowCyto) (flow cytometry)
+> **Suite Siblings:** [`pStash`](https://github.com/jameshyojaelee/pStash) (molecular biology) · [`FlowCyto`](https://github.com/jameshyojaelee/FlowCyto) (flow cytometry)
 
 ---
 
 ## 1. Proven Conventions Extracted from `pStash` & `FlowCyto`
 
-Inspecting `/Users/hyojaelee/Projects/pStash` and `/Users/hyojaelee/Projects/FlowCyto` established concrete, battle-tested suite standards that SigCurve adopts directly—plus three subtle pitfalls we proactively avoid:
+Inspecting the sibling repositories [`pStash`](https://github.com/jameshyojaelee/pStash) and [`FlowCyto`](https://github.com/jameshyojaelee/FlowCyto) established concrete, battle-tested suite standards that SigCurve adopts directly—plus three subtle pitfalls we proactively avoid:
 
 | Convention | Proven Sibling Pattern | SigCurve Adoption |
 | :--- | :--- | :--- |

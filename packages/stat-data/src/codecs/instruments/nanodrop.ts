@@ -172,6 +172,40 @@ function normalizeUnit(u: string): string {
   return s.replace(/uL\b/gi, 'µL').replace(/ul\b/g, 'µL').replace(/ug\b/gi, 'µg').replace(/ml\b/g, 'mL');
 }
 
+function convertNanoDropUnit(
+  value: number,
+  rawUnit: string,
+  targetIsMgPerMl: boolean,
+): { value: number; converted: boolean; unit: string } {
+  const norm = rawUnit.trim().toLowerCase().replace(/µ|μ/g, 'u');
+  if (targetIsMgPerMl) {
+    if (!norm || norm === 'mg/ml' || norm === 'ug/ul' || norm === 'g/l') {
+      return { value, converted: false, unit: 'mg/mL' };
+    }
+    if (norm === 'ug/ml' || norm === 'ng/ul') {
+      return { value: value * 0.001, converted: true, unit: 'mg/mL' };
+    }
+    if (norm === 'ng/ml' || norm === 'pg/ul') {
+      return { value: value * 1e-6, converted: true, unit: 'mg/mL' };
+    }
+    return { value, converted: false, unit: normalizeUnit(rawUnit) };
+  }
+  // Canonical nucleic acid unit: ng/µL (= µg/mL)
+  if (!norm || norm === 'ng/ul' || norm === 'ug/ml') {
+    return { value, converted: false, unit: 'ng/µL' };
+  }
+  if (norm === 'ug/ul' || norm === 'mg/ml' || norm === 'g/l') {
+    return { value: value * 1000, converted: true, unit: 'ng/µL' };
+  }
+  if (norm === 'ng/ml' || norm === 'pg/ul') {
+    return { value: value * 0.001, converted: true, unit: 'ng/µL' };
+  }
+  if (norm === 'pg/ml') {
+    return { value: value * 1e-6, converted: true, unit: 'ng/µL' };
+  }
+  return { value, converted: false, unit: normalizeUnit(rawUnit) };
+}
+
 export function parseNanoDrop(
   input: string | Uint8Array,
   filename?: string,
@@ -235,6 +269,8 @@ export function parseNanoDrop(
 
   const parsed: ParsedNanoDropRow[] = [];
   const warnings: string[] = [];
+  let convertedUnitCount = 0;
+  const canonicalUnit = isProteinA280 ? 'mg/mL' : 'ng/µL';
 
   for (let i = 0; i < dataRows.length; i++) {
     const row = dataRows[i];
@@ -243,12 +279,19 @@ export function parseNanoDrop(
     // Skip blank calibration rows
     if (/^blank$/i.test(sampleName)) continue;
 
-    if (unitCol >= 0 && row[unitCol]?.trim()) {
-      unitLabel = normalizeUnit(row[unitCol]);
-    }
+    const rowUnit = (unitCol >= 0 && row[unitCol]?.trim()) ? row[unitCol].trim() : unitLabel;
 
     const rawConc = concCol >= 0 ? (row[concCol] ?? '').trim() : '';
-    const concNum = parseLocaleNumber(rawConc, decSep);
+    const concNumRaw = parseLocaleNumber(rawConc, decSep);
+    let concNum: number | null = concNumRaw;
+    if (concNumRaw !== null && concNumRaw >= 0) {
+      const conv = convertNanoDropUnit(concNumRaw, rowUnit, isProteinA280);
+      concNum = conv.value === 0 ? 0 : Number(conv.value.toPrecision(6));
+      if (conv.converted) convertedUnitCount++;
+      unitLabel = conv.unit;
+    } else if (unitCol >= 0 && row[unitCol]?.trim()) {
+      unitLabel = normalizeUnit(row[unitCol]);
+    }
 
     let r280Num: number | null = null;
     for (const cIdx of r260280Cols) {
@@ -315,17 +358,28 @@ export function parseNanoDrop(
     throw new Error('NanoDrop export contained no sample measurements.');
   }
 
+  if (convertedUnitCount > 0) {
+    unitLabel = canonicalUnit;
+    warnings.push(`Normalized ${convertedUnitCount} NanoDrop concentration measurement(s) to ${canonicalUnit}.`);
+  }
+
   const grouping = groupSampleLabels(parsed.map((r) => r.sampleName));
   const groupsOrder = grouping.grouped ? grouping.groupOrder : ['Samples'];
 
   const concColsMap = new Map<string, { id: string; name: string; values: CellValue[]; sampleNames: string[] }>();
   const r280ColsMap = new Map<string, { id: string; name: string; values: CellValue[] }>();
   const r230ColsMap = new Map<string, { id: string; name: string; values: CellValue[] }>();
+  const usedIds = new Set<string>();
 
   for (let gi = 0; gi < groupsOrder.length; gi++) {
     const g = groupsOrder[gi];
     const baseId = grouping.grouped ? `col-${slugifyInstrumentId(g, `g-${gi + 1}`)}` : 'col-samples';
-    const uid = concColsMap.has(g) ? `${baseId}-${gi + 1}` : baseId;
+    let uid = baseId;
+    let suffix = 2;
+    while (usedIds.has(uid)) {
+      uid = `${baseId}-${suffix++}`;
+    }
+    usedIds.add(uid);
     concColsMap.set(g, {
       id: uid,
       name: grouping.grouped ? g : 'Measured Samples',

@@ -6,7 +6,7 @@
 
   <p>
     <a href="https://jameshyojaelee.github.io/SigCurve/download/"><img src="assets/btn-download.svg" alt="Download Desktop" height="40" /></a>&nbsp;&nbsp;
-    <a href="#cli--ai-agent-quickstart"><img src="assets/btn-cli.svg" alt="Install CLI &amp; MCP" height="40" /></a>&nbsp;&nbsp;
+    <a href="#cli--mcp-for-ai-agents"><img src="assets/btn-cli.svg" alt="CLI &amp; MCP Setup" height="40" /></a>&nbsp;&nbsp;
     <a href="https://jameshyojaelee.github.io/SigCurve/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
   </p>
 
@@ -33,25 +33,13 @@
 
 ## Workbench in Action
 
-- **Drop Raw Lab Files → Instant Publication Plots** auto-detects exports from **11 bench instruments** (TapeStation, Qubit, NanoDrop, QuantStudio, Bio-Rad CFX, Seahorse XF, Incucyte, BMG LABTECH, BioTek Gen5, SoftMax Pro, and Tecan Magellan) plus FlowCyto `.pzfx`, flagging instrument QC alerts non-destructively and opening straight into Live Split View.
+- **Drop Raw Lab Files → Instant Publication Plots** auto-detects exports from **11 bench instruments** (TapeStation, Qubit, NanoDrop, QuantStudio, Bio-Rad CFX, Seahorse XF, Incucyte, BMG LABTECH, BioTek Gen5, SoftMax Pro, and Tecan Magellan) plus FlowCyto `.pzfx`, via drag-and-drop or OS **"Open With"** (`.sigcurve`, `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, `.csv`, `.tsv`, `.txt`, `.xml`), flagging instrument QC alerts non-destructively and opening straight into Live Split View.
 - **Live Split View** updates the fit and its statistics as you edit the data. Start with one of **15 Pharma & Lab Demos**, including 4PL dose response, Michaelis–Menten kinetics, PK half-life and 5PL ELISA.
-- **SuperPlot & Style Copy** show individual observations and biological replicate means, then copy the graph style across a study in one click. Compose panels at publication size and export vector SVG or PDF.
+- **SuperPlot & Style Copy** show individual observations and biological replicate means, then copy the graph style across a study in one click. Compose panels at publication size and export vector SVG, PDF, EPS, PNG, or 600 DPI TIFF straight into your chosen project folder via native OS **"Save As…"** dialogs in Desktop and modern browsers.
 - **Reviewer #2** audits study integrity and figure layout. Export the analysis with R and Python scripts, data and figures in one reproducible `.zip`.
 - **Multi-ELN** supports Notion, Obsidian, Benchling, eLabFTW, RO-Crate `.eln`, Quarto, Jupyter and LaTeX. [See export formats and commands](docs/AGENT_INTEGRATION.md).
-- **Zero-Setup AI Subscriptions & Local Ollama** let you copy a context pack to an existing Claude, ChatGPT or Gemini subscription, or connect a local Ollama model. The [MCP server](#cli--ai-agent-quickstart) exposes **37 tools** with an installer for **11 AI clients**.
+- **Zero-Setup AI Subscriptions & Local Ollama** let you copy a context pack to an existing Claude, ChatGPT or Gemini subscription, or connect a local Ollama model. The [MCP server](#cli--mcp-for-ai-agents) exposes **37 tools** with an installer for **11 AI clients**.
 - **27,912 checks passed** in the [R 4.4 + SciPy differential suite](scripts/r_scipy_diff_fuzz.py) with `--seed 42 --cases 2000`, including NIST StRD benchmarks. Tolerances vary by method.
-
-<details>
-<summary>Watch the full 5-act interactive workbench tour</summary>
-
-<div align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/sigcurve-launch-poster.png" />
-    <img src="assets/sigcurve-launch-reel.webp" alt="SigCurve tour showing live 4PL refits, SuperPlot and Style Copy, a Kaplan–Meier audit and AI handoff, figure composition with color vision simulation, Code Studio and notebook exports" width="100%" />
-  </picture>
-</div>
-
-</details>
 
 <table>
   <tr>
@@ -121,16 +109,18 @@ Plus native **FlowCyto `.pzfx`** population handoff for instant 2-way ANOVA / RE
 
 | Platform | 1-Click Download / Launch | First-Time Install Guide |
 | :--- | :--- | :--- |
-| **Mac** (Apple Silicon &amp; Intel) | [**SigCurve-macOS.dmg**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-macOS.dmg) | Drag **SigCurve** to **Applications**, then **Right-click → Open** on first launch *(unsigned MIT open-source build; on macOS Sequoia allow once in System Settings → Privacy &amp; Security)* |
+| **Mac** (Apple Silicon &amp; Intel) | [**SigCurve-macOS.dmg**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-macOS.dmg) | Drag **SigCurve** to **Applications**. On first launch *(unsigned MIT open-source build)*, allow once in **System Settings → Privacy &amp; Security → Open Anyway**, or run `xattr -cr /Applications/SigCurve.app` in Terminal |
 | **Windows** (10 / 11 64-bit) | [**SigCurve-Windows-Setup.exe**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Windows-Setup.exe) | Run the installer *(if Windows SmartScreen prompts, click **More info → Run anyway**)* · [Enterprise `.msi`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Windows.msi) |
-| **Linux** (x64 &amp; ARM64) | [**Ubuntu / Debian `.deb`**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.deb) · [**`.AppImage`**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.AppImage) | `sudo apt install ./SigCurve-Linux-x64.deb` (or run `.AppImage`) · [Fedora `.rpm` (x64)](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.rpm) · [ARM64 `.deb`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-arm64.deb) · [ARM64 `.rpm`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-arm64.rpm) *(Wayland + NVIDIA DMA-BUF guard built in)* |
-| **Browser** (Zero Install) | [**Open SigCurve Web Studio**](https://jameshyojaelee.github.io/SigCurve/) | Runs 100% locally in Chrome, Safari, Edge, or Firefox — your data never leaves your computer |
+| **Linux** (x64 &amp; ARM64) | [**Ubuntu / Debian `.deb`**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.deb) · [**`.AppImage`**](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.AppImage) | `sudo apt install ./SigCurve-Linux-x64.deb`; for `.AppImage` on Ubuntu 22.04/24.04 or containers, run `./SigCurve-Linux-x64.AppImage --appimage-extract-and-run` *(or `sudo apt install libfuse2t64`)* · [Fedora `.rpm` (x64)](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.rpm) · [ARM64 `.deb`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-arm64.deb) · [ARM64 `.rpm`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-arm64.rpm) *(Wayland + NVIDIA DMA-BUF guard built in)* |
+| **Browser** (Zero Install) | [**Open SigCurve Web Studio**](https://jameshyojaelee.github.io/SigCurve/) | Runs 100% locally in Chrome, Safari, Edge, or Firefox — your data never leaves your computer; supports native **"Save As…"** folder picking in Chromium browsers |
+
+Desktop installers support native OS **"Save As…"** destination-folder picking for figures, bundles, and workspaces, plus OS **"Open With"** for `.sigcurve`, `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, `.csv`, `.tsv`, `.txt`, and `.xml` across all 11 bench instruments.
 
 Not sure which installer fits your workstation? Open the **[guided Download Page](https://jameshyojaelee.github.io/SigCurve/download/)** — it auto-detects your OS and architecture and links directly to [`SHA256SUMS.txt`](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SHA256SUMS.txt).
 
 ---
 
-## CLI & AI Agent Quickstart
+## CLI & MCP for AI Agents
 
 Every scientific operation lives once in `@sigcurve/stat-core` and runs identically in Desktop, Web Studio, headless CLI (`sigcurve`), and MCP server (`sigcurve-mcp`).
 
@@ -231,8 +221,8 @@ npm run dev:web                  # Launch local SigCurve Studio at http://localh
 
 ## Trademark & Independence Notice
 
-GraphPad Prism, Adobe Illustrator, Notion, Benchling, Agilent (TapeStation, Seahorse), Thermo Fisher (Qubit, NanoDrop, QuantStudio), Bio-Rad (CFX), Sartorius (Incucyte), BMG LABTECH, Molecular Devices (SoftMax Pro), Tecan, and journal names (Nature, Cell, Science, PNAS, eLife) are trademarks of their respective owners. SigCurve is an independent MIT open-source project and is not affiliated with or endorsed by any of them.
+GraphPad Prism, Adobe Illustrator, Microsoft Excel, SigmaPlot, OriginPro, Notion, Obsidian, Benchling, Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google), Agilent (TapeStation, Seahorse), Thermo Fisher (Qubit, NanoDrop, QuantStudio), Bio-Rad (CFX), Sartorius (Incucyte), BMG LABTECH, BioTek (Gen5), Molecular Devices (SoftMax Pro), Tecan, and journal names (Nature, Cell, Science, PNAS, eLife) are trademarks of their respective owners. SigCurve is an independent MIT open-source project and is not affiliated with or endorsed by any of them.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

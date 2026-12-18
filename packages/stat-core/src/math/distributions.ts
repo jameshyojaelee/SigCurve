@@ -678,12 +678,24 @@ export function studentizedRangeCdf(q: number, k: number, df: number): number {
       0,
       sMax,
     );
-    const val = integrateCompositeGL((s) => {
-      if (s <= 0) return 0;
-      const fs = radialChiDensity(s, df);
-      if (fs === 0) return 0;
-      return fs * normalRangeCdf(q * s, k);
-    }, breaks);
+    let val: number;
+    if (df < 1) {
+      const uBreaks = breaks.map((s) => Math.sqrt(s));
+      val = integrateCompositeGL((u) => {
+        const s = u * u;
+        if (s <= 0) return 0;
+        const fs = radialChiDensity(s, df);
+        if (fs === 0) return 0;
+        return 2 * u * fs * normalRangeCdf(q * s, k);
+      }, uBreaks);
+    } else {
+      val = integrateCompositeGL((s) => {
+        if (s <= 0) return 0;
+        const fs = radialChiDensity(s, df);
+        if (fs === 0) return 0;
+        return fs * normalRangeCdf(q * s, k);
+      }, breaks);
+    }
     return val > 1 ? 1 : val < 0 ? 0 : val;
   }
 
@@ -935,16 +947,33 @@ export function dunnettSf(
     sMax,
   );
 
-  const val = integrateCompositeGL(
-    (s) => {
-      if (s <= 0) return 0;
-      const fs = radialChiDensity(s, df);
-      if (fs === 0) return 0;
-      return fs * dunnettNormalSf(c * s, lambdas, oneMinusL2Sqrt, maxLam, twoSided);
-    },
-    breaks,
-    maxLam === 0, // Use 24-pt GL for fast 1D SMM integral
-  );
+  // For fractional 0 < df < 1, substitute s = u^2 so ds/du = 2u removes integrable singularity at s = 0
+  let val: number;
+  if (df < 1) {
+    const uBreaks = breaks.map((s) => Math.sqrt(s));
+    val = integrateCompositeGL(
+      (u) => {
+        const s = u * u;
+        if (s <= 0) return 0;
+        const fs = radialChiDensity(s, df);
+        if (fs === 0) return 0;
+        return 2 * u * fs * dunnettNormalSf(c * s, lambdas, oneMinusL2Sqrt, maxLam, twoSided);
+      },
+      uBreaks,
+      maxLam === 0,
+    );
+  } else {
+    val = integrateCompositeGL(
+      (s) => {
+        if (s <= 0) return 0;
+        const fs = radialChiDensity(s, df);
+        if (fs === 0) return 0;
+        return fs * dunnettNormalSf(c * s, lambdas, oneMinusL2Sqrt, maxLam, twoSided);
+      },
+      breaks,
+      maxLam === 0, // Use 24-pt GL for fast 1D SMM integral
+    );
+  }
 
   return val > 1 ? 1 : val < 0 ? 0 : val;
 }

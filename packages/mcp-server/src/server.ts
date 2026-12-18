@@ -10,14 +10,17 @@ import {
   buildLayoutScene,
   buildPlotScene,
   compareModels,
+  compileCustomEquation,
   countActiveExclusions,
   createDefaultLayoutSpec,
   createDefaultPlotSpec,
   createEmptyWorkspace,
+  DataTableSchema,
   evaluateAnalysisNode,
   evaluateWorkspace,
   fitNonlinear,
   generateWorkspaceMethodsSection,
+  getEffectiveCellValue,
   interpolateUnknowns,
   listEquations,
   proposeFigureCritique,
@@ -32,6 +35,7 @@ import {
   type ColumnTable,
   type ConfidenceIntervalMethod,
   type DataTable,
+  type EquationDefinition,
   type EquationId,
   type ErrorBarStyle,
   type JournalPresetId,
@@ -40,6 +44,7 @@ import {
   type NonlinearRegressionResult,
   type NonlinearRegressionSpec,
   type PaletteId,
+  type ParameterConstraint,
   type PlotKind,
   type PlotSpec,
   type PostHocSpec,
@@ -101,6 +106,7 @@ import {
 import { getMcpPrompt, listMcpPrompts } from './prompts.js';
 import { listMcpResources, readMcpResource } from './resources.js';
 import {
+  assertAllowedOutputExtension,
   resolveCanonicalPath,
   resolveSafeWorkspacePath,
   writeFileAtomicSafe,
@@ -109,7 +115,44 @@ import type { WsBridgeBroadcaster, WsBridgeEventType } from './ws-bridge.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SERVER_NAME = 'sigcurve-mcp';
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.2.0';
+
+const ALLOWED_EXPORT_FILE_EXTENSIONS = [
+  '.sigcurve.json',
+  '.sigcurve',
+  '.pzfx',
+  '.prism',
+  '.xlsx',
+  '.csv',
+  '.tsv',
+] as const;
+
+const ALLOWED_EXPORT_FIGURE_EXTENSIONS = ['.svg', '.pdf', '.eps', '.png', '.tif', '.tiff'] as const;
+
+const ALLOWED_ELN_EXPORT_EXTENSIONS = [
+  '.eln',
+  '.zip',
+  '.md',
+  '.markdown',
+  '.json',
+  '.ipynb',
+  '.qmd',
+  '.tex',
+] as const;
+
+const ALLOWED_REPRO_BUNDLE_EXTENSIONS = ['.zip'] as const;
+
+const MAX_UPDATE_SUBCOLUMN_INDEX = 256;
+const MAX_UPDATE_ROW_INDEX = 100_000;
+
+function parseBoundedDpi(raw: unknown, defaultDpi: number, minDpi: number, maxDpi: number): number {
+  if (raw === undefined) return defaultDpi;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Invalid DPI value: "${String(raw)}" (expected finite number between ${minDpi} and ${maxDpi})`);
+  }
+  return Math.max(minDpi, Math.min(maxDpi, n));
+}
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -256,7 +299,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         filePath: { type: 'string', description: 'Workspace-contained path to file to import' },
-        fixtureId: { type: 'string', description: 'Optional built-in biomedical fixture ID (e.g., dose-response-ic50, nested-superplot)' },
+        fixtureId: { type: 'string', description: 'Optional built-in biomedical fixture ID (e.g., dose-response-4pl, nested-superplot)' },
         instrumentId: {
           type: 'string',
           enum: [
@@ -356,7 +399,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default false)' },
       },
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'check_assumptions',
@@ -378,7 +421,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         saveAnalysis: { type: 'boolean' },
       },
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'detect_outliers',
@@ -418,7 +461,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       },
       required: ['kind', 'method'],
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'run_anova_reml',
@@ -439,7 +482,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       },
       required: ['kind'],
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'run_survival',
@@ -456,7 +499,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         saveAnalysis: { type: 'boolean' },
       },
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'run_roc',
@@ -474,7 +517,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         saveAnalysis: { type: 'boolean' },
       },
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'run_correlation_pca',
@@ -496,7 +539,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       },
       required: ['kind'],
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 
   // --- Nonlinear Regression (3) ---
@@ -1326,9 +1369,13 @@ export function saveWorkspaceToPath(
       break;
     case 'csv':
     case 'tsv': {
-      const tbl =
-        (options.tableId ? workspace.tables.find((t) => t.id === options.tableId) : undefined) ??
-        workspace.tables[0];
+      let tbl: DataTable | undefined;
+      if (options.tableId) {
+        tbl = workspace.tables.find((t) => t.id === options.tableId);
+        if (!tbl) throw new Error(`Table "${options.tableId}" not found in workspace`);
+      } else {
+        tbl = workspace.tables[0];
+      }
       if (!tbl) throw new Error('Workspace contains no tables to export as CSV/TSV');
       out = serializeTableToCsvText(tbl, fmt === 'tsv' ? '\t' : ',');
       break;
@@ -1358,9 +1405,15 @@ export function buildSceneForWorkspace(
     };
   }
 
-  let plot = options.plotId
-    ? evaluated.plots.find((p) => p.id === options.plotId)
-    : evaluated.plots[0];
+  let plot: PlotSpec | undefined;
+  if (options.plotId) {
+    plot = evaluated.plots.find((p) => p.id === options.plotId);
+    if (!plot) {
+      throw new Error(`Plot "${options.plotId}" not found in workspace`);
+    }
+  } else {
+    plot = evaluated.plots[0];
+  }
 
   if (!plot) {
     const tbl = evaluated.tables[0];
@@ -1769,18 +1822,27 @@ export class SigCurveMcpEngine {
       }
 
       case 'create_table': {
-        let table: DataTable;
+        let candidate: unknown;
         if (args.table && typeof args.table === 'object') {
-          table = args.table as DataTable;
-          if (!Array.isArray(table.exclusions)) {
-            table = { ...table, exclusions: [] };
-          }
+          const rawTable = args.table as Record<string, unknown>;
+          candidate = Array.isArray(rawTable.exclusions)
+            ? rawTable
+            : { ...rawTable, exclusions: [] };
         } else {
           const kind = (args.kind as TableKind | undefined) ?? 'column';
           const id = (args.id as string | undefined) ?? `tbl-${crypto.randomBytes(3).toString('hex')}`;
           const tableName = (args.name as string | undefined) ?? `Table ${this.workspace.tables.length + 1}`;
-          table = buildTableFromShorthand(kind, id, tableName, args);
+          candidate = buildTableFromShorthand(kind, id, tableName, args);
         }
+        const parsedTable = DataTableSchema.safeParse(candidate);
+        if (!parsedTable.success) {
+          const detail = parsedTable.error.issues
+            .slice(0, 5)
+            .map((iss) => `${iss.path.join('.') || '(root)'}: ${iss.message}`)
+            .join('; ');
+          throw new Error(`Invalid DataTable payload for create_table: ${detail}`);
+        }
+        const table: DataTable = parsedTable.data;
         const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
         if (idx >= 0) this.workspace.tables[idx] = table;
         else this.workspace.tables.push(table);
@@ -1810,6 +1872,19 @@ export class SigCurveMcpEngine {
           : [];
         const table = this.workspace.tables.find((t) => t.id === tableId);
         if (!table) throw new Error(`Table "${tableId}" not found`);
+        for (const u of updates) {
+          const subIdx = u.subcolumnIndex ?? 0;
+          if (!Number.isInteger(subIdx) || subIdx < 0 || subIdx > MAX_UPDATE_SUBCOLUMN_INDEX) {
+            throw new Error(
+              `Invalid subcolumnIndex ${String(subIdx)}: must be an integer between 0 and ${MAX_UPDATE_SUBCOLUMN_INDEX}`,
+            );
+          }
+          if (!Number.isInteger(u.rowIndex) || u.rowIndex < 0 || u.rowIndex > MAX_UPDATE_ROW_INDEX) {
+            throw new Error(
+              `Invalid rowIndex ${String(u.rowIndex)}: must be an integer between 0 and ${MAX_UPDATE_ROW_INDEX}`,
+            );
+          }
+        }
         let updatedCount = 0;
         for (const u of updates) {
           applyCellUpdate(table, u.columnId, u.subcolumnIndex ?? 0, u.rowIndex, u.value);
@@ -1895,6 +1970,7 @@ export class SigCurveMcpEngine {
       case 'export_file': {
         const rawPath = String(args.filePath ?? '');
         const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+        assertAllowedOutputExtension(safePath, ALLOWED_EXPORT_FILE_EXTENSIONS, 'export_file');
         const saved = saveWorkspaceToPath(this.workspace, safePath, {
           format: args.format as 'sigcurve' | 'pzfx' | 'prism' | 'xlsx' | 'csv' | 'tsv' | undefined,
           tableId: args.tableId as string | undefined,
@@ -1907,10 +1983,36 @@ export class SigCurveMcpEngine {
         const tableId = String(args.tableId ?? '');
         const table = this.workspace.tables.find((t) => t.id === tableId);
         if (!table) throw new Error(`Table "${tableId}" not found`);
+        const subcolumnIndex = args.subcolumnIndex === undefined ? 0 : Number(args.subcolumnIndex);
+        const rowIndex = Number(args.rowIndex);
+        if (
+          !Number.isInteger(subcolumnIndex) ||
+          subcolumnIndex < 0 ||
+          subcolumnIndex > MAX_UPDATE_SUBCOLUMN_INDEX
+        ) {
+          throw new Error(
+            `Invalid subcolumnIndex ${String(args.subcolumnIndex)}: must be an integer between 0 and ${MAX_UPDATE_SUBCOLUMN_INDEX}`,
+          );
+        }
+        if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex > MAX_UPDATE_ROW_INDEX) {
+          throw new Error(
+            `Invalid rowIndex ${String(args.rowIndex)}: must be an integer between 0 and ${MAX_UPDATE_ROW_INDEX}`,
+          );
+        }
+        if (
+          args.source !== undefined &&
+          args.source !== 'manual' &&
+          args.source !== 'rout' &&
+          args.source !== 'grubbs'
+        ) {
+          throw new Error(
+            `Invalid exclusion source "${String(args.source)}": expected "manual", "rout", or "grubbs"`,
+          );
+        }
         const ref: CellRef = {
           columnId: String(args.columnId ?? ''),
-          subcolumnIndex: Number(args.subcolumnIndex ?? 0),
-          rowIndex: Number(args.rowIndex ?? 0),
+          subcolumnIndex,
+          rowIndex,
         };
         const existing = table.exclusions.find(
           (e) =>
@@ -1964,10 +2066,16 @@ export class SigCurveMcpEngine {
         const steps = (args.steps as TransformStep[]) ?? [];
         const node: TransformNode = { id, name: trName, sourceId, steps, enabled: true };
         const idx = this.workspace.transforms.findIndex((t) => t.id === id);
+        const prevNode = idx >= 0 ? this.workspace.transforms[idx] : undefined;
         if (idx >= 0) this.workspace.transforms[idx] = node;
         else this.workspace.transforms.push(node);
         const evalRes = this.recompute();
-        if (evalRes.errors[id]) throw new Error(evalRes.errors[id]);
+        if (evalRes.errors[id]) {
+          if (idx >= 0 && prevNode) this.workspace.transforms[idx] = prevNode;
+          else this.workspace.transforms = this.workspace.transforms.filter((t) => t.id !== id);
+          this.recompute();
+          throw new Error(evalRes.errors[id]);
+        }
         const summary = `Applied transform "${trName}" on ${sourceId}`;
         this.appendProvenance('apply_transform', summary, id);
         this.emitBridge('workspace:update', {
@@ -2240,32 +2348,72 @@ export class SigCurveMcpEngine {
       }
 
       case 'compare_models': {
-        const table = this.resolveSourceTable(args.sourceId as string | undefined);
+        const requestedAnalysisId =
+          typeof args.analysisId === 'string' && args.analysisId.trim().length > 0
+            ? args.analysisId.trim()
+            : undefined;
+        let analysisSpec: NonlinearRegressionSpec | undefined;
+        if (requestedAnalysisId) {
+          const found = this.workspace.analyses.find((a) => a.id === requestedAnalysisId);
+          if (!found || found.spec.kind !== 'nonlinear_regression') {
+            throw new Error(
+              `Nonlinear regression analysis "${requestedAnalysisId}" not found in workspace`,
+            );
+          }
+          analysisSpec = found.spec;
+        }
+        const table = this.resolveSourceTable(
+          (args.sourceId as string | undefined) ??
+            (requestedAnalysisId
+              ? this.workspace.analyses.find((a) => a.id === requestedAnalysisId)?.sourceId
+              : undefined),
+        );
         if (table.kind !== 'xy') {
           throw new Error(`compare_models requires an XY table, got "${table.kind}"`);
         }
         const nullEq = String(args.nullEquationId ?? 'log_inhibitor_3pl') as EquationId;
         const altEq = String(args.altEquationId ?? 'log_inhibitor_4pl') as EquationId;
-        const series =
-          (args.seriesId ? table.series.find((s) => s.id === args.seriesId) : undefined) ??
-          table.series[0];
-        if (!series) throw new Error('XY table contains no Y series to compare');
-
-        const xs: number[] = [];
-        const ys: number[] = [];
-        for (let r = 0; r < table.xValues.length; r++) {
-          const x = table.xValues[r];
-          if (typeof x !== 'number' || !Number.isFinite(x)) continue;
-          for (let sc = 0; sc < series.subcolumns.length; sc++) {
-            const y = series.subcolumns[sc]?.[r];
-            if (typeof y === 'number' && Number.isFinite(y)) {
-              xs.push(x);
-              ys.push(y);
-            }
-          }
+        const requestedSeriesId =
+          typeof args.seriesId === 'string' && args.seriesId.trim().length > 0
+            ? args.seriesId.trim()
+            : undefined;
+        const series = requestedSeriesId
+          ? table.series.find((s) => s.id === requestedSeriesId)
+          : table.series[0];
+        if (!series) {
+          throw new Error(
+            requestedSeriesId
+              ? `Series "${requestedSeriesId}" not found in XY table "${table.id}"`
+              : 'XY table contains no Y series to compare',
+          );
         }
-        const fitNull = fitNonlinear(xs, ys, nullEq);
-        const fitAlt = fitNonlinear(xs, ys, altEq);
+
+        const { xs, ys } = extractEffectiveXYSeries(table, series.id);
+        const mergedSpec: Partial<NonlinearRegressionSpec> = {
+          ...(analysisSpec ?? {}),
+          ...(args.constraints && typeof args.constraints === 'object'
+            ? { constraints: args.constraints as Record<string, ParameterConstraint> }
+            : {}),
+          ...(typeof args.weighting === 'string' ? { weighting: args.weighting as WeightingMode } : {}),
+          ...(typeof args.robustLoss === 'string' ? { robustLoss: args.robustLoss as RobustLossMode } : {}),
+          ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+        };
+        const fitOpts = buildNlregFitOptionsFromSpec(mergedSpec);
+        const resolvedNullEq: EquationDefinition | EquationId =
+          nullEq === 'custom'
+            ? compileCustomEquation(
+                String(args.nullCustomExpression ?? args.customExpression ?? analysisSpec?.customExpression ?? ''),
+              )
+            : nullEq;
+        const resolvedAltEq: EquationDefinition | EquationId =
+          altEq === 'custom'
+            ? compileCustomEquation(
+                String(args.altCustomExpression ?? args.customExpression ?? analysisSpec?.customExpression ?? ''),
+              )
+            : altEq;
+
+        const fitNull = fitNonlinear(xs, ys, resolvedNullEq, fitOpts);
+        const fitAlt = fitNonlinear(xs, ys, resolvedAltEq, fitOpts);
         const cmp = compareModels({
           nullModel: {
             id: nullEq,
@@ -2292,40 +2440,49 @@ export class SigCurveMcpEngine {
       case 'interpolate_unknowns': {
         const direction = (args.direction as 'x_from_y' | 'y_from_x') ?? 'x_from_y';
         const values = Array.isArray(args.values) ? (args.values as number[]) : [];
-        const analysisNode =
-          (args.analysisId
-            ? this.workspace.analyses.find((a) => a.id === args.analysisId)
-            : undefined) ??
-          this.workspace.analyses.find((a) => a.spec.kind === 'nonlinear_regression');
+        const requestedAnalysisId =
+          typeof args.analysisId === 'string' && args.analysisId.trim().length > 0
+            ? args.analysisId.trim()
+            : undefined;
+        const analysisNode = requestedAnalysisId
+          ? this.workspace.analyses.find((a) => a.id === requestedAnalysisId)
+          : this.workspace.analyses.find((a) => a.spec.kind === 'nonlinear_regression');
         if (!analysisNode || analysisNode.spec.kind !== 'nonlinear_regression') {
-          throw new Error('No nonlinear_regression analysis found in workspace');
+          throw new Error(
+            requestedAnalysisId
+              ? `Nonlinear regression analysis "${requestedAnalysisId}" not found in workspace`
+              : 'No nonlinear_regression analysis found in workspace',
+          );
         }
         const table = this.resolveSourceTable(analysisNode.sourceId);
         if (table.kind !== 'xy') throw new Error('Interpolation requires an XY source table');
-        const series =
-          (args.seriesId ? table.series.find((s) => s.id === args.seriesId) : undefined) ??
-          table.series[0];
-        if (!series) throw new Error('Source XY table contains no series');
-
-        const xs: number[] = [];
-        const ys: number[] = [];
-        for (let r = 0; r < table.xValues.length; r++) {
-          const x = table.xValues[r];
-          if (typeof x !== 'number' || !Number.isFinite(x)) continue;
-          for (let sc = 0; sc < series.subcolumns.length; sc++) {
-            const y = series.subcolumns[sc]?.[r];
-            if (typeof y === 'number' && Number.isFinite(y)) {
-              xs.push(x);
-              ys.push(y);
-            }
-          }
+        const requestedSeriesId =
+          typeof args.seriesId === 'string' && args.seriesId.trim().length > 0
+            ? args.seriesId.trim()
+            : undefined;
+        const series = requestedSeriesId
+          ? table.series.find((s) => s.id === requestedSeriesId)
+          : table.series[0];
+        if (!series) {
+          throw new Error(
+            requestedSeriesId
+              ? `Series "${requestedSeriesId}" not found in XY table "${table.id}"`
+              : 'Source XY table contains no series',
+          );
         }
-        const fit = fitNonlinear(xs, ys, analysisNode.spec.equationId);
+
+        const { xs, ys } = extractEffectiveXYSeries(table, series.id);
+        const resolvedEq: EquationDefinition | EquationId =
+          analysisNode.spec.equationId === 'custom'
+            ? compileCustomEquation(analysisNode.spec.customExpression ?? '')
+            : analysisNode.spec.equationId;
+        const fitOpts = buildNlregFitOptionsFromSpec(analysisNode.spec);
+        const fit = fitNonlinear(xs, ys, resolvedEq, fitOpts);
         const xRange: [number, number] = [Math.min(...xs), Math.max(...xs)];
         const points = interpolateUnknowns({
           direction,
           values,
-          equation: analysisNode.spec.equationId,
+          equation: resolvedEq,
           fit,
           dataXRange: xRange,
         });
@@ -2458,7 +2615,7 @@ export class SigCurveMcpEngine {
       }
 
       case 'render_plot': {
-        const dpi = Math.max(72, Math.min(600, Number(args.dpi ?? 150)));
+        const dpi = parseBoundedDpi(args.dpi, 150, 72, 600);
         const { scene, targetType, targetId } = buildSceneForWorkspace(this.workspace, {
           plotId: args.plotId as string | undefined,
           layoutId: args.layoutId as string | undefined,
@@ -2500,6 +2657,7 @@ export class SigCurveMcpEngine {
       case 'export_figure': {
         const rawPath = String(args.filePath ?? '');
         const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+        assertAllowedOutputExtension(safePath, ALLOWED_EXPORT_FIGURE_EXTENSIONS, 'export_figure');
         const lower = safePath.toLowerCase();
         const format =
           (args.format as 'svg' | 'pdf' | 'eps' | 'png' | 'tiff' | undefined) ??
@@ -2512,7 +2670,7 @@ export class SigCurveMcpEngine {
                 : lower.endsWith('.tif') || lower.endsWith('.tiff')
                   ? 'tiff'
                   : 'svg');
-        const dpi = Math.max(72, Math.min(1200, Number(args.dpi ?? 300)));
+        const dpi = parseBoundedDpi(args.dpi, 300, 72, 1200);
         const { scene, targetType, targetId } = buildSceneForWorkspace(this.workspace, {
           plotId: args.plotId as string | undefined,
           layoutId: args.layoutId as string | undefined,
@@ -2775,7 +2933,7 @@ export class SigCurveMcpEngine {
       case 'critique_and_fix_figure': {
         const applyFixes = Boolean(args.applyFixes);
         const includeVisual = args.includeVisualConfirmation !== false;
-        const dpi = Math.max(72, Math.min(300, Number(args.dpi ?? 120)));
+        const dpi = parseBoundedDpi(args.dpi, 120, 72, 300);
 
         const requestedPlotId =
           typeof args.plotId === 'string' && args.plotId.trim().length > 0
@@ -2960,6 +3118,7 @@ export class SigCurveMcpEngine {
 
         if (typeof args.outPath === 'string' && args.outPath.trim().length > 0) {
           const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.outPath);
+          assertAllowedOutputExtension(safePath, ALLOWED_ELN_EXPORT_EXTENSIONS, 'eln_export');
           const primaryPayload: Uint8Array | string = pkg.bytes ?? pkg.text ?? '';
           writeFileAtomicSafe(safePath, primaryPayload);
           const bytesWritten =
@@ -3393,6 +3552,7 @@ export class SigCurveMcpEngine {
 
         if (rawPath) {
           const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
+          assertAllowedOutputExtension(safePath, ALLOWED_REPRO_BUNDLE_EXTENSIONS, 'export_repro_bundle');
           writeFileAtomicSafe(safePath, bundle.bytes);
           const summary = `Exported reproducible .zip bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes) -> ${path.basename(safePath)}`;
           this.appendProvenance('export_repro_bundle', summary);
@@ -3492,15 +3652,19 @@ export class SigCurveMcpEngine {
 
     if (save) {
       const idx = this.workspace.analyses.findIndex((a) => a.id === id);
+      const prevNode = idx >= 0 ? this.workspace.analyses[idx] : undefined;
       if (idx >= 0) this.workspace.analyses[idx] = node;
       else this.workspace.analyses.push(node);
-      const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}"`;
-      this.appendProvenance('run_analysis', summary, id);
       const evalRes = this.recompute();
       const result = evalRes.snapshot.results[id];
       if (!result) {
+        if (idx >= 0 && prevNode) this.workspace.analyses[idx] = prevNode;
+        else this.workspace.analyses = this.workspace.analyses.filter((a) => a.id !== id);
+        this.recompute();
         throw new Error(evalRes.errors[id] ?? `Analysis "${id}" produced no result`);
       }
+      const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}"`;
+      this.appendProvenance('run_analysis', summary, id);
       const actorTool: SigCurveToolName = toolName ?? inferAnalysisToolName(spec.kind);
       this.emitBridge('analysis:complete', {
         agentAction: actorTool,
@@ -3985,6 +4149,83 @@ function buildTableFromShorthand(
   }
 }
 
+function extractEffectiveXYSeries(
+  table: XYTable,
+  seriesId: string,
+): { xs: number[]; ys: number[] } {
+  const series = table.series.find((s) => s.id === seriesId);
+  if (!series) {
+    throw new Error(`Series "${seriesId}" not found in XY table "${table.id}"`);
+  }
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let r = 0; r < table.xValues.length; r++) {
+    const x = getEffectiveCellValue(table, {
+      columnId: '__x__',
+      subcolumnIndex: 0,
+      rowIndex: r,
+    });
+    if (typeof x !== 'number' || !Number.isFinite(x)) continue;
+    for (let sc = 0; sc < series.subcolumns.length; sc++) {
+      const y = getEffectiveCellValue(table, {
+        columnId: series.id,
+        subcolumnIndex: sc,
+        rowIndex: r,
+      });
+      if (typeof y === 'number' && Number.isFinite(y)) {
+        xs.push(x);
+        ys.push(y);
+      }
+    }
+  }
+  return { xs, ys };
+}
+
+function buildNlregFitOptionsFromSpec(spec?: Partial<NonlinearRegressionSpec>): {
+  constraints?: Record<string, { fixed?: number; min?: number; max?: number }>;
+  initialValues?: Record<string, number>;
+  weighting?: WeightingMode;
+  robustLoss?: RobustLossMode;
+  routQ?: number;
+  confidenceLevel?: number;
+} {
+  if (!spec) return {};
+  const constraints: Record<string, { fixed?: number; min?: number; max?: number }> = {};
+  const initialValues: Record<string, number> = {};
+  if (spec.constraints) {
+    for (const [paramName, c] of Object.entries(spec.constraints)) {
+      if (c.initialGuess !== undefined && Number.isFinite(c.initialGuess)) {
+        initialValues[paramName] = c.initialGuess;
+      }
+      if (c.mode === 'fixed' && c.value !== undefined && Number.isFinite(c.value)) {
+        constraints[paramName] = { fixed: c.value };
+      } else if (c.mode === 'bounded' || c.mode === 'shared') {
+        if (c.min !== undefined || c.max !== undefined) {
+          constraints[paramName] = {
+            ...(c.min !== undefined ? { min: c.min } : {}),
+            ...(c.max !== undefined ? { max: c.max } : {}),
+          };
+        }
+      }
+    }
+  }
+  const alpha =
+    typeof spec.alpha === 'number' && Number.isFinite(spec.alpha) ? spec.alpha : undefined;
+  const routQ =
+    typeof spec.routQPercent === 'number' && Number.isFinite(spec.routQPercent)
+      ? spec.routQPercent / 100
+      : undefined;
+  const robustLoss = spec.robustLoss ?? (routQ !== undefined ? 'lorentzian' : undefined);
+  return {
+    ...(Object.keys(constraints).length > 0 ? { constraints } : {}),
+    ...(Object.keys(initialValues).length > 0 ? { initialValues } : {}),
+    ...(spec.weighting ? { weighting: spec.weighting } : {}),
+    ...(robustLoss ? { robustLoss } : {}),
+    ...(routQ !== undefined ? { routQ } : {}),
+    ...(alpha !== undefined && alpha > 0 && alpha < 1 ? { confidenceLevel: 1 - alpha } : {}),
+  };
+}
+
 function applyCellUpdate(
   table: DataTable,
   columnId: string,
@@ -3992,6 +4233,20 @@ function applyCellUpdate(
   rowIndex: number,
   value: number | string | null,
 ): void {
+  if (
+    !Number.isInteger(subcolumnIndex) ||
+    subcolumnIndex < 0 ||
+    subcolumnIndex > MAX_UPDATE_SUBCOLUMN_INDEX
+  ) {
+    throw new Error(
+      `Invalid subcolumnIndex ${String(subcolumnIndex)}: must be an integer between 0 and ${MAX_UPDATE_SUBCOLUMN_INDEX}`,
+    );
+  }
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex > MAX_UPDATE_ROW_INDEX) {
+    throw new Error(
+      `Invalid rowIndex ${String(rowIndex)}: must be an integer between 0 and ${MAX_UPDATE_ROW_INDEX}`,
+    );
+  }
   const numVal: number | null = typeof value === 'number' && Number.isFinite(value) ? value : null;
   switch (table.kind) {
     case 'xy': {

@@ -132,8 +132,10 @@ export interface GridColumnDescriptor {
 
 export interface GridGroupSpan {
   key: string;
+  groupId: string;
   title: string;
   span: number;
+  editable: boolean;
 }
 
 export function buildGridColumns(table: DataTable): {
@@ -153,7 +155,7 @@ export function buildGridColumns(table: DataTable): {
         1,
       );
       const xTitle = table.xTitle ? (table.xUnits ? `${table.xTitle} (${table.xUnits})` : table.xTitle) : 'X';
-      groups.push({ key: 'grp-x', title: xTitle, span: 1 });
+      groups.push({ key: 'grp-x', groupId: '__x__', title: xTitle, span: 1, editable: true });
       columns.push({
         key: 'col-__x__-0',
         groupId: '__x__',
@@ -169,7 +171,7 @@ export function buildGridColumns(table: DataTable): {
       const isSummary = table.subcolumnFormat !== 'replicates';
       for (const s of table.series) {
         const scCount = isSummary ? 3 : Math.max(1, s.subcolumns.length);
-        groups.push({ key: `grp-${s.id}`, title: s.name, span: scCount });
+        groups.push({ key: `grp-${s.id}`, groupId: s.id, title: s.name, span: scCount, editable: true });
         for (let sc = 0; sc < scCount; sc++) {
           columns.push({
             key: `col-${s.id}-${sc}`,
@@ -192,7 +194,7 @@ export function buildGridColumns(table: DataTable): {
     case 'column': {
       rowCount = Math.max(...table.columns.map((c) => c.values.length), 1);
       for (const c of table.columns) {
-        groups.push({ key: `grp-${c.id}`, title: c.name, span: 1 });
+        groups.push({ key: `grp-${c.id}`, groupId: c.id, title: c.name, span: 1, editable: true });
         columns.push({
           key: `col-${c.id}-0`,
           groupId: c.id,
@@ -214,7 +216,13 @@ export function buildGridColumns(table: DataTable): {
         ...table.groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
         1,
       );
-      groups.push({ key: 'grp-row-labels', title: table.rowFactorName ?? 'Row Factor', span: 1 });
+      groups.push({
+        key: 'grp-row-labels',
+        groupId: '__row_label__',
+        title: table.rowFactorName ?? 'Row Factor',
+        span: 1,
+        editable: true,
+      });
       columns.push({
         key: 'col-__row_label__',
         groupId: '__row_label__',
@@ -231,7 +239,7 @@ export function buildGridColumns(table: DataTable): {
       const groupedIsSummary = table.subcolumnFormat !== 'replicates';
       for (const g of table.groups) {
         const scCount = groupedIsSummary ? 3 : Math.max(1, g.subcolumns.length);
-        groups.push({ key: `grp-${g.id}`, title: g.name, span: scCount });
+        groups.push({ key: `grp-${g.id}`, groupId: g.id, title: g.name, span: scCount, editable: true });
         for (let sc = 0; sc < scCount; sc++) {
           columns.push({
             key: `col-${g.id}-${sc}`,
@@ -258,7 +266,7 @@ export function buildGridColumns(table: DataTable): {
       );
       for (const g of table.groups) {
         const repCount = Math.max(1, g.replicates.length);
-        groups.push({ key: `grp-${g.id}`, title: g.name, span: repCount });
+        groups.push({ key: `grp-${g.id}`, groupId: g.id, title: g.name, span: repCount, editable: true });
         for (let r = 0; r < repCount; r++) {
           const rep = g.replicates[r];
           columns.push({
@@ -279,7 +287,13 @@ export function buildGridColumns(table: DataTable): {
 
     case 'contingency': {
       rowCount = Math.max(table.rowLabels.length, ...table.columns.map((c) => c.counts.length), 1);
-      groups.push({ key: 'grp-row', title: table.rowFactorName ?? 'Row', span: 1 });
+      groups.push({
+        key: 'grp-row',
+        groupId: '__row_label__',
+        title: table.rowFactorName ?? 'Row',
+        span: 1,
+        editable: true,
+      });
       columns.push({
         key: 'col-__row_label__',
         groupId: '__row_label__',
@@ -293,7 +307,7 @@ export function buildGridColumns(table: DataTable): {
         excludable: false,
       });
       for (const c of table.columns) {
-        groups.push({ key: `grp-${c.id}`, title: c.name, span: 1 });
+        groups.push({ key: `grp-${c.id}`, groupId: c.id, title: c.name, span: 1, editable: true });
         columns.push({
           key: `col-${c.id}-0`,
           groupId: c.id,
@@ -312,7 +326,7 @@ export function buildGridColumns(table: DataTable): {
     case 'survival': {
       rowCount = Math.max(...table.arms.map((a) => Math.max(a.times.length, a.status.length)), 1);
       for (const arm of table.arms) {
-        groups.push({ key: `grp-${arm.id}`, title: arm.name, span: 2 });
+        groups.push({ key: `grp-${arm.id}`, groupId: arm.id, title: arm.name, span: 2, editable: true });
         columns.push(
           {
             key: `col-${arm.id}-0`,
@@ -344,8 +358,8 @@ export function buildGridColumns(table: DataTable): {
 
     case 'parts_of_whole': {
       rowCount = Math.max(table.slices.length, 1);
-      groups.push({ key: 'grp-label', title: 'Slice Label', span: 1 });
-      groups.push({ key: 'grp-val', title: table.valueTitle ?? 'Value', span: 1 });
+      groups.push({ key: 'grp-label', groupId: '__slice_label__', title: 'Slice Label', span: 1, editable: false });
+      groups.push({ key: 'grp-val', groupId: 'values', title: table.valueTitle ?? 'Value', span: 1, editable: true });
       columns.push(
         {
           key: 'col-__slice_label__',
@@ -377,7 +391,7 @@ export function buildGridColumns(table: DataTable): {
     case 'multiple_variables': {
       rowCount = Math.max(...table.columns.map((c) => c.values.length), 1);
       for (const c of table.columns) {
-        groups.push({ key: `grp-${c.id}`, title: c.name, span: 1 });
+        groups.push({ key: `grp-${c.id}`, groupId: c.id, title: c.name, span: 1, editable: true });
         columns.push({
           key: `col-${c.id}-0`,
           groupId: c.id,
@@ -441,9 +455,178 @@ function parseFormulaOrNumber(raw: string): { ok: true; value: number | null } |
       return { ok: false };
     }
   }
-  const n = Number(trimmed);
+  const normalized = /^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(trimmed)
+    ? trimmed.replace(/,/g, '')
+    : trimmed;
+  const n = Number(normalized);
   if (Number.isFinite(n)) return { ok: true, value: n };
   return { ok: false };
+}
+
+/**
+ * RFC 4180-aware clipboard matrix parser:
+ * - Preserves quoted numbers like `"1,234.5"` as a single cell
+ * - Strips trailing blank clipboard lines so pasting never wipes rows below
+ */
+function parseClipboardMatrix(rawText: string): string[][] {
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const delimiter = normalized.includes('\t') ? '\t' : ',';
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (normalized[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  // Strip trailing completely blank lines (e.g. Excel / browser trailing newline(s))
+  while (rows.length > 0 && rows[rows.length - 1].every((cell) => cell.trim() === '')) {
+    rows.pop();
+  }
+  return rows;
+}
+
+function expandTableForPasteCols(table: DataTable, neededTotalCols: number, currentRowCount: number): DataTable {
+  let next = table;
+  let guard = 0;
+  while (buildGridColumns(next).columns.length < neededTotalCols && guard < 100) {
+    guard++;
+    const suffix = `${Date.now().toString(36).slice(-3)}${guard}`;
+    switch (next.kind) {
+      case 'xy': {
+        const xyLen = Math.max(next.xValues.length, currentRowCount);
+        next = {
+          ...next,
+          series: [
+            ...next.series,
+            {
+              id: `series-${suffix}`,
+              name: `Series ${next.series.length + 1}`,
+              subcolumns: Array.from({ length: Math.max(1, next.subcolumnCount) }, () =>
+                Array.from({ length: xyLen }, () => null),
+              ),
+            },
+          ],
+        };
+        break;
+      }
+      case 'column':
+        next = {
+          ...next,
+          columns: [
+            ...next.columns,
+            {
+              id: `col-${suffix}`,
+              name: `Group ${next.columns.length + 1}`,
+              values: Array.from({ length: currentRowCount }, () => null),
+            },
+          ],
+        };
+        break;
+      case 'grouped': {
+        const grpLen = Math.max(next.rowLabels.length, currentRowCount);
+        next = {
+          ...next,
+          groups: [
+            ...next.groups,
+            {
+              id: `grp-${suffix}`,
+              name: `Group ${next.groups.length + 1}`,
+              subcolumns: Array.from({ length: Math.max(1, next.subcolumnCount) }, () =>
+                Array.from({ length: grpLen }, () => null),
+              ),
+            },
+          ],
+        };
+        break;
+      }
+      case 'nested':
+        next = {
+          ...next,
+          groups: [
+            ...next.groups,
+            {
+              id: `ng-${suffix}`,
+              name: `Condition ${next.groups.length + 1}`,
+              replicates: [
+                { id: `rep-${suffix}-1`, name: 'Donor 1', batchId: 'Donor 1', values: Array(currentRowCount).fill(null) },
+                { id: `rep-${suffix}-2`, name: 'Donor 2', batchId: 'Donor 2', values: Array(currentRowCount).fill(null) },
+              ],
+            },
+          ],
+        };
+        break;
+      case 'contingency':
+        next = {
+          ...next,
+          columns: [
+            ...next.columns,
+            { id: `c-${suffix}`, name: `Outcome ${next.columns.length + 1}`, counts: Array(currentRowCount).fill(null) },
+          ],
+        };
+        break;
+      case 'survival':
+        next = {
+          ...next,
+          arms: [
+            ...next.arms,
+            {
+              id: `arm-${suffix}`,
+              name: `Arm ${next.arms.length + 1}`,
+              times: Array(currentRowCount).fill(null),
+              status: Array(currentRowCount).fill(null),
+            },
+          ],
+        };
+        break;
+      case 'multiple_variables':
+        next = {
+          ...next,
+          columns: [
+            ...next.columns,
+            {
+              id: `mv-${suffix}`,
+              name: `Var ${next.columns.length + 1}`,
+              kind: 'numeric',
+              values: Array(currentRowCount).fill(null),
+            },
+          ],
+        };
+        break;
+      case 'parts_of_whole':
+        return next;
+    }
+  }
+  return next;
 }
 
 function setRawCellValue(
@@ -661,6 +844,8 @@ export function DataGrid({
   const excludeInputRef = useRef<HTMLInputElement | null>(null);
   const formulaInputRef = useRef<HTMLInputElement | null>(null);
   const editHandledRef = useRef(false);
+  const headerEditHandledRef = useRef(false);
+  const isDraggingRangeRef = useRef(false);
   const editFlashTimerRef = useRef<number | null>(null);
 
   const [scrollTop, setScrollTop] = useState(0);
@@ -668,7 +853,15 @@ export function DataGrid({
   const [viewportSize, setViewportSize] = useState({ width: 960, height: 540 });
 
   const [selected, setSelected] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
+  const [selectionAnchor, setSelectionAnchor] = useState<{ row: number; col: number } | null>(null);
   const [editing, setEditing] = useState<{ row: number; col: number; draft: string } | null>(null);
+  const [editingHeader, setEditingHeader] = useState<{
+    key: string;
+    columnId: string;
+    subcolumnIndex?: number;
+    level: 'group' | 'sub';
+    draft: string;
+  } | null>(null);
   const [lastEditedCell, setLastEditedCell] = useState<string | null>(null);
   const [parseErrors, setParseErrors] = useState<Record<string, string>>({});
   const [formulaOpen, setFormulaOpen] = useState(false);
@@ -676,7 +869,18 @@ export function DataGrid({
   const [subcolMenuPos, setSubcolMenuPos] = useState<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
+    setSelectionAnchor(null);
+    setEditingHeader(null);
+  }, [table.id]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onMouseUp = () => {
+      isDraggingRangeRef.current = false;
+    };
+    window.addEventListener('mouseup', onMouseUp);
     return () => {
+      window.removeEventListener('mouseup', onMouseUp);
       if (editFlashTimerRef.current !== null) window.clearTimeout(editFlashTimerRef.current);
     };
   }, []);
@@ -699,6 +903,26 @@ export function DataGrid({
 
   const safeRow = Math.min(selected.row, Math.max(0, rowCount - 1));
   const safeCol = Math.min(selected.col, Math.max(0, columns.length - 1));
+  const selectionBounds = useMemo(() => {
+    const aRow = selectionAnchor
+      ? Math.min(selectionAnchor.row, Math.max(0, rowCount - 1))
+      : safeRow;
+    const aCol = selectionAnchor
+      ? Math.min(selectionAnchor.col, Math.max(0, columns.length - 1))
+      : safeCol;
+    const minRow = Math.min(aRow, safeRow);
+    const maxRow = Math.max(aRow, safeRow);
+    const minCol = Math.min(aCol, safeCol);
+    const maxCol = Math.max(aCol, safeCol);
+    return {
+      minRow,
+      maxRow,
+      minCol,
+      maxCol,
+      cellCount: (maxRow - minRow + 1) * (maxCol - minCol + 1),
+    };
+  }, [selectionAnchor, safeRow, safeCol, rowCount, columns.length]);
+
   const activeColDesc = columns[safeCol];
   const activeRaw = activeColDesc ? getRawCellValue(table, activeColDesc, safeRow) : null;
   const activeCellRef: CellRef | null = activeColDesc?.excludable
@@ -836,17 +1060,147 @@ export function DataGrid({
     [columns, readOnly, table],
   );
 
-  // Excel / Google Sheets multi-cell TSV/CSV paste support
+  const clearSelectedRange = useCallback(() => {
+    if (readOnly || columns.length === 0 || rowCount === 0) return;
+    if (selectionBounds.cellCount <= 1) {
+      commitCellEdit(safeRow, safeCol, '');
+      return;
+    }
+    let nextTable = table;
+    for (let r = selectionBounds.minRow; r <= selectionBounds.maxRow; r++) {
+      for (let c = selectionBounds.minCol; c <= selectionBounds.maxCol; c++) {
+        const col = columns[c];
+        if (!col) continue;
+        const res = setRawCellValue(nextTable, col, r, '');
+        if (!res.parseError) nextTable = res.table;
+      }
+    }
+    s.updateTable(
+      table.id,
+      () => nextTable,
+      `Cleared ${selectionBounds.cellCount} selected cells`,
+    );
+    s.notify(`Cleared ${selectionBounds.cellCount} cells`);
+  }, [readOnly, columns, rowCount, selectionBounds, safeRow, safeCol, commitCellEdit, table, s]);
+
+  const copySelectedRange = useCallback(() => {
+    if (columns.length === 0 || rowCount === 0) return;
+    const lines: string[] = [];
+    for (let r = selectionBounds.minRow; r <= selectionBounds.maxRow; r++) {
+      const vals: string[] = [];
+      for (let c = selectionBounds.minCol; c <= selectionBounds.maxCol; c++) {
+        const col = columns[c];
+        const raw = col ? getRawCellValue(table, col, r) : null;
+        vals.push(raw === null || raw === '' ? '' : String(raw));
+      }
+      lines.push(vals.join('\t'));
+    }
+    void copyToClipboard(lines.join('\n'));
+    s.notify(
+      selectionBounds.cellCount > 1
+        ? `Copied ${selectionBounds.maxRow - selectionBounds.minRow + 1}×${selectionBounds.maxCol - selectionBounds.minCol + 1} block`
+        : 'Copied cell value',
+    );
+  }, [columns, rowCount, selectionBounds, table, s]);
+
+  // Prism-style 1-keystroke Cmd/Ctrl+E non-destructive exclude/restore for single or range selection
+  const instantToggleExclusionForSelection = useCallback(() => {
+    if (readOnly) return;
+    const refs: CellRef[] = [];
+    for (let r = selectionBounds.minRow; r <= selectionBounds.maxRow; r++) {
+      for (let c = selectionBounds.minCol; c <= selectionBounds.maxCol; c++) {
+        const col = columns[c];
+        if (!col || !col.excludable) continue;
+        refs.push({ columnId: col.columnId, subcolumnIndex: col.subcolumnIndex, rowIndex: r });
+      }
+    }
+    if (refs.length === 0) return;
+
+    if (refs.length === 1) {
+      const ref = refs[0];
+      const existing = getActiveExclusion(table, ref);
+      s.toggleCellExclusion(
+        table.id,
+        ref,
+        existing ? existing.reason : 'Excluded manually (⌘E)',
+      );
+      s.notify(
+        existing
+          ? `Restored R${ref.rowIndex + 1} (⌘E)`
+          : `Excluded R${ref.rowIndex + 1} non-destructively (⌘E to restore)`,
+      );
+      return;
+    }
+
+    const anyNotExcluded = refs.some((ref) => !getActiveExclusion(table, ref));
+    const now = new Date().toISOString();
+    s.updateTable(
+      table.id,
+      (t) => {
+        const nextExclusions = [...t.exclusions];
+        for (const ref of refs) {
+          const idx = nextExclusions.findIndex(
+            (ex) =>
+              ex.cellRef.columnId === ref.columnId &&
+              ex.cellRef.subcolumnIndex === ref.subcolumnIndex &&
+              ex.cellRef.rowIndex === ref.rowIndex,
+          );
+          if (idx >= 0) {
+            nextExclusions[idx] = {
+              ...nextExclusions[idx],
+              active: anyNotExcluded,
+              timestamp: now,
+            };
+          } else if (anyNotExcluded) {
+            nextExclusions.push({
+              id: `ex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              cellRef: ref,
+              active: true,
+              source: 'manual',
+              reason: 'Excluded manually (⌘E)',
+              timestamp: now,
+            });
+          }
+        }
+        return { ...t, exclusions: nextExclusions };
+      },
+      anyNotExcluded
+        ? `Excluded ${refs.length} selected cells (⌘E)`
+        : `Restored ${refs.length} selected cells (⌘E)`,
+    );
+    s.notify(
+      anyNotExcluded
+        ? `Excluded ${refs.length} cells non-destructively (⌘E to restore)`
+        : `Restored ${refs.length} cells`,
+    );
+  }, [readOnly, selectionBounds, columns, table, s]);
+
+  const commitHeaderRename = useCallback(() => {
+    if (!editingHeader) return;
+    const trimmed = editingHeader.draft.trim();
+    if (trimmed) {
+      s.renameTableColumn(
+        table.id,
+        {
+          columnId: editingHeader.columnId,
+          subcolumnIndex: editingHeader.subcolumnIndex,
+          level: editingHeader.level,
+        },
+        trimmed,
+      );
+    }
+    setEditingHeader(null);
+  }, [editingHeader, s, table.id]);
+
+  // Excel / Google Sheets multi-cell RFC 4180 TSV/CSV paste support with auto-expanding columns
   const handlePaste = useCallback(
     (e: ClipboardEvent<HTMLDivElement>) => {
-      if (readOnly || editing || excludePopover) return;
+      if (readOnly || editing || editingHeader || excludePopover) return;
       const text = e.clipboardData?.getData('text/plain');
       if (!text) return;
-      const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      if (lines.length === 0) return;
+      const matrix = parseClipboardMatrix(text);
+      if (matrix.length === 0) return;
 
-      const matrix = lines.map((ln) => (ln.includes('\t') ? ln.split('\t') : ln.split(',')));
       if (matrix.length === 1 && matrix[0].length === 1) {
         e.preventDefault();
         commitCellEdit(safeRow, safeCol, matrix[0][0]);
@@ -854,64 +1208,115 @@ export function DataGrid({
       }
 
       e.preventDefault();
-      let nextTable = table;
+      const maxPasteCols = Math.max(...matrix.map((r) => r.length));
+      const neededTotalCols = safeCol + maxPasteCols;
+      let nextTable =
+        neededTotalCols > columns.length
+          ? expandTableForPasteCols(table, neededTotalCols, Math.max(rowCount, safeRow + matrix.length))
+          : table;
+      const targetColumns = buildGridColumns(nextTable).columns;
+
       let badCount = 0;
       for (let rOff = 0; rOff < matrix.length; rOff++) {
         for (let cOff = 0; cOff < matrix[rOff].length; cOff++) {
-          const targetCol = columns[safeCol + cOff];
+          const targetCol = targetColumns[safeCol + cOff];
           if (!targetCol) continue;
           const res = setRawCellValue(nextTable, targetCol, safeRow + rOff, matrix[rOff][cOff]);
           if (res.parseError) badCount++;
           else nextTable = res.table;
         }
       }
+      const addedCols = Math.max(0, targetColumns.length - columns.length);
       s.updateTable(
         table.id,
         () => nextTable,
-        `Pasted ${matrix.length}×${matrix[0].length} block from clipboard`,
+        `Pasted ${matrix.length}×${maxPasteCols} block from clipboard${addedCols > 0 ? ` (+${addedCols} col)` : ''}`,
       );
       s.notify(
         badCount > 0
           ? `Pasted block (${badCount} cell(s) could not be parsed)`
-          : `Pasted ${matrix.length} row(s) from clipboard`,
+          : addedCols > 0
+            ? `Pasted ${matrix.length}×${maxPasteCols} block (auto-added ${addedCols} column${addedCols === 1 ? '' : 's'})`
+            : `Pasted ${matrix.length} row(s) from clipboard`,
       );
     },
-    [readOnly, editing, excludePopover, safeRow, safeCol, table, columns, commitCellEdit, s],
+    [readOnly, editing, editingHeader, excludePopover, safeRow, safeCol, table, columns.length, rowCount, commitCellEdit, s],
   );
 
   const handleGridKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (editing || excludePopover) return;
+    if (editing || editingHeader || excludePopover) return;
+
+    const mod = e.metaKey || e.ctrlKey;
+
+    // Prism-style Cmd/Ctrl+E -> instant non-destructive exclude/restore
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      e.stopPropagation();
+      instantToggleExclusionForSelection();
+      return;
+    }
+
+    // Cmd/Ctrl+A -> select entire grid
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
+      if (rowCount > 0 && columns.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectionAnchor({ row: 0, col: 0 });
+        setSelected({ row: rowCount - 1, col: columns.length - 1 });
+      }
+      return;
+    }
+
+    // Cmd/Ctrl+C -> copy rectangular selection as TSV
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      e.stopPropagation();
+      copySelectedRange();
+      return;
+    }
+
+    const moveSelection = (nextRow: number, nextCol: number, extend: boolean) => {
+      if (extend) {
+        setSelectionAnchor((prev) => prev ?? { row: safeRow, col: safeCol });
+      } else {
+        setSelectionAnchor(null);
+      }
+      setSelected({ row: nextRow, col: nextCol });
+    };
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelected({ row: Math.min(rowCount - 1, safeRow + 1), col: safeCol });
+      moveSelection(Math.min(rowCount - 1, safeRow + 1), safeCol, e.shiftKey);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelected({ row: Math.max(0, safeRow - 1), col: safeCol });
+      moveSelection(Math.max(0, safeRow - 1), safeCol, e.shiftKey);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      setSelected({ row: safeRow, col: Math.min(columns.length - 1, safeCol + 1) });
+      moveSelection(safeRow, Math.min(columns.length - 1, safeCol + 1), e.shiftKey);
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      setSelected({ row: safeRow, col: Math.max(0, safeCol - 1) });
+      moveSelection(safeRow, Math.max(0, safeCol - 1), e.shiftKey);
     } else if (e.key === 'Tab') {
       e.preventDefault();
+      setSelectionAnchor(null);
       advanceTab(safeRow, safeCol, e.shiftKey);
     } else if (e.key === 'Home') {
       e.preventDefault();
-      setSelected({ row: safeRow, col: 0 });
+      moveSelection(safeRow, 0, e.shiftKey);
     } else if (e.key === 'End') {
       e.preventDefault();
-      setSelected({ row: safeRow, col: Math.max(0, columns.length - 1) });
+      moveSelection(safeRow, Math.max(0, columns.length - 1), e.shiftKey);
     } else if (e.key === 'Enter' || e.key === 'F2') {
       if (!readOnly) {
         e.preventDefault();
+        setSelectionAnchor(null);
         beginEdit(safeRow, safeCol, activeRaw === null ? '' : String(activeRaw));
       }
     } else if ((e.key === 'Backspace' || e.key === 'Delete') && !readOnly) {
       e.preventDefault();
-      commitCellEdit(safeRow, safeCol, '');
+      clearSelectedRange();
     } else if (e.key === 'Escape') {
+      setSelectionAnchor(null);
       setContextMenu(null);
       setMoreMenuPos(null);
       setSubcolMenuPos(null);
@@ -922,8 +1327,10 @@ export function DataGrid({
       !e.altKey &&
       e.key.length === 1
     ) {
-      // Direct type-to-edit on focused cell (Notion / Google Sheets fluidity)
+      // Direct type-to-edit on focused cell (stopPropagation prevents '?' opening HelpGuideModal)
       e.preventDefault();
+      e.stopPropagation();
+      setSelectionAnchor(null);
       if (e.key === '=') {
         setFormulaOpen(true);
       }
@@ -1104,6 +1511,301 @@ export function DataGrid({
   };
 
   const supportsSubcolumnFormat = table.kind === 'xy' || table.kind === 'grouped';
+  const supportsReplicateSubcols =
+    (table.kind === 'xy' && table.subcolumnFormat === 'replicates') ||
+    (table.kind === 'grouped' && table.subcolumnFormat === 'replicates') ||
+    table.kind === 'nested';
+
+  const currentReplicateCount = useMemo(() => {
+    if (table.kind === 'xy') return Math.max(1, table.series[0]?.subcolumns.length ?? table.subcolumnCount);
+    if (table.kind === 'grouped') return Math.max(1, table.groups[0]?.subcolumns.length ?? table.subcolumnCount);
+    if (table.kind === 'nested') return Math.max(1, ...table.groups.map((g) => g.replicates.length));
+    return 1;
+  }, [table]);
+
+  const addSubcolumnReplicate = () => {
+    if (readOnly || !supportsReplicateSubcols) return;
+    s.updateTable(
+      table.id,
+      (t) => {
+        if (t.kind === 'xy' && t.subcolumnFormat === 'replicates') {
+          const nextCount = Math.max(1, ...t.series.map((ser) => ser.subcolumns.length)) + 1;
+          return {
+            ...t,
+            subcolumnCount: nextCount,
+            series: t.series.map((ser) => {
+              const subs = [...ser.subcolumns, Array.from({ length: Math.max(t.xValues.length, 1) }, () => null)];
+              const labels = Array.from(
+                { length: subs.length },
+                (_, idx) => ser.subcolumnLabels?.[idx] ?? `Rep ${idx + 1}`,
+              );
+              return { ...ser, subcolumns: subs, subcolumnLabels: labels };
+            }),
+          };
+        }
+        if (t.kind === 'grouped' && t.subcolumnFormat === 'replicates') {
+          const nextCount = Math.max(1, ...t.groups.map((g) => g.subcolumns.length)) + 1;
+          return {
+            ...t,
+            subcolumnCount: nextCount,
+            groups: t.groups.map((g) => {
+              const subs = [...g.subcolumns, Array.from({ length: Math.max(t.rowLabels.length, 1) }, () => null)];
+              const labels = Array.from(
+                { length: subs.length },
+                (_, idx) => g.subcolumnLabels?.[idx] ?? `Rep ${idx + 1}`,
+              );
+              return { ...g, subcolumns: subs, subcolumnLabels: labels };
+            }),
+          };
+        }
+        if (t.kind === 'nested') {
+          const suffix = Date.now().toString(36).slice(-3);
+          return {
+            ...t,
+            groups: t.groups.map((g) => {
+              const nextIdx = g.replicates.length + 1;
+              const label = `${t.bioReplicateLabel || 'Donor'} ${nextIdx}`;
+              return {
+                ...g,
+                replicates: [
+                  ...g.replicates,
+                  {
+                    id: `rep-${g.id}-${suffix}-${nextIdx}`,
+                    name: label,
+                    batchId: label,
+                    values: Array.from({ length: rowCount }, () => null),
+                  },
+                ],
+              };
+            }),
+          };
+        }
+        return t;
+      },
+      'Added replicate subcolumn',
+    );
+    s.notify(table.kind === 'nested' ? 'Added biological replicate / donor' : 'Added replicate subcolumn');
+  };
+
+  const removeSubcolumnReplicate = () => {
+    if (readOnly || !supportsReplicateSubcols || currentReplicateCount <= 1) return;
+    s.updateTable(
+      table.id,
+      (t) => {
+        if (t.kind === 'xy' && t.subcolumnFormat === 'replicates') {
+          const curMax = Math.max(1, ...t.series.map((ser) => ser.subcolumns.length));
+          if (curMax <= 1) return t;
+          const removedIdx = curMax - 1;
+          return {
+            ...t,
+            subcolumnCount: removedIdx,
+            series: t.series.map((ser) => {
+              if (ser.subcolumns.length <= 1) return ser;
+              const subs = ser.subcolumns.slice(0, -1);
+              return {
+                ...ser,
+                subcolumns: subs,
+                subcolumnLabels: ser.subcolumnLabels?.slice(0, subs.length),
+              };
+            }),
+            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
+          };
+        }
+        if (t.kind === 'grouped' && t.subcolumnFormat === 'replicates') {
+          const curMax = Math.max(1, ...t.groups.map((g) => g.subcolumns.length));
+          if (curMax <= 1) return t;
+          const removedIdx = curMax - 1;
+          return {
+            ...t,
+            subcolumnCount: removedIdx,
+            groups: t.groups.map((g) => {
+              if (g.subcolumns.length <= 1) return g;
+              const subs = g.subcolumns.slice(0, -1);
+              return {
+                ...g,
+                subcolumns: subs,
+                subcolumnLabels: g.subcolumnLabels?.slice(0, subs.length),
+              };
+            }),
+            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
+          };
+        }
+        if (t.kind === 'nested') {
+          const curMax = Math.max(1, ...t.groups.map((g) => g.replicates.length));
+          if (curMax <= 1) return t;
+          const removedIdx = curMax - 1;
+          return {
+            ...t,
+            groups: t.groups.map((g) =>
+              g.replicates.length > 1 ? { ...g, replicates: g.replicates.slice(0, -1) } : g,
+            ),
+            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
+          };
+        }
+        return t;
+      },
+      'Removed replicate subcolumn',
+    );
+    s.notify(table.kind === 'nested' ? 'Removed last donor subcolumn' : 'Removed last replicate subcolumn');
+  };
+
+  const deleteRow = (rowIdx: number) => {
+    if (readOnly) return;
+    if (rowCount <= 1) {
+      s.notify('Table must keep at least 1 row');
+      return;
+    }
+    const spliceAt = <T,>(arr: T[]): T[] =>
+      rowIdx < arr.length ? [...arr.slice(0, rowIdx), ...arr.slice(rowIdx + 1)] : arr;
+    const remapExclusions = (exclusions: CellExclusion[]): CellExclusion[] =>
+      exclusions
+        .filter((ex) => ex.cellRef.rowIndex !== rowIdx)
+        .map((ex) =>
+          ex.cellRef.rowIndex > rowIdx
+            ? { ...ex, cellRef: { ...ex.cellRef, rowIndex: ex.cellRef.rowIndex - 1 } }
+            : ex,
+        );
+
+    s.updateTable(
+      table.id,
+      (t) => {
+        const nextEx = remapExclusions(t.exclusions);
+        switch (t.kind) {
+          case 'xy':
+            return {
+              ...t,
+              xValues: spliceAt(t.xValues),
+              series: t.series.map((ser) => ({
+                ...ser,
+                subcolumns: ser.subcolumns.map(spliceAt),
+              })),
+              exclusions: nextEx,
+            };
+          case 'column':
+            return {
+              ...t,
+              columns: t.columns.map((c) => ({ ...c, values: spliceAt(c.values) })),
+              exclusions: nextEx,
+            };
+          case 'grouped':
+            return {
+              ...t,
+              rowLabels: spliceAt(t.rowLabels),
+              groups: t.groups.map((g) => ({
+                ...g,
+                subcolumns: g.subcolumns.map(spliceAt),
+              })),
+              exclusions: nextEx,
+            };
+          case 'nested':
+            return {
+              ...t,
+              groups: t.groups.map((g) => ({
+                ...g,
+                replicates: g.replicates.map((r) => ({ ...r, values: spliceAt(r.values) })),
+              })),
+              exclusions: nextEx,
+            };
+          case 'contingency':
+            return {
+              ...t,
+              rowLabels: spliceAt(t.rowLabels),
+              columns: t.columns.map((c) => ({ ...c, counts: spliceAt(c.counts) })),
+              exclusions: nextEx,
+            };
+          case 'survival':
+            return {
+              ...t,
+              arms: t.arms.map((a) => ({
+                ...a,
+                times: spliceAt(a.times),
+                status: spliceAt(a.status),
+              })),
+              exclusions: nextEx,
+            };
+          case 'parts_of_whole':
+            return {
+              ...t,
+              slices: spliceAt(t.slices),
+              exclusions: nextEx,
+            };
+          case 'multiple_variables':
+            return {
+              ...t,
+              columns: t.columns.map((c) => ({ ...c, values: spliceAt(c.values) })),
+              exclusions: nextEx,
+            };
+        }
+      },
+      `Deleted row R${rowIdx + 1}`,
+    );
+    setSelected((prev) => ({ row: Math.max(0, Math.min(prev.row, rowCount - 2)), col: prev.col }));
+    setSelectionAnchor(null);
+    s.notify(`Deleted row R${rowIdx + 1}`);
+  };
+
+  const canDeleteColumnId = (columnId: string): boolean => {
+    if (
+      columnId === '__x__' ||
+      columnId === '__row_label__' ||
+      columnId === '__slice_label__' ||
+      columnId === 'values'
+    ) {
+      return false;
+    }
+    switch (table.kind) {
+      case 'xy':
+        return table.series.length > 1;
+      case 'column':
+        return table.columns.length > 1;
+      case 'grouped':
+        return table.groups.length > 1;
+      case 'nested':
+        return table.groups.length > 1;
+      case 'contingency':
+        return table.columns.length > 1;
+      case 'survival':
+        return table.arms.length > 1;
+      case 'multiple_variables':
+        return table.columns.length > 1;
+      case 'parts_of_whole':
+        return false;
+    }
+  };
+
+  const deleteGroupOrColumn = (columnId: string, label?: string) => {
+    if (readOnly || !canDeleteColumnId(columnId)) {
+      s.notify('Table must keep at least 1 data column/group');
+      return;
+    }
+    s.updateTable(
+      table.id,
+      (t) => {
+        const nextEx = t.exclusions.filter((ex) => ex.cellRef.columnId !== columnId);
+        switch (t.kind) {
+          case 'xy':
+            return { ...t, series: t.series.filter((ser) => ser.id !== columnId), exclusions: nextEx };
+          case 'column':
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+          case 'grouped':
+            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx };
+          case 'nested':
+            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx };
+          case 'contingency':
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+          case 'survival':
+            return { ...t, arms: t.arms.filter((a) => a.id !== columnId), exclusions: nextEx };
+          case 'multiple_variables':
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+          case 'parts_of_whole':
+            return t;
+        }
+      },
+      `Deleted column/group "${label ?? columnId}"`,
+    );
+    setSelectionAnchor(null);
+    s.notify(`Deleted "${label ?? columnId}" — ⌘Z to undo`);
+  };
 
   const setSubcolumnFormat = useCallback(
     (nextFormat: Exclude<SubcolumnFormat, 'mean_ci_n'>) => {
@@ -1284,6 +1986,37 @@ export function DataGrid({
                   <Icon name="plus" size={12} />
                   <span>Col</span>
                 </button>
+              )}
+              {supportsReplicateSubcols && (
+                <>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-ghost sc-btn-sm"
+                    data-testid="grid-add-rep"
+                    title={
+                      table.kind === 'nested'
+                        ? 'Add a biological replicate / donor subcolumn'
+                        : 'Add a replicate subcolumn'
+                    }
+                    onClick={addSubcolumnReplicate}
+                  >
+                    <span>+ Rep</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-ghost sc-btn-sm"
+                    data-testid="grid-remove-rep"
+                    disabled={currentReplicateCount <= 1}
+                    title={
+                      table.kind === 'nested'
+                        ? 'Remove the last donor subcolumn'
+                        : 'Remove the last replicate subcolumn'
+                    }
+                    onClick={removeSubcolumnReplicate}
+                  >
+                    <span>− Rep</span>
+                  </button>
+                </>
               )}
             </>
           )}
@@ -1537,11 +2270,66 @@ export function DataGrid({
                 <th style={{ width: approxColStart * DEFAULT_COL_WIDTH }} />
               )}
               {!shouldVirtCols
-                ? groups.map((g) => (
-                    <th key={g.key} className="sc-grid-th-group" colSpan={g.span}>
-                      {g.title}
-                    </th>
-                  ))
+                ? groups.map((g) => {
+                    const isEditingGrp =
+                      editingHeader?.level === 'group' && editingHeader.key === g.key;
+                    return (
+                      <th
+                        key={g.key}
+                        className="sc-grid-th-group"
+                        colSpan={g.span}
+                        data-testid={`grid-group-header-${g.groupId}`}
+                        title={!readOnly && g.editable ? `${g.title} — double-click to rename` : g.title}
+                        style={!readOnly && g.editable ? { cursor: 'text' } : undefined}
+                        onDoubleClick={(ev) => {
+                          if (readOnly || !g.editable) return;
+                          ev.stopPropagation();
+                          headerEditHandledRef.current = false;
+                          setEditingHeader({
+                            key: g.key,
+                            columnId: g.groupId,
+                            level: 'group',
+                            draft: g.title,
+                          });
+                        }}
+                      >
+                        {isEditingGrp ? (
+                          <input
+                            autoFocus
+                            className="sc-grid-cell-editor text-cell"
+                            data-testid="grid-header-editor"
+                            aria-label={`Rename ${g.title}`}
+                            value={editingHeader.draft}
+                            style={{ width: '100%', height: 20, fontSize: 11.5, fontWeight: 600, textAlign: 'center' }}
+                            onChange={(ev) =>
+                              setEditingHeader({ ...editingHeader, draft: ev.target.value })
+                            }
+                            onBlur={() => {
+                              if (!headerEditHandledRef.current) {
+                                commitHeaderRename();
+                              }
+                            }}
+                            onKeyDown={(ev) => {
+                              ev.stopPropagation();
+                              if (ev.key === 'Enter') {
+                                ev.preventDefault();
+                                headerEditHandledRef.current = true;
+                                commitHeaderRename();
+                                window.requestAnimationFrame(() => focusViewport());
+                              } else if (ev.key === 'Escape') {
+                                ev.preventDefault();
+                                headerEditHandledRef.current = true;
+                                setEditingHeader(null);
+                                window.requestAnimationFrame(() => focusViewport());
+                              }
+                            }}
+                          />
+                        ) : (
+                          g.title
+                        )}
+                      </th>
+                    );
+                  })
                 : columns.slice(approxColStart, approxColEnd).map((c) => (
                     <th key={`vg-${c.key}`} className="sc-grid-th-group">
                       {c.groupTitle}
@@ -1555,19 +2343,74 @@ export function DataGrid({
               {shouldVirtCols && approxColStart > 0 && <th />}
               {columns.slice(approxColStart, approxColEnd).map((col, idxOffset) => {
                 const colIdx = approxColStart + idxOffset;
-                const isActiveCol = colIdx === safeCol;
+                const isActiveCol = colIdx >= selectionBounds.minCol && colIdx <= selectionBounds.maxCol;
+                const canRenameSub =
+                  !readOnly &&
+                  supportsReplicateSubcols &&
+                  col.columnId !== '__x__' &&
+                  col.columnId !== '__row_label__';
+                const isEditingSub =
+                  editingHeader?.level === 'sub' && editingHeader.key === col.key;
                 return (
                   <th
                     key={col.key}
                     className="sc-grid-th-sub"
+                    data-testid={`grid-sub-header-${col.key}`}
+                    title={canRenameSub ? `${col.subTitle} — double-click to rename` : col.subTitle}
                     style={{
                       width: col.width,
                       minWidth: col.width,
                       color: isActiveCol ? 'var(--accent)' : undefined,
                       background: isActiveCol ? 'var(--active)' : undefined,
+                      cursor: canRenameSub ? 'text' : undefined,
+                    }}
+                    onDoubleClick={(ev) => {
+                      if (!canRenameSub) return;
+                      ev.stopPropagation();
+                      headerEditHandledRef.current = false;
+                      setEditingHeader({
+                        key: col.key,
+                        columnId: col.columnId,
+                        subcolumnIndex: col.subcolumnIndex,
+                        level: 'sub',
+                        draft: col.subTitle,
+                      });
                     }}
                   >
-                    {col.subTitle}
+                    {isEditingSub ? (
+                      <input
+                        autoFocus
+                        className="sc-grid-cell-editor text-cell"
+                        data-testid="grid-sub-header-editor"
+                        aria-label={`Rename subcolumn ${col.subTitle}`}
+                        value={editingHeader.draft}
+                        style={{ width: '100%', height: 18, fontSize: 11, textAlign: 'center' }}
+                        onChange={(ev) =>
+                          setEditingHeader({ ...editingHeader, draft: ev.target.value })
+                        }
+                        onBlur={() => {
+                          if (!headerEditHandledRef.current) {
+                            commitHeaderRename();
+                          }
+                        }}
+                        onKeyDown={(ev) => {
+                          ev.stopPropagation();
+                          if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            headerEditHandledRef.current = true;
+                            commitHeaderRename();
+                            window.requestAnimationFrame(() => focusViewport());
+                          } else if (ev.key === 'Escape') {
+                            ev.preventDefault();
+                            headerEditHandledRef.current = true;
+                            setEditingHeader(null);
+                            window.requestAnimationFrame(() => focusViewport());
+                          }
+                        }}
+                      />
+                    ) : (
+                      col.subTitle
+                    )}
                   </th>
                 );
               })}
@@ -1599,6 +2442,12 @@ export function DataGrid({
                       : null;
                     const ex = cellRef ? getActiveExclusion(table, cellRef) : undefined;
                     const isSel = safeRow === r && safeCol === c;
+                    const inRange =
+                      selectionBounds.cellCount > 1 &&
+                      r >= selectionBounds.minRow &&
+                      r <= selectionBounds.maxRow &&
+                      c >= selectionBounds.minCol &&
+                      c <= selectionBounds.maxCol;
                     const isEdit = editing && editing.row === r && editing.col === c;
                     const cellKey = `${r}:${c}`;
                     const errVal = parseErrors[cellKey];
@@ -1620,6 +2469,7 @@ export function DataGrid({
                       col.isText ? 'text-cell' : '',
                       col.isRowTitle ? 'row-title-cell' : '',
                       isSel ? 'selected' : '',
+                      inRange ? 'in-range' : '',
                       ex ? 'excluded' : '',
                       errVal ? 'parse-error' : '',
                       isEmpty && !errVal ? 'empty-cell' : '',
@@ -1632,12 +2482,14 @@ export function DataGrid({
                       <td
                         key={`${r}-${col.key}`}
                         data-cell={`${r}:${c}`}
+                        data-in-range={inRange ? 'true' : undefined}
                         className={cls}
                         style={{
                           width: col.width,
                           minWidth: col.width,
                           height: ROW_HEIGHT,
                           fontVariantNumeric: col.isText ? undefined : 'lining-nums tabular-nums',
+                          background: inRange && !isSel ? 'var(--active)' : undefined,
                         }}
                         title={
                           ex
@@ -1646,15 +2498,28 @@ export function DataGrid({
                               ? `Parse error: "${errVal}"`
                               : undefined
                         }
-                        onMouseDown={() => {
-                          if (isEdit) return;
-                          setSelected({ row: r, col: c });
+                        onMouseDown={(ev) => {
+                          if (isEdit || ev.button !== 0) return;
+                          if (ev.shiftKey) {
+                            setSelectionAnchor((prev) => prev ?? { row: safeRow, col: safeCol });
+                            setSelected({ row: r, col: c });
+                          } else {
+                            setSelectionAnchor(null);
+                            setSelected({ row: r, col: c });
+                            isDraggingRangeRef.current = true;
+                          }
                           setContextMenu(null);
                           setMoreMenuPos(null);
                           setSubcolMenuPos(null);
                         }}
+                        onMouseEnter={() => {
+                          if (!isDraggingRangeRef.current || editing) return;
+                          setSelectionAnchor((prev) => prev ?? { row: safeRow, col: safeCol });
+                          setSelected({ row: r, col: c });
+                        }}
                         onDoubleClick={() => {
                           if (!readOnly) {
+                            setSelectionAnchor(null);
                             beginEdit(r, c, raw === null ? '' : String(raw));
                           }
                         }}
@@ -1680,6 +2545,9 @@ export function DataGrid({
                               }
                             }}
                             onKeyDown={(ev) => {
+                              if (ev.key === '?') {
+                                ev.stopPropagation();
+                              }
                               if (ev.key === 'Enter') {
                                 ev.preventDefault();
                                 editHandledRef.current = true;
@@ -1889,6 +2757,61 @@ export function DataGrid({
               <div className="sc-popover-sep" />
             </>
           )}
+          {!readOnly && (
+            <>
+              {supportsReplicateSubcols && (
+                <>
+                  <button
+                    type="button"
+                    className="sc-context-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      addSubcolumnReplicate();
+                    }}
+                  >
+                    <span>+ Add Replicate Subcolumn</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sc-context-item"
+                    disabled={currentReplicateCount <= 1}
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      removeSubcolumnReplicate();
+                    }}
+                  >
+                    <span>− Remove Replicate Subcolumn</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="sc-context-item danger"
+                data-testid="grid-delete-row-menu"
+                disabled={rowCount <= 1}
+                onClick={() => {
+                  setMoreMenuPos(null);
+                  deleteRow(safeRow);
+                }}
+              >
+                <span>Delete Selected Row (R{safeRow + 1})</span>
+              </button>
+              {activeColDesc && canDeleteColumnId(activeColDesc.columnId) && (
+                <button
+                  type="button"
+                  className="sc-context-item danger"
+                  data-testid="grid-delete-col-menu"
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    deleteGroupOrColumn(activeColDesc.columnId, activeColDesc.groupTitle);
+                  }}
+                >
+                  <span>Delete Column "{activeColDesc.groupTitle}"</span>
+                </button>
+              )}
+              <div className="sc-popover-sep" />
+            </>
+          )}
           <button
             type="button"
             className="sc-context-item"
@@ -1962,7 +2885,7 @@ export function DataGrid({
                     }}
                   >
                     <span>Exclude Point…</span>
-                    <span className="sc-badge sc-badge-warn">Outlier</span>
+                    <span className="sc-badge sc-badge-warn">⌘E</span>
                   </button>
                 )}
                 {!readOnly && col.excludable && existingEx && (
@@ -1976,31 +2899,67 @@ export function DataGrid({
                     }}
                   >
                     <span>Restore Point</span>
-                    <span className="sc-badge sc-badge-success">Include</span>
+                    <span className="sc-badge sc-badge-success">⌘E</span>
                   </button>
                 )}
                 <button
                   type="button"
                   className="sc-context-item"
                   onClick={() => {
-                    void copyToClipboard(rawVal === null ? '' : String(rawVal));
-                    s.notify('Copied cell value');
+                    if (selectionBounds.cellCount > 1) {
+                      copySelectedRange();
+                    } else {
+                      void copyToClipboard(rawVal === null ? '' : String(rawVal));
+                      s.notify('Copied cell value');
+                    }
                     setContextMenu(null);
                   }}
                 >
-                  <span>Copy Value</span>
+                  <span>{selectionBounds.cellCount > 1 ? `Copy ${selectionBounds.cellCount} Cells` : 'Copy Value'}</span>
                 </button>
                 {!readOnly && (
-                  <button
-                    type="button"
-                    className="sc-context-item danger"
-                    onClick={() => {
-                      commitCellEdit(contextMenu.row, contextMenu.col, '');
-                      setContextMenu(null);
-                    }}
-                  >
-                    <span>Clear Cell</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="sc-context-item danger"
+                      onClick={() => {
+                        if (selectionBounds.cellCount > 1) {
+                          clearSelectedRange();
+                        } else {
+                          commitCellEdit(contextMenu.row, contextMenu.col, '');
+                        }
+                        setContextMenu(null);
+                      }}
+                    >
+                      <span>{selectionBounds.cellCount > 1 ? `Clear ${selectionBounds.cellCount} Cells` : 'Clear Cell'}</span>
+                    </button>
+                    <div className="sc-popover-sep" />
+                    <button
+                      type="button"
+                      className="sc-context-item danger"
+                      data-testid="ctx-delete-row"
+                      disabled={rowCount <= 1}
+                      onClick={() => {
+                        deleteRow(contextMenu.row);
+                        setContextMenu(null);
+                      }}
+                    >
+                      <span>Delete Row R{contextMenu.row + 1}</span>
+                    </button>
+                    {canDeleteColumnId(col.columnId) && (
+                      <button
+                        type="button"
+                        className="sc-context-item danger"
+                        data-testid="ctx-delete-col"
+                        onClick={() => {
+                          deleteGroupOrColumn(col.columnId, col.groupTitle);
+                          setContextMenu(null);
+                        }}
+                      >
+                        <span>Delete Group "{col.groupTitle}"</span>
+                      </button>
+                    )}
+                  </>
                 )}
               </>
             );

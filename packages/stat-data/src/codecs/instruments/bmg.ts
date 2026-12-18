@@ -28,7 +28,7 @@ import {
 } from '../csv.js';
 import {
   decodeInstrumentText,
-  inferReplicateGroupName,
+  groupSampleLabels,
   isZipBytes,
   slugifyInstrumentId,
   type InstrumentAdapter,
@@ -146,7 +146,7 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
   }
 
   const delim = detectCsvDelimiter(text);
-  const rawLines = text.split(/\r?\n/);
+  const rawLines = text.split(/\r\n|\r|\n/);
   const sampleGrid = rawLines
     .slice(0, 80)
     .filter((l) => l.trim() !== '')
@@ -331,11 +331,13 @@ export function parseBmgExport(
   if (parsed.wellTable && parsed.dataMatrices.length === 0) {
     // Well Table mode: rows = channels, groups = Content conditions, subcolumns = replicate wells
     const wt = parsed.wellTable;
+    const wtGrouping = groupSampleLabels(wt.rows.map((row) => row.content));
     const groupOrder: string[] = [];
     const groupRows = new Map<string, BmgWellRow[]>();
 
-    for (const row of wt.rows) {
-      const grp = inferReplicateGroupName(row.content);
+    for (let ri = 0; ri < wt.rows.length; ri++) {
+      const row = wt.rows[ri];
+      const grp = wtGrouping.groupOfIndex[ri] || row.content;
       if (!groupRows.has(grp)) {
         groupOrder.push(grp);
         groupRows.set(grp, []);
@@ -406,20 +408,26 @@ export function parseBmgExport(
 
     if (parsed.contentMatrix) {
       const contentMat = parsed.contentMatrix;
-      const groupOrder: string[] = [];
-      const groupCoordMap = new Map<string, Array<{ rIdx: number; cIdx: number; well: string }>>();
+      const cellEntries: Array<{ rIdx: number; cIdx: number; well: string; rawLabel: string }> = [];
 
       for (let c = 0; c < firstMatrix.colLabels.length; c++) {
         for (let r = 0; r < firstMatrix.rowLabels.length; r++) {
-          const rawLabel = contentMat.rawCells[r]?.[c] ?? '';
-          const grpName = rawLabel ? inferReplicateGroupName(rawLabel) : `Col ${firstMatrix.colLabels[c]}`;
+          const rawLabel = (contentMat.rawCells[r]?.[c] ?? '').trim() || `Col ${firstMatrix.colLabels[c]}`;
           const well = `${firstMatrix.rowLabels[r]}${firstMatrix.colLabels[c]}`;
-          if (!groupCoordMap.has(grpName)) {
-            groupOrder.push(grpName);
-            groupCoordMap.set(grpName, []);
-          }
-          groupCoordMap.get(grpName)!.push({ rIdx: r, cIdx: c, well });
+          cellEntries.push({ rIdx: r, cIdx: c, well, rawLabel });
         }
+      }
+      const matGrouping = groupSampleLabels(cellEntries.map((e) => e.rawLabel));
+      const groupOrder: string[] = [];
+      const groupCoordMap = new Map<string, Array<{ rIdx: number; cIdx: number; well: string }>>();
+      for (let idx = 0; idx < cellEntries.length; idx++) {
+        const entry = cellEntries[idx];
+        const grpName = matGrouping.groupOfIndex[idx] || entry.rawLabel;
+        if (!groupCoordMap.has(grpName)) {
+          groupOrder.push(grpName);
+          groupCoordMap.set(grpName, []);
+        }
+        groupCoordMap.get(grpName)!.push({ rIdx: entry.rIdx, cIdx: entry.cIdx, well: entry.well });
       }
 
       const maxRep = Math.max(1, ...[...groupCoordMap.values()].map((arr) => arr.length));

@@ -52,10 +52,10 @@ const STD_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 export function detectCsvDelimiter(text: string): CsvDelimiter {
   const sampleLines = text
     .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0)
-    .slice(0, 15);
+    .slice(0, 60);
 
   if (sampleLines.length === 0) return ',';
 
@@ -63,17 +63,46 @@ export function detectCsvDelimiter(text: string): CsvDelimiter {
   let bestDelim: CsvDelimiter = ',';
   let bestScore = -1;
 
-  for (const delim of candidates) {
-    const counts = sampleLines.map((line) => countUnquoted(line, delim));
+  const scoreLines = (lines: string[], delim: CsvDelimiter): number => {
+    const counts = lines.map((line) =>
+      delim === ',' ? countUnquotedCommasExcludingEuroDecimals(line) : countUnquoted(line, delim),
+    );
     const nonZero = counts.filter((c) => c > 0);
-    if (nonZero.length === 0) continue;
-    const avg = nonZero.reduce((a, b) => a + b, 0) / sampleLines.length;
-    const first = counts[0];
-    const consistency =
-      counts.filter((c) => c === first && c > 0).length / sampleLines.length;
+    if (nonZero.length === 0) return -1;
+    const avg = nonZero.reduce((a, b) => a + b, 0) / lines.length;
+    // Use modal non-zero delimiter count so leading metadata lines do not penalize consistency
+    const freq = new Map<number, number>();
+    let modeCount = 0;
+    for (const c of nonZero) {
+      const next = (freq.get(c) ?? 0) + 1;
+      freq.set(c, next);
+      if (next > modeCount) modeCount = next;
+    }
+    const consistency = modeCount / lines.length;
     // Slight preference for tab and comma when scores tie
     const tieBonus = delim === '\t' ? 0.05 : delim === ',' ? 0.03 : 0;
-    const score = avg * (0.4 + 0.6 * consistency) + tieBonus;
+    // Bonus when splitting by `;` or `\t` reveals European decimal-comma numbers
+    let euroBonus = 0;
+    if (delim === ';' || delim === '\t') {
+      let euroCells = 0;
+      for (const line of lines) {
+        if (countUnquoted(line, delim) === 0) continue;
+        for (const f of splitUnquotedFields(line, delim)) {
+          if (EURO_DECIMAL_RE.test(f.trim())) euroCells++;
+        }
+      }
+      if (euroCells >= 2) euroBonus = 0.5;
+    }
+    return avg * (0.4 + 0.6 * consistency) + tieBonus + euroBonus;
+  };
+
+  // When a file has leading metadata lines, the actual table appears in the trailing lines of the window.
+  const tailLines = sampleLines.length > 12 ? sampleLines.slice(-10) : sampleLines;
+
+  for (const delim of candidates) {
+    const fullScore = scoreLines(sampleLines, delim);
+    const tailScore = tailLines === sampleLines ? fullScore : scoreLines(tailLines, delim);
+    const score = tailLines === sampleLines ? fullScore : Math.max(fullScore, tailScore * 1.15);
     if (score > bestScore) {
       bestScore = score;
       bestDelim = delim;
@@ -98,6 +127,48 @@ function countUnquoted(line: string, delim: string): number {
     }
   }
   return count;
+}
+
+function splitUnquotedFields(line: string, delim: string): string[] {
+  const fields: string[] = [];
+  let inQuotes = false;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && ch === delim) {
+      fields.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  fields.push(line.slice(start));
+  return fields;
+}
+
+/**
+ * Count unquoted commas while ignoring decimal commas inside European-formatted numbers
+ * (e.g., `0,452;0,812;1,234` or `1,1\t2,2`) when `;` or `\t` is also present on the line.
+ */
+function countUnquotedCommasExcludingEuroDecimals(line: string): number {
+  const rawCommas = countUnquoted(line, ',');
+  if (rawCommas === 0) return 0;
+  const altDelim =
+    countUnquoted(line, ';') > 0 ? ';' : countUnquoted(line, '\t') > 0 ? '\t' : null;
+  if (!altDelim) return rawCommas;
+  const fields = splitUnquotedFields(line, altDelim);
+  let euroDecimalCommas = 0;
+  for (const field of fields) {
+    const trimmed = field.trim();
+    if (EURO_DECIMAL_RE.test(trimmed)) {
+      euroDecimalCommas++;
+    }
+  }
+  return Math.max(0, rawCommas - euroDecimalCommas);
 }
 
 /** Detect whether numeric cells use European decimal comma (`,` instead of `.`). */
@@ -1130,6 +1201,50 @@ export function serializeTableToTidyCsv(
 ): string {
   switch (table.kind) {
     case 'xy': {
+      if (table.subcolumnFormat && table.subcolumnFormat !== 'replicates') {
+        const errHeader =
+          table.subcolumnFormat === 'mean_sem_n'
+            ? 'sem'
+            : table.subcolumnFormat === 'mean_ci_n'
+              ? 'ci_error'
+              : 'sd';
+        const isAsymCi =
+          table.subcolumnFormat === 'mean_ci_n' &&
+          table.series.some((s) => s.subcolumns.length >= 4);
+        const headers = isAsymCi
+          ? ['x', 'series', 'mean', 'ci_lower', 'ci_upper', 'n', 'excluded']
+          : ['x', 'series', 'mean', errHeader, 'n', 'excluded'];
+        const rows: Array<Array<string | number | null>> = [];
+        for (const s of table.series) {
+          for (let r = 0; r < table.xValues.length; r++) {
+            const x = table.xValues[r];
+            const mean = s.subcolumns[0]?.[r];
+            if (x === null || mean === null || mean === undefined) continue;
+            const ex = isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            if (isAsymCi) {
+              rows.push([
+                x,
+                s.name,
+                mean,
+                s.subcolumns[1]?.[r] ?? null,
+                s.subcolumns[2]?.[r] ?? null,
+                s.subcolumns[3]?.[r] ?? null,
+                ex ? 'true' : 'false',
+              ]);
+            } else {
+              rows.push([
+                x,
+                s.name,
+                mean,
+                s.subcolumns[1]?.[r] ?? null,
+                s.subcolumns[2]?.[r] ?? null,
+                ex ? 'true' : 'false',
+              ]);
+            }
+          }
+        }
+        return serializeCsvGrid(headers, rows, options);
+      }
       const headers = ['x', 'series', 'replicate', 'y', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const s of table.series) {
@@ -1162,6 +1277,49 @@ export function serializeTableToTidyCsv(
     }
 
     case 'grouped': {
+      if (table.subcolumnFormat && table.subcolumnFormat !== 'replicates') {
+        const errHeader =
+          table.subcolumnFormat === 'mean_sem_n'
+            ? 'sem'
+            : table.subcolumnFormat === 'mean_ci_n'
+              ? 'ci_error'
+              : 'sd';
+        const isAsymCi =
+          table.subcolumnFormat === 'mean_ci_n' &&
+          table.groups.some((g) => g.subcolumns.length >= 4);
+        const headers = isAsymCi
+          ? ['row_factor', 'col_factor', 'mean', 'ci_lower', 'ci_upper', 'n', 'excluded']
+          : ['row_factor', 'col_factor', 'mean', errHeader, 'n', 'excluded'];
+        const rows: Array<Array<string | number | null>> = [];
+        for (const g of table.groups) {
+          for (let r = 0; r < table.rowLabels.length; r++) {
+            const mean = g.subcolumns[0]?.[r];
+            if (mean === null || mean === undefined) continue;
+            const ex = isCellExcluded(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
+            if (isAsymCi) {
+              rows.push([
+                table.rowLabels[r],
+                g.name,
+                mean,
+                g.subcolumns[1]?.[r] ?? null,
+                g.subcolumns[2]?.[r] ?? null,
+                g.subcolumns[3]?.[r] ?? null,
+                ex ? 'true' : 'false',
+              ]);
+            } else {
+              rows.push([
+                table.rowLabels[r],
+                g.name,
+                mean,
+                g.subcolumns[1]?.[r] ?? null,
+                g.subcolumns[2]?.[r] ?? null,
+                ex ? 'true' : 'false',
+              ]);
+            }
+          }
+        }
+        return serializeCsvGrid(headers, rows, options);
+      }
       const headers = ['row_factor', 'col_factor', 'subject', 'value', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const g of table.groups) {

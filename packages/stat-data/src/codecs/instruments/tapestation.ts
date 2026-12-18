@@ -170,14 +170,21 @@ function findSummaryCsvHeader(rows: readonly string[][]): {
 
     const hasRine = headers.some((h) => /^rine$/i.test(h) || /\brine\b/i.test(h));
     const hasDin = headers.some((h) => /^din$/i.test(h) || /\bdin\b/i.test(h));
+    const hasWell = headers.some((h) => /^well(?:\s*(?:id|number|pos(?:ition)?))?$/i.test(h));
     const hasSampleDesc = headers.some((h) => /sample\s*description/i.test(h));
-    const hasConc = headers.some((h) => /conc\.?\s*\[?(?:ng|pg)\/[uµ]l\]?/i.test(h));
+    const hasConc = headers.some((h) => /conc\.?\s*\[?(?:ng|pg)\/[uµμ]l\]?/i.test(h));
     const hasMolarity = headers.some((h) => /region\s*molarity|molarity\s*\[?(?:nmol\/l|nm|pm)/i.test(h));
     const hasAvgSize = headers.some((h) => /average\s*size\s*\[?bp\]?|%\s*integrated\s*area|28s\/18s/i.test(h));
+    const hasAlertOrObs = headers.some((h) => /^(?:alert|observations?)$/i.test(h));
 
-    if (hasRine || hasDin || (hasSampleDesc && (hasConc || hasMolarity || hasAvgSize))) {
+    const companionCues = [hasSampleDesc, hasConc, hasMolarity, hasAvgSize, hasWell, hasAlertOrObs].filter(Boolean).length;
+    if (
+      hasRine ||
+      (hasDin && companionCues >= 1) ||
+      (hasSampleDesc && (hasConc || hasMolarity || hasAvgSize))
+    ) {
       const cues = [hasRine || hasDin, hasSampleDesc, hasConc, hasMolarity, hasAvgSize].filter(Boolean).length;
-      if (cues >= 2 || hasRine || hasDin) {
+      if (cues >= 2 || hasRine) {
         return {
           rowIndex: r,
           headers,
@@ -190,7 +197,10 @@ function findSummaryCsvHeader(rows: readonly string[][]): {
   return null;
 }
 
-function findTraceCsvHeader(rows: readonly string[][]): {
+function findTraceCsvHeader(
+  rows: readonly string[][],
+  delim: ',' | '\t' | ';',
+): {
   rowIndex: number;
   headers: string[];
   sizeUnit: string;
@@ -208,11 +218,12 @@ function findTraceCsvHeader(rows: readonly string[][]): {
     if (traceCols.length === 0) continue;
 
     const hasFuCue = traceCols.some((h) => /\[\s*fu\s*\]|\(\s*fu\s*\)|\bfu\b|fluorescence/i.test(h));
+    const decSep = detectDecimalSeparator(rows.slice(r + 1, r + 40), delim);
     // Verify following row has numeric X and numeric Y
     const nextRow = rows[r + 1];
     if (!nextRow) continue;
-    const x0 = parseLocaleNumber(nextRow[0], '.');
-    const y0 = parseLocaleNumber(nextRow[1], '.');
+    const x0 = parseLocaleNumber(nextRow[0], decSep);
+    const y0 = parseLocaleNumber(nextRow[1], decSep);
     if (x0 !== null && y0 !== null) {
       return {
         rowIndex: r,
@@ -234,9 +245,14 @@ function detectTapeStationInternal(
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  // 1. XML mode
+  // 1. XML mode — require specific TapeStation tags (never hijack generic `<SampleDescription>` XML)
   if (trimmed.startsWith('<')) {
-    if (/<(RINe|DIN|ScreenTape|TapeStation|RegionMolarity|SampleDescription)\b/i.test(trimmed)) {
+    const hasSpecificTag = /<(RINe|DIN|ScreenTape|TapeStation|RegionMolarity)\b/i.test(trimmed);
+    const hasSampleDescCombo =
+      /<SampleDescription\b/i.test(trimmed) &&
+      /<Sample\b/i.test(trimmed) &&
+      /<(WellNumber|Concentration|AverageSize|AssayName)\b/i.test(trimmed);
+    if ((hasSpecificTag || hasSampleDescCombo) && /<Sample\b/i.test(trimmed)) {
       const metricLabel: 'RINe' | 'DIN' = /<DIN\b/i.test(trimmed) && !/<RINe\b/i.test(trimmed) ? 'DIN' : 'RINe';
       let confidence = 0.95;
       if (filename && /tapestation|screentape/i.test(filename)) confidence = 0.98;
@@ -272,7 +288,7 @@ function detectTapeStationInternal(
   }
 
   // 3. Electropherogram Trace CSV mode (Size [bp|nt] + FU columns)
-  const traceHdr = findTraceCsvHeader(rows);
+  const traceHdr = findTraceCsvHeader(rows, delim);
   if (traceHdr) {
     let confidence = traceHdr.hasFuCue ? 0.95 : 0.87;
     if (filename && /tapestation|electropherogram|trace/i.test(filename)) {
@@ -289,7 +305,7 @@ function detectTapeStationInternal(
   }
 
   // 4. Native Agilent TapeStation `_Electropherogram.csv` (Well: Label columns, no Size column)
-  const wellTraceHdr = findWellTraceCsvHeader(rows);
+  const wellTraceHdr = findWellTraceCsvHeader(rows, filename);
   if (wellTraceHdr) {
     let confidence = wellTraceHdr.hasLadder ? 0.96 : 0.92;
     if (filename && /tapestation|electropherogram|screentape/i.test(filename)) {
@@ -307,22 +323,29 @@ function detectTapeStationInternal(
   return null;
 }
 
-function findWellTraceCsvHeader(rows: readonly string[][]): {
+function findWellTraceCsvHeader(
+  rows: readonly string[][],
+  filename?: string,
+): {
   rowIndex: number;
   headers: string[];
   wellColCount: number;
   hasLadder: boolean;
 } | null {
   const limit = Math.min(rows.length, 15);
+  const filenameCue = Boolean(filename && /tapestation|electropherogram|screentape/i.test(filename));
   for (let r = 0; r < limit; r++) {
     const headers = rows[r].map((c) => c.trim());
     if (headers.length < 2) continue;
 
     let wellColCount = 0;
     let hasLadder = false;
+    const rowLetters = new Set<string>();
     for (const h of headers) {
       if (WELL_TRACE_HEADER_RE.test(h)) {
         wellColCount++;
+        const m = /^([A-P])\d{1,2}\s*:/i.exec(h);
+        if (m) rowLetters.add(m[1].toUpperCase());
         if (/^EL\d+\s*:/i.test(h) || /electronic\s+ladder/i.test(h)) {
           hasLadder = true;
         }
@@ -330,18 +353,28 @@ function findWellTraceCsvHeader(rows: readonly string[][]): {
     }
     if (wellColCount < 2) continue;
 
-    // Verify following row has >= 2 finite numeric fluorescence readings
-    const nextRow = rows[r + 1];
-    if (!nextRow) continue;
-    let numCount = 0;
-    for (let c = 0; c < Math.min(headers.length, nextRow.length); c++) {
-      if (parseLocaleNumber(nextRow[c], '.') !== null || parseLocaleNumber(nextRow[c], ',') !== null) {
-        numCount++;
+    // Count numeric fluorescence rows below header; real electropherograms have dense trace scans
+    // (avoid hijacking small tables like `P1: Control, P2: DrugA, P3: DrugB`)
+    let numericTraceRows = 0;
+    for (let dr = r + 1; dr < rows.length; dr++) {
+      const dataRow = rows[dr];
+      if (!dataRow || dataRow.every((c) => c.trim() === '')) continue;
+      let numCount = 0;
+      for (let c = 0; c < Math.min(headers.length, dataRow.length); c++) {
+        if (parseLocaleNumber(dataRow[c], '.') !== null || parseLocaleNumber(dataRow[c], ',') !== null) {
+          numCount++;
+        }
       }
+      if (numCount >= 2) numericTraceRows++;
     }
-    if (numCount >= 2) {
-      return { rowIndex: r, headers, wellColCount, hasLadder };
+    if (numericTraceRows < 2) continue;
+    // Without an Electronic Ladder or TapeStation filename cue, require >= 10 scan rows
+    // (or non-P well letters with >= 5 scan rows) so generic `P1: Control, P2: DrugA` CSVs are never hijacked
+    const allP = rowLetters.size === 1 && rowLetters.has('P');
+    if (!hasLadder && !filenameCue && (numericTraceRows < 10 || (allP && numericTraceRows < 25))) {
+      continue;
     }
+    return { rowIndex: r, headers, wellColCount, hasLadder };
   }
   return null;
 }
@@ -375,6 +408,8 @@ interface TapeStationSummaryRow {
   alertText: string;
   observations: string;
   isAlertFlagged: boolean;
+  isConcFlagged: boolean;
+  isMolarityFlagged: boolean;
 }
 
 function findCol(headers: readonly string[], patterns: readonly RegExp[]): number {
@@ -407,6 +442,15 @@ function getChildTextCI(el: XmlElement, candidates: readonly string[]): string {
   return '';
 }
 
+function parseXmlNumber(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/.test(s)) {
+    return parseLocaleNumber(s, ',');
+  }
+  return parseLocaleNumber(s, '.');
+}
+
 function parseTapeStationSummaryXml(xmlText: string): {
   metricLabel: 'RINe' | 'DIN';
   concUnit: string;
@@ -415,6 +459,19 @@ function parseTapeStationSummaryXml(xmlText: string): {
 } {
   const root = parseXml(xmlText);
   const sampleEls = collectElementsByTagCI(root, 'sample');
+  const assayNameText = collectElementsByTagCI(root, 'assayname')
+    .map((e) => e.text.trim())
+    .join(' ');
+  const unitsText = collectElementsByTagCI(root, 'concentrationunit')
+    .concat(collectElementsByTagCI(root, 'units'))
+    .map((e) => e.text.trim())
+    .join(' ');
+  const isHighSensitivity =
+    /\b(?:high\s*sensitivity|hs\s*(?:rna|d\d+|dna|screentape))\b/i.test(assayNameText) ||
+    /pg\/[uµμ]l/i.test(unitsText);
+  const concUnit = /pg\/[uµμ]l/i.test(unitsText) || isHighSensitivity ? 'pg/µL' : 'ng/µL';
+  const molarityUnit = /pmol\/l|\bpm\b/i.test(unitsText) ? 'pmol/L' : 'nmol/L';
+
   const rows: TapeStationSummaryRow[] = [];
   let hasDin = false;
   let hasRine = false;
@@ -436,10 +493,10 @@ function parseTapeStationSummaryXml(xmlText: string): {
     if (rineStr) hasRine = true;
     if (dinStr) hasDin = true;
     const integrityRaw = rineStr || dinStr;
-    const integrity = parseLocaleNumber(integrityRaw, '.');
+    const integrity = parseXmlNumber(integrityRaw);
 
     const concRaw = getChildTextCI(el, ['Concentration', 'Conc', 'RegionConcentration']);
-    const conc = parseLocaleNumber(concRaw, '.');
+    const conc = parseXmlNumber(concRaw);
 
     let molRaw = getChildTextCI(el, ['RegionMolarity', 'Molarity']);
     if (!molRaw) {
@@ -448,16 +505,23 @@ function parseTapeStationSummaryXml(xmlText: string): {
         molRaw = getChildTextCI(regions[0], ['Molarity', 'RegionMolarity']);
       }
     }
-    const molarity = parseLocaleNumber(molRaw, '.');
+    const molarity = parseXmlNumber(molRaw);
 
     const sizeRaw = getChildTextCI(el, ['AverageSize', 'Size']);
-    const avgSize = parseLocaleNumber(sizeRaw, '.');
+    const avgSize = parseXmlNumber(sizeRaw);
 
+    const generalAlert = ALERT_FLAG_RE.test(alert) || ALERT_FLAG_RE.test(obs);
     const isAlertFlagged =
-      ALERT_FLAG_RE.test(alert) ||
-      ALERT_FLAG_RE.test(obs) ||
+      generalAlert ||
       ALERT_FLAG_RE.test(concRaw) ||
       (integrity === null && integrityRaw !== '');
+    // Decouple integrity-only missing RINe/DIN from wiping valid finite Concentration / Molarity
+    const isConcFlagged =
+      ALERT_FLAG_RE.test(concRaw) ||
+      (conc === null && (generalAlert || concRaw !== ''));
+    const isMolarityFlagged =
+      ALERT_FLAG_RE.test(molRaw) ||
+      (molarity === null && (generalAlert || molRaw !== ''));
 
     rows.push({
       well,
@@ -469,13 +533,15 @@ function parseTapeStationSummaryXml(xmlText: string): {
       alertText: alert,
       observations: obs,
       isAlertFlagged,
+      isConcFlagged,
+      isMolarityFlagged,
     });
   }
 
   return {
     metricLabel: hasDin && !hasRine ? 'DIN' : 'RINe',
-    concUnit: 'ng/µL',
-    molarityUnit: 'nmol/L',
+    concUnit,
+    molarityUnit,
     rows,
   };
 }
@@ -501,7 +567,7 @@ function parseTapeStationSummaryCsv(
   const wellCol = findCol(headers, [/^well$/i, /^well\s*id$/i, /^pos/i]);
   const descCol = findCol(headers, [/^sample\s*description$/i, /^sample\s*name$/i, /^sample$/i, /^comment$/i]);
   const intCol = findCol(headers, [/^rine$/i, /^din$/i, /\brine\b/i, /\bdin\b/i]);
-  const concCol = findCol(headers, [/conc\.?\s*\[?(?:ng|pg)\/[uµ]l\]?/i, /^conc/i]);
+  const concCol = findCol(headers, [/conc\.?\s*\[?(?:ng|pg)\/[uµμ]l\]?/i, /^conc/i]);
   const molCol = findCol(headers, [/region\s*molarity/i, /molarity/i]);
   const sizeCol = findCol(headers, [/average\s*size/i, /^size/i]);
   const alertCol = findCol(headers, [/^alert/i, /^flag$/i]);
@@ -541,11 +607,18 @@ function parseTapeStationSummaryCsv(
     const molarity = parseLocaleNumber(molRaw, decSep);
     const avgSize = parseLocaleNumber(sizeRaw, decSep);
 
+    const generalAlert = ALERT_FLAG_RE.test(alertText) || ALERT_FLAG_RE.test(observations);
     const isAlertFlagged =
-      ALERT_FLAG_RE.test(alertText) ||
-      ALERT_FLAG_RE.test(observations) ||
+      generalAlert ||
       ALERT_FLAG_RE.test(concRaw) ||
       (intCol >= 0 && integrity === null && intRaw !== '');
+    // Decouple missing RINe/DIN integrity alerts from wiping valid finite Concentration / Molarity cells
+    const isConcFlagged =
+      ALERT_FLAG_RE.test(concRaw) ||
+      (concCol >= 0 && conc === null && (generalAlert || concRaw !== ''));
+    const isMolarityFlagged =
+      ALERT_FLAG_RE.test(molRaw) ||
+      (molCol >= 0 && molarity === null && (generalAlert || molRaw !== ''));
 
     rows.push({
       well,
@@ -557,6 +630,8 @@ function parseTapeStationSummaryCsv(
       alertText,
       observations,
       isAlertFlagged,
+      isConcFlagged,
+      isMolarityFlagged,
     });
   }
 
@@ -585,10 +660,17 @@ function buildSummaryWorkspace(
   const intMap = new Map<string, { id: string; name: string; values: CellValue[]; sampleNames: string[] }>();
   const concMap = new Map<string, { id: string; name: string; values: CellValue[] }>();
   const molMap = new Map<string, { id: string; name: string; values: CellValue[] }>();
+  const usedIds = new Set<string>();
 
   for (let gi = 0; gi < groupsOrder.length; gi++) {
     const g = groupsOrder[gi];
-    const colId = grouping.grouped ? `col-${slugifyInstrumentId(g, `g-${gi + 1}`)}` : 'col-samples';
+    const baseId = grouping.grouped ? `col-${slugifyInstrumentId(g, `g-${gi + 1}`)}` : 'col-samples';
+    let colId = baseId;
+    let suffix = 2;
+    while (usedIds.has(colId)) {
+      colId = `${baseId}-${suffix++}`;
+    }
+    usedIds.add(colId);
     const colName = grouping.grouped ? g : 'Measured Samples';
     intMap.set(g, { id: colId, name: colName, values: [], sampleNames: [] });
     concMap.set(g, { id: colId, name: colName, values: [] });
@@ -607,10 +689,10 @@ function buildSummaryWorkspace(
 
     iBucket.values.push(rec.isAlertFlagged ? null : rec.integrity);
     iBucket.sampleNames.push(rec.sampleName);
-    concMap.get(grp)!.values.push(rec.isAlertFlagged ? null : rec.conc);
-    molMap.get(grp)!.values.push(rec.isAlertFlagged ? null : rec.molarity);
+    concMap.get(grp)!.values.push(rec.isConcFlagged ? null : rec.conc);
+    molMap.get(grp)!.values.push(rec.isMolarityFlagged ? null : rec.molarity);
 
-    if (rec.isAlertFlagged) {
+    if (rec.isAlertFlagged || rec.isConcFlagged) {
       exCounter++;
       const detail = rec.observations || rec.alertText || 'Degraded / Out of Range';
       const exclBase = {
@@ -621,8 +703,12 @@ function buildSummaryWorkspace(
         reason: `TapeStation flagged "${rec.sampleName}" (well ${rec.well}): ${detail}; excluded non-destructively.`,
         timestamp: now,
       };
-      intExclusions.push({ id: `ts-int-excl-${exCounter}`, ...exclBase });
-      concExclusions.push({ id: `ts-conc-excl-${exCounter}`, ...exclBase });
+      if (rec.isAlertFlagged) {
+        intExclusions.push({ id: `ts-int-excl-${exCounter}`, ...exclBase });
+      }
+      if (rec.isConcFlagged) {
+        concExclusions.push({ id: `ts-conc-excl-${exCounter}`, ...exclBase });
+      }
       warnings.push(`Excluded "${rec.sampleName}" (${rec.well}): ${detail}`);
     } else if (rec.integrity !== null && rec.integrity < 7.0) {
       warnings.push(

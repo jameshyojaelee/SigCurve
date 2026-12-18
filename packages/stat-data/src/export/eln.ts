@@ -670,13 +670,27 @@ export function exportObsidianBundle(
   const assets = resolveFigureAssets(summary, options, includePng);
   const ws = summary.evaluatedWorkspace;
 
+  const noteSlug = slugifyFile(summary.title);
+  const svgAssetName = `${noteSlug}-figure.svg`;
+  const pngAssetName = `${noteSlug}-figure.png`;
+  const wsAssetName = `${noteSlug}.sigcurve.json`;
+
   const assaySlug = slugifyFile(summary.assayType, 'biostatistics');
+  const slugifyObsidianTag = (raw: string): string => {
+    const parts = raw
+      .split('/')
+      .map((seg) => slugifyFile(seg, ''))
+      .filter((seg) => seg.length > 0);
+    return parts.length > 0 ? parts.join('/') : 'note';
+  };
+  const escapeMdCell = (raw: string): string =>
+    raw.replace(/[\r\n]+/g, ' ').replaceAll('|', '\\|').trim();
   const tags = Array.from(
     new Set([
       'sigcurve',
       'biostatistics',
       assaySlug,
-      ...(options.tags ?? []).map((t) => slugifyFile(t, 'note')),
+      ...(options.tags ?? []).map(slugifyObsidianTag),
     ]),
   );
 
@@ -738,9 +752,9 @@ export function exportObsidianBundle(
     lines.push(options.notes ?? ws.description ?? '', '');
   }
 
-  lines.push('## Publication Figure', '', '![[figure.svg]]', '');
+  lines.push('## Publication Figure', '', `![[${svgAssetName}]]`, '');
   if (includePng && assets.pngBytes) {
-    lines.push(`*Raster preview:* ![[figure.png]]`, '');
+    lines.push(`*Raster preview:* ![[${pngAssetName}]]`, '');
   }
 
   if (summary.analysisRows.length > 0) {
@@ -752,7 +766,7 @@ export function exportObsidianBundle(
     );
     for (const r of summary.analysisRows) {
       lines.push(
-        `| ${r.analysis} | \`${r.kind}\` | ${r.headline} | ${formatPValueDisplay(r.pValue)} |`,
+        `| ${escapeMdCell(r.analysis)} | \`${r.kind}\` | ${escapeMdCell(r.headline)} | ${formatPValueDisplay(r.pValue)} |`,
       );
     }
     const eqs = summary.analysisRows.filter((r) => r.latex);
@@ -776,7 +790,7 @@ export function exportObsidianBundle(
     );
     for (const { table, ex } of exEntries) {
       lines.push(
-        `| ${table} | ${ex.cellRef.columnId}[${ex.cellRef.subcolumnIndex}, ${ex.cellRef.rowIndex}] | \`${ex.source}\` | ${ex.reason} |`,
+        `| ${escapeMdCell(table)} | ${escapeMdCell(ex.cellRef.columnId)}[${ex.cellRef.subcolumnIndex}, ${ex.cellRef.rowIndex}] | \`${ex.source}\` | ${escapeMdCell(ex.reason)} |`,
       );
     }
     lines.push('');
@@ -799,16 +813,16 @@ export function exportObsidianBundle(
   lines.push('## Related Notes', '', relatedWikilinks.join(' · '), '');
 
   const attachments: Record<string, string | Uint8Array> = {
-    'figure.svg': assets.svg,
-    'workspace.sigcurve.json': serializeWorkspace(ws, { pretty: true }),
+    [svgAssetName]: assets.svg,
+    [wsAssetName]: serializeWorkspace(ws, { pretty: true }),
   };
   if (includePng && assets.pngBytes) {
-    attachments['figure.png'] = assets.pngBytes;
+    attachments[pngAssetName] = assets.pngBytes;
   }
 
   return {
     format: 'obsidian',
-    filename: `${slugifyFile(summary.title)}.md`,
+    filename: `${noteSlug}.md`,
     markdown: lines.join('\n'),
     frontmatter,
     attachments,
@@ -1046,6 +1060,7 @@ export function exportRoCrateElnArchive(
     { id: 'methods.txt', name: 'Manuscript Statistical Methods', encodingFormat: 'text/plain', size: methodsBytes.byteLength },
   ];
 
+  const licenseUrl = 'https://creativecommons.org/licenses/by/4.0/';
   const metadata: Record<string, unknown> = {
     '@context': 'https://w3id.org/ro/crate/1.1/context',
     '@graph': [
@@ -1054,10 +1069,7 @@ export function exportRoCrateElnArchive(
         '@type': 'CreativeWork',
         conformsTo: { '@id': 'https://w3id.org/ro/crate/1.1' },
         about: { '@id': './' },
-        sdPublisher: {
-          '@type': 'Organization',
-          name: 'SigCurve',
-        },
+        sdPublisher: { '@id': '#sigcurve-org' },
         version: '1.0',
       },
       {
@@ -1069,7 +1081,7 @@ export function exportRoCrateElnArchive(
           ws.description ??
           `${summary.assayType} — ${summary.headlineMetric} (n = ${summary.sampleSize})`,
         datePublished,
-        license: 'https://creativecommons.org/licenses/by/4.0/',
+        license: { '@id': licenseUrl },
         creator: { '@id': '#author' },
         isBasedOn: { '@id': '#sigcurve' },
         keywords,
@@ -1088,6 +1100,17 @@ export function exportRoCrateElnArchive(
         name: authorName,
       },
       {
+        '@id': '#sigcurve-org',
+        '@type': 'Organization',
+        name: 'SigCurve',
+        url: 'https://github.com/jameshyojaelee/SigCurve',
+      },
+      {
+        '@id': licenseUrl,
+        '@type': 'CreativeWork',
+        name: 'Creative Commons Attribution 4.0 International',
+      },
+      {
         '@id': '#sigcurve',
         '@type': 'SoftwareApplication',
         name: 'SigCurve',
@@ -1098,23 +1121,24 @@ export function exportRoCrateElnArchive(
   };
 
   const metadataBytes = strToU8(JSON.stringify(metadata, null, 2) + '\n');
+  const crateDir = slugifyFile(summary.title, 'sigcurve-crate');
 
   const entries: Zippable = {
-    'ro-crate-metadata.json': metadataBytes,
-    'index.html': indexBytes,
-    'workspace.sigcurve.json': wsBytes,
-    'figure.svg': svgBytes,
-    'figure.png': pngBytes,
-    'reproduce.R': rBytes,
-    'reproduce.py': pyBytes,
-    'methods.txt': methodsBytes,
+    [`${crateDir}/ro-crate-metadata.json`]: metadataBytes,
+    [`${crateDir}/index.html`]: indexBytes,
+    [`${crateDir}/workspace.sigcurve.json`]: wsBytes,
+    [`${crateDir}/figure.svg`]: svgBytes,
+    [`${crateDir}/figure.png`]: pngBytes,
+    [`${crateDir}/reproduce.R`]: rBytes,
+    [`${crateDir}/reproduce.py`]: pyBytes,
+    [`${crateDir}/methods.txt`]: methodsBytes,
   };
 
   const bytes = zipSync(entries, { level: 6 });
 
   return {
     format: 'ro-crate-eln',
-    filename: `${slugifyFile(summary.title)}.eln`,
+    filename: `${crateDir}.eln`,
     bytes,
     metadata,
     files: Object.keys(entries),
@@ -1125,10 +1149,14 @@ export function exportRoCrateElnArchive(
 // 4. Quarto Document (.qmd) & Jupyter Notebook (.ipynb nbformat 4.5) Exporters
 // ============================================================================
 
+function escapeMdTableCell(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').replaceAll('|', '\\|').trim();
+}
+
 function adaptPythonForInlineExecution(pyScript: string): string {
   return pyScript
     .replace(/^#!\/usr\/bin\/env python3\r?\n/, '')
-    .replace(/import matplotlib\r?\nmatplotlib\.use\("Agg"\)\r?\n/, '')
+    .replace(/matplotlib\.use\("Agg"\)\r?\n/, '')
     .replace(
       /out_path = sys\.argv\[1\] if len\(sys\.argv\) >= 2 else .*\r?\nfig\.savefig\(out_path\)\r?\nprint\(f"Saved figure.*\)/,
       'plt.show()',
@@ -1175,7 +1203,14 @@ export function exportQuartoDocument(
     '    embed-resources: true',
     '  pdf:',
     '    documentclass: article',
-    ...(engine === 'r' ? ['engine: knitr'] : ['jupyter: python3']),
+    ...(engine === 'r' || engine === 'both'
+      ? [
+          'engine: knitr',
+          ...(engine === 'both'
+            ? ['# Uses knitr + reticulate so both {r} and {python} chunks execute cleanly in Quarto']
+            : []),
+        ]
+      : ['jupyter: python3']),
     '---',
     '',
   ];
@@ -1206,7 +1241,7 @@ export function exportQuartoDocument(
     );
     for (const r of summary.analysisRows) {
       lines.push(
-        `| ${r.analysis} | \`${r.kind}\` | ${r.headline} | ${formatPValueDisplay(r.pValue)} |`,
+        `| ${escapeMdTableCell(r.analysis)} | \`${r.kind}\` | ${escapeMdTableCell(r.headline)} | ${formatPValueDisplay(r.pValue)} |`,
       );
     }
     lines.push('');
@@ -1338,7 +1373,7 @@ export function exportJupyterNotebook(
       '| :--- | :--- | :--- | ---: |',
       ...summary.analysisRows.map(
         (r) =>
-          `| ${r.analysis} | \`${r.kind}\` | ${r.headline} | ${formatPValueDisplay(r.pValue)} |`,
+          `| ${escapeMdTableCell(r.analysis)} | \`${r.kind}\` | ${escapeMdTableCell(r.headline)} | ${formatPValueDisplay(r.pValue)} |`,
       ),
     );
   }
@@ -1429,35 +1464,59 @@ export function exportJupyterNotebook(
 // 5. Overleaf / LaTeX Publication Exporter (`booktabs` + `\begin{figure}` + Methods)
 // ============================================================================
 
+const LATEX_SPECIAL_MAP: Record<string, string> = {
+  '\\': '\\textbackslash{}',
+  '{': '\\{',
+  '}': '\\}',
+  '&': '\\&',
+  '%': '\\%',
+  '$': '\\$',
+  '#': '\\#',
+  '_': '\\_',
+  '^': '\\textasciicircum{}',
+  '~': '\\textasciitilde{}',
+};
+
 function escapeLatexText(raw: string): string {
-  return raw
-    .replaceAll('\\', '\\textbackslash{}')
-    .replaceAll('{', '\\{')
-    .replaceAll('}', '\\}')
-    .replaceAll('&', '\\&')
-    .replaceAll('%', '\\%')
-    .replaceAll('$', '\\$')
-    .replaceAll('#', '\\#')
-    .replaceAll('_', '\\_')
-    .replaceAll('^', '\\textasciicircum{}')
-    .replaceAll('~', '\\textasciitilde{}')
+  // Single-pass escaping of LaTeX special chars so replacement braces (`\textbackslash{}`) are never re-escaped
+  const escaped = raw.replace(/[\\{}&%$#_^~]/g, (ch) => LATEX_SPECIAL_MAP[ch] ?? ch);
+  return escaped
     .replaceAll('±', '$\\pm$')
     .replaceAll('≤', '$\\le$')
     .replaceAll('≥', '$\\ge$')
+    .replaceAll('≠', '$\\neq$')
+    .replaceAll('≈', '$\\approx$')
     .replaceAll('×', '$\\times$')
     .replaceAll('·', '$\\cdot$')
+    .replaceAll('°', '$^\\circ$')
     .replaceAll('χ²', '$\\chi^2$')
     .replaceAll('R²', '$R^2$')
+    .replaceAll('²', '$^2$')
+    .replaceAll('³', '$^3$')
     .replaceAll('Δ', '$\\Delta$')
     .replaceAll('α', '$\\alpha$')
     .replaceAll('β', '$\\beta$')
+    .replaceAll('γ', '$\\gamma$')
+    .replaceAll('δ', '$\\delta$')
+    .replaceAll('ε', '$\\varepsilon$')
+    .replaceAll('η', '$\\eta$')
+    .replaceAll('µ', '$\\mu$')
     .replaceAll('μ', '$\\mu$')
+    .replaceAll('ρ', '$\\rho$')
     .replaceAll('σ', '$\\sigma$')
+    .replaceAll('χ', '$\\chi$')
+    .replaceAll('ω', '$\\omega$')
+    .replaceAll('Ω', '$\\Omega$')
     .replaceAll('₁₀', '$_{10}$')
     .replaceAll('₅₀', '$_{50}$')
     .replaceAll('–', '--')
     .replaceAll('—', '---')
     .replaceAll('−', '$-$');
+}
+
+function sanitizeLatexLabel(raw: string, fallback: string): string {
+  const clean = raw.trim().replace(/[^A-Za-z0-9:_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return clean || fallback;
 }
 
 function buildDetailedNonlinearLatexRows(results: Record<string, AnalysisResult>): string[] {
@@ -1503,8 +1562,8 @@ export function exportOverleafLatex(
   const plot =
     (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ?? ws.plots[0];
   const widthMm = plot?.widthMm ?? 89;
-  const figLabel = options.latexLabel ?? `fig:${slug}`;
-  const tabLabel = `tab:${slug}`;
+  const figLabel = sanitizeLatexLabel(options.latexLabel ?? `fig:${slug}`, `fig:${slug}`);
+  const tabLabel = sanitizeLatexLabel(`tab:${slug}`, 'tab:sigcurve');
   const figCaptionTex = options.latexCaption
     ? escapeLatexText(options.latexCaption)
     : `${escapeLatexText(summary.title)}. ${escapeLatexText(summary.headlineMetric)}${
@@ -1530,7 +1589,7 @@ export function exportOverleafLatex(
     '  \\centering',
     `  \\caption{Statistical summary for ${escapeLatexText(summary.title)} ($n = ${summary.sampleSize}$).}`,
     `  \\label{${tabLabel}}`,
-    '  \\begin{tabular}{lllr}',
+    '  \\begin{tabular}{llp{6.5cm}r}',
     '    \\toprule',
     '    Analysis & Method & Summary Metric & $p$-value \\\\',
     '    \\midrule',
@@ -1547,7 +1606,7 @@ export function exportOverleafLatex(
       '  \\centering',
       `  \\caption{Nonlinear regression parameter estimates with 95\\% confidence intervals (${escapeLatexText(summary.title)}).}`,
       `  \\label{${tabLabel}-params}`,
-      '  \\begin{tabular}{lllr}',
+      '  \\begin{tabular}{llp{6.5cm}r}',
       '    \\toprule',
       '    Series & Model & Parameter Estimates (95\\% CI) & $R^2$ \\\\',
       '    \\midrule',

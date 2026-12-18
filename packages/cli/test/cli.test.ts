@@ -730,4 +730,28 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
       }
     }
   });
+
+  it('hardens runGitInit against .git symlinks and omits broken npx sigcurve from ChatGPT config', async () => {
+    const dir = makeTempDir('sigcurve-cli-hardening-');
+    const cfgDir = path.join(dir, 'agents');
+
+    // install-agent for chatgpt must not emit broken npx sigcurve
+    const res = await execCli(['install-agent', '--target', 'chatgpt', '--config-dir', cfgDir, '--json']);
+    expect(res.code).toBe(EXIT_OK);
+    const mdText = fs.readFileSync(path.join(cfgDir, 'chatgpt', 'SIGCURVE_CHATGPT.md'), 'utf8');
+    expect(mdText).not.toContain('npx sigcurve');
+    expect(mdText).toContain('sigcurve mcp --http --port 47842');
+
+    // git-init must refuse symlinked .git directory
+    if (process.platform !== 'win32') {
+      const outside = makeTempDir('sigcurve-cli-git-outside-');
+      fs.writeFileSync(path.join(outside, 'config'), '[core]\n\trepositoryformatversion = 0\n', 'utf8');
+      const repoDir = path.join(dir, 'repo-with-symlink-git');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.symlinkSync(outside, path.join(repoDir, '.git'));
+
+      await expect(execCli(['git-init', repoDir, '--json'])).rejects.toThrow(/symbolic link/i);
+      expect(fs.readFileSync(path.join(outside, 'config'), 'utf8')).not.toContain('[diff "sigcurve"]');
+    }
+  });
 });

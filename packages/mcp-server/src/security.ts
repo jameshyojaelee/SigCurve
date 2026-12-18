@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export class SecurityError extends Error {
@@ -11,29 +12,43 @@ export class SecurityError extends Error {
   }
 }
 
+function getEnvAllowedOrigins(): string[] {
+  const raw = process.env.SIGCURVE_ALLOWED_ORIGINS;
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => {
+      if (!s || s.includes('*') || /[\x00-\x1f\x7f\s,@\\?#]/.test(s)) return false;
+      return s.startsWith('http://') || s.startsWith('https://') || s.startsWith('tauri://');
+    });
+}
+
 /**
  * Strictly validate an HTTP/WebSocket `Origin` header.
  * Allows ONLY:
  * - Missing Origin (non-browser CLI / MCP / native clients)
- * - `http://localhost` or `http://localhost:<1..65535>`
- * - `http://127.0.0.1` or `http://127.0.0.1:<1..65535>`
  * - `tauri://localhost`
  * - `http://tauri.localhost` (Tauri v2 Windows default WebView2 origin)
  * - `https://tauri.localhost`
+ * - Exact origins explicitly listed in `extraAllowedOrigins` or `SIGCURVE_ALLOWED_ORIGINS`
  *
- * Strictly rejects spoofed domains (`http://localhost.evil.com`), `null`,
- * duplicate Origin headers, userinfo `@`, paths, control chars, or arbitrary origins.
+ * Wildcard `http://localhost:<any-port>` / `http://127.0.0.1:<any-port>` origins are REJECTED
+ * by default to prevent cross-origin reflection from unrelated local dev servers.
  */
-export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boolean {
+export function isAllowedOrigin(
+  rawOrigin: string | string[] | undefined,
+  extraAllowedOrigins?: readonly string[],
+): boolean {
   if (rawOrigin === undefined) return true;
   if (Array.isArray(rawOrigin)) {
     if (rawOrigin.length === 0) return true;
     if (rawOrigin.length > 1) return false;
-    return isAllowedOrigin(rawOrigin[0]);
+    return isAllowedOrigin(rawOrigin[0], extraAllowedOrigins);
   }
   const trimmed = rawOrigin.trim();
   if (trimmed === '' || trimmed.toLowerCase() === 'null') return false;
-  if (/[\x00-\x1f\x7f\s,@\\]/.test(trimmed)) return false;
+  if (/[\x00-\x1f\x7f\s,@\\?#]/.test(trimmed)) return false;
 
   const lower = trimmed.toLowerCase();
   if (
@@ -44,32 +59,16 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
     return true;
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(lower);
-  } catch {
-    return false;
-  }
-
-  if (parsed.protocol !== 'http:') return false;
-  if (parsed.username !== '' || parsed.password !== '') return false;
-  if (parsed.pathname !== '/' && parsed.pathname !== '') return false;
-  if (parsed.search !== '' || parsed.hash !== '') return false;
-  if (parsed.origin !== lower) return false;
-
-  if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
-    return false;
-  }
-
-  if (parsed.port !== '') {
-    if (!/^[1-9]\d{0,4}$/.test(parsed.port)) return false;
-    const portNum = Number(parsed.port);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return false;
+  const configured = [...(extraAllowedOrigins ?? []), ...getEnvAllowedOrigins()];
+  for (const allowed of configured) {
+    const clean = allowed.trim().toLowerCase();
+    if (!clean || clean.includes('*')) continue;
+    if (clean === lower) {
+      return true;
     }
   }
 
-  return true;
+  return false;
 }
 
 /**
@@ -235,6 +234,21 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
     );
   }
 
+  const assertNoDotSegments = (resolvedPath: string): void => {
+    const rel = path.relative(canonicalRoot, resolvedPath);
+    if (!rel || rel === '.') return;
+    const parts = rel.split(/[\\/]/).filter(Boolean);
+    for (const part of parts) {
+      if (part.startsWith('.')) {
+        throw new SecurityError(
+          `Hidden dotfile/dotdir access blocked: "${userPath}" (segment "${part}")`,
+          403,
+        );
+      }
+    }
+  };
+  assertNoDotSegments(candidate);
+
   let lstat: fs.Stats | null = null;
   try {
     lstat = fs.lstatSync(candidate);
@@ -264,6 +278,7 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
         403,
       );
     }
+    assertNoDotSegments(realTarget);
     return realTarget;
   }
 
@@ -292,7 +307,91 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
       403,
     );
   }
+  assertNoDotSegments(resolved);
   return resolved;
+}
+
+/**
+ * Enforce an explicit output file-extension allowlist on MCP export tools.
+ */
+export function assertAllowedOutputExtension(
+  filePath: string,
+  allowedExtensions: readonly string[],
+  toolName: string,
+): void {
+  const lower = path.basename(filePath).toLowerCase();
+  const matched = allowedExtensions.some((ext) => lower.endsWith(ext.toLowerCase()));
+  if (!matched) {
+    throw new SecurityError(
+      `Disallowed output file extension for ${toolName}: "${path.basename(filePath)}". Allowed extensions: ${allowedExtensions.join(', ')}`,
+      400,
+    );
+  }
+}
+
+/**
+ * Generate a cryptographically random 32-byte hex Bearer token and save it atomically with
+ * `0600` permissions to `~/.sigcurve/mcp-http.token` (or a custom path). Refuses symlinks.
+ */
+export function generateAndSaveMcpHttpToken(tokenFilePath?: string): {
+  token: string;
+  tokenPath: string;
+} {
+  const tokenPath =
+    tokenFilePath ?? path.join(os.homedir(), '.sigcurve', 'mcp-http.token');
+  const parentDir = path.dirname(tokenPath);
+
+  // Refuse symlink on parent dir if it exists
+  try {
+    const parentStat = fs.lstatSync(parentDir);
+    if (parentStat.isSymbolicLink()) {
+      throw new SecurityError(`Refusing to store MCP token in symlink directory: "${parentDir}"`, 403);
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(parentDir, 0o700);
+    } catch {
+      // ignore if directory permissions cannot be tightened (e.g. tmpdir)
+    }
+  }
+
+  try {
+    const st = fs.lstatSync(tokenPath);
+    if (st.isSymbolicLink()) {
+      throw new SecurityError(`Refusing to overwrite symlink MCP token file: "${tokenPath}"`, 403);
+    }
+    if (st.isDirectory()) {
+      throw new SecurityError(`MCP token path is a directory: "${tokenPath}"`, 400);
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const tmpPath = `${tokenPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${token}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, 0o600);
+    }
+    fs.renameSync(tmpPath, tokenPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
+  return { token, tokenPath };
 }
 
 /** Atomically write bytes to a contained workspace path (refusing symlinks at target). */

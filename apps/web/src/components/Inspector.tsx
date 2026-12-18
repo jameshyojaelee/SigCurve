@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import {
   buildLayoutScene,
   buildPlotScene,
+  compileCustomEquation,
   getEquation,
   listEquations,
   type AnalysisNode,
@@ -15,7 +16,9 @@ import {
   type LegendSpec,
   type PaletteId,
   type ParameterConstraintMode,
+  type PlotMarkerShape,
   type PlotSpec,
+  type SeriesStyleOverride,
 } from '@sigcurve/stat-core';
 import {
   auditPublicationSvg,
@@ -106,6 +109,36 @@ const SCALE_OPTIONS: Array<{ id: AxisSpec['scale']; label: string; title: string
   { id: 'log2', label: 'Log₂', title: 'Base-2 logarithmic scale' },
   { id: 'ln', label: 'ln', title: 'Natural logarithmic scale' },
 ];
+
+const MARKER_SHAPE_OPTIONS: Array<{ id: PlotMarkerShape; label: string }> = [
+  { id: 'circle', label: 'Circle ●' },
+  { id: 'square', label: 'Square ■' },
+  { id: 'triangle', label: 'Triangle ▲' },
+  { id: 'triangle-down', label: 'Triangle ▼' },
+  { id: 'diamond', label: 'Diamond ◆' },
+  { id: 'cross', label: 'Cross ×' },
+  { id: 'plus', label: 'Plus +' },
+];
+
+function extractSeriesEntries(table: DataTable | undefined): Array<{ id: string; name: string }> {
+  if (!table) return [];
+  switch (table.kind) {
+    case 'xy':
+      return table.series.map((ser) => ({ id: ser.id, name: ser.name }));
+    case 'column':
+      return table.columns.map((col) => ({ id: col.id, name: col.name }));
+    case 'grouped':
+      return table.groups.map((grp) => ({ id: grp.id, name: grp.name }));
+    case 'nested':
+      return table.groups.map((grp) => ({ id: grp.id, name: grp.name }));
+    case 'survival':
+      return table.arms.map((arm) => ({ id: arm.id, name: arm.name }));
+    case 'parts_of_whole':
+      return table.slices.map((sl) => ({ id: sl.id, name: sl.label }));
+    default:
+      return [];
+  }
+}
 
 function sectionToPlotTab(sec: InspectorSectionId): PlotInspectorTab {
   if (sec === 'x_axis' || sec === 'y_axis' || sec === 'curve') return 'axes_fit';
@@ -794,13 +827,21 @@ function PlotInspector({
   );
   const equations = listEquations();
 
+  const sourceTable =
+    s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
+  const seriesEntries = extractSeriesEntries(sourceTable);
+
   const buildCurrentScene = () => {
-    const tbl = s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
-    if (!tbl) return null;
+    if (!sourceTable) return null;
     const results = plot.analysisIds
       .map((id) => s.snapshot.results[id])
       .filter((r): r is NonNullable<typeof r> => Boolean(r));
-    return buildPlotScene(plot, tbl, results);
+    // Never leak CVD preview colors into exported figures
+    const exportSpec: PlotSpec =
+      plot.cvdSimulation && plot.cvdSimulation !== 'none'
+        ? { ...plot, cvdSimulation: 'none' }
+        : plot;
+    return buildPlotScene(exportSpec, sourceTable, results);
   };
 
   const handleExport = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
@@ -822,27 +863,70 @@ function PlotInspector({
   };
 
   const activePaletteId = plot.palette === 'custom' ? 'okabe_ito' : plot.palette;
+  const activePaletteColors = SCIENTIFIC_PALETTES[activePaletteId]?.colors ?? ['#0072B2', '#D55E00', '#009E73'];
   const activePaletteLabel = SCIENTIFIC_PALETTES[activePaletteId]?.name.split(' ')[0] ?? 'Palette';
-  const bracketMode = plot.brackets[0]?.labelMode ?? 'exact_p';
+  const bracketMode =
+    plot.defaultBracketLabelMode ??
+    plot.brackets.find((b) => b.labelMode !== 'custom')?.labelMode ??
+    'exact_p';
   const activeConstraintCount =
     linkedNlAnalysis && linkedNlAnalysis.spec.kind === 'nonlinear_regression'
       ? Object.values(linkedNlAnalysis.spec.constraints ?? {}).filter((c) => c && c.mode !== 'free').length
       : 0;
-  const primarySeriesOverride = plot.seriesStyles[0];
-  const updatePrimarySeriesStyle = (patch: Partial<{ lineWidthPt: number; symbolSizePt: number }>) => {
-    s.updatePlot(plot.id, (p) => {
-      if (p.seriesStyles.length === 0) {
+
+  const updateSeriesStyleById = (
+    seriesId: string,
+    patch: Partial<Omit<SeriesStyleOverride, 'seriesId'>>,
+    summary?: string,
+  ) => {
+    s.updatePlot(
+      plot.id,
+      (p) => {
+        const idx = p.seriesStyles.findIndex((st) => st.seriesId === seriesId);
+        if (idx >= 0) {
+          return {
+            ...p,
+            seriesStyles: p.seriesStyles.map((st, i) => (i === idx ? { ...st, ...patch } : st)),
+          };
+        }
         return {
           ...p,
-          seriesStyles: [{ seriesId: 'series-1', ...patch }],
+          seriesStyles: [...p.seriesStyles, { seriesId, ...patch }],
         };
-      }
-      return {
-        ...p,
-        seriesStyles: p.seriesStyles.map((st, idx) => (idx === 0 ? { ...st, ...patch } : st)),
-      };
-    });
+      },
+      summary,
+    );
   };
+
+  const firstSeriesId = seriesEntries[0]?.id ?? plot.seriesStyles[0]?.seriesId ?? 'series-1';
+  const primarySeriesOverride =
+    plot.seriesStyles.find((st) => st.seriesId === firstSeriesId) ?? plot.seriesStyles[0];
+  const updatePrimarySeriesStyle = (patch: Partial<{ lineWidthPt: number; symbolSizePt: number }>) => {
+    updateSeriesStyleById(firstSeriesId, patch);
+  };
+
+  const constraintParamNames: string[] = (() => {
+    if (!linkedNlAnalysis || linkedNlAnalysis.spec.kind !== 'nonlinear_regression') return [];
+    const nlSpec = linkedNlAnalysis.spec;
+    if (nlSpec.equationId === 'custom') {
+      try {
+        const compiled = compileCustomEquation(nlSpec.customExpression ?? '');
+        if (compiled.parameters.length > 0) return compiled.parameters.map((p) => p.name);
+      } catch {
+        // fall through to fitted result
+      }
+    } else if (nlSpec.equationId !== 'deming' && nlSpec.equationId !== 'passing_bablok') {
+      const eq = getEquation(nlSpec.equationId);
+      if (eq && eq.parameters.length > 0) {
+        return eq.parameters.map((p) => p.name);
+      }
+    }
+    const evalRes = s.snapshot.results[linkedNlAnalysis.id];
+    if (evalRes?.kind === 'nonlinear_regression' && evalRes.fits[0]) {
+      return evalRes.fits[0].parameters.map((p) => p.name);
+    }
+    return ['Bottom', 'Top', 'LogIC50', 'HillSlope'];
+  })();
 
   const activeTabIndex = Math.max(
     0,
@@ -1329,6 +1413,162 @@ function PlotInspector({
                   </select>
                 </div>
               </SubAccordion>
+
+              {seriesEntries.length > 0 && (
+                <SubAccordion
+                  title="Per-Series Color & Symbol"
+                  badge={
+                    plot.seriesStyles.filter((st) => st.color || st.symbol || st.lineStyle).length > 0
+                      ? `${plot.seriesStyles.filter((st) => st.color || st.symbol || st.lineStyle).length} custom`
+                      : `${seriesEntries.length}`
+                  }
+                  testId="per-series-style-accordion"
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {seriesEntries.map((ser, idx) => {
+                      const ov = plot.seriesStyles.find((st) => st.seriesId === ser.id);
+                      const fallbackColor = activePaletteColors[idx % activePaletteColors.length] ?? '#0072B2';
+                      const curColor = ov?.color ?? fallbackColor;
+                      return (
+                        <div
+                          key={ser.id}
+                          data-testid={`series-style-row-${idx}`}
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                            padding: '5px 6px',
+                            borderRadius: 'var(--radius)',
+                            border: '1px solid var(--line)',
+                            background: 'var(--elev)',
+                          }}
+                        >
+                          <div className="sc-spread" style={{ gap: 6 }}>
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: 600,
+                                color: 'var(--ink)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                minWidth: 0,
+                              }}
+                              title={ser.name}
+                            >
+                              {ser.name}
+                            </span>
+                            <div className="sc-row" style={{ gap: 4, flexShrink: 0 }}>
+                              <input
+                                type="color"
+                                aria-label={`${ser.name} color`}
+                                data-testid={`series-color-${idx}`}
+                                value={/^#[0-9a-f]{6}$/i.test(curColor) ? curColor : '#0072B2'}
+                                onChange={(e) =>
+                                  updateSeriesStyleById(
+                                    ser.id,
+                                    { color: e.target.value },
+                                    `Set ${ser.name} color to ${e.target.value}`,
+                                  )
+                                }
+                                style={{
+                                  width: 22,
+                                  height: 20,
+                                  padding: 0,
+                                  border: '1px solid var(--edge)',
+                                  borderRadius: 4,
+                                  background: 'transparent',
+                                  cursor: 'pointer',
+                                }}
+                              />
+                              {(ov?.color || ov?.symbol || ov?.lineStyle) && (
+                                <button
+                                  type="button"
+                                  className="sc-btn sc-btn-ghost sc-btn-sm"
+                                  title={`Reset ${ser.name} style to palette default`}
+                                  style={{ height: 20, padding: '0 5px', fontSize: 10 }}
+                                  onClick={() =>
+                                    updateSeriesStyleById(
+                                      ser.id,
+                                      { color: undefined, symbol: undefined, lineStyle: undefined },
+                                      `Reset ${ser.name} style`,
+                                    )
+                                  }
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns:
+                                plot.kind === 'xy' || plot.kind === 'survival'
+                                  ? 'minmax(0, 1fr) minmax(0, 1fr)'
+                                  : 'minmax(0, 1fr)',
+                              gap: 5,
+                            }}
+                          >
+                            <select
+                              className="sc-select"
+                              aria-label={`${ser.name} symbol shape`}
+                              data-testid={`series-symbol-${idx}`}
+                              value={ov?.symbol ?? ''}
+                              onChange={(e) =>
+                                updateSeriesStyleById(
+                                  ser.id,
+                                  {
+                                    symbol:
+                                      e.target.value === ''
+                                        ? undefined
+                                        : (e.target.value as PlotMarkerShape),
+                                  },
+                                  `Set ${ser.name} symbol to ${e.target.value || 'auto'}`,
+                                )
+                              }
+                              style={{ height: 22, fontSize: 11 }}
+                            >
+                              <option value="">Symbol: Auto</option>
+                              {MARKER_SHAPE_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            {(plot.kind === 'xy' || plot.kind === 'survival') && (
+                              <select
+                                className="sc-select"
+                                aria-label={`${ser.name} line style`}
+                                value={ov?.lineStyle ?? ''}
+                                onChange={(e) =>
+                                  updateSeriesStyleById(
+                                    ser.id,
+                                    {
+                                      lineStyle:
+                                        e.target.value === ''
+                                          ? undefined
+                                          : (e.target.value as SeriesStyleOverride['lineStyle']),
+                                    },
+                                    `Set ${ser.name} line style`,
+                                  )
+                                }
+                                style={{ height: 22, fontSize: 11 }}
+                              >
+                                <option value="">Line: Auto</option>
+                                <option value="solid">Solid</option>
+                                <option value="dashed">Dashed</option>
+                                <option value="dotted">Dotted</option>
+                                <option value="none">None</option>
+                              </select>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </SubAccordion>
+              )}
             </CollapsibleSection>
 
             {/* 4. Significance Brackets */}
@@ -1369,9 +1609,14 @@ function PlotInspector({
                             plot.id,
                             (p) => ({
                               ...p,
+                              defaultBracketLabelMode: opt.id,
                               brackets:
                                 p.brackets.length > 0
-                                  ? p.brackets.map((b) => ({ ...b, labelMode: opt.id }))
+                                  ? p.brackets.map((b) =>
+                                      b.labelMode === 'custom' && b.pValue === undefined
+                                        ? b
+                                        : { ...b, labelMode: opt.id },
+                                    )
                                   : p.brackets,
                             }),
                             `Set bracket labels to ${opt.id}`,
@@ -1398,26 +1643,225 @@ function PlotInspector({
               </label>
 
               {plot.brackets.length > 0 && (
-                <button
-                  type="button"
-                  className="sc-btn sc-btn-sm"
-                  onClick={() =>
-                    s.updatePlot(
-                      plot.id,
-                      (p) => ({
-                        ...p,
-                        brackets: p.brackets.map((b) => ({
-                          ...b,
-                          yMmOffset: undefined,
-                          xShiftMm: undefined,
-                        })),
-                      }),
-                      'Reset bracket drag positions',
-                    )
-                  }
-                >
-                  Reset Auto-Stack Positions
-                </button>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+                  {plot.brackets.map((br, idx) => {
+                    const nameA =
+                      seriesEntries.find((se) => se.id === br.groupAId)?.name ?? (br.groupAId || 'Group A');
+                    const nameB =
+                      seriesEntries.find((se) => se.id === br.groupBId)?.name ?? (br.groupBId || 'Group B');
+                    return (
+                      <div
+                        key={br.id}
+                        data-testid={`bracket-editor-${idx}`}
+                        style={{
+                          padding: '6px 7px',
+                          borderRadius: 'var(--radius)',
+                          border: '1px solid var(--line)',
+                          background: 'var(--elev)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 5,
+                        }}
+                      >
+                        <div className="sc-spread" style={{ gap: 4 }}>
+                          <label className="sc-row" style={{ gap: 5, fontSize: 11, minWidth: 0, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Show bracket ${nameA} vs ${nameB}`}
+                              checked={br.visible}
+                              onChange={(e) =>
+                                s.updatePlot(
+                                  plot.id,
+                                  (p) => ({
+                                    ...p,
+                                    brackets: p.brackets.map((b) =>
+                                      b.id === br.id ? { ...b, visible: e.target.checked } : b,
+                                    ),
+                                  }),
+                                  `Toggled bracket visibility`,
+                                )
+                              }
+                            />
+                            <span
+                              style={{
+                                fontWeight: 600,
+                                color: 'var(--ink)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={`${nameA} vs ${nameB}`}
+                            >
+                              {nameA} vs {nameB}
+                            </span>
+                          </label>
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-ghost sc-btn-icon"
+                            aria-label={`Delete bracket ${idx + 1}`}
+                            data-testid={`bracket-delete-${idx}`}
+                            title="Delete bracket"
+                            onClick={() =>
+                              s.updatePlot(
+                                plot.id,
+                                (p) => ({
+                                  ...p,
+                                  brackets: p.brackets.filter((b) => b.id !== br.id),
+                                }),
+                                'Deleted significance bracket',
+                              )
+                            }
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </div>
+
+                        {seriesEntries.length >= 2 && !br.comparisonId && (
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
+                            <select
+                              className="sc-select"
+                              aria-label={`Bracket ${idx + 1} group A`}
+                              value={br.groupAId}
+                              onChange={(e) =>
+                                s.updatePlot(plot.id, (p) => ({
+                                  ...p,
+                                  brackets: p.brackets.map((b) =>
+                                    b.id === br.id ? { ...b, groupAId: e.target.value } : b,
+                                  ),
+                                }))
+                              }
+                              style={{ height: 22, fontSize: 10.5 }}
+                            >
+                              {seriesEntries.map((se) => (
+                                <option key={se.id} value={se.id}>
+                                  {se.name}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              className="sc-select"
+                              aria-label={`Bracket ${idx + 1} group B`}
+                              value={br.groupBId}
+                              onChange={(e) =>
+                                s.updatePlot(plot.id, (p) => ({
+                                  ...p,
+                                  brackets: p.brackets.map((b) =>
+                                    b.id === br.id ? { ...b, groupBId: e.target.value } : b,
+                                  ),
+                                }))
+                              }
+                              style={{ height: 22, fontSize: 10.5 }}
+                            >
+                              {seriesEntries.map((se) => (
+                                <option key={se.id} value={se.id}>
+                                  {se.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 4 }}>
+                          <select
+                            className="sc-select"
+                            aria-label={`Bracket ${idx + 1} label mode`}
+                            value={br.labelMode}
+                            onChange={(e) => {
+                              const nextMode = e.target.value as 'exact_p' | 'stars' | 'both' | 'custom';
+                              s.updatePlot(plot.id, (p) => ({
+                                ...p,
+                                brackets: p.brackets.map((b) =>
+                                  b.id === br.id
+                                    ? {
+                                        ...b,
+                                        labelMode: nextMode,
+                                        customLabel:
+                                          nextMode === 'custom' ? (b.customLabel ?? 'ns') : b.customLabel,
+                                      }
+                                    : b,
+                                ),
+                              }));
+                            }}
+                            style={{ height: 22, fontSize: 10.5 }}
+                          >
+                            <option value="exact_p">p = …</option>
+                            <option value="stars">∗ ∗ ∗</option>
+                            <option value="both">Both</option>
+                            <option value="custom">Custom</option>
+                          </select>
+                          {br.labelMode === 'custom' ? (
+                            <input
+                              type="text"
+                              className="sc-input"
+                              aria-label={`Bracket ${idx + 1} custom label`}
+                              data-testid={`bracket-custom-label-${idx}`}
+                              placeholder="ns, *, p=…"
+                              value={br.customLabel ?? ''}
+                              onChange={(e) =>
+                                s.updatePlot(plot.id, (p) => ({
+                                  ...p,
+                                  brackets: p.brackets.map((b) =>
+                                    b.id === br.id ? { ...b, customLabel: e.target.value } : b,
+                                  ),
+                                }))
+                              }
+                              style={{ height: 22, fontSize: 11, padding: '0 5px' }}
+                            />
+                          ) : (
+                            <input
+                              type="number"
+                              step="0.001"
+                              min="0"
+                              max="1"
+                              className="sc-input sc-mono"
+                              aria-label={`Bracket ${idx + 1} p-value`}
+                              placeholder="p-value"
+                              value={br.pValue ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value === '' ? undefined : Number(e.target.value);
+                                s.updatePlot(plot.id, (p) => ({
+                                  ...p,
+                                  brackets: p.brackets.map((b) =>
+                                    b.id === br.id
+                                      ? {
+                                          ...b,
+                                          pValue:
+                                            val !== undefined && Number.isFinite(val)
+                                              ? Math.max(0, Math.min(1, val))
+                                              : undefined,
+                                        }
+                                      : b,
+                                  ),
+                                }));
+                              }}
+                              style={{ height: 22, fontSize: 11, padding: '0 5px' }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-sm"
+                    onClick={() =>
+                      s.updatePlot(
+                        plot.id,
+                        (p) => ({
+                          ...p,
+                          brackets: p.brackets.map((b) => ({
+                            ...b,
+                            yMmOffset: undefined,
+                            xShiftMm: undefined,
+                          })),
+                        }),
+                        'Reset bracket drag positions',
+                      )
+                    }
+                  >
+                    Reset Auto-Stack Positions
+                  </button>
+                </div>
               )}
             </CollapsibleSection>
 
@@ -1796,83 +2240,175 @@ function PlotInspector({
                   </div>
                 </div>
 
-                {/* Power-user Parameter Constraints tucked into collapsed-by-default accordion */}
+                {/* Power-user Parameter Constraints dynamically driven from active equation */}
                 <SubAccordion
                   title="Parameter Constraints"
                   badge={activeConstraintCount > 0 ? `${activeConstraintCount} active` : undefined}
                   testId="curve-constraints-advanced"
                 >
-                  {(['Bottom', 'Top', 'HillSlope'] as const).map((paramName) => {
+                  {constraintParamNames.map((paramName) => {
                     const c =
                       linkedNlAnalysis.spec.kind === 'nonlinear_regression'
                         ? linkedNlAnalysis.spec.constraints?.[paramName]
                         : undefined;
                     const mode: ParameterConstraintMode = c?.mode ?? 'free';
+                    const nlRes = s.snapshot.results[linkedNlAnalysis.id];
+                    const fittedVal =
+                      nlRes?.kind === 'nonlinear_regression'
+                        ? nlRes.fits[0]?.parameters.find((fp) => fp.name === paramName)?.value
+                        : undefined;
                     return (
-                      <div key={paramName} className="sc-field-row">
-                        <span className="sc-field-label sc-mono">{paramName}</span>
-                        <select
-                          className="sc-select"
-                          aria-label={`${paramName} constraint mode`}
-                          value={mode}
-                          onChange={(e) => {
-                            const nextMode = e.target.value as ParameterConstraintMode;
-                            s.updateAnalysis(linkedNlAnalysis.id, (a) => {
-                              if (a.spec.kind !== 'nonlinear_regression') return a;
-                              return {
-                                ...a,
-                                spec: {
-                                  ...a.spec,
-                                  constraints: {
-                                    ...(a.spec.constraints ?? {}),
-                                    [paramName]: {
-                                      mode: nextMode,
-                                      value:
-                                        nextMode === 'fixed'
-                                          ? paramName === 'Top'
-                                            ? 100
-                                            : paramName === 'HillSlope'
-                                              ? -1
-                                              : 0
-                                          : undefined,
-                                    },
-                                  },
-                                },
-                              };
-                            });
-                          }}
-                        >
-                          <option value="free">Free</option>
-                          <option value="fixed">Fixed</option>
-                          <option value="shared">Shared</option>
-                        </select>
-                        {mode === 'fixed' ? (
-                          <input
-                            type="number"
-                            step="any"
-                            className="sc-input"
-                            aria-label={`${paramName} fixed value`}
-                            value={c?.value ?? 0}
+                      <div key={paramName} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div className="sc-field-row">
+                          <span className="sc-field-label sc-mono" title={paramName}>
+                            {paramName}
+                          </span>
+                          <select
+                            className="sc-select"
+                            aria-label={`${paramName} constraint mode`}
+                            value={mode}
                             onChange={(e) => {
-                              const val = Number(e.target.value);
+                              const nextMode = e.target.value as ParameterConstraintMode;
                               s.updateAnalysis(linkedNlAnalysis.id, (a) => {
                                 if (a.spec.kind !== 'nonlinear_regression') return a;
+                                const defaultFixed =
+                                  fittedVal !== undefined && Number.isFinite(fittedVal)
+                                    ? Number(fittedVal.toPrecision(4))
+                                    : paramName === 'Top'
+                                      ? 100
+                                      : paramName === 'HillSlope'
+                                        ? -1
+                                        : 0;
                                 return {
                                   ...a,
                                   spec: {
                                     ...a.spec,
                                     constraints: {
                                       ...(a.spec.constraints ?? {}),
-                                      [paramName]: { mode: 'fixed', value: Number.isFinite(val) ? val : 0 },
+                                      [paramName]:
+                                        nextMode === 'fixed'
+                                          ? { mode: 'fixed', value: c?.value ?? defaultFixed }
+                                          : nextMode === 'bounded'
+                                            ? { mode: 'bounded', min: c?.min, max: c?.max }
+                                            : { mode: nextMode },
                                     },
                                   },
                                 };
                               });
                             }}
-                            style={{ padding: '0 4px', width: '100%' }}
-                          />
-                        ) : (
-                          <span className="sc-field-unit" />
+                          >
+                            <option value="free">Free</option>
+                            <option value="fixed">Fixed</option>
+                            <option value="bounded">Bounded</option>
+                            <option value="shared">Shared</option>
+                          </select>
+                          {mode === 'fixed' ? (
+                            <input
+                              type="number"
+                              step="any"
+                              className="sc-input"
+                              aria-label={`${paramName} fixed value`}
+                              value={c?.value ?? 0}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                s.updateAnalysis(linkedNlAnalysis.id, (a) => {
+                                  if (a.spec.kind !== 'nonlinear_regression') return a;
+                                  return {
+                                    ...a,
+                                    spec: {
+                                      ...a.spec,
+                                      constraints: {
+                                        ...(a.spec.constraints ?? {}),
+                                        [paramName]: { mode: 'fixed', value: Number.isFinite(val) ? val : 0 },
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
+                              style={{ padding: '0 4px', width: '100%' }}
+                            />
+                          ) : (
+                            <span className="sc-field-unit" />
+                          )}
+                        </div>
+                        {mode === 'bounded' && (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
+                              gap: 5,
+                              paddingLeft: 4,
+                            }}
+                          >
+                            <input
+                              type="number"
+                              step="any"
+                              className="sc-input sc-mono"
+                              aria-label={`${paramName} lower bound`}
+                              placeholder="Min (−∞)"
+                              value={c?.min ?? ''}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const parsed = raw === '' ? undefined : Number(raw);
+                                s.updateAnalysis(linkedNlAnalysis.id, (a) => {
+                                  if (a.spec.kind !== 'nonlinear_regression') return a;
+                                  const prev = a.spec.constraints?.[paramName];
+                                  return {
+                                    ...a,
+                                    spec: {
+                                      ...a.spec,
+                                      constraints: {
+                                        ...(a.spec.constraints ?? {}),
+                                        [paramName]: {
+                                          mode: 'bounded',
+                                          min:
+                                            parsed !== undefined && Number.isFinite(parsed)
+                                              ? parsed
+                                              : undefined,
+                                          max: prev?.max,
+                                        },
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
+                              style={{ height: 22, fontSize: 11, padding: '0 5px' }}
+                            />
+                            <input
+                              type="number"
+                              step="any"
+                              className="sc-input sc-mono"
+                              aria-label={`${paramName} upper bound`}
+                              placeholder="Max (+∞)"
+                              value={c?.max ?? ''}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const parsed = raw === '' ? undefined : Number(raw);
+                                s.updateAnalysis(linkedNlAnalysis.id, (a) => {
+                                  if (a.spec.kind !== 'nonlinear_regression') return a;
+                                  const prev = a.spec.constraints?.[paramName];
+                                  return {
+                                    ...a,
+                                    spec: {
+                                      ...a.spec,
+                                      constraints: {
+                                        ...(a.spec.constraints ?? {}),
+                                        [paramName]: {
+                                          mode: 'bounded',
+                                          min: prev?.min,
+                                          max:
+                                            parsed !== undefined && Number.isFinite(parsed)
+                                              ? parsed
+                                              : undefined,
+                                        },
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
+                              style={{ height: 22, fontSize: 11, padding: '0 5px' }}
+                            />
+                          </div>
                         )}
                       </div>
                     );
@@ -2140,10 +2676,10 @@ function PlotInspector({
                   type="button"
                   className="sc-btn sc-btn-sm"
                   style={{ gridColumn: '1 / -1' }}
-                  title="Download uncompressed 600 DPI TIFF for Nature/Cell/Science production"
+                  title="Download lossless 600 DPI TIFF (Deflate) for Nature/Cell/Science production"
                   onClick={() => handleExport('tiff600')}
                 >
-                  TIFF 600 DPI
+                  600 DPI TIFF (Deflate)
                 </button>
               </div>
             </div>
@@ -2187,7 +2723,14 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
       : layout.panels[0];
 
   const exportLayout = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
-    const doc = buildLayoutScene(layout, { ...s.workspace, computedSnapshot: s.snapshot });
+    const cleanPlots = s.workspace.plots.map((p) =>
+      p.cvdSimulation && p.cvdSimulation !== 'none' ? { ...p, cvdSimulation: 'none' as const } : p,
+    );
+    const doc = buildLayoutScene(layout, {
+      ...s.workspace,
+      plots: cleanPlots,
+      computedSnapshot: s.snapshot,
+    });
     downloadSceneExport(doc, layout.name, fmt);
     s.notify(`Exported Multi-Panel ${fmt.toUpperCase()}`);
   };
@@ -2363,9 +2906,10 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
             type="button"
             className="sc-btn sc-btn-sm"
             style={{ gridColumn: '1 / -1' }}
+            title="Download lossless 600 DPI TIFF (Deflate) for Nature/Cell/Science production"
             onClick={() => exportLayout('tiff600')}
           >
-            TIFF 600 DPI
+            600 DPI TIFF (Deflate)
           </button>
         </div>
       </CollapsibleSection>
@@ -2393,6 +2937,117 @@ function TableInspector({ table }: { table: DataTable }) {
             onChange={(e) => s.updateTable(table.id, (t) => ({ ...t, name: e.target.value }))}
           />
         </div>
+
+        {table.kind === 'xy' && (
+          <>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">X Title</span>
+              <input
+                className="sc-input"
+                aria-label="X column title"
+                data-testid="table-meta-x-title"
+                placeholder="e.g. Concentration, Time"
+                value={table.xTitle ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { xTitle: e.target.value })}
+              />
+            </div>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">X Units</span>
+              <input
+                className="sc-input"
+                aria-label="X column units"
+                data-testid="table-meta-x-units"
+                placeholder="e.g. M, nM, pg/mL, min"
+                value={table.xUnits ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { xUnits: e.target.value })}
+              />
+            </div>
+          </>
+        )}
+
+        {(table.kind === 'xy' ||
+          table.kind === 'column' ||
+          table.kind === 'grouped' ||
+          table.kind === 'nested') && (
+          <>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Y Title</span>
+              <input
+                className="sc-input"
+                aria-label="Y response title"
+                data-testid="table-meta-y-title"
+                placeholder="e.g. Response, OD450"
+                value={table.yTitle ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { yTitle: e.target.value })}
+              />
+            </div>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Y Units</span>
+              <input
+                className="sc-input"
+                aria-label="Y response units"
+                data-testid="table-meta-y-units"
+                placeholder="e.g. %, RFU, pg/mL"
+                value={table.yUnits ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { yUnits: e.target.value })}
+              />
+            </div>
+          </>
+        )}
+
+        {table.kind === 'survival' && (
+          <>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Time Title</span>
+              <input
+                className="sc-input"
+                aria-label="Survival time title"
+                data-testid="table-meta-time-title"
+                placeholder="e.g. Survival Time"
+                value={table.timeTitle ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { timeTitle: e.target.value })}
+              />
+            </div>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Time Units</span>
+              <input
+                className="sc-input"
+                aria-label="Survival time units"
+                data-testid="table-meta-time-units"
+                placeholder="e.g. days, months"
+                value={table.timeUnits ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { timeUnits: e.target.value })}
+              />
+            </div>
+          </>
+        )}
+
+        {table.kind === 'parts_of_whole' && (
+          <>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Value Title</span>
+              <input
+                className="sc-input"
+                aria-label="Parts value title"
+                data-testid="table-meta-value-title"
+                placeholder="e.g. Cell Fraction"
+                value={table.valueTitle ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { valueTitle: e.target.value })}
+              />
+            </div>
+            <div className="sc-field-row-2">
+              <span className="sc-field-label">Value Units</span>
+              <input
+                className="sc-input"
+                aria-label="Parts value units"
+                data-testid="table-meta-value-units"
+                placeholder="e.g. %, count"
+                value={table.valueUnits ?? ''}
+                onChange={(e) => s.updateTableMetadata(table.id, { valueUnits: e.target.value })}
+              />
+            </div>
+          </>
+        )}
         <div className="sc-rep-grid">
           <button
             type="button"

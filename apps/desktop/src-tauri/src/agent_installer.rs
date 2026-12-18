@@ -290,10 +290,73 @@ fn sigcurve_env_json() -> Value {
     })
 }
 
+/// Resolved command & arguments for launching the SigCurve MCP server and CLI.
+/// When running inside the Desktop app bundle, points directly at the bundled
+/// `resources/mcp/index.mjs` and `resources/cli/index.mjs` via `node`, falling
+/// back to PATH-installed `sigcurve-mcp` / `sigcurve` when unbundled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpLaunchSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub cli_command: String,
+}
+
+impl Default for McpLaunchSpec {
+    fn default() -> Self {
+        Self {
+            command: "sigcurve-mcp".to_string(),
+            args: Vec::new(),
+            cli_command: "sigcurve".to_string(),
+        }
+    }
+}
+
+fn find_bundled_resource_file(resource_dir: &Path, sub_rel: &[&str]) -> Option<PathBuf> {
+    let mut with_prefix = resource_dir.join("resources");
+    for seg in sub_rel {
+        with_prefix.push(seg);
+    }
+    if matches!(fs::metadata(&with_prefix), Ok(m) if m.is_file()) {
+        return Some(fs::canonicalize(&with_prefix).unwrap_or(with_prefix));
+    }
+    let mut direct = resource_dir.to_path_buf();
+    for seg in sub_rel {
+        direct.push(seg);
+    }
+    if matches!(fs::metadata(&direct), Ok(m) if m.is_file()) {
+        return Some(fs::canonicalize(&direct).unwrap_or(direct));
+    }
+    None
+}
+
+/// Resolves the Desktop app's bundled `resources/mcp/index.mjs` and `resources/cli/index.mjs`
+/// (falling back to PATH `sigcurve-mcp` / `sigcurve` when not present).
+pub fn resolve_launch_spec(resource_dir: Option<&Path>) -> McpLaunchSpec {
+    let mut spec = McpLaunchSpec::default();
+    if let Some(res_dir) = resource_dir {
+        if let Some(mcp_path) = find_bundled_resource_file(res_dir, &["mcp", "index.mjs"]) {
+            spec.command = "node".to_string();
+            spec.args = vec![mcp_path.display().to_string()];
+        }
+        if let Some(cli_path) = find_bundled_resource_file(res_dir, &["cli", "index.mjs"]) {
+            spec.cli_command = format!("node \"{}\"", cli_path.display());
+        }
+    }
+    spec
+}
+
 /// Non-destructively merges `servers.sigcurve` into VS Code's `mcp.json`, preserving all other entries.
 pub fn merge_vscode_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    merge_vscode_mcp_config_with_spec(existing, path_label, &McpLaunchSpec::default())
+}
+
+pub fn merge_vscode_mcp_config_with_spec(
+    existing: Option<&str>,
+    path_label: &str,
+    spec: &McpLaunchSpec,
 ) -> Result<String, InstallerError> {
     let mut root_obj = parse_json_root_object(existing, path_label)?;
 
@@ -312,8 +375,8 @@ pub fn merge_vscode_mcp_config(
         "sigcurve".to_string(),
         json!({
             "type": "stdio",
-            "command": "sigcurve-mcp",
-            "args": [],
+            "command": spec.command,
+            "args": spec.args,
             "env": sigcurve_env_json()
         }),
     );
@@ -326,6 +389,14 @@ pub fn merge_vscode_mcp_config(
 pub fn merge_cline_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    merge_cline_mcp_config_with_spec(existing, path_label, &McpLaunchSpec::default())
+}
+
+pub fn merge_cline_mcp_config_with_spec(
+    existing: Option<&str>,
+    path_label: &str,
+    spec: &McpLaunchSpec,
 ) -> Result<String, InstallerError> {
     let mut root_obj = parse_json_root_object(existing, path_label)?;
 
@@ -343,8 +414,8 @@ pub fn merge_cline_mcp_config(
     servers_map.insert(
         "sigcurve".to_string(),
         json!({
-            "command": "sigcurve-mcp",
-            "args": [],
+            "command": spec.command,
+            "args": spec.args,
             "env": sigcurve_env_json(),
             "disabled": false,
             "autoApprove": []
@@ -361,12 +432,20 @@ pub fn merge_continue_mcp_config(
     existing: Option<&str>,
     path_label: &str,
 ) -> Result<String, InstallerError> {
+    merge_continue_mcp_config_with_spec(existing, path_label, &McpLaunchSpec::default())
+}
+
+pub fn merge_continue_mcp_config_with_spec(
+    existing: Option<&str>,
+    path_label: &str,
+    spec: &McpLaunchSpec,
+) -> Result<String, InstallerError> {
     let mut root_obj = parse_json_root_object(existing, path_label)?;
 
     let entry_obj = json!({
         "name": "sigcurve",
-        "command": "sigcurve-mcp",
-        "args": [],
+        "command": spec.command,
+        "args": spec.args,
         "env": sigcurve_env_json()
     });
 
@@ -390,8 +469,8 @@ pub fn merge_continue_mcp_config(
             map.insert(
                 "sigcurve".to_string(),
                 json!({
-                    "command": "sigcurve-mcp",
-                    "args": [],
+                    "command": spec.command,
+                    "args": spec.args,
                     "env": sigcurve_env_json()
                 }),
             );
@@ -413,6 +492,14 @@ pub fn merge_json_mcp_config(
     existing: Option<&str>,
     path_label: &str,
 ) -> Result<String, InstallerError> {
+    merge_json_mcp_config_with_spec(existing, path_label, &McpLaunchSpec::default())
+}
+
+pub fn merge_json_mcp_config_with_spec(
+    existing: Option<&str>,
+    path_label: &str,
+    spec: &McpLaunchSpec,
+) -> Result<String, InstallerError> {
     let mut root_obj = parse_json_root_object(existing, path_label)?;
 
     let servers_entry = root_obj
@@ -429,8 +516,8 @@ pub fn merge_json_mcp_config(
     servers_map.insert(
         "sigcurve".to_string(),
         json!({
-            "command": "sigcurve-mcp",
-            "args": [],
+            "command": spec.command,
+            "args": spec.args,
             "env": sigcurve_env_json()
         }),
     );
@@ -443,6 +530,14 @@ pub fn merge_json_mcp_config(
 pub fn merge_toml_codex_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    merge_toml_codex_config_with_spec(existing, path_label, &McpLaunchSpec::default())
+}
+
+pub fn merge_toml_codex_config_with_spec(
+    existing: Option<&str>,
+    path_label: &str,
+    spec: &McpLaunchSpec,
 ) -> Result<String, InstallerError> {
     let mut doc: DocumentMut = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -467,8 +562,11 @@ pub fn merge_toml_codex_config(
         .ok_or_else(|| InstallerError::TomlNotTable(path_label.to_string()))?;
 
     let mut sigcurve = Table::new();
-    sigcurve["command"] = toml_edit::value("sigcurve-mcp");
-    let args = Array::new();
+    sigcurve["command"] = toml_edit::value(spec.command.as_str());
+    let mut args = Array::new();
+    for a in &spec.args {
+        args.push(a.as_str());
+    }
     sigcurve["args"] = toml_edit::value(args);
 
     let mut env_tbl = Table::new();
@@ -490,13 +588,18 @@ pub fn merge_toml_codex_config(
 /// (used for ChatGPT connector instructions). Re-running replaces only the
 /// `<!-- sigcurve:start --> ... <!-- sigcurve:end -->` region while keeping all user text intact.
 pub fn merge_markdown_config(existing: Option<&str>) -> String {
+    merge_markdown_config_with_spec(existing, &McpLaunchSpec::default())
+}
+
+pub fn merge_markdown_config_with_spec(existing: Option<&str>, spec: &McpLaunchSpec) -> String {
+    let cli_cmd = &spec.cli_command;
     let section = format!(
         "{MD_START_MARKER}\n\
 ## SigCurve Local MCP & CLI Connector\n\n\
-- **Streamable HTTP MCP Endpoint**: `{SIGCURVE_MCP_URL}`\n\
-- **Start MCP HTTP Server**: `npx sigcurve mcp --http --port 47842`\n\
+- **Streamable HTTP MCP Endpoint**: `{SIGCURVE_MCP_URL}` (Bearer token required; auto-generated at `~/.sigcurve/mcp-http.token` or set `SIGCURVE_MCP_TOKEN`)\n\
+- **Start MCP HTTP Server**: `{cli_cmd} mcp --http --port 47842`\n\
 - **Live Canvas Bridge**: `{SIGCURVE_WS_URL}` (`SIGCURVE_WS_PORT={SIGCURVE_WS_PORT}`, localhost-only, strict Origin/Host validation)\n\
-- **CLI Quickstart**: `npx sigcurve inspect <file.sigcurve.json> --json`\n\
+- **CLI Quickstart**: `{cli_cmd} inspect <file.sigcurve.json> --json`\n\
 {MD_END_MARKER}"
     );
 
@@ -594,7 +697,7 @@ pub fn install_target(
     target: AgentTarget,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    install_target_inner(target, None, dry_run)
+    install_target_inner(target, None, dry_run, &McpLaunchSpec::default())
 }
 
 /// Installs/merges SigCurve configuration for one or more explicit agent targets at their standard
@@ -603,7 +706,18 @@ pub fn install_targets(
     targets: &[AgentTarget],
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    install_targets_inner(targets, None, dry_run)
+    install_targets_with_resource_dir(targets, dry_run, None)
+}
+
+/// Installs/merges SigCurve configuration using bundled Desktop resources (`resources/mcp/index.mjs`
+/// & `resources/cli/index.mjs`) when present, falling back to PATH `sigcurve-mcp`/`sigcurve`.
+pub fn install_targets_with_resource_dir(
+    targets: &[AgentTarget],
+    dry_run: bool,
+    resource_dir: Option<&Path>,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    let spec = resolve_launch_spec(resource_dir);
+    install_targets_inner(targets, None, dry_run, &spec)
 }
 
 /// Detects installation status across all 11 supported AI agent targets.
@@ -617,7 +731,7 @@ pub(crate) fn install_target_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    install_target_inner(target, Some(base_dir), dry_run)
+    install_target_inner(target, Some(base_dir), dry_run, &McpLaunchSpec::default())
 }
 
 #[cfg(test)]
@@ -626,7 +740,18 @@ pub(crate) fn install_targets_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    install_targets_inner(targets, Some(base_dir), dry_run)
+    install_targets_inner(targets, Some(base_dir), dry_run, &McpLaunchSpec::default())
+}
+
+#[cfg(test)]
+pub(crate) fn install_targets_in_dir_with_resource_dir(
+    targets: &[AgentTarget],
+    base_dir: &Path,
+    dry_run: bool,
+    resource_dir: Option<&Path>,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    let spec = resolve_launch_spec(resource_dir);
+    install_targets_inner(targets, Some(base_dir), dry_run, &spec)
 }
 
 #[cfg(test)]
@@ -703,6 +828,7 @@ fn install_target_inner(
     target: AgentTarget,
     base_dir: Option<&Path>,
     dry_run: bool,
+    spec: &McpLaunchSpec,
 ) -> Result<InstallReport, InstallerError> {
     let (root_dir, path) = target.resolve_root_and_path(base_dir)?;
     let path_label = path.display().to_string();
@@ -718,19 +844,23 @@ fn install_target_inner(
     let format = target.format();
     let merged = match (target, format) {
         (AgentTarget::Vscode, _) => {
-            merge_vscode_mcp_config(existing_content.as_deref(), &path_label)?
+            merge_vscode_mcp_config_with_spec(existing_content.as_deref(), &path_label, spec)?
         }
         (AgentTarget::Cline, _) => {
-            merge_cline_mcp_config(existing_content.as_deref(), &path_label)?
+            merge_cline_mcp_config_with_spec(existing_content.as_deref(), &path_label, spec)?
         }
         (AgentTarget::Continue, _) => {
-            merge_continue_mcp_config(existing_content.as_deref(), &path_label)?
+            merge_continue_mcp_config_with_spec(existing_content.as_deref(), &path_label, spec)?
         }
-        (_, ConfigFormat::Json) => merge_json_mcp_config(existing_content.as_deref(), &path_label)?,
+        (_, ConfigFormat::Json) => {
+            merge_json_mcp_config_with_spec(existing_content.as_deref(), &path_label, spec)?
+        }
         (_, ConfigFormat::Toml) => {
-            merge_toml_codex_config(existing_content.as_deref(), &path_label)?
+            merge_toml_codex_config_with_spec(existing_content.as_deref(), &path_label, spec)?
         }
-        (_, ConfigFormat::Markdown) => merge_markdown_config(existing_content.as_deref()),
+        (_, ConfigFormat::Markdown) => {
+            merge_markdown_config_with_spec(existing_content.as_deref(), spec)
+        }
     };
 
     let mut backup_path_out: Option<String> = None;
@@ -764,6 +894,7 @@ fn install_targets_inner(
     targets: &[AgentTarget],
     base_dir: Option<&Path>,
     dry_run: bool,
+    spec: &McpLaunchSpec,
 ) -> Result<Vec<InstallReport>, InstallerError> {
     if targets.is_empty() {
         return Err(InstallerError::EmptyTargets);
@@ -771,9 +902,26 @@ fn install_targets_inner(
 
     let mut reports = Vec::with_capacity(targets.len());
     for &target in targets {
-        reports.push(install_target_inner(target, base_dir, dry_run)?);
+        reports.push(install_target_inner(target, base_dir, dry_run, spec)?);
     }
     Ok(reports)
+}
+
+fn open_new_private_file(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
 }
 
 fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError> {
@@ -817,8 +965,8 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
             Err(e) => return Err(InstallerError::Io(e)),
         }
 
-        // create_new(true) uses O_CREAT | O_EXCL, atomically refusing to follow any symlink.
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        // create_new(true) uses O_CREAT | O_EXCL with 0600 mode on Unix, atomically refusing symlinks.
+        match open_new_private_file(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 attempt = attempt.checked_add(1).ok_or_else(|| {
@@ -867,7 +1015,7 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(InstallerError::Io(e)),
         }
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match open_new_private_file(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(InstallerError::Io(e)),
@@ -1251,6 +1399,68 @@ args = ["-y", "@modelcontextprotocol/server-github"]
             let mut p = fs::metadata(&cfg_path).unwrap().permissions();
             p.set_readonly(false);
             let _ = fs::set_permissions(&cfg_path, p);
+        }
+    }
+
+    #[test]
+    fn resolves_bundled_mcp_and_cli_resources_and_enforces_0600_permissions() {
+        let dir = tempdir().unwrap();
+        let res_dir = tempdir().unwrap();
+        let mcp_file = res_dir.path().join("resources").join("mcp").join("index.mjs");
+        let cli_file = res_dir.path().join("resources").join("cli").join("index.mjs");
+        fs::create_dir_all(mcp_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(cli_file.parent().unwrap()).unwrap();
+        fs::write(&mcp_file, "// bundled mcp\n").unwrap();
+        fs::write(&cli_file, "// bundled cli\n").unwrap();
+
+        let canon_mcp = fs::canonicalize(&mcp_file).unwrap();
+        let canon_cli = fs::canonicalize(&cli_file).unwrap();
+
+        // Pre-create ClaudeDesktop config so backup is also exercised
+        let claude_path = AgentTarget::ClaudeDesktop.resolve_path_in_dir(dir.path());
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        fs::write(&claude_path, r#"{"mcpServers":{}}"#).unwrap();
+
+        let reports = install_targets_in_dir_with_resource_dir(
+            &[
+                AgentTarget::ClaudeDesktop,
+                AgentTarget::Vscode,
+                AgentTarget::Codex,
+                AgentTarget::Chatgpt,
+            ],
+            dir.path(),
+            false,
+            Some(res_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 4);
+
+        let claude_json: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(claude_json["mcpServers"]["sigcurve"]["command"], "node");
+        assert_eq!(
+            claude_json["mcpServers"]["sigcurve"]["args"],
+            json!([canon_mcp.display().to_string()])
+        );
+
+        let codex_path = AgentTarget::Codex.resolve_path_in_dir(dir.path());
+        let codex_raw = fs::read_to_string(&codex_path).unwrap();
+        assert!(codex_raw.contains("command = \"node\""));
+        assert!(codex_raw.contains(&canon_mcp.display().to_string()));
+
+        let chatgpt_path = AgentTarget::Chatgpt.resolve_path_in_dir(dir.path());
+        let chatgpt_raw = fs::read_to_string(&chatgpt_path).unwrap();
+        assert!(!chatgpt_raw.contains("npx sigcurve"));
+        assert!(chatgpt_raw.contains(&canon_cli.display().to_string()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_mode = fs::metadata(&claude_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600, "written config must be 0600 on Unix");
+            let bak_path = PathBuf::from(reports[0].backup_path.as_ref().unwrap());
+            let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bak_mode, 0o600, "backup config must be 0600 on Unix");
         }
     }
 }

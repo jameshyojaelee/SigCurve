@@ -216,11 +216,13 @@ export function kaplanMeier(
     }
   }
 
-  // Brookmeyer-Crowley (1982) median survival 95% CI from log-log confidence band inversion
+  // Brookmeyer-Crowley (1982) median survival 95% CI from log-log confidence band inversion.
+  // Skip points where survival === 0 (undefined Greenwood SE; matches R survival::survfit).
   let medianCiLower: number | null = null;
   let medianCiUpper: number | null = null;
   for (let i = 0; i < points.length; i++) {
     const pt = points[i]!;
+    if (pt.survival <= 0) continue;
     if (medianCiLower === null && pt.ciLower <= 0.5 + 1e-14) {
       medianCiLower = pt.time;
     }
@@ -400,7 +402,11 @@ export function compareSurvivalCurves(
     }
     chi2 = den > 0 ? (num * num) / den : 0;
   } else {
-    df = K - 1;
+    let activeArms = 0;
+    for (let a = 0; a < K; a++) {
+      if (expTot[a]! > 0) activeArms++;
+    }
+    df = Math.max(0, activeArms - 1);
     if (K === 2) {
       const v00 = V[0]![0]!;
       chi2 = v00 > 0 ? (U[0]! * U[0]!) / v00 : 0;

@@ -33,6 +33,10 @@ function pyLabelStr(s: string): string {
   return JSON.stringify(mapped);
 }
 
+function pyComment(s: string): string {
+  return s.replace(/[\r\n\u2028\u2029]+/g, ' ');
+}
+
 function pyStr(s: string): string {
   return JSON.stringify(s);
 }
@@ -42,10 +46,52 @@ function pyNum(v: number | null | undefined): string {
   return String(v);
 }
 
+function uniqueStrings(arr: readonly string[]): string[] {
+  return Array.from(new Set(arr));
+}
+
 function buildInlineDataPython(table: DataTable): string[] {
   const lines: string[] = [];
   switch (table.kind) {
     case 'xy': {
+      const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+      if (isSummary) {
+        const isAsymCi =
+          table.subcolumnFormat === 'mean_ci_n' &&
+          table.series.some((s) => s.subcolumns.length >= 4);
+        const records: string[] = [];
+        for (const s of table.series) {
+          for (let r = 0; r < table.xValues.length; r++) {
+            const x = table.xValues[r];
+            const mean = s.subcolumns[0]?.[r];
+            if (x === null || mean === null || mean === undefined) continue;
+            const ex = isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            if (isAsymCi) {
+              records.push(
+                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "ci_lower": ${pyNum(s.subcolumns[1]?.[r])}, "ci_upper": ${pyNum(s.subcolumns[2]?.[r])}, "n": ${pyNum(s.subcolumns[3]?.[r])}, "series": ${pyStr(s.name)}, "excluded": ${ex ? 'True' : 'False'}},`,
+              );
+            } else {
+              records.push(
+                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "err": ${pyNum(s.subcolumns[1]?.[r])}, "n": ${pyNum(s.subcolumns[2]?.[r])}, "series": ${pyStr(s.name)}, "excluded": ${ex ? 'True' : 'False'}},`,
+              );
+            }
+          }
+        }
+        const cols = isAsymCi
+          ? '["x", "y", "ci_lower", "ci_upper", "n", "series", "excluded"]'
+          : '["x", "y", "err", "n", "series", "excluded"]';
+        lines.push(
+          `# Pre-summarized XY table (${table.subcolumnFormat})`,
+          'df_raw = pd.DataFrame([',
+          ...records,
+          `], columns=${cols})`,
+          ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
+          'df = df_raw[~df_raw["excluded"]].copy()',
+          `series_order = [${uniqueStrings(table.series.map((s) => s.name)).map(pyStr).join(', ')}]`,
+        );
+        break;
+      }
+
       const records: string[] = [];
       for (const s of table.series) {
         for (let sc = 0; sc < s.subcolumns.length; sc++) {
@@ -64,9 +110,10 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df_raw = pd.DataFrame([',
         ...records,
-        '])',
+        '], columns=["x", "y", "series", "replicate", "excluded"])',
+        ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `series_order = [${table.series.map((s) => pyStr(s.name)).join(', ')}]`,
+        `series_order = [${uniqueStrings(table.series.map((s) => s.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -86,14 +133,41 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df_raw = pd.DataFrame([',
         ...records,
-        '])',
+        '], columns=["group", "value", "subject", "excluded"])',
+        ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `group_order = [${table.columns.map((c) => pyStr(c.name)).join(', ')}]`,
+        `group_order = [${uniqueStrings(table.columns.map((c) => c.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
 
     case 'grouped': {
+      const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+      if (isSummary) {
+        const records: string[] = [];
+        for (const g of table.groups) {
+          for (let r = 0; r < table.rowLabels.length; r++) {
+            const mean = g.subcolumns[0]?.[r];
+            if (mean === null || mean === undefined) continue;
+            const ex = isCellExcluded(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
+            records.push(
+              `    {"row_factor": ${pyStr(table.rowLabels[r])}, "col_factor": ${pyStr(g.name)}, "value": ${pyNum(mean)}, "err": ${pyNum(g.subcolumns[1]?.[r])}, "n": ${pyNum(g.subcolumns[2]?.[r])}, "excluded": ${ex ? 'True' : 'False'}},`,
+            );
+          }
+        }
+        lines.push(
+          `# Pre-summarized Grouped table (${table.subcolumnFormat})`,
+          'df_raw = pd.DataFrame([',
+          ...records,
+          '], columns=["row_factor", "col_factor", "value", "err", "n", "excluded"])',
+          ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
+          'df = df_raw[~df_raw["excluded"]].copy()',
+          `row_order = [${uniqueStrings(table.rowLabels).map(pyStr).join(', ')}]`,
+          `col_order = [${uniqueStrings(table.groups.map((g) => g.name)).map(pyStr).join(', ')}]`,
+        );
+        break;
+      }
+
       const records: string[] = [];
       for (const g of table.groups) {
         for (let sc = 0; sc < g.subcolumns.length; sc++) {
@@ -110,10 +184,11 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df_raw = pd.DataFrame([',
         ...records,
-        '])',
+        '], columns=["row_factor", "col_factor", "subject", "value", "excluded"])',
+        ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `row_order = [${table.rowLabels.map(pyStr).join(', ')}]`,
-        `col_order = [${table.groups.map((g) => pyStr(g.name)).join(', ')}]`,
+        `row_order = [${uniqueStrings(table.rowLabels).map(pyStr).join(', ')}]`,
+        `col_order = [${uniqueStrings(table.groups.map((g) => g.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -136,9 +211,10 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df_raw = pd.DataFrame([',
         ...records,
-        '])',
+        '], columns=["condition", "bio_replicate", "value", "excluded"])',
+        ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `condition_order = [${table.groups.map((g) => pyStr(g.name)).join(', ')}]`,
+        `condition_order = [${uniqueStrings(table.groups.map((g) => g.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -158,8 +234,8 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df = pd.DataFrame([',
         ...records,
-        '])',
-        `arm_order = [${table.arms.map((a) => pyStr(a.name)).join(', ')}]`,
+        '], columns=["arm", "time", "status"])',
+        `arm_order = [${uniqueStrings(table.arms.map((a) => a.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -178,9 +254,9 @@ function buildInlineDataPython(table: DataTable): string[] {
       lines.push(
         'df = pd.DataFrame([',
         ...records,
-        '])',
-        `outcome_order = [${table.rowLabels.map(pyStr).join(', ')}]`,
-        `group_order = [${table.columns.map((c) => pyStr(c.name)).join(', ')}]`,
+        '], columns=["outcome", "group", "count"])',
+        `outcome_order = [${uniqueStrings(table.rowLabels).map(pyStr).join(', ')}]`,
+        `group_order = [${uniqueStrings(table.columns.map((c) => c.name)).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -189,7 +265,7 @@ function buildInlineDataPython(table: DataTable): string[] {
       const records = table.slices.map(
         (s) => `    {"slice": ${pyStr(s.label)}, "value": ${pyNum(s.value)}},`,
       );
-      lines.push('df = pd.DataFrame([', ...records, '])');
+      lines.push('df = pd.DataFrame([', ...records, '], columns=["slice", "value"])');
       break;
     }
 
@@ -209,7 +285,8 @@ function buildInlineDataPython(table: DataTable): string[] {
         });
         records.push(`    {${fields.join(', ')}},`);
       }
-      lines.push('df = pd.DataFrame([', ...records, '])');
+      const cols = `[${table.columns.map((c) => pyStr(c.name)).join(', ')}]`;
+      lines.push('df = pd.DataFrame([', ...records, `], columns=${cols})`);
       break;
     }
 
@@ -264,6 +341,28 @@ function buildAnalysisAndPlotPython(
 
   if (table.kind === 'xy') {
     const eqId = spec?.kind === 'nonlinear_regression' ? spec.equationId : 'log_inhibitor_4pl';
+    const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+    const isAsymCi =
+      table.subcolumnFormat === 'mean_ci_n' &&
+      table.series.some((s) => s.subcolumns.length >= 4);
+    const plotPointLines = isSummary
+      ? isAsymCi
+        ? [
+            '    yerr_low = np.clip(sub["y"] - sub["ci_lower"].fillna(sub["y"]), 0, None)',
+            '    yerr_high = np.clip(sub["ci_upper"].fillna(sub["y"]) - sub["y"], 0, None)',
+            '    ax.errorbar(sub["x"], sub["y"], yerr=[yerr_low, yerr_high],',
+            '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+          ]
+        : [
+            '    ax.errorbar(sub["x"], sub["y"], yerr=sub["err"].fillna(0),',
+            '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+          ]
+      : [
+          '    summary = sub.groupby("x")["y"].agg(["mean", "std"]).reset_index()',
+          '    ax.errorbar(summary["x"], summary["mean"], yerr=summary["std"].fillna(0),',
+          '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+        ];
+
     if (eqId === 'michaelis_menten' || eqId === 'one_site_specific') {
       const p1 = eqId === 'michaelis_menten' ? 'Vmax' : 'Bmax';
       const p2 = eqId === 'michaelis_menten' ? 'Km' : 'Kd';
@@ -274,21 +373,23 @@ function buildAnalysisAndPlotPython(
         '',
         'for idx, name in enumerate(series_order):',
         '    sub = df[df["series"] == name]',
+        '    if len(sub) == 0:',
+        '        continue',
         '    color = PALETTE[idx % len(PALETTE)]',
-        '    summary = sub.groupby("x")["y"].agg(["mean", "std"]).reset_index()',
-        '    ax.errorbar(summary["x"], summary["mean"], yerr=summary["std"].fillna(0),',
-        '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
-        '    x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
-        '    pos_x = sub["x"][sub["x"] > 0]',
-        '    p0 = [sub["y"].max() * 1.1, float(np.median(pos_x)) if len(pos_x) > 0 else 1.0]',
-        '    popt, _ = optimize.curve_fit(model_hyperbola, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, bounds=(0, np.inf), maxfev=10000)',
-        `    print(f"{name}: ${p1}={popt[0]:.3f}, ${p2}={popt[1]:.4f}")`,
-        '    ax.plot(x_fit, model_hyperbola(x_fit, *popt), color=color, linewidth=1.5)',
+        ...plotPointLines,
+        '    if len(sub) >= 2:',
+        '        x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
+        '        pos_x = sub["x"][sub["x"] > 0]',
+        '        p0 = [sub["y"].max() * 1.1, float(np.median(pos_x)) if len(pos_x) > 0 else 1.0]',
+        '        popt, _ = optimize.curve_fit(model_hyperbola, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, bounds=(0, np.inf), maxfev=10000)',
+        `        print(f"{name}: ${p1}={popt[0]:.3f}, ${p2}={popt[1]:.4f}")`,
+        '        ax.plot(x_fit, model_hyperbola(x_fit, *popt), color=color, linewidth=1.5)',
         '',
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_xlabel(${pyLabelStr(xLabel)})`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,
-        'ax.legend(frameon=False)',
+        'if len(df) > 0:',
+        '    ax.legend(frameon=False)',
       );
     } else if (eqId === 'one_phase_decay') {
       lines.push(
@@ -298,20 +399,22 @@ function buildAnalysisAndPlotPython(
         '',
         'for idx, name in enumerate(series_order):',
         '    sub = df[df["series"] == name]',
+        '    if len(sub) == 0:',
+        '        continue',
         '    color = PALETTE[idx % len(PALETTE)]',
-        '    summary = sub.groupby("x")["y"].agg(["mean", "std"]).reset_index()',
-        '    ax.errorbar(summary["x"], summary["mean"], yerr=summary["std"].fillna(0),',
-        '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
-        '    x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
-        '    p0 = [sub["y"].max(), sub["y"].min(), np.log(2) / max(1e-6, float(np.median(sub["x"])))]',
-        '    popt, _ = optimize.curve_fit(model_decay, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)',
-        '    print(f"{name}: Y0={popt[0]:.2f}, Plateau={popt[1]:.2f}, K={popt[2]:.4f}, HalfLife={np.log(2) / popt[2]:.3f}")',
-        '    ax.plot(x_fit, model_decay(x_fit, *popt), color=color, linewidth=1.5)',
+        ...plotPointLines,
+        '    if len(sub) >= 3:',
+        '        x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
+        '        p0 = [sub["y"].max(), sub["y"].min(), np.log(2) / max(1e-6, float(np.median(sub["x"])))]',
+        '        popt, _ = optimize.curve_fit(model_decay, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)',
+        '        print(f"{name}: Y0={popt[0]:.2f}, Plateau={popt[1]:.2f}, K={popt[2]:.4f}, HalfLife={np.log(2) / popt[2]:.3f}")',
+        '        ax.plot(x_fit, model_decay(x_fit, *popt), color=color, linewidth=1.5)',
         '',
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_xlabel(${pyLabelStr(xLabel)})`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,
-        'ax.legend(frameon=False)',
+        'if len(df) > 0:',
+        '    ax.legend(frameon=False)',
       );
     } else {
       const is5pl = eqId === 'asymmetric_5pl';
@@ -332,26 +435,28 @@ function buildAnalysisAndPlotPython(
         '',
         'for idx, name in enumerate(series_order):',
         '    sub = df[df["series"] == name]',
+        '    if len(sub) == 0:',
+        '        continue',
         '    color = PALETTE[idx % len(PALETTE)]',
-        '    summary = sub.groupby("x")["y"].agg(["mean", "std"]).reset_index()',
-        '    ax.errorbar(summary["x"], summary["mean"], yerr=summary["std"].fillna(0),',
-        '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
-        '    x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
+        ...plotPointLines,
+        `    if len(sub) >= ${is5pl ? 5 : 4}:`,
+        '        x_fit = np.linspace(sub["x"].min(), sub["x"].max(), 200)',
         is5pl
-          ? '    p0 = [sub["y"].min(), sub["y"].max(), np.median(sub["x"]), 1.0 if sub["y"].iloc[-1] >= sub["y"].iloc[0] else -1.0, 1.0]'
-          : '    p0 = [sub["y"].min(), sub["y"].max(), np.median(sub["x"]), 1.0 if sub["y"].iloc[-1] >= sub["y"].iloc[0] else -1.0]',
+          ? '        p0 = [sub["y"].min(), sub["y"].max(), np.median(sub["x"]), 1.0 if sub["y"].iloc[-1] >= sub["y"].iloc[0] else -1.0, 1.0]'
+          : '        p0 = [sub["y"].min(), sub["y"].max(), np.median(sub["x"]), 1.0 if sub["y"].iloc[-1] >= sub["y"].iloc[0] else -1.0]',
         is5pl
-          ? '    popt, _ = optimize.curve_fit(model_5pl, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)'
-          : '    popt, _ = optimize.curve_fit(model_4pl, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)',
-        '    print(f"{name}: Bottom={popt[0]:.2f}, Top={popt[1]:.2f}, LogIC50={popt[2]:.4f}, IC50={10**popt[2]:.3e}, Hill={popt[3]:.3f}")',
+          ? '        popt, _ = optimize.curve_fit(model_5pl, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)'
+          : '        popt, _ = optimize.curve_fit(model_4pl, sub["x"].to_numpy(), sub["y"].to_numpy(), p0=p0, maxfev=10000)',
+        '        print(f"{name}: Bottom={popt[0]:.2f}, Top={popt[1]:.2f}, LogIC50={popt[2]:.4f}, IC50={10**popt[2]:.3e}, Hill={popt[3]:.3f}")',
         is5pl
-          ? '    ax.plot(x_fit, model_5pl(x_fit, *popt), color=color, linewidth=1.5)'
-          : '    ax.plot(x_fit, model_4pl(x_fit, *popt), color=color, linewidth=1.5)',
+          ? '        ax.plot(x_fit, model_5pl(x_fit, *popt), color=color, linewidth=1.5)'
+          : '        ax.plot(x_fit, model_4pl(x_fit, *popt), color=color, linewidth=1.5)',
         '',
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_xlabel(${pyLabelStr(xLabel)})`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,
-        'ax.legend(frameon=False)',
+        'if len(df) > 0:',
+        '    ax.legend(frameon=False)',
       );
     }
   } else if (table.kind === 'contingency') {
@@ -385,6 +490,8 @@ function buildAnalysisAndPlotPython(
       '',
       'for idx, arm_name in enumerate(arm_order):',
       '    sub = df[df["arm"] == arm_name]',
+      '    if len(sub) == 0:',
+      '        continue',
       '    color = PALETTE[idx % len(PALETTE)]',
       '    kmf = KaplanMeierFitter()',
       '    kmf.fit(sub["time"], event_observed=sub["status"], label=arm_name)',
@@ -394,21 +501,25 @@ function buildAnalysisAndPlotPython(
       '    ax.fill_between(ci.index, ci.iloc[:, 0], ci.iloc[:, 1], step="post", color=color, alpha=0.15)',
       '    print(f"{arm_name}: median survival = {kmf.median_survival_time_}")',
       '',
-      'lr = multivariate_logrank_test(df["time"], df["arm"], df["status"])',
-      'print(f"Log-rank test: chi2 = {lr.test_statistic:.4f}, p = {lr.p_value:.4g}")',
+      'if df["arm"].dropna().nunique() >= 2:',
+      '    lr = multivariate_logrank_test(df["time"], df["arm"], df["status"])',
+      '    print(f"Log-rank test: chi2 = {lr.test_statistic:.4f}, p = {lr.p_value:.4g}")',
       'ax.set_ylim(0, 102)',
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       `ax.set_xlabel(${pyLabelStr(xLabel || 'Time')})`,
       'ax.set_ylabel("Survival (%)")',
-      'ax.legend(frameon=False)',
+      'if len(df) > 0:',
+      '    ax.legend(frameon=False)',
     );
   } else if (table.kind === 'nested') {
     lines.push(
       '',
       'bio_means = df.groupby(["condition", "bio_replicate"], as_index=False)["value"].mean()',
       'bio_groups = [bio_means[bio_means["condition"] == c]["value"].to_numpy() for c in condition_order]',
-      'f_stat, p_val = stats.f_oneway(*bio_groups)',
-      'print(f"Biological-replicate 1-way ANOVA: F = {f_stat:.4f}, p = {p_val:.4g}")',
+      'bio_groups_valid = [g for g in bio_groups if len(g) > 0]',
+      'if len(bio_groups_valid) >= 2:',
+      '    f_stat, p_val = stats.f_oneway(*bio_groups_valid)',
+      '    print(f"Biological-replicate 1-way ANOVA: F = {f_stat:.4f}, p = {p_val:.4g}")',
       '',
       'replicates = list(dict.fromkeys(df["bio_replicate"]))',
       'rng = np.random.default_rng(42)',
@@ -434,6 +545,7 @@ function buildAnalysisAndPlotPython(
       'ax.legend(frameon=False)',
     );
   } else if (table.kind === 'grouped') {
+    const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
     lines.push(
       '',
       'n_cols = len(col_order)',
@@ -442,22 +554,56 @@ function buildAnalysisAndPlotPython(
       '    color = PALETTE[ci % len(PALETTE)]',
       '    offset = (ci - (n_cols - 1) / 2.0) * (0.65 / max(1, n_cols))',
       '    for ri, r_name in enumerate(row_order):',
-      '        vals = df[(df["row_factor"] == r_name) & (df["col_factor"] == c_name)]["value"].to_numpy()',
-      '        if len(vals) == 0:',
+      '        sub = df[(df["row_factor"] == r_name) & (df["col_factor"] == c_name)]',
+      '        if len(sub) == 0:',
       '            continue',
       '        x_pos = ri + offset',
-      '        jitter = rng.uniform(-0.06, 0.06, size=len(vals))',
-      '        ax.scatter(x_pos + jitter, vals, color=color, alpha=0.85, s=14, edgecolors="white", linewidths=0.3, label=c_name if ri == 0 else None)',
-      '        ax.hlines(np.mean(vals), x_pos - 0.1, x_pos + 0.1, color="#111114", linewidth=1.0)',
-      '        if len(vals) > 1:',
-      '            ax.errorbar(x_pos, np.mean(vals), yerr=np.std(vals, ddof=1), color="#111114", elinewidth=0.75, capsize=2)',
+      ...(isSummary
+        ? [
+            '        ax.errorbar(x_pos, sub["value"].iloc[0], yerr=float(sub["err"].fillna(0).iloc[0]),',
+            '                    fmt="o", color=color, markersize=4.5, elinewidth=0.85, capsize=2.5, label=c_name if ri == 0 else None)',
+          ]
+        : [
+            '        vals = sub["value"].to_numpy()',
+            '        jitter = rng.uniform(-0.06, 0.06, size=len(vals))',
+            '        ax.scatter(x_pos + jitter, vals, color=color, alpha=0.85, s=14, edgecolors="white", linewidths=0.3, label=c_name if ri == 0 else None)',
+            '        ax.hlines(np.mean(vals), x_pos - 0.1, x_pos + 0.1, color="#111114", linewidth=1.0)',
+            '        if len(vals) > 1:',
+            '            ax.errorbar(x_pos, np.mean(vals), yerr=np.std(vals, ddof=1), color="#111114", elinewidth=0.75, capsize=2)',
+          ]),
       '',
       'ax.set_xticks(range(len(row_order)))',
       'ax.set_xticklabels(row_order)',
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       `ax.set_xlabel(${pyLabelStr(xLabel || table.rowFactorName || '')})`,
       `ax.set_ylabel(${pyLabelStr(yLabel)})`,
-      'ax.legend(frameon=False)',
+      'if len(df) > 0:',
+      '    ax.legend(frameon=False)',
+    );
+  } else if (table.kind === 'parts_of_whole') {
+    const valLabel = table.valueTitle || yLabel || 'Value';
+    lines.push(
+      '',
+      'colors = [PALETTE[i % len(PALETTE)] for i in range(len(df))]',
+      'ax.bar(range(len(df)), df["value"].fillna(0).to_numpy(dtype=float), color=colors, width=0.6)',
+      'ax.set_xticks(range(len(df)))',
+      'ax.set_xticklabels(df["slice"].astype(str).tolist())',
+      `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
+      `ax.set_ylabel(${pyLabelStr(valLabel)})`,
+    );
+  } else if (table.kind === 'multiple_variables') {
+    lines.push(
+      '',
+      'num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]',
+      'if len(num_cols) >= 2 and len(df) > 0:',
+      '    ax.scatter(df[num_cols[0]], df[num_cols[1]], color=PALETTE[0], s=18, alpha=0.85)',
+      '    ax.set_xlabel(str(num_cols[0]))',
+      '    ax.set_ylabel(str(num_cols[1]))',
+      'elif len(num_cols) == 1 and len(df) > 0:',
+      '    ax.scatter(range(len(df)), df[num_cols[0]], color=PALETTE[0], s=18, alpha=0.85)',
+      '    ax.set_xlabel("Observation")',
+      '    ax.set_ylabel(str(num_cols[0]))',
+      `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
     );
   } else {
     // Column default (`points_mean_sd` — individual points overlaid on Mean ± SD) or `before_after`
@@ -481,11 +627,12 @@ function buildAnalysisAndPlotPython(
               '    print(f"Paired t-test: t = {t_stat:.4f}, p = {p_val:.4g}")',
             ]
           : [
-              'if len(groups_data) == 2:',
-              '    t_stat, p_val = stats.ttest_ind(groups_data[0], groups_data[1], equal_var=False)',
+              'valid_groups = [g for g in groups_data if len(g) >= 2]',
+              'if len(valid_groups) == 2:',
+              '    t_stat, p_val = stats.ttest_ind(valid_groups[0], valid_groups[1], equal_var=False)',
               '    print(f"Welch t-test: t = {t_stat:.4f}, p = {p_val:.4g}")',
-              'elif len(groups_data) >= 3:',
-              '    f_stat, p_val = stats.f_oneway(*groups_data)',
+              'elif len(valid_groups) >= 3:',
+              '    f_stat, p_val = stats.f_oneway(*valid_groups)',
               '    print(f"1-Way ANOVA: F = {f_stat:.4f}, p = {p_val:.4g}")',
             ]),
       '',
@@ -565,12 +712,12 @@ export function ejectToPythonScript(
   const header: string[] = [
     '#!/usr/bin/env python3',
     '# =============================================================================',
-    `# SigCurve Reproducible Python Script — ${workspace.name}`,
-    `# Table: ${table.name} (${table.kind})`,
-    ...(analysis ? [`# Analysis: ${analysis.name} (${analysis.spec.kind})`] : []),
-    `# Palette: ${pal.name} | Physical Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
+    `# SigCurve Reproducible Python Script — ${pyComment(workspace.name)}`,
+    `# Table: ${pyComment(table.name)} (${table.kind})`,
+    ...(analysis ? [`# Analysis: ${pyComment(analysis.name)} (${analysis.spec.kind})`] : []),
+    `# Palette: ${pyComment(pal.name)} | Physical Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
     `# pip install ${pipPackages.join(' ')}`,
-    `# Run: python3 analysis.py [${options.defaultOutputFile ?? 'sigcurve_figure.svg'}]`,
+    `# Run: python3 analysis.py [${pyComment(options.defaultOutputFile ?? 'sigcurve_figure.svg')}]`,
     ...(activeExclusions.length > 0
       ? [`# Non-destructive exclusions (${activeExclusions.length}) documented and filtered cleanly.`]
       : ['# Active exclusions: none']),

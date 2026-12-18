@@ -1513,6 +1513,7 @@ export interface PlotSpec {
   showExcludedPoints?: boolean;
   showConfidenceBands?: boolean;
   autoBrackets?: boolean;
+  defaultBracketLabelMode?: 'stars' | 'exact_p' | 'both';
   seriesStyles: SeriesStyleOverride[];
   brackets: SignificanceBracketOverride[];
   legend: LegendSpec;

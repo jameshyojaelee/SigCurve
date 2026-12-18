@@ -144,6 +144,7 @@ impl LlmProvider {
 
 pub struct IntegrationState {
     client: reqwest::Client,
+    ollama_client: reqwest::Client,
     strict_offline: AtomicBool,
     approved_elabftw_base_url: Mutex<Option<url::Url>>,
 }
@@ -156,15 +157,24 @@ impl Default for IntegrationState {
 
 impl IntegrationState {
     /// Initializes desktop integration state with `strict_offline = true` (strict offline privacy
-    /// by default) and a hardened `reqwest::Client` with automatic redirects disabled.
+    /// by default) and hardened `reqwest::Client` instances with automatic redirects disabled.
+    /// Local Ollama uses a dedicated `.no_proxy()` client with a 180s timeout so cold-loading
+    /// local 7B+ models does not abort prematurely and never leaks through system proxies.
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build hardened reqwest client with redirects disabled");
+        let ollama_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build hardened loopback Ollama reqwest client");
         Self {
             client,
+            ollama_client,
             strict_offline: AtomicBool::new(true),
             approved_elabftw_base_url: Mutex::new(None),
         }
@@ -207,6 +217,10 @@ impl IntegrationState {
 
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    pub fn ollama_client(&self) -> &reqwest::Client {
+        &self.ollama_client
     }
 }
 
@@ -1247,6 +1261,29 @@ pub fn prepare_llm_request(
     }
 
     let method = validate_http_method(&req.method)?;
+    if provider.is_local_only() && state.is_strict_offline() {
+        const ALLOWED_OFFLINE_OLLAMA_PATHS: &[&str] = &[
+            "/api/tags",
+            "/api/generate",
+            "/api/chat",
+            "/api/embed",
+            "/api/embeddings",
+            "/api/show",
+            "/api/version",
+        ];
+        if method != reqwest::Method::GET && method != reqwest::Method::POST {
+            return Err(format!(
+                "Strict Offline Mode restricts local Ollama proxy to GET/POST (blocked method '{}')",
+                method.as_str()
+            ));
+        }
+        if !ALLOWED_OFFLINE_OLLAMA_PATHS.contains(&validated_url.path()) {
+            return Err(format!(
+                "Strict Offline Mode restricts local Ollama to local inference/metadata endpoints (blocked '{}')",
+                validated_url.path()
+            ));
+        }
+    }
     let headers = validate_and_collect_headers(req.headers.clone())?;
     let body = decode_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
 
@@ -1267,7 +1304,11 @@ pub async fn execute_llm_request(
     let (provider, mut current_url, mut current_method, mut current_headers, mut current_body) =
         prepare_llm_request(state, &req)?;
 
-    let client = state.client();
+    let client = if provider.is_local_only() {
+        state.ollama_client()
+    } else {
+        state.client()
+    };
     let mut resp = None;
 
     for hop in 0..=MAX_PROXY_REDIRECTS {

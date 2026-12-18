@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect, type Page } from '@playwright/test';
 
@@ -1458,8 +1460,8 @@ test.describe('Multi-ELN Hub, RO-Crate .eln Archive & Notion Import', () => {
     await waitForDagSettled(page);
     await selectFixture(page, 'dose-response-4pl');
 
-    // Open Multi-ELN Hub via Ctrl+E (⌘E)
-    await page.keyboard.press('Control+e');
+    // Open Multi-ELN Hub via Ctrl+Shift+E (⇧⌘E; ⌘E is now Prism-style Exclude)
+    await page.keyboard.press('Control+Shift+e');
     const modal = page.getByTestId('notion-modal');
     await expect(modal).toBeVisible();
 
@@ -1487,7 +1489,7 @@ test.describe('Multi-ELN Hub, RO-Crate .eln Archive & Notion Import', () => {
     await expect(obsPreview).toBeVisible();
     await expect(obsPreview).toContainText('---');
     await expect(obsPreview).toContainText('sigcurve_version:');
-    await expect(obsPreview).toContainText('![[figure.svg]]');
+    await expect(obsPreview).toContainText(/!\[\[.*figure\.svg\]\]/);
 
     // 3. Benchling Notebook Entry
     await modal.getByTestId('eln-tab-benchling').click();
@@ -1630,7 +1632,7 @@ test.describe('Self-Contained ?embed=notion&payload=... Custom Figure', () => {
     await page.keyboard.press('Escape');
 
     // Grab the self-contained compressed embed URL from Multi-ELN Hub -> Live Embed
-    await page.keyboard.press('Control+e');
+    await page.keyboard.press('Control+Shift+e');
     const modal = page.getByTestId('notion-modal');
     await expect(modal).toBeVisible();
     await modal.getByTestId('notion-tab-embed').click();
@@ -1638,9 +1640,9 @@ test.describe('Self-Contained ?embed=notion&payload=... Custom Figure', () => {
     expect(rawEmbedUrl).toContain('embed=notion');
     expect(rawEmbedUrl).toContain('payload=sc1.');
 
-    // Navigate directly to the encoded URL
+    // Navigate directly to the encoded URL on the local preview server
     const parsedUrl = new URL(rawEmbedUrl);
-    await page.goto(`${parsedUrl.pathname}${parsedUrl.search}`);
+    await page.goto(`/${parsedUrl.search}`);
 
     const embed = page.getByTestId('notion-embed-view');
     await expect(embed).toBeVisible();
@@ -2329,5 +2331,331 @@ test.describe('Bench-Instrument Import Wizard & Live Split View Layout Cleanline
 
     const bodyText = await page.evaluate(() => document.body.innerText);
     expect(bodyText.toLowerCase()).not.toContain('prism magic');
+  });
+});
+
+// ============================================================================
+// 21. Dedicated Pharma Dose-Response / IC50 End-to-End Torture Test
+// ============================================================================
+
+test.describe('Pharma Dose-Response / IC50 End-to-End Workflow', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('executes full blank XY 3-rep -> paste -> inline rename -> xUnits M -> 4PL -> constraints/F-test/interp persist -> Cmd+E Split View -> CVD-clean SVG -> runnable R & Python eject', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await waitForDagSettled(page);
+
+    // 1. Open New Data Table -> select XY with 3 replicates and genuinely blank cells
+    await page.getByRole('button', { name: 'New Data Table' }).click();
+    const newTableModal = page.getByTestId('new-table-modal');
+    await expect(newTableModal).toBeVisible();
+    await newTableModal.getByTestId('table-archetype-xy').click();
+    await expect(newTableModal.getByTestId('new-table-subcol-format')).toHaveValue('replicates');
+    await expect(newTableModal.getByTestId('new-table-replicates-select')).toHaveValue('3');
+    await expect(newTableModal.getByTestId('new-table-prefill-checkbox')).not.toBeChecked();
+    await newTableModal.getByTestId('new-table-create-btn').click();
+    await expect(newTableModal).toBeHidden();
+    await waitForDagSettled(page);
+
+    const grid = page.getByTestId('data-grid');
+    await expect(grid).toBeVisible();
+
+    // Verify ZERO pre-filled fake numbers in the new blank XY table!
+    const nonEmptyCount = await grid.locator('tbody td.sc-grid-cell').evaluateAll((cells) =>
+      cells.filter((td) => (td.textContent ?? '').trim().length > 0).length,
+    );
+    expect(nonEmptyCount, 'New blank XY table must have 0 pre-filled cells').toBe(0);
+
+    // 2. Paste log10 concentrations (-10 to -5) & 3 replicate Y responses for 2 compounds
+    //    Compound X: true LogIC50 = -7.5 (31.6 nM), Compound Y: true LogIC50 = -6.2 (631 nM)
+    const tsvPayload = [
+      '-10\t99.1\t98.4\t100.3\t99.5\t98.8\t100.1',
+      '-9\t97.2\t96.5\t98.1\t98.9\t99.2\t97.8',
+      '-8\t78.4\t76.1\t80.2\t97.5\t96.4\t98.0',
+      '-7.5\t51.2\t49.8\t52.6\t93.1\t94.2\t92.4',
+      '-7\t25.1\t23.8\t26.4\t84.5\t83.2\t85.9',
+      '-6.5\t10.4\t9.8\t11.2\t66.8\t65.2\t68.1',
+      '-6\t5.1\t4.8\t5.5\t38.4\t37.1\t39.9',
+      '-5\t3.2\t2.9\t3.5\t8.4\t7.9\t9.1',
+    ].join('\n');
+
+    const firstCell = grid.locator('tbody tr').nth(0).locator('td.sc-grid-cell').nth(0);
+    await firstCell.click();
+    await grid.evaluate((el, text) => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, tsvPayload);
+    await waitForDagSettled(page);
+
+    // Verify pasted data landed cleanly (row 0 col 0 = -10, row 7 col 0 = -5)
+    await expect(grid.locator('tbody tr').nth(0).locator('td.sc-grid-cell').nth(0)).toHaveText('-10');
+    await expect(grid.locator('tbody tr').nth(7).locator('td.sc-grid-cell').nth(0)).toHaveText('-5');
+
+    // 3. Double-click inline rename Y series headers (index 0 is X column) to "Compound X" and "Compound Y"
+    const groupHeaders = grid.locator('[data-testid^="grid-group-header-"]');
+    expect(await groupHeaders.count()).toBeGreaterThanOrEqual(3);
+    await groupHeaders.nth(1).dblclick();
+    const headerEditor = grid.getByTestId('grid-header-editor');
+    await expect(headerEditor).toBeVisible();
+    await headerEditor.fill('Compound X');
+    await headerEditor.press('Enter');
+    await waitForDagSettled(page);
+    await expect(groupHeaders.nth(1)).toContainText('Compound X');
+
+    await groupHeaders.nth(2).dblclick();
+    await expect(grid.getByTestId('grid-header-editor')).toBeVisible();
+    await grid.getByTestId('grid-header-editor').fill('Compound Y');
+    await grid.getByTestId('grid-header-editor').press('Enter');
+    await waitForDagSettled(page);
+    await expect(groupHeaders.nth(2)).toContainText('Compound Y');
+
+    // 4. Set xUnits = 'M' in Table Inspector
+    const xUnitsInput = page.getByTestId('table-meta-x-units');
+    await expect(xUnitsInput).toBeVisible();
+    await xUnitsInput.fill('M');
+    await xUnitsInput.blur();
+    await waitForDagSettled(page);
+
+    // 5. Run 4PL Dose-Response nonlinear regression
+    await grid.getByTestId('grid-analyze-btn').click();
+    const analyzeDialog = page.getByTestId('analyze-dialog');
+    await expect(analyzeDialog).toBeVisible();
+    await analyzeDialog.getByTestId('analyze-preset-nlreg_4pl').first().click();
+    await analyzeDialog.getByTestId('analyze-run-btn').click();
+    await expect(analyzeDialog).toBeHidden();
+    await waitForDagSettled(page);
+
+    // 6. Verify accurate LogIC50, derived antilog IC50 (nM) + non-zero-width profile-likelihood 95% CI, Span, R² > 0.98
+    const analysisView = page.getByTestId('analysis-view');
+    await expect(analysisView).toBeVisible();
+    await expect(analysisView).toContainText('Compound X');
+    await expect(analysisView).toContainText('Compound Y');
+    await expect(analysisView).toContainText('Profile-Likelihood 95% CI');
+    await expect(analysisView).toContainText('LogIC50');
+
+    const derivedIc50Row = analysisView.getByTestId('derived-row-ic50').first();
+    await expect(derivedIc50Row).toBeVisible();
+    const ic50Cells = await derivedIc50Row.locator('td').allInnerTexts();
+    // Estimate should be in nM (~31.6 nM for LogIC50 ≈ -7.5) with distinct lower & upper CI bounds
+    expect(ic50Cells[1]).toMatch(/nM/);
+    expect(ic50Cells[3]).toMatch(/nM/);
+    expect(ic50Cells[4]).toMatch(/nM/);
+    expect(ic50Cells[3]).not.toBe(ic50Cells[4]);
+
+    await expect(analysisView.getByTestId('derived-row-span').first()).toBeVisible();
+    const kpiText = await analysisView.getByTestId('analysis-kpi-strip').innerText();
+    const r2Match = kpiText.match(/0\.\d{3,}/);
+    expect(r2Match, `Expected R² > 0.98 in KPI strip, got: ${kpiText}`).not.toBeNull();
+    expect(Number(r2Match![0])).toBeGreaterThan(0.98);
+
+    // 7. Verify dynamic parameter constraints on Settings tab + F-test/AICc & interpolateUnknowns persist across tab switches
+    await analysisView.getByTestId('analysis-tab-settings').click();
+    await expect(analysisView).toContainText('Parameter Constraints');
+    await expect(analysisView).toContainText('Bottom');
+    await expect(analysisView).toContainText('Top');
+    await expect(analysisView).toContainText('LogIC50');
+    await expect(analysisView).toContainText('HillSlope');
+
+    await analysisView.getByTestId('analysis-tab-results').click();
+    await analysisView.getByTestId('analysis-compare-fits-btn').click();
+    await waitForDagSettled(page);
+    await expect(analysisView.getByTestId('analysis-compare-verdict')).toBeVisible();
+    await expect(analysisView.getByTestId('analysis-compare-verdict')).toContainText(/Curves differ significantly/i);
+
+    await analysisView.getByTestId('analysis-interpolate-toggle').click();
+    const interpInput = analysisView.getByTestId('analysis-interp-input');
+    await expect(interpInput).toBeVisible();
+    await interpInput.fill('50');
+    await waitForDagSettled(page);
+    await expect(analysisView.getByTestId('analysis-interp-table')).toContainText(/[−-]7\.4\d/);
+    await expect(analysisView.getByTestId('analysis-interp-table')).toContainText('nM');
+    await expect(analysisView.getByTestId('analysis-interp-table')).toContainText('In range');
+
+    // Switch away to Data Table and back to our newly created Analysis -> compareWith & interpolateUnknowns must persist!
+    await page.getByTestId('workflow-step-data').click();
+    await expect(page.getByTestId('data-grid')).toBeVisible();
+    await page.locator('[data-testid^="nav-analyses-"]').last().click();
+    await waitForDagSettled(page);
+    await expect(analysisView).toContainText('Compound X');
+    await expect(analysisView.getByTestId('analysis-compare-verdict')).toBeVisible();
+    await expect(analysisView.getByTestId('analysis-interp-table')).toBeVisible();
+
+    // 8. Open Graph & Live Split View -> spike a cell, press Ctrl+E (⌘E) to exclude non-destructively -> curve & IC50 update live!
+    await analysisView.getByTestId('analysis-plot-results').click();
+    await waitForDagSettled(page);
+    const paper = page.getByTestId('paper-sheet');
+    await expect(paper.locator('svg.sc-scene-svg [data-role="fit-curve"]')).toHaveCount(2);
+
+    // Capture real (non-CVD) stroke color of second fit curve (Okabe-Ito index 0 is black, index 1 is chromatic)
+    const realStroke = await paper
+      .locator('svg.sc-scene-svg [data-role="fit-curve"]')
+      .nth(1)
+      .getAttribute('stroke');
+    expect(realStroke).toBeTruthy();
+
+    // Enter Live Split View
+    await page.getByTestId('toolbar-split-btn').click();
+    await expect(page.getByTestId('split-view-shell')).toBeVisible();
+    const splitGrid = page.getByTestId('data-grid');
+
+    // Spike Row 4 (index 4, -7) Compound X Rep 1 to 195 -> curve shifts
+    const outlierCell = splitGrid.locator('tbody tr').nth(4).locator('td.sc-grid-cell').nth(1);
+    await outlierCell.dblclick();
+    const cellEditor = outlierCell.locator('input.sc-grid-cell-editor');
+    await cellEditor.fill('195');
+    await cellEditor.press('Enter');
+    await waitForDagSettled(page);
+
+    const spikedCurvePts = await paper
+      .locator('svg.sc-scene-svg [data-role="fit-curve"]')
+      .first()
+      .getAttribute('points');
+    const spikedStat = (await page.getByTestId('split-live-stat').innerText()).trim();
+
+    // Press Ctrl+E (⌘E) on the selected spiked cell -> instant non-destructive exclusion!
+    await outlierCell.click();
+    await page.keyboard.press('Control+e');
+    await waitForDagSettled(page);
+
+    await expect(outlierCell).toHaveClass(/excluded/);
+    await expect(outlierCell).toHaveText('195'); // Raw value preserved!
+    await expect(paper.locator('svg.sc-scene-svg [data-role="excluded-point"]')).toHaveCount(1);
+    const cleanedCurvePts = await paper
+      .locator('svg.sc-scene-svg [data-role="fit-curve"]')
+      .first()
+      .getAttribute('points');
+    const cleanedStat = (await page.getByTestId('split-live-stat').innerText()).trim();
+    expect(cleanedCurvePts).not.toBe(spikedCurvePts);
+    expect(cleanedStat).not.toBe(spikedStat);
+
+    // Exit Split View
+    await page.getByTestId('toolbar-split-btn').click();
+    await expect(page.getByTestId('split-view-shell')).toBeHidden();
+
+    // 9. Toggle CVD preview on -> exported SVG must keep REAL (non-CVD-mutated) colors!
+    await page.getByTestId('inspector-tab-style').click();
+    const cvdAccordionBtn = page.getByRole('button', { name: /More Palettes & CVD/i });
+    if ((await cvdAccordionBtn.getAttribute('aria-expanded')) !== 'true') {
+      await cvdAccordionBtn.click();
+    }
+    await page.getByTestId('inspector-cvd-select').selectOption('deuteranopia');
+    await waitForDagSettled(page);
+    const cvdStroke = await paper
+      .locator('svg.sc-scene-svg [data-role="fit-curve"]')
+      .nth(1)
+      .getAttribute('stroke');
+    expect(cvdStroke).toBeTruthy();
+    expect(cvdStroke).not.toBe(realStroke);
+
+    await page.getByTestId('toolbar-export-btn').click();
+    const [svgDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('export-menu-svg').click(),
+    ]);
+    const exportedSvg = fs.readFileSync((await svgDownload.path())!, 'utf8');
+    expect(exportedSvg).toContain(realStroke!);
+    expect(exportedSvg).not.toContain(cvdStroke!);
+
+    // Reset CVD preview back to none
+    await page.getByTestId('inspector-cvd-select').selectOption('none');
+    await waitForDagSettled(page);
+
+    // 10. Eject R & Python scripts and verify BOTH execute cleanly!
+    await openToolsMenu(page);
+    await page.getByTestId('toolbar-code-btn').click();
+    const codeModal = page.getByTestId('code-eject-modal');
+    await expect(codeModal).toBeVisible();
+
+    await codeModal.getByTestId('eject-tab-r').click();
+    const rCode = await codeModal.getByTestId('eject-code-preview').innerText();
+    expect(rCode).toContain('Compound X');
+
+    await codeModal.getByTestId('eject-tab-python').click();
+    const pyCode = await codeModal.getByTestId('eject-code-preview').innerText();
+    expect(pyCode).toContain('Compound X');
+
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sigcurve-e2e-pharma-'));
+    try {
+      const pyBin = path.resolve(process.cwd(), '.venv/bin/python');
+      if (fs.existsSync(pyBin)) {
+        const pyFile = path.join(workDir, 'pharma_4pl.py');
+        fs.writeFileSync(pyFile, pyCode, 'utf8');
+        execFileSync(pyBin, [pyFile], { cwd: workDir, stdio: 'pipe', timeout: 30_000 });
+      }
+      let rBin: string | null = null;
+      try {
+        rBin = execFileSync('which', ['Rscript'], { encoding: 'utf8' }).trim() || null;
+      } catch {
+        rBin = null;
+      }
+      if (rBin) {
+        const rFile = path.join(workDir, 'pharma_4pl.R');
+        fs.writeFileSync(rFile, rCode, 'utf8');
+        execFileSync(rBin, ['--vanilla', rFile], { cwd: workDir, stdio: 'pipe', timeout: 30_000 });
+      }
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+    await page.keyboard.press('Escape');
+  });
+});
+
+// ============================================================================
+// 22. 1024x700 TopToolbar Cleanliness, ImportWizard Corrupt Rejection & Zero WS Errors
+// ============================================================================
+
+base.describe('1024x700 Toolbar, Corrupt Import Guard & Silent Standalone Web Preview', () => {
+  base.use({ viewport: { width: 1024, height: 700 } });
+
+  base('has 0 TopToolbar overlaps at 1024x700, rejects empty/corrupt imports, and attempts 0 ws://127.0.0.1:47841 connections', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    let wsAttempts = 0;
+    page.on('pageerror', (err) => consoleErrors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`console.error: ${msg.text()}`);
+    });
+    page.on('websocket', (ws) => {
+      if (ws.url().includes('127.0.0.1:47841')) wsAttempts += 1;
+    });
+
+    await page.goto('/');
+    await waitForDagSettled(page);
+    // Give any rogue auto-connect timer a moment to fire (must remain 0!)
+    await page.waitForTimeout(400);
+    expect(wsAttempts, 'Standalone browser preview must not auto-connect to ws://127.0.0.1:47841').toBe(0);
+    expect(consoleErrors, 'Expected zero console/WS errors in standalone browser preview').toEqual([]);
+
+    // 0 button overlaps in TopToolbar at 1024x700
+    await assertCleanLayoutAndNoOverlap(page, '1024x700');
+
+    // ImportWizardModal rejects empty.txt and corrupt binary with error banner + disabled Commit
+    await page.getByTestId('toolbar-import-btn').click();
+    const modal = page.getByTestId('import-wizard-modal');
+    await expect(modal).toBeVisible();
+    const fileInput = modal.locator('input[type="file"]');
+
+    await fileInput.setInputFiles({
+      name: 'empty.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.alloc(0),
+    });
+    await expect(modal.getByTestId('import-error-banner')).toBeVisible();
+    await expect(modal.getByTestId('import-commit-btn')).toBeDisabled();
+
+    await fileInput.setInputFiles({
+      name: 'corrupt-binary.csv',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from([0x00, 0xff, 0xfe, 0x00, 0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]),
+    });
+    await expect(modal.getByTestId('import-error-banner')).toBeVisible();
+    await expect(modal.getByTestId('import-commit-btn')).toBeDisabled();
+
+    await page.keyboard.press('Escape');
+    expect(consoleErrors).toEqual([]);
   });
 });

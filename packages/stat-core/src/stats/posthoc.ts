@@ -44,24 +44,36 @@ import {
 // Standalone P-Value / Q-Value Multiplicity Adjustments
 // ============================================================================
 
-/** Bonferroni adjusted p-values: min(1, m * p_i). */
+/** Bonferroni adjusted p-values: min(1, m_finite * p_i), preserving NaN (matches R p.adjust). */
 export function adjustBonferroni(pValues: ArrayLike<number>): number[] {
-  const m = pValues.length;
-  const out = new Array<number>(m);
-  for (let i = 0; i < m; i++) {
+  const n = pValues.length;
+  const out = new Array<number>(n).fill(NaN);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) m++;
+  }
+  if (m === 0) return out;
+  for (let i = 0; i < n; i++) {
     const p = pValues[i]!;
-    out[i] = Number.isNaN(p) ? NaN : Math.min(1, Math.max(0, p * m));
+    if (Number.isFinite(p)) {
+      out[i] = Math.min(1, Math.max(0, p * m));
+    }
   }
   return out;
 }
 
-/** Sidak adjusted p-values: 1 - (1 - p_i)^m (cancellation-free via expm1/log1p). */
+/** Sidak adjusted p-values: 1 - (1 - p_i)^m_finite (cancellation-free via expm1/log1p), preserving NaN. */
 export function adjustSidak(pValues: ArrayLike<number>): number[] {
-  const m = pValues.length;
-  const out = new Array<number>(m);
-  for (let i = 0; i < m; i++) {
+  const n = pValues.length;
+  const out = new Array<number>(n).fill(NaN);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) m++;
+  }
+  if (m === 0) return out;
+  for (let i = 0; i < n; i++) {
     const p = pValues[i]!;
-    if (Number.isNaN(p)) {
+    if (!Number.isFinite(p)) {
       out[i] = NaN;
     } else if (p <= 0) {
       out[i] = 0;
@@ -74,32 +86,40 @@ export function adjustSidak(pValues: ArrayLike<number>): number[] {
   return out;
 }
 
-/** Holm step-down Bonferroni adjusted p-values (matches R p.adjust(..., method="holm")). */
+/** Holm step-down Bonferroni adjusted p-values (matches R p.adjust(..., method="holm")), preserving NaN. */
 export function adjustHolm(pValues: ArrayLike<number>): number[] {
-  const m = pValues.length;
-  const out = new Array<number>(m);
+  const n = pValues.length;
+  const out = new Array<number>(n).fill(NaN);
+  const order: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) order.push(i);
+  }
+  const m = order.length;
   if (m === 0) return out;
 
-  const order = Array.from({ length: m }, (_, i) => i);
   order.sort((a, b) => pValues[a]! - pValues[b]!);
 
   let runningMax = 0;
   for (let i = 0; i < m; i++) {
     const idx = order[i]!;
-    const val = Math.min(1, (m - i) * pValues[idx]!);
+    const val = Math.min(1, Math.max(0, (m - i) * pValues[idx]!));
     if (val > runningMax) runningMax = val;
     out[idx] = runningMax;
   }
   return out;
 }
 
-/** Holm-Sidak step-down adjusted p-values (matches statsmodels multipletests method="holm-sidak"). */
+/** Holm-Sidak step-down adjusted p-values (matches statsmodels multipletests method="holm-sidak"), preserving NaN. */
 export function adjustHolmSidak(pValues: ArrayLike<number>): number[] {
-  const m = pValues.length;
-  const out = new Array<number>(m);
+  const n = pValues.length;
+  const out = new Array<number>(n).fill(NaN);
+  const order: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) order.push(i);
+  }
+  const m = order.length;
   if (m === 0) return out;
 
-  const order = Array.from({ length: m }, (_, i) => i);
   order.sort((a, b) => pValues[a]! - pValues[b]!);
 
   let runningMax = 0;
@@ -120,13 +140,18 @@ export function adjustHolmSidak(pValues: ArrayLike<number>): number[] {
 /**
  * Benjamini-Hochberg (1995) step-up FDR q-values.
  * Exact match to R p.adjust(..., method="BH") and scipy.stats.false_discovery_control(..., method="bh").
+ * Preserves NaN inputs and adjusts only over finite p-values.
  */
 export function adjustBenjaminiHochberg(pValues: ArrayLike<number>): number[] {
-  const m = pValues.length;
-  const out = new Array<number>(m);
+  const n = pValues.length;
+  const out = new Array<number>(n).fill(NaN);
+  const order: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) order.push(i);
+  }
+  const m = order.length;
   if (m === 0) return out;
 
-  const order = Array.from({ length: m }, (_, i) => i);
   order.sort((a, b) => pValues[a]! - pValues[b]!);
 
   let runningMin = 1;
@@ -150,18 +175,25 @@ export interface BkyFdrResult {
  * Benjamini-Krieger-Yekutieli (2006) two-stage linear step-up adaptive FDR.
  * Stage 1 runs BH at q' = q/(1+q) to estimate m0_hat = m - r1;
  * Stage 2 scales BH q-values by (m0_hat / m) * (1 + q) (exact match to statsmodels fdr_tsbky).
+ * Preserves NaN inputs (qValue = NaN, discovery = false) and adjusts over finite p-values only.
  */
 export function adjustBenjaminiKriegerYekutieli(
   pValues: ArrayLike<number>,
   q = 0.05,
 ): BkyFdrResult {
-  const m = pValues.length;
+  const n = pValues.length;
+  const qValues = new Array<number>(n).fill(NaN);
+  const discoveries = new Array<boolean>(n).fill(false);
+  const order: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(pValues[i]!)) order.push(i);
+  }
+  const m = order.length;
   if (m === 0) {
-    return { qValues: [], discoveries: [], m0Hat: 0, qTarget: q };
+    return { qValues, discoveries, m0Hat: 0, qTarget: q };
   }
 
   const bh = adjustBenjaminiHochberg(pValues);
-  const order = Array.from({ length: m }, (_, i) => i);
   order.sort((a, b) => pValues[a]! - pValues[b]!);
 
   const qPrime = q / (1 + q);
@@ -173,19 +205,17 @@ export function adjustBenjaminiKriegerYekutieli(
   }
   const m0Hat = m - r1;
 
-  const qValues = new Array<number>(m);
-  const discoveries = new Array<boolean>(m);
   if (m0Hat === 0) {
-    for (let i = 0; i < m; i++) {
-      qValues[i] = 0;
-      discoveries[i] = true;
+    for (const idx of order) {
+      qValues[idx] = 0;
+      discoveries[idx] = true;
     }
   } else {
     const factor = (m0Hat / m) * (1 + q);
-    for (let i = 0; i < m; i++) {
-      const qi = Math.min(1, Math.max(0, bh[i]! * factor));
-      qValues[i] = qi;
-      discoveries[i] = qi <= q;
+    for (const idx of order) {
+      const qi = Math.min(1, Math.max(0, bh[idx]! * factor));
+      qValues[idx] = qi;
+      discoveries[idx] = qi <= q;
     }
   }
 
@@ -343,16 +373,22 @@ export function tukeyHsd(
     const seDiff = pairSeFromContext(stats, i, j, msError, options.context);
     const dfPair = options.context?.pairDf ? options.context.pairDf(i, j) : dfError;
     const seTukey = seDiff / SQRT_2; // sqrt((MSw / 2) * (1/nA + 1/nB))
-    const q = seTukey > 0 ? Math.abs(diff) / seTukey : diff === 0 ? 0 : Infinity;
-    const adjP =
-      dfPair > 0 && k >= 2
-        ? studentizedRangeSf(q, k, dfPair)
-        : q === 0
-          ? 1
-          : 0;
-    const qCrit =
-      dfPair > 0 && k >= 2 ? studentizedRangeQuantile(1 - alpha, k, dfPair) : NaN;
-    const half = Number.isFinite(qCrit) ? qCrit * seTukey : NaN;
+    const validPair =
+      Number.isFinite(dfPair) &&
+      dfPair > 0 &&
+      k >= 2 &&
+      Number.isFinite(diff) &&
+      Number.isFinite(seDiff);
+    const q = !validPair
+      ? NaN
+      : seTukey > 0
+        ? Math.abs(diff) / seTukey
+        : diff === 0
+          ? 0
+          : Infinity;
+    const adjP = validPair ? studentizedRangeSf(q, k, dfPair) : NaN;
+    const qCrit = validPair ? studentizedRangeQuantile(1 - alpha, k, dfPair) : NaN;
+    const half = Number.isFinite(qCrit) && Number.isFinite(seTukey) ? qCrit * seTukey : NaN;
 
     return {
       id: `${slicePrefix}${gA.id}__vs__${gB.id}`,
@@ -369,7 +405,7 @@ export function tukeyHsd(
       ciLower: diff - half,
       ciUpper: diff + half,
       adjustedPValue: adjP,
-      significant: adjP < alpha,
+      significant: Number.isFinite(adjP) && adjP < alpha,
       stars: formatSignificanceStars(adjP),
     };
   });
@@ -426,16 +462,27 @@ export function dunnettTest(
     const dfPair = options.context?.pairDf
       ? options.context.pairDf(i, ctrlIdx)
       : dfError;
-    const t = se > 0 ? diff / se : diff === 0 ? 0 : Math.sign(diff) * Infinity;
-    const rawP = dfPair > 0 ? tTwoSidedP(t, dfPair) : t === 0 ? 1 : 0;
-    const adjP =
-      dfPair > 0 && m >= 1
-        ? dunnettSf(Math.abs(t), lambdas, dfPair, true)
-        : rawP;
-    const dCrit = options.context?.pairDf
-      ? dunnettQuantile(1 - alpha, lambdas, dfPair, true)
-      : dCritShared;
-    const half = Number.isFinite(dCrit) ? dCrit * se : NaN;
+    const validPair =
+      Number.isFinite(dfPair) &&
+      dfPair > 0 &&
+      m >= 1 &&
+      Number.isFinite(diff) &&
+      Number.isFinite(se);
+    const t = !validPair
+      ? NaN
+      : se > 0
+        ? diff / se
+        : diff === 0
+          ? 0
+          : Math.sign(diff) * Infinity;
+    const rawP = validPair ? tTwoSidedP(t, dfPair) : NaN;
+    const adjP = validPair ? dunnettSf(Math.abs(t), lambdas, dfPair, true) : NaN;
+    const dCrit = validPair
+      ? options.context?.pairDf
+        ? dunnettQuantile(1 - alpha, lambdas, dfPair, true)
+        : dCritShared
+      : NaN;
+    const half = Number.isFinite(dCrit) && Number.isFinite(se) ? dCrit * se : NaN;
 
     return {
       id: `${slicePrefix}${gTrt.id}__vs__${gCtrl.id}`,
@@ -453,7 +500,7 @@ export function dunnettTest(
       ciUpper: diff + half,
       rawPValue: rawP,
       adjustedPValue: adjP,
-      significant: adjP < alpha,
+      significant: Number.isFinite(adjP) && adjP < alpha,
       stars: formatSignificanceStars(adjP),
     };
   });
@@ -494,16 +541,28 @@ export function gamesHowell(
     const se = Math.sqrt(se2);
     const seQ = se / SQRT_2;
 
-    const dfPair =
-      se2 > 0
+    const validN = gA.n >= 2 && gB.n >= 2;
+    const dfPair = !validN
+      ? NaN
+      : se2 > 0
         ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
         : gA.n + gB.n - 2;
-    const q = seQ > 0 ? Math.abs(diff) / seQ : diff === 0 ? 0 : Infinity;
-    const adjP =
-      dfPair > 0 && k >= 2 ? studentizedRangeSf(q, k, dfPair) : q === 0 ? 1 : 0;
-    const qCrit =
-      dfPair > 0 && k >= 2 ? studentizedRangeQuantile(1 - alpha, k, dfPair) : NaN;
-    const half = Number.isFinite(qCrit) ? qCrit * seQ : NaN;
+    const validPair =
+      Number.isFinite(dfPair) &&
+      dfPair > 0 &&
+      k >= 2 &&
+      Number.isFinite(diff) &&
+      Number.isFinite(se);
+    const q = !validPair
+      ? NaN
+      : seQ > 0
+        ? Math.abs(diff) / seQ
+        : diff === 0
+          ? 0
+          : Infinity;
+    const adjP = validPair ? studentizedRangeSf(q, k, dfPair) : NaN;
+    const qCrit = validPair ? studentizedRangeQuantile(1 - alpha, k, dfPair) : NaN;
+    const half = Number.isFinite(qCrit) && Number.isFinite(seQ) ? qCrit * seQ : NaN;
 
     return {
       id: `${slicePrefix}${gA.id}__vs__${gB.id}`,
@@ -520,7 +579,7 @@ export function gamesHowell(
       ciLower: diff - half,
       ciUpper: diff + half,
       adjustedPValue: adjP,
-      significant: adjP < alpha,
+      significant: Number.isFinite(adjP) && adjP < alpha,
       stars: formatSignificanceStars(adjP),
     };
   });
@@ -559,16 +618,29 @@ export function dunnettT3(
     const vB = gB.variance / gB.n;
     const se2 = vA + vB;
     const se = Math.sqrt(se2);
-    const dfPair =
-      se2 > 0
+    const validN = gA.n >= 2 && gB.n >= 2;
+    const dfPair = !validN
+      ? NaN
+      : se2 > 0
         ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
         : gA.n + gB.n - 2;
-    const t = se > 0 ? diff / se : diff === 0 ? 0 : Math.sign(diff) * Infinity;
-    const rawP = dfPair > 0 ? tTwoSidedP(t, dfPair) : t === 0 ? 1 : 0;
-    const adjP =
-      dfPair > 0 && m >= 1 ? smmSf(Math.abs(t), m, dfPair) : rawP;
-    const cCrit = dfPair > 0 && m >= 1 ? smmQuantile(1 - alpha, m, dfPair) : NaN;
-    const half = Number.isFinite(cCrit) ? cCrit * se : NaN;
+    const validPair =
+      Number.isFinite(dfPair) &&
+      dfPair > 0 &&
+      m >= 1 &&
+      Number.isFinite(diff) &&
+      Number.isFinite(se);
+    const t = !validPair
+      ? NaN
+      : se > 0
+        ? diff / se
+        : diff === 0
+          ? 0
+          : Math.sign(diff) * Infinity;
+    const rawP = validPair ? tTwoSidedP(t, dfPair) : NaN;
+    const adjP = validPair ? smmSf(Math.abs(t), m, dfPair) : NaN;
+    const cCrit = validPair ? smmQuantile(1 - alpha, m, dfPair) : NaN;
+    const half = Number.isFinite(cCrit) && Number.isFinite(se) ? cCrit * se : NaN;
 
     return {
       id: `${slicePrefix}${gA.id}__vs__${gB.id}`,
@@ -586,7 +658,7 @@ export function dunnettT3(
       ciUpper: diff + half,
       rawPValue: rawP,
       adjustedPValue: adjP,
-      significant: adjP < alpha,
+      significant: Number.isFinite(adjP) && adjP < alpha,
       stars: formatSignificanceStars(adjP),
     };
   });
@@ -716,8 +788,10 @@ export function dunnFriedmanTest(
   const k = conditionIds.length;
   const rankSums = new Float64Array(k);
 
+  let totalTieSum = 0;
   for (let i = 0; i < nSubj; i++) {
-    const { ranks } = computeRanks(matrix[i]!);
+    const { ranks, tieCorrectionSum } = computeRanks(matrix[i]!);
+    totalTieSum += tieCorrectionSum;
     for (let j = 0; j < k; j++) rankSums[j] = rankSums[j]! + ranks[j]!;
   }
 
@@ -729,7 +803,11 @@ export function dunnFriedmanTest(
     variance: 0,
   }));
 
-  const se = Math.sqrt((nSubj * k * (k + 1)) / 6);
+  const seVar =
+    k > 1
+      ? Math.max(0, (nSubj * k * (k + 1) - totalTieSum / (k - 1)) / 6)
+      : 0;
+  const se = Math.sqrt(seVar);
   const pairs = resolvePairs(stats, family, options.controlGroupId, options.selectedPairs);
   const rawPs: number[] = [];
   const meta: Array<{ i: number; j: number; diff: number; z: number }> = [];
@@ -813,8 +891,19 @@ function pairwiseTPostHoc(
     const diff = stats[i]!.mean - stats[j]!.mean;
     const se = pairSeFromContext(stats, i, j, msError, options.context);
     const dfPair = options.context?.pairDf ? options.context.pairDf(i, j) : dfError;
-    const t = se > 0 ? diff / se : diff === 0 ? 0 : Math.sign(diff) * Infinity;
-    const rawP = dfPair > 0 ? tTwoSidedP(t, dfPair) : t === 0 ? 1 : 0;
+    const validPair =
+      Number.isFinite(dfPair) &&
+      dfPair > 0 &&
+      Number.isFinite(diff) &&
+      Number.isFinite(se);
+    const t = !validPair
+      ? NaN
+      : se > 0
+        ? diff / se
+        : diff === 0
+          ? 0
+          : Math.sign(diff) * Infinity;
+    const rawP = validPair ? tTwoSidedP(t, dfPair) : NaN;
     rawPs.push(rawP);
     meta.push({ i, j, diff, se, t, df: dfPair });
   }
@@ -847,7 +936,7 @@ function pairwiseTPostHoc(
     // Compute multiplicity-adjusted CI for Bonferroni and Sidak; unadjusted t CI for step-down/FDR
     let ciLower: number | undefined;
     let ciUpper: number | undefined;
-    if (item.df > 0 && m >= 1) {
+    if (Number.isFinite(item.df) && item.df > 0 && Number.isFinite(item.se) && m >= 1) {
       let alphaPair = alpha;
       if (method === 'bonferroni') {
         alphaPair = alpha / m;
@@ -862,7 +951,7 @@ function pairwiseTPostHoc(
 
     const sig = discoveries
       ? discoveries[idx]!
-      : adjP < (isQValue ? fdrQ : alpha);
+      : Number.isFinite(adjP) && adjP < (isQValue ? fdrQ : alpha);
 
     return {
       id: `${slicePrefix}${gA.id}__vs__${gB.id}`,

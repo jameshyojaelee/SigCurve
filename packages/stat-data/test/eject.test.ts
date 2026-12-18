@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   createDoseResponseWorkspace,
@@ -11,7 +12,8 @@ import {
 import { ejectToPythonScript } from '../src/export/eject-python.js';
 import { ejectToRScript } from '../src/export/eject-r.js';
 
-const VENV_PYTHON = '/Users/hyojaelee/Projects/SigCurve/.venv/bin/python';
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const VENV_PYTHON = path.join(REPO_ROOT, '.venv', 'bin', 'python');
 const HAS_VENV_PYTHON = existsSync(VENV_PYTHON);
 
 function findRscript(): string | null {

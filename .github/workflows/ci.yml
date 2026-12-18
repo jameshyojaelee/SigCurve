@@ -27,6 +27,46 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify manifest version alignment
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const jsonPaths = [
+            'package.json',
+            'packages/stat-core/package.json',
+            'packages/stat-data/package.json',
+            'packages/mcp-server/package.json',
+            'packages/cli/package.json',
+            'apps/web/package.json',
+            'apps/desktop/package.json',
+            'apps/desktop/src-tauri/tauri.conf.json',
+          ];
+          const versions = {};
+          for (const p of jsonPaths) {
+            const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+            versions[p] = parsed.version;
+          }
+          const cargoToml = fs.readFileSync('apps/desktop/src-tauri/Cargo.toml', 'utf8');
+          const pkgSection = cargoToml.split(/^\[/m).find((s) => s.startsWith('package]')) || '';
+          const cargoMatch = pkgSection.match(/^\s*version\s*=\s*"([^"]+)"/m);
+          if (!cargoMatch) {
+            console.error('Could not find [package] version in apps/desktop/src-tauri/Cargo.toml');
+            process.exit(1);
+          }
+          versions['apps/desktop/src-tauri/Cargo.toml'] = cargoMatch[1];
+
+          const expected = versions['package.json'];
+          let ok = true;
+          for (const [file, ver] of Object.entries(versions)) {
+            if (ver !== expected) {
+              console.error(`Version mismatch: ${file} has ${ver}, expected ${expected}`);
+              ok = false;
+            }
+          }
+          if (!ok) process.exit(1);
+          console.log(`Verified all 9 manifests match version ${expected}`);
+          NODE
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 

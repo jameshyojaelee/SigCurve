@@ -405,8 +405,12 @@ describe('Full Multi-ELN Exporter Suite (Obsidian, Benchling, eLabFTW, RO-Crate 
     expect(bundle.markdown).toContain('sigcurve_version:');
     expect(bundle.markdown).toContain('headline_metric:');
     expect(bundle.markdown).toContain('verified:');
-    expect(bundle.markdown).toContain('![[figure.svg]]');
-    expect(bundle.markdown).toContain('![[figure.png]]');
+    const noteStem = bundle.filename.replace(/\.md$/, '');
+    const svgFile = `${noteStem}-figure.svg`;
+    const pngFile = `${noteStem}-figure.png`;
+    const wsFile = `${noteStem}.sigcurve.json`;
+    expect(bundle.markdown).toContain(`![[${svgFile}]]`);
+    expect(bundle.markdown).toContain(`![[${pngFile}]]`);
     expect(bundle.markdown).toContain('> [!summary]');
     expect(bundle.markdown).toContain('> [!methods]');
     expect(bundle.markdown).toContain('[[@Related]]');
@@ -416,11 +420,11 @@ describe('Full Multi-ELN Exporter Suite (Obsidian, Benchling, eLabFTW, RO-Crate 
     expect(bundle.frontmatter.tags).toContain('kinase');
     expect(bundle.frontmatter.n).toBeGreaterThan(50);
 
-    const svgText = bundle.attachments['figure.svg'] as string;
+    const svgText = bundle.attachments[svgFile] as string;
     expect(auditPublicationSvg(svgText).valid).toBe(true);
-    const pngBytes = bundle.attachments['figure.png'] as Uint8Array;
+    const pngBytes = bundle.attachments[pngFile] as Uint8Array;
     expect(Array.from(pngBytes.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
-    const wsRoundTrip = deserializeWorkspace(bundle.attachments['workspace.sigcurve.json'] as string);
+    const wsRoundTrip = deserializeWorkspace(bundle.attachments[wsFile] as string);
     expect(wsRoundTrip.id).toBe(ws.id);
   });
 
@@ -467,8 +471,9 @@ describe('Full Multi-ELN Exporter Suite (Obsidian, Benchling, eLabFTW, RO-Crate 
     // ZIP PK\x03\x04 magic header
     expect(Array.from(archive.bytes.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
 
-    // Decompress and verify all 8 RO-Crate files + JSON-LD metadata
+    // Decompress and verify single top-level directory containing all 8 RO-Crate files + flat JSON-LD metadata
     const unzipped = unzipSync(archive.bytes);
+    const crateDir = archive.filename.replace(/\.eln$/, '');
     const expectedFiles = [
       'ro-crate-metadata.json',
       'index.html',
@@ -480,30 +485,35 @@ describe('Full Multi-ELN Exporter Suite (Obsidian, Benchling, eLabFTW, RO-Crate 
       'methods.txt',
     ];
     for (const f of expectedFiles) {
-      expect(unzipped[f], `Missing RO-Crate entry: ${f}`).toBeDefined();
-      expect(unzipped[f].byteLength).toBeGreaterThan(0);
+      const entryKey = `${crateDir}/${f}`;
+      expect(unzipped[entryKey], `Missing RO-Crate entry: ${entryKey}`).toBeDefined();
+      expect(unzipped[entryKey].byteLength).toBeGreaterThan(0);
     }
 
-    const crateJson = JSON.parse(strFromU8(unzipped['ro-crate-metadata.json'])) as {
+    const crateJson = JSON.parse(strFromU8(unzipped[`${crateDir}/ro-crate-metadata.json`])) as {
       '@context': string;
       '@graph': Array<Record<string, unknown>>;
     };
     expect(crateJson['@context']).toBe('https://w3id.org/ro/crate/1.1/context');
     const metaDesc = crateJson['@graph'].find((n) => n['@id'] === 'ro-crate-metadata.json');
     expect(metaDesc?.conformsTo).toEqual({ '@id': 'https://w3id.org/ro/crate/1.1' });
+    expect(metaDesc?.sdPublisher).toEqual({ '@id': '#sigcurve-org' });
+    expect(crateJson['@graph'].some((n) => n['@id'] === '#sigcurve-org' && n['@type'] === 'Organization')).toBe(true);
     const rootDataset = crateJson['@graph'].find((n) => n['@id'] === './');
     expect(rootDataset?.['@type']).toBe('Dataset');
+    expect(rootDataset?.license).toEqual({ '@id': 'https://creativecommons.org/licenses/by/4.0/' });
+    expect(crateJson['@graph'].some((n) => n['@id'] === 'https://creativecommons.org/licenses/by/4.0/' && n['@type'] === 'CreativeWork')).toBe(true);
     const hasPartIds = (rootDataset?.hasPart as Array<{ '@id': string }>).map((p) => p['@id']);
     expect(hasPartIds).toEqual(expectedFiles.slice(1));
 
     // Verify inner artifacts integrity
-    expect(strFromU8(unzipped['index.html'])).toContain('<!DOCTYPE html>');
-    expect(auditPublicationSvg(strFromU8(unzipped['figure.svg'])).valid).toBe(true);
-    expect(Array.from(unzipped['figure.png'].subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
-    expect(deserializeWorkspace(strFromU8(unzipped['workspace.sigcurve.json'])).id).toBe(ws.id);
-    expect(strFromU8(unzipped['reproduce.R'])).toContain('ggplot');
-    expect(strFromU8(unzipped['reproduce.py'])).toContain('matplotlib');
-    expect(strFromU8(unzipped['methods.txt'])).toContain('STATISTICAL METHODS');
+    expect(strFromU8(unzipped[`${crateDir}/index.html`])).toContain('<!DOCTYPE html>');
+    expect(auditPublicationSvg(strFromU8(unzipped[`${crateDir}/figure.svg`])).valid).toBe(true);
+    expect(Array.from(unzipped[`${crateDir}/figure.png`].subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    expect(deserializeWorkspace(strFromU8(unzipped[`${crateDir}/workspace.sigcurve.json`])).id).toBe(ws.id);
+    expect(strFromU8(unzipped[`${crateDir}/reproduce.R`])).toContain('ggplot');
+    expect(strFromU8(unzipped[`${crateDir}/reproduce.py`])).toContain('matplotlib');
+    expect(strFromU8(unzipped[`${crateDir}/methods.txt`])).toContain('STATISTICAL METHODS');
   });
 
   it('exports runnable Quarto (.qmd) and schema-valid Jupyter Notebook (.ipynb nbformat 4.5)', () => {

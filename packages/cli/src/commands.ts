@@ -75,7 +75,7 @@ import {
   type AgentTarget,
 } from './agent-configs.js';
 
-export const CLI_VERSION = '0.1.0';
+export const CLI_VERSION = '0.2.0';
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;

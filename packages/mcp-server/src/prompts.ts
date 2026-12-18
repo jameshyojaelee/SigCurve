@@ -229,7 +229,7 @@ export function getMcpPrompt(
                 `Conduct a rigorous Reviewer #2 pre-submission audit of the active SigCurve workspace (target score >= ${minScore}/100):`,
                 `1. Read \`sigcurve://workspace/peer-review\` and run \`audit_peer_review\` (applySafeFixes=${String(applySafe)}).`,
                 `2. Inspect every critical and warning finding across pseudoreplication, Weissgerber bar-only hiding, normality/homoscedasticity assumptions, multiplicity, ROUT/exclusion audit trails, NLReg profile-likelihood CI boundedness, REML singularity, sample size, effect sizes, and colorblind-safe figure sizing.`,
-                `3. Run \`critique_and_fix_figure\` (applyFixes=${String(applySafe)}, includeVisualDiff=true) and visually inspect the rendered PNG image blocks for overlapping labels, cramped legends, or clipped significance brackets.`,
+                `3. Run \`critique_and_fix_figure\` (applyFixes=${String(applySafe)}, includeVisualConfirmation=true) and visually inspect the rendered PNG image blocks for overlapping labels, cramped legends, or clipped significance brackets.`,
                 `4. Run \`run_self_test\` to confirm deterministic NIST StRD + R/SciPy numerical verification passes.`,
                 `5. Summarize remaining blockers, score delta, and exact manuscript revisions needed before journal submission.`,
               ].join('\n'),

@@ -113,12 +113,16 @@ function httpPostJson(
 describe('@sigcurve/mcp-server security guards', () => {
   it('enforces strict Origin, Host, duplicate header, and Bearer token checks', () => {
     expect(isAllowedOrigin(undefined)).toBe(true);
-    expect(isAllowedOrigin('http://localhost')).toBe(true);
-    expect(isAllowedOrigin('http://localhost:5173')).toBe(true);
-    expect(isAllowedOrigin('http://127.0.0.1:47841')).toBe(true);
     expect(isAllowedOrigin('tauri://localhost')).toBe(true);
     expect(isAllowedOrigin('http://tauri.localhost')).toBe(true);
     expect(isAllowedOrigin('https://tauri.localhost')).toBe(true);
+
+    // Wildcard localhost ports must be rejected by default, and accepted only if explicitly configured
+    expect(isAllowedOrigin('http://localhost')).toBe(false);
+    expect(isAllowedOrigin('http://localhost:5173')).toBe(false);
+    expect(isAllowedOrigin('http://127.0.0.1:47841')).toBe(false);
+    expect(isAllowedOrigin('http://localhost:5173', ['http://localhost:5173'])).toBe(true);
+    expect(isAllowedOrigin('http://localhost:9999', ['http://localhost:5173'])).toBe(false);
 
     for (const bad of [
       '',
@@ -133,7 +137,7 @@ describe('@sigcurve/mcp-server security guards', () => {
     ]) {
       expect(isAllowedOrigin(bad)).toBe(false);
     }
-    expect(isAllowedOrigin(['http://localhost:5173', 'https://evil.example'])).toBe(false);
+    expect(isAllowedOrigin(['tauri://localhost', 'https://evil.example'])).toBe(false);
 
     expect(isAllowedHost('127.0.0.1:47842', 47842)).toBe(true);
     expect(isAllowedHost('localhost:47842', 47842)).toBe(true);
@@ -1113,12 +1117,20 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
     const unauth = await httpPostJson(srv.port, '/mcp', { jsonrpc: '2.0', id: 1, method: 'ping' });
     expect(unauth.status).toBe(401);
 
-    // 7. Valid initialize + session header + render_plot call
-    const initResp = await httpPostJson(
+    // 7. Wildcard localhost origin rejected by default -> 403; Tauri origin + valid initialize + session header + render_plot call -> 200
+    const wildcardOrigin = await httpPostJson(
       srv.port,
       '/mcp',
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       { Origin: 'http://localhost:5173', Authorization: 'Bearer top-secret-token' },
+    );
+    expect(wildcardOrigin.status).toBe(403);
+
+    const initResp = await httpPostJson(
+      srv.port,
+      '/mcp',
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { Origin: 'tauri://localhost', Authorization: 'Bearer top-secret-token' },
     );
     expect(initResp.status).toBe(200);
     const sessionId = String(initResp.headers['mcp-session-id'] ?? '');
@@ -1134,6 +1146,185 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
     const callJson = JSON.parse(callResp.body);
     expect(callJson.result.content[0].type).toBe('image');
     expect(callJson.result.content[0].mimeType).toBe('image/png');
+  });
+
+  it('auto-generates 0600 Bearer token by default on HTTP MCP unless insecureNoAuth is set', async () => {
+    const root = makeTempDir();
+    const tokenFile = path.join(root, 'mcp-http.token');
+    const savedEnv = process.env.SIGCURVE_MCP_TOKEN;
+    delete process.env.SIGCURVE_MCP_TOKEN;
+    try {
+      const srv = await startHttpMcpServer({
+        port: 0,
+        workspaceRoot: root,
+        tokenFilePath: tokenFile,
+      });
+      cleanups.push(() => srv.close());
+
+      expect(srv.token).toMatch(/^[0-9a-f]{64}$/);
+      expect(srv.tokenPath).toBe(tokenFile);
+      expect(fs.readFileSync(tokenFile, 'utf8').trim()).toBe(srv.token);
+      if (process.platform !== 'win32') {
+        const mode = fs.statSync(tokenFile).mode & 0o777;
+        expect(mode).toBe(0o600);
+      }
+
+      const unauth = await httpPostJson(srv.port, '/mcp', { jsonrpc: '2.0', id: 1, method: 'ping' });
+      expect(unauth.status).toBe(401);
+
+      const authed = await httpPostJson(
+        srv.port,
+        '/mcp',
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { Authorization: `Bearer ${srv.token}` },
+      );
+      expect(authed.status).toBe(200);
+
+      // Explicit insecureNoAuth opt-in allows unauthenticated access for test harnesses
+      const insecureSrv = await startHttpMcpServer({
+        port: 0,
+        workspaceRoot: root,
+        insecureNoAuth: true,
+      });
+      cleanups.push(() => insecureSrv.close());
+      expect(insecureSrv.token).toBeUndefined();
+      const openResp = await httpPostJson(insecureSrv.port, '/mcp', { jsonrpc: '2.0', id: 1, method: 'ping' });
+      expect(openResp.status).toBe(200);
+    } finally {
+      if (savedEnv !== undefined) process.env.SIGCURVE_MCP_TOKEN = savedEnv;
+    }
+  });
+
+  it('respects exclusions, constraints, custom equations, and strict validation in compare_models, interpolate_unknowns, create_table, and update_cells', async () => {
+    const root = makeTempDir();
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+
+    // Create a clean dose-response XY table with one massive pipetting outlier (99999)
+    const createRes = await engine.executeTool('create_table', {
+      id: 'tbl-dr-excl',
+      name: 'IC50 With Outlier',
+      kind: 'xy',
+      xValues: [-9, -8, -7, -6, -5, -4],
+      series: [
+        {
+          id: 'ser-1',
+          name: 'Drug A',
+          subcolumns: [
+            [98, 95, 78, 30, 8, 2],
+            [101, 93, 99999, 28, 10, 3],
+          ],
+        },
+      ],
+    });
+    expect(createRes.isError).toBeUndefined();
+
+    // Non-destructively exclude the 99999 outlier at (ser-1, sub 1, row 2)
+    const exclRes = await engine.executeTool('toggle_exclusion', {
+      tableId: 'tbl-dr-excl',
+      columnId: 'ser-1',
+      subcolumnIndex: 1,
+      rowIndex: 2,
+      active: true,
+      source: 'manual',
+      reason: 'Pipetting bubble outlier',
+    });
+    expect(exclRes.isError).toBeUndefined();
+
+    // compare_models MUST respect the active exclusion (R^2 > 0.98, not ~0.31)
+    const cmpRes = await engine.executeTool('compare_models', {
+      sourceId: 'tbl-dr-excl',
+      seriesId: 'ser-1',
+      nullEquationId: 'log_inhibitor_3pl',
+      altEquationId: 'log_inhibitor_4pl',
+    });
+    expect(cmpRes.isError).toBeUndefined();
+    const cmpJson = JSON.parse(String(cmpRes.content[0]!.text));
+    expect(cmpJson.altFit.rSquared).toBeGreaterThan(0.98);
+
+    // Missing seriesId must error explicitly (no silent [0] fallback)
+    const badSeriesCmp = await engine.executeTool('compare_models', {
+      sourceId: 'tbl-dr-excl',
+      seriesId: 'nonexistent-series',
+      nullEquationId: 'log_inhibitor_3pl',
+      altEquationId: 'log_inhibitor_4pl',
+    });
+    expect(badSeriesCmp.isError).toBe(true);
+
+    // Fit with custom AST equation and interpolate unknowns -> must succeed without crashing
+    const customFit = await engine.executeTool('fit_curve', {
+      id: 'an-custom-fit',
+      sourceId: 'tbl-dr-excl',
+      equationId: 'custom',
+      customExpression: 'Bottom + (Top - Bottom) / (1 + 10^((x - LogIC50) * HillSlope))',
+      constraints: {
+        Bottom: { mode: 'fixed', value: 0 },
+        Top: { mode: 'free', initialGuess: 100 },
+        LogIC50: { mode: 'free', initialGuess: -6.5 },
+        HillSlope: { mode: 'free', initialGuess: 1 },
+      },
+      saveAnalysis: true,
+    });
+    expect(customFit.isError).toBeUndefined();
+
+    const interpCustom = await engine.executeTool('interpolate_unknowns', {
+      analysisId: 'an-custom-fit',
+      seriesId: 'ser-1',
+      direction: 'x_from_y',
+      values: [50],
+    });
+    expect(interpCustom.isError).toBeUndefined();
+    const interpJson = JSON.parse(String(interpCustom.content[0]!.text));
+    expect(interpJson.interpolated[0].interpolated).toBeGreaterThan(-7.5);
+    expect(interpJson.interpolated[0].interpolated).toBeLessThan(-5.5);
+
+    // Missing analysisId or seriesId in interpolate_unknowns must error explicitly
+    expect(
+      (
+        await engine.executeTool('interpolate_unknowns', {
+          analysisId: 'missing-an',
+          values: [50],
+        })
+      ).isError,
+    ).toBe(true);
+    expect(
+      (
+        await engine.executeTool('interpolate_unknowns', {
+          analysisId: 'an-custom-fit',
+          seriesId: 'missing-ser',
+          values: [50],
+        })
+      ).isError,
+    ).toBe(true);
+
+    // update_cells integer bounds check (no OOM allocation)
+    expect(
+      (
+        await engine.executeTool('update_cells', {
+          tableId: 'tbl-dr-excl',
+          updates: [{ columnId: 'ser-1', subcolumnIndex: 1_000_000, rowIndex: 0, value: 1 }],
+        })
+      ).isError,
+    ).toBe(true);
+    expect(
+      (
+        await engine.executeTool('update_cells', {
+          tableId: 'tbl-dr-excl',
+          updates: [{ columnId: 'ser-1', subcolumnIndex: 0, rowIndex: -1, value: 1 }],
+        })
+      ).isError,
+    ).toBe(true);
+
+    // create_table DataTableSchema validation rejects corrupt table without mutating workspace
+    const beforeCount = engine.getWorkspace().tables.length;
+    const corruptTable = await engine.executeTool('create_table', {
+      table: { id: 'corrupt-1', kind: 'column', name: 'Corrupt Missing Columns' },
+    });
+    expect(corruptTable.isError).toBe(true);
+    expect(engine.getWorkspace().tables.length).toBe(beforeCount);
+
+    // NaN DPI rejected on render_plot & nonexistent explicit plotId rejected
+    expect((await engine.executeTool('render_plot', { dpi: 'abc' })).isError).toBe(true);
+    expect((await engine.executeTool('render_plot', { plotId: 'does-not-exist-999' })).isError).toBe(true);
   });
 
   it('enforces WS bridge Origin/Host security and auto-relays when port is already bound', async () => {

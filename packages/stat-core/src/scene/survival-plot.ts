@@ -12,12 +12,15 @@
 
 import {
   DEFAULT_TYPOGRAPHY,
+  computeTitleLayout,
   createAxisMapper,
   estimateTextWidthMm,
   formatPValueLabel,
   registerPlotClip,
   renderAxesToScene,
   renderLegendToScene,
+  renderPlotTitleToScene,
+  wrapTextToWidthMm,
   type SceneAxisSpec,
   type LegendItem,
   type PlotBoxMm,
@@ -135,13 +138,46 @@ function evaluateAtRiskAtTime(steps: readonly SurvivalCurveStep[], t: number): n
 export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDocument {
   const widthMm = input.widthMm ?? 89;
   const showRiskTable = input.showRiskTable !== false && input.arms.length > 0;
-  const riskRowH = 3.4;
-  const riskTableH = showRiskTable ? 4.8 + input.arms.length * riskRowH : 0;
-  const heightMm = input.heightMm ?? (66 + riskTableH);
   const typo: TypographySpec = { ...DEFAULT_TYPOGRAPHY, ...input.typography };
   const palette = input.palette ?? DEFAULT_SURV_PALETTE;
   const yMode = input.yMode ?? 'percent';
   const yScale = yMode === 'percent' ? 100 : 1;
+
+  const titleLayout = computeTitleLayout(input.title, widthMm, typo);
+  const stdRiskRowH = 3.4;
+  const stdRiskHeaderGap = 11.2;
+  const stdRiskHeaderStep = 3.4;
+  const stdRiskBottomPad = 1.6;
+  const stdReservedBottom = showRiskTable
+    ? stdRiskHeaderGap + stdRiskHeaderStep + Math.max(0, input.arms.length - 1) * stdRiskRowH + stdRiskBottomPad
+    : 13.5;
+
+  const isCompactVertical =
+    input.heightMm !== undefined &&
+    input.heightMm - titleLayout.marginTopMm - stdReservedBottom < 20;
+
+  const riskRowH = isCompactVertical ? 2.6 : stdRiskRowH;
+  const riskHeaderGap = isCompactVertical ? 10.4 : stdRiskHeaderGap;
+  const riskHeaderStep = isCompactVertical ? 2.6 : stdRiskHeaderStep;
+  const riskBottomPad = isCompactVertical ? 1.4 : stdRiskBottomPad;
+  const marginTop = isCompactVertical
+    ? input.title
+      ? Math.min(titleLayout.marginTopMm, titleLayout.lines.length > 1 ? 9.5 : 6.5)
+      : 3.8
+    : titleLayout.marginTopMm;
+  const reservedBottom = showRiskTable
+    ? riskHeaderGap + riskHeaderStep + Math.max(0, input.arms.length - 1) * riskRowH + riskBottomPad
+    : isCompactVertical
+      ? 11.5
+      : 13.5;
+
+  // Reserve riskTableH BEFORE sizing box.height, and auto-grow heightMm only if too many arms
+  // would compress the survival plot below a readable 14 mm height.
+  const defaultHeightMm = 66 + (showRiskTable ? 4.8 + input.arms.length * stdRiskRowH : 0);
+  const requestedHeightMm = input.heightMm ?? defaultHeightMm;
+  const heightMm = showRiskTable
+    ? Math.max(requestedHeightMm, marginTop + 14.0 + reservedBottom)
+    : requestedHeightMm;
 
   const doc = createEmptySceneDocument(widthMm, heightMm, {
     backgroundColor: typo.backgroundColor,
@@ -169,8 +205,6 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
   }
 
   const marginRight = 5.0;
-  const marginTop = input.title ? 8.5 : 5.0;
-  const marginBottom = 13.5 + riskTableH;
 
   // Dynamically compute risk-table arm-label column clearance and left margin
   // so arm labels never crowd the t=0 risk count (edge-to-edge padding >= 4.5 mm).
@@ -227,9 +261,8 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     x: marginLeft,
     y: marginTop,
     width: Math.max(24, widthMm - marginLeft - marginRight),
-    height: Math.max(22, heightMm - marginTop - marginBottom),
+    height: Math.max(14, heightMm - marginTop - reservedBottom),
   };
-  doc.metadata = { ...doc.metadata, plotBoxMm: box };
 
   const xAxis = createAxisMapper(
     0,
@@ -252,6 +285,12 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     },
     6,
   );
+  doc.metadata = {
+    ...doc.metadata,
+    plotBoxMm: box,
+    xDomain: { min: xAxis.domainMin, max: xAxis.domainMax, scale: xAxis.scale, reverse: input.xAxis?.reverse },
+    yDomain: { min: yAxis.domainMin, max: yAxis.domainMax, scale: yAxis.scale, reverse: input.yAxis?.reverse },
+  };
 
   renderAxesToScene(
     doc,
@@ -262,21 +301,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     { label: input.yAxis?.label ?? (yMode === 'percent' ? 'Survival (%)' : 'Survival Probability'), ...input.yAxis },
     typo,
   );
-
-  if (input.title) {
-    getOrCreateLayer(doc, 'annotations').nodes.push({
-      kind: 'text',
-      id: 'plot-title',
-      x: box.x + box.width / 2,
-      y: 4.5,
-      text: input.title,
-      fontFamily: typo.fontFamily,
-      fontSizePt: typo.titleSizePt,
-      fontWeight: 'bold',
-      fill: typo.inkColor,
-      textAnchor: 'middle',
-    });
-  }
+  renderPlotTitleToScene(doc, input.title, typo);
 
   const clipId = registerPlotClip(doc, 'km-plot-clip', {
     x: box.x,
@@ -426,36 +451,89 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     }
   }
 
-  // Statistical callout (Log-rank p & Hazard Ratio)
+  // Statistical callout (Log-rank p & Hazard Ratio) — wrapped & backplated strictly within box.width
   if (input.statCallout) {
-    const lines: string[] = [];
+    const calloutFontPt = Math.max(6.0, typo.annotationSizePt - (box.width < 42 ? 0.6 : 0));
+    const padX = 1.4;
+    const padY = 1.1;
+    const maxTextW = Math.max(12, box.width - 2.4 - padX * 2);
+
+    const rawLines: string[] = [];
     if (input.statCallout.logRankP !== undefined) {
-      lines.push(`Log-rank ${formatPValueLabel(input.statCallout.logRankP, 'exact')}`);
+      rawLines.push(`Log-rank ${formatPValueLabel(input.statCallout.logRankP, 'exact')}`);
     }
     if (input.statCallout.hazardRatio !== undefined) {
       const hr = input.statCallout.hazardRatio.toFixed(2);
       const ci =
         input.statCallout.hrCiLow !== undefined && input.statCallout.hrCiHigh !== undefined
-          ? ` (95% CI ${input.statCallout.hrCiLow.toFixed(2)}–${input.statCallout.hrCiHigh.toFixed(2)})`
+          ? `(95% CI ${input.statCallout.hrCiLow.toFixed(2)}–${input.statCallout.hrCiHigh.toFixed(2)})`
           : '';
-      lines.push(`HR = ${hr}${ci}`);
+      const combined = ci ? `HR = ${hr} ${ci}` : `HR = ${hr}`;
+      if (ci && estimateTextWidthMm(combined, calloutFontPt) > maxTextW) {
+        rawLines.push(`HR = ${hr}`, ci);
+      } else {
+        rawLines.push(combined);
+      }
     }
     if (input.statCallout.customLines) {
-      lines.push(...input.statCallout.customLines);
+      rawLines.push(...input.statCallout.customLines);
     }
+
+    const lines: string[] = [];
+    for (const rl of rawLines) {
+      if (estimateTextWidthMm(rl, calloutFontPt) > maxTextW) {
+        lines.push(...wrapTextToWidthMm(rl, calloutFontPt, maxTextW, { maxLines: 2, ellipsis: true }));
+      } else {
+        lines.push(rl);
+      }
+    }
+
     if (lines.length > 0) {
-      const lineStep = typo.annotationSizePt * PT_TO_MM * 1.45;
-      const baseY = box.y + box.height - 2.2 - (lines.length - 1) * lineStep;
+      const lineStep = calloutFontPt * PT_TO_MM * 1.38;
+      const textMaxW = Math.max(
+        8,
+        ...lines.map((l) => estimateTextWidthMm(l, calloutFontPt)),
+      );
+      const rectW = Math.min(box.width - 2.0, textMaxW + padX * 2);
+      const rectH = padY * 2 + lines.length * lineStep;
+
+      // Avoid colliding with legend when legend is in bottom-left
+      const placeBottomLeft = input.legendPosition !== 'bottom-left';
+      const idealX = placeBottomLeft
+        ? box.x + 1.4
+        : box.x + box.width - rectW - 1.4;
+      const idealY = placeBottomLeft
+        ? box.y + box.height - rectH - 1.4
+        : box.y + 1.4;
+      const cx = Math.max(box.x + 1.0, Math.min(box.x + box.width - rectW - 1.0, idealX));
+      const cy = Math.max(box.y + 1.0, Math.min(box.y + box.height - rectH - 1.0, idealY));
+
+      annLayer.nodes.push({
+        kind: 'rect',
+        id: 'survival-stat-callout-bg',
+        x: cx,
+        y: cy,
+        width: rectW,
+        height: rectH,
+        rx: 0.6,
+        fill: typo.backgroundColor,
+        fillOpacity: 0.9,
+        stroke: typo.gridColor,
+        strokeWidth: 0.18,
+        dataAttr: { role: 'survival-stat-callout-bg' },
+      });
+
       for (let i = 0; i < lines.length; i++) {
         annLayer.nodes.push({
           kind: 'text',
-          x: box.x + 2.2,
-          y: baseY + i * lineStep,
+          x: cx + padX,
+          y: cy + padY + (i + 0.5) * lineStep,
           text: lines[i],
           fontFamily: typo.fontFamily,
-          fontSizePt: typo.annotationSizePt,
+          fontSizePt: calloutFontPt,
           fill: typo.inkColor,
           textAnchor: 'start',
+          dominantBaseline: 'central',
           dataAttr: { role: 'survival-stat-callout' },
         });
       }
@@ -465,7 +543,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
   // Aligned Number-at-Risk Table directly below X-axis ticks
   if (showRiskTable) {
     const majorXTicks = xAxis.ticks.filter((t) => t.major);
-    const tableTopY = box.y + box.height + 11.2;
+    const tableTopY = box.y + box.height + riskHeaderGap;
     const firstTickX = majorXTicks.length > 0 ? Math.min(box.x, majorXTicks[0].positionMm) : box.x;
     const riskLabelX = firstTickX - riskLabelOffsetMm;
 
@@ -486,7 +564,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     for (let ai = 0; ai < input.arms.length; ai++) {
       const arm = input.arms[ai];
       const color = arm.color ?? palette[ai % palette.length];
-      const rowY = tableTopY + 3.4 + ai * riskRowH;
+      const rowY = tableTopY + riskHeaderStep + ai * riskRowH;
       const sorted = [...arm.steps].sort((a, b) => a.time - b.time);
 
       // Arm name label aligned left of plot box with >= 4.5 mm clearance before t=0 count

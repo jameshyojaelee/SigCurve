@@ -154,6 +154,17 @@ function renderWorkspaceFigureSvg(
   return exportSceneToSvg(buildFallbackBundleScene(options.title ?? ws.name));
 }
 
+const ALLOWED_FIG_FORMATS = new Set(['svg', 'pdf', 'png', 'eps', 'tiff']);
+
+function sanitizeShellComment(s: string): string {
+  return s.replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
+}
+
+function shellSingleQuote(s: string): string {
+  const singleLine = s.replace(/[\r\n\u2028\u2029]+/g, ' ');
+  return `'${singleLine.replace(/'/g, "'\\''")}'`;
+}
+
 /**
  * Generate a ready-to-run `sigcurve` CLI batch shell script and Snakemake workflow snippet
  * for repeating this workspace's analysis & figure style across multiple plates/cohorts.
@@ -163,10 +174,11 @@ export function generateCliBatchSnippet(
   options: CliBatchSnippetOptions = {},
 ): string {
   const slug = slugifyBundleName(workspace.name);
-  const templateFile = options.templateFilename ?? `${slug}.sigcurve.json`;
-  const inputGlob = options.inputGlob ?? 'plates/*.csv';
-  const figFormat = options.figureFormat ?? 'svg';
-  const outDir = options.outDir ?? './batch_out';
+  const templateFile = (options.templateFilename ?? `${slug}.sigcurve.json`).replace(/[\r\n\u2028\u2029]+/g, ' ');
+  const inputGlob = (options.inputGlob ?? 'plates/*.csv').replace(/[\r\n\u2028\u2029]+/g, ' ');
+  const rawFormat = String(options.figureFormat ?? 'svg').trim().toLowerCase();
+  const figFormat = ALLOWED_FIG_FORMATS.has(rawFormat) ? rawFormat : 'svg';
+  const outDir = (options.outDir ?? './batch_out').replace(/[\r\n\u2028\u2029]+/g, ' ');
   const includeSnakemake = options.includeSnakemake ?? true;
   const primaryTable = workspace.tables[0];
 
@@ -175,15 +187,16 @@ export function generateCliBatchSnippet(
     'set -euo pipefail',
     '',
     `# =============================================================================`,
-    `# SigCurve Reproducible CLI & Batch Pipeline — ${workspace.name}`,
+    `# SigCurve Reproducible CLI & Batch Pipeline — ${sanitizeShellComment(workspace.name)}`,
     ...(primaryTable
-      ? [`# Template Table: ${primaryTable.name} (${primaryTable.kind})`]
+      ? [`# Template Table: ${sanitizeShellComment(primaryTable.name)} (${primaryTable.kind})`]
       : []),
     `# Install CLI: npm install -g @sigcurve/cli   (or run via npx @sigcurve/cli)`,
     `# =============================================================================`,
     '',
-    `TEMPLATE="${templateFile}"`,
-    `OUT_DIR="${outDir}"`,
+    `TEMPLATE=${shellSingleQuote(templateFile)}`,
+    `OUT_DIR=${shellSingleQuote(outDir)}`,
+    `FIG_FORMAT=${shellSingleQuote(figFormat)}`,
     'mkdir -p "$OUT_DIR"',
     '',
     '# 1. Inspect workspace structure & verify deterministic scientific self-test',
@@ -191,14 +204,14 @@ export function generateCliBatchSnippet(
     'sigcurve audit "$TEMPLATE" --min-score 80',
     '',
     '# 2. Render publication vector figure from canonical workspace',
-    `sigcurve render "$TEMPLATE" --format ${figFormat} --out "$OUT_DIR/${slug}.${figFormat}"`,
+    `sigcurve render "$TEMPLATE" --format "$FIG_FORMAT" --out "$OUT_DIR/${slug}.${figFormat}"`,
     '',
     '# 3. Batch-apply this workspace template across multiple plate CSVs / Prism files',
-    `#    Usage: ./run_batch.sh ${inputGlob}`,
+    `#    Usage: ./run_batch.sh ${sanitizeShellComment(inputGlob)}`,
     'if [ "$#" -gt 0 ]; then',
-    `  sigcurve batch "$TEMPLATE" "$@" --format ${figFormat} --out "$OUT_DIR"`,
+    `  sigcurve batch "$TEMPLATE" "$@" --format "$FIG_FORMAT" --out "$OUT_DIR"`,
     'else',
-    `  echo "Tip: pass plate files to batch-process, e.g.: sigcurve batch \\"$TEMPLATE\\" ${inputGlob} --format ${figFormat} --out \\"$OUT_DIR\\""`,
+    `  printf '%s\\n' ${shellSingleQuote(`Tip: pass plate files to batch-process, e.g.: sigcurve batch "${templateFile}" ${inputGlob} --format ${figFormat} --out "${outDir}"`)}`,
     'fi',
     '',
     '# 4. Export full reproducible R/Python/SVG/Methods .zip archive',
@@ -213,13 +226,13 @@ export function generateCliBatchSnippet(
       '# -----------------------------------------------------------------------------',
       '# rule sigcurve_batch_plate:',
       '#     input:',
-      `#         template = "${templateFile}",`,
+      `#         template = ${JSON.stringify(templateFile)},`,
       '#         plate    = "plates/{sample}.csv"',
       '#     output:',
-      `#         ws  = "${outDir}/{sample}.sigcurve.json",`,
-      `#         fig = "${outDir}/{sample}.${figFormat}"`,
+      `#         ws  = ${JSON.stringify(`${outDir}/{sample}.sigcurve.json`)},`,
+      `#         fig = ${JSON.stringify(`${outDir}/{sample}.${figFormat}`)}`,
       '#     shell:',
-      `#         "sigcurve batch {input.template} {input.plate} --format ${figFormat} --out ${outDir}"`,
+      `#         "sigcurve batch {input.template} {input.plate} --format ${figFormat} --out {params.out_dir}"`,
     );
   }
 
@@ -263,7 +276,7 @@ export function exportReproducibleCodeBundle(
   const audit = auditStudyIntegrity(evaluatedWs);
   const activeExclusions = countActiveExclusions(table);
 
-  const dataCsv = serializeTableToTidyCsv(table);
+  const dataCsv = serializeTableToTidyCsv(table, { neutralizeFormulas: true });
   const analysisR = ejectToRScript(evaluatedWs, {
     tableId: table.id,
     analysisId: options.analysisId,
@@ -281,7 +294,7 @@ export function exportReproducibleCodeBundle(
     evaluatedWs,
     evalRes.snapshot.results,
     evalRes.resolvedTables,
-    { softwareVersion: '0.1.0' },
+    { softwareVersion: '0.2.0' },
   );
   const methodsText =
     (options.methodsText?.trim() || methodsSection.fullText || 'Statistical analysis performed in SigCurve.') +

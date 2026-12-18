@@ -155,13 +155,15 @@ function extractNamedNumericGroups(
           return { id: c.id, name: c.name, values, excluded, missing };
         });
 
-    case 'grouped':
+    case 'grouped': {
+      const isSummary = table.subcolumnFormat !== 'replicates';
       return table.groups
         .filter((g) => !filter || filter.has(g.id))
         .map((g) => {
           const values: number[] = [];
           let excluded = 0;
-          for (let sub = 0; sub < g.subcolumns.length; sub++) {
+          const maxSub = isSummary ? Math.min(1, g.subcolumns.length) : g.subcolumns.length;
+          for (let sub = 0; sub < maxSub; sub++) {
             const sc = g.subcolumns[sub]!;
             for (let r = 0; r < sc.length; r++) {
               if (isCellExcluded(table, { columnId: g.id, subcolumnIndex: sub, rowIndex: r })) {
@@ -174,6 +176,7 @@ function extractNamedNumericGroups(
           }
           return { id: g.id, name: g.name, values, excluded };
         });
+    }
 
     case 'nested':
       return table.groups
@@ -199,16 +202,40 @@ function extractNamedNumericGroups(
           return { id: g.id, name: g.name, values, excluded };
         });
 
-    case 'xy':
+    case 'xy': {
+      const isSummary = table.subcolumnFormat !== 'replicates';
       return table.series
         .filter((s) => !filter || filter.has(s.id))
         .map((s) => {
           const values: number[] = [];
-          for (let sub = 0; sub < s.subcolumns.length; sub++) {
-            values.push(...getEffectiveNumericValues(table, s.id, sub));
+          let excluded = 0;
+          const maxSub = isSummary ? Math.min(1, s.subcolumns.length) : s.subcolumns.length;
+          for (let sub = 0; sub < maxSub; sub++) {
+            const sc = s.subcolumns[sub]!;
+            for (let r = 0; r < sc.length; r++) {
+              const raw = sc[r];
+              const xExcluded = isCellExcluded(table, {
+                columnId: '__x__',
+                subcolumnIndex: 0,
+                rowIndex: r,
+              });
+              const yExcluded = isCellExcluded(table, {
+                columnId: s.id,
+                subcolumnIndex: sub,
+                rowIndex: r,
+              });
+              if (xExcluded || yExcluded) {
+                if (raw !== null && raw !== undefined) excluded++;
+                continue;
+              }
+              if (typeof raw === 'number' && Number.isFinite(raw)) {
+                values.push(raw);
+              }
+            }
           }
-          return { id: s.id, name: s.name, values };
+          return { id: s.id, name: s.name, values, excluded };
         });
+    }
 
     case 'multiple_variables':
       return table.columns
@@ -642,7 +669,7 @@ function evaluateNonlinearRegressionSpec(
         yObserved: ds.y[i]!,
         yPredicted: dsFit.fittedY[i]!,
         residual: dsFit.residuals[i]!,
-        weight: 1,
+        weight: dsFit.weights[i] ?? 1,
         rowIndex: ds.rowIndices[i]!,
         subcolumnIndex: ds.subcolumnIndices[i]!,
       }));
@@ -661,7 +688,7 @@ function evaluateNonlinearRegressionSpec(
         ssr: dsFit.ssWeighted,
         syx: gFit.syx,
         rSquared: dsFit.rSquared,
-        adjustedRSquared: gFit.rSquared,
+        adjustedRSquared: dsFit.adjustedRSquared,
         aicc: gFit.aicc,
         parameters,
         derivedMetrics,
@@ -685,6 +712,8 @@ function evaluateNonlinearRegressionSpec(
           constraints: nlregConstraints,
           initialValues,
           weighting: weighting as NlregWeightingMode,
+          ...(ds.sd ? { sd: ds.sd } : {}),
+          ...(ds.nReplicates ? { nReplicates: ds.nReplicates } : {}),
           robustLoss,
           confidenceLevel,
         }),
@@ -734,7 +763,7 @@ function evaluateNonlinearRegressionSpec(
       equationFormula: eq.formula,
       weighting,
       robustLoss,
-      ciMethod,
+      ciMethod: 'asymptotic',
       alpha,
       isGlobalFit: true,
       fits,
@@ -908,8 +937,21 @@ function evaluateNonlinearRegressionSpec(
   if (spec.compareWith?.mode === 'null_equation' && spec.compareWith.nullEquationId && seriesData.length > 0) {
     const nullEq = resolveEquation(spec.compareWith.nullEquationId);
     const ds0 = seriesData[0]!;
+    const nullParamNames = new Set(nullEq.parameters.map((p) => p.name));
+    const compatConstraints: Record<string, NlregParameterConstraint> = {};
+    for (const [k, v] of Object.entries(nlregConstraints)) {
+      if (nullParamNames.has(k)) compatConstraints[k] = v;
+    }
+    const compatInitial: Record<string, number> = {};
+    for (const [k, v] of Object.entries(initialValues)) {
+      if (nullParamNames.has(k)) compatInitial[k] = v;
+    }
     const nullFit = fitNonlinear(ds0.x, ds0.y, nullEq, {
+      constraints: compatConstraints,
+      initialValues: compatInitial,
       weighting: weighting as NlregWeightingMode,
+      ...(ds0.sd ? { sd: ds0.sd } : {}),
+      ...(ds0.nReplicates ? { nReplicates: ds0.nReplicates } : {}),
       robustLoss,
       confidenceLevel,
     });
@@ -958,6 +1000,8 @@ function evaluateNonlinearRegressionSpec(
       name: ds.name,
       x: ds.x,
       y: ds.y,
+      ...(ds.sd ? { sd: ds.sd } : {}),
+      ...(ds.nReplicates ? { nReplicates: ds.nReplicates } : {}),
     }));
     const nullGlobal = fitGlobalNonlinear(gInputs, eq, {
       sharedParameters: spec.compareWith.sharedParams,
@@ -1586,7 +1630,14 @@ function evaluatePcaSpec(table: DataTable, spec: PcaAnalysisSpec): AnalysisResul
   if (spec.groupColumnId && table.kind === 'multiple_variables') {
     const grpCol = table.columns.find((c) => c.id === spec.groupColumnId);
     if (grpCol) {
-      sampleGroups = grpCol.values.map((v) => (v === null || v === undefined ? null : String(v)));
+      sampleGroups = grpCol.values.map((_, r) => {
+        const eff = getEffectiveCellValue(table, {
+          columnId: grpCol.id,
+          subcolumnIndex: 0,
+          rowIndex: r,
+        });
+        return eff === null ? null : String(eff);
+      });
     }
   }
   return runPcaAnalysis(variables, {
@@ -1756,7 +1807,7 @@ export function evaluateWorkspace(
 
   const resolvedTables: Record<string, DataTable> = {};
   for (const table of workspace.tables) {
-    resolvedTables[table.id] = table;
+    resolvedTables[table.id] = structuredClone(table);
   }
 
   const derivedTables: Record<string, DataTable> = {};
@@ -1771,7 +1822,7 @@ export function evaluateWorkspace(
       !dirtySet.has(tNode.id) &&
       options.previousSnapshot?.derivedTables[tNode.id]
     ) {
-      const cached = options.previousSnapshot.derivedTables[tNode.id]!;
+      const cached = structuredClone(options.previousSnapshot.derivedTables[tNode.id]!);
       derivedTables[tNode.id] = cached;
       resolvedTables[tNode.id] = cached;
       continue;
@@ -1805,7 +1856,7 @@ export function evaluateWorkspace(
       !dirtySet.has(aNode.id) &&
       options.previousSnapshot?.results[aNode.id]
     ) {
-      results[aNode.id] = options.previousSnapshot.results[aNode.id]!;
+      results[aNode.id] = structuredClone(options.previousSnapshot.results[aNode.id]!);
       skippedAnalysisIds.push(aNode.id);
       continue;
     }
@@ -1835,13 +1886,13 @@ export function evaluateWorkspace(
   const methodsParagraphs =
     options.generateMethods !== false
       ? generateWorkspaceMethodsSection(workspace, results, resolvedTables, {
-          softwareVersion: options.engineVersion ?? '0.1.0',
+          softwareVersion: options.engineVersion ?? '0.2.0',
         }).perAnalysis
       : undefined;
 
   const snapshot: ComputedWorkspaceSnapshot = {
     evaluatedAt: options.now ?? new Date().toISOString(),
-    engineVersion: options.engineVersion ?? '0.1.0',
+    engineVersion: options.engineVersion ?? '0.2.0',
     derivedTables,
     results,
     diagnostics,

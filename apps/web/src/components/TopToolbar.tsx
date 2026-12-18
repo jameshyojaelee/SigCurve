@@ -132,7 +132,12 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     if (s.section === 'layouts' && s.activeLayout) {
       return {
         label: s.activeLayout.name,
-        build: () => buildLayoutScene(s.activeLayout!, { ...s.workspace, computedSnapshot: s.snapshot }),
+        build: () =>
+          buildLayoutScene(s.activeLayout!, {
+            ...s.workspace,
+            plots: s.workspace.plots.map((p) => ({ ...p, cvdSimulation: 'none' as const })),
+            computedSnapshot: s.snapshot,
+          }),
       };
     }
     const plot = s.activePlot ?? s.workspace.plots[0];
@@ -144,14 +149,14 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           .filter((r): r is NonNullable<typeof r> => Boolean(r));
         return {
           label: plot.name,
-          build: () => buildPlotScene(plot, table, linked),
+          build: () => buildPlotScene({ ...plot, cvdSimulation: 'none' }, table, linked),
         };
       }
     }
     return null;
   };
 
-  const handleFigureExport = (format: 'svg' | 'pdf' | 'png300') => {
+  const handleFigureExport = (format: 'svg' | 'pdf' | 'png300' | 'tiff600') => {
     const target = getExportTarget();
     setOpenMenu(null);
     if (!target) {
@@ -159,7 +164,12 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
       return;
     }
     downloadSceneExport(target.build(), target.label, format);
-    const label = format === 'png300' ? 'PNG (300 DPI)' : format.toUpperCase();
+    const label =
+      format === 'png300'
+        ? 'PNG (300 DPI)'
+        : format === 'tiff600'
+          ? 'TIFF (600 DPI)'
+          : format.toUpperCase();
     s.notify(`Exported ${target.label} as ${label}`);
   };
 
@@ -202,7 +212,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
 
         <div className="sc-brand">
           <SigCurveLogoMark size={20} />
-          <span>SigCurve</span>
+          <span className="sc-brand-label">SigCurve</span>
         </div>
 
         <select
@@ -317,7 +327,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
               <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
               <line x1="8" y1="2.5" x2="8" y2="13.5" />
             </svg>
-            <span>Split</span>
+            <span className="sc-toolbar-label-secondary">Split</span>
           </button>
         )}
       </div>
@@ -337,7 +347,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           }}
         >
           <Icon name="sparkle" size={13} />
-          <span>Assistant</span>
+          <span className="sc-toolbar-label-secondary">Assistant</span>
           {s.integrityAudit.issues.length > 0 && (
             <span
               className={`sc-assistant-score-badge ${
@@ -381,6 +391,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           type="button"
           className="sc-btn sc-btn-primary"
           data-testid="toolbar-import-btn"
+          aria-label="Import data or workspace"
           title="Import lab instrument files (TapeStation, Qubit, NanoDrop, Seahorse, qPCR), Prism .pzfx / .prism tables, Excel, or Tidy CSV"
           onClick={() => {
             setOpenMenu(null);
@@ -388,7 +399,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           }}
         >
           <Icon name="upload" size={13} />
-          <span>Import</span>
+          <span className="sc-toolbar-label-secondary">Import</span>
         </button>
 
         {/* Export Quick Action Popover */}
@@ -398,13 +409,13 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             className={`sc-btn ${openMenu === 'export' ? 'sc-btn-active' : ''}`}
             data-testid="toolbar-export-btn"
             aria-label="Export figure or workspace"
-            title="Export SVG, PDF, PNG, Prism .pzfx / .prism tables, or SigCurve JSON"
+            title="Export SVG, PDF, PNG, TIFF 600 DPI, Prism .pzfx / .prism tables, or SigCurve JSON"
             aria-haspopup="menu"
             aria-expanded={openMenu === 'export'}
             onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
           >
             <Icon name="download" size={13} />
-            <span>Export</span>
+            <span className="sc-toolbar-label-secondary">Export</span>
           </button>
 
           {openMenu === 'export' && (
@@ -455,6 +466,19 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                       <span>PNG Image</span>
                     </span>
                     <span className="sc-section-muted">300 DPI</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="export-menu-tiff"
+                    onClick={() => handleFigureExport('tiff600')}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="graph" size={13} />
+                      <span>TIFF Print</span>
+                    </span>
+                    <span className="sc-section-muted">600 DPI</span>
                   </button>
                   <div className="sc-popover-sep" />
                 </>
@@ -517,7 +541,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                   <Icon name="notion" size={13} />
                   <span>ELN / Notion Hub…</span>
                 </span>
-                <span className="sc-section-muted">⌘E</span>
+                <span className="sc-section-muted">⇧⌘E</span>
               </button>
             </div>
           )}
@@ -653,7 +677,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                   <Icon name="notion" size={14} />
                   <span>ELN / Notion</span>
                 </span>
-                <span className="sc-section-muted">⌘E</span>
+                <span className="sc-section-muted">⇧⌘E</span>
               </button>
 
               <button

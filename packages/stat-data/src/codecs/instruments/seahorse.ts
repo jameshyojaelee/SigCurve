@@ -24,7 +24,13 @@ import {
   type SigCurveWorkspace,
   type XYTable,
 } from '@sigcurve/stat-core/schema';
-import { detectCsvDelimiter, parseLocaleNumber, parseRfc4180 } from '../csv.js';
+import {
+  detectCsvDelimiter,
+  detectDecimalSeparator,
+  parseLocaleNumber,
+  parseRfc4180,
+  type DecimalSeparator,
+} from '../csv.js';
 import { readXlsxWorkbook, type XlsxCellValue } from '../xlsx.js';
 import {
   decodeInstrumentText,
@@ -218,12 +224,42 @@ interface SeahorseHeaderMatch {
   sheetName?: string;
 }
 
+interface SeahorseInjectionPort {
+  port: string; // 'A' | 'B' | 'C' | 'D'
+  compound: string;
+}
+
 interface SeahorseGridExtraction {
   rows: string[][];
   header: SeahorseHeaderMatch;
   sourceKind: 'xlsx' | 'csv';
+  decimalSep: DecimalSeparator;
   metadata: Record<string, string>;
   hasVendorCue: boolean;
+  injectionPorts?: SeahorseInjectionPort[];
+}
+
+function extractAssayConfigPorts(wb: ReturnType<typeof readXlsxWorkbook>): SeahorseInjectionPort[] {
+  const cfgSheet = wb.sheets.find((s) => /assay\s*configuration/i.test(s.name.trim()));
+  if (!cfgSheet) return [];
+  const ports = new Map<string, string>();
+  const portOrder = ['A', 'B', 'C', 'D'];
+  for (const row of cfgSheet.rows) {
+    const cells = row.map((c) => normalizeCellStr(c));
+    for (let c = 0; c < cells.length; c++) {
+      const m = /^port\s*([A-D])(?:\s*[:\-]\s*(.+))?$/i.exec(cells[c]);
+      if (m) {
+        const portLetter = m[1].toUpperCase();
+        const compound = (m[2] ?? cells[c + 1] ?? '').trim();
+        if (compound && !/^(empty|none|n\/a|-|--)$/i.test(compound)) {
+          ports.set(portLetter, compound);
+        }
+      }
+    }
+  }
+  return portOrder
+    .filter((p) => ports.has(p))
+    .map((p) => ({ port: p, compound: ports.get(p)! }));
 }
 
 function normalizeCellStr(v: XlsxCellValue | string | undefined): string {
@@ -275,6 +311,8 @@ function extractSeahorseGrid(input: string | Uint8Array): SeahorseGridExtraction
         return bScore - aScore;
       });
 
+      const injectionPorts = extractAssayConfigPorts(wb);
+
       for (const sheet of orderedSheets) {
         const strRows = sheet.rows.map((row) => row.map((c) => normalizeCellStr(c)));
         const header = findSeahorseHeaderRow(strRows);
@@ -287,12 +325,18 @@ function extractSeahorseGrid(input: string | Uint8Array): SeahorseGridExtraction
               hasVendorCue = true;
             }
           }
+          const decimalSep = detectDecimalSeparator(
+            strRows.slice(header.headerRowIndex + 1, header.headerRowIndex + 61),
+            '\t',
+          );
           return {
             rows: strRows,
             header: { ...header, sheetName: sheet.name },
             sourceKind: 'xlsx',
+            decimalSep,
             metadata,
             hasVendorCue,
+            ...(injectionPorts.length > 0 ? { injectionPorts } : {}),
           };
         }
       }
@@ -328,10 +372,16 @@ function extractSeahorseGrid(input: string | Uint8Array): SeahorseGridExtraction
     }
   }
 
+  const decimalSep = detectDecimalSeparator(
+    rows.slice(header.headerRowIndex + 1, header.headerRowIndex + 61),
+    delim,
+  );
+
   return {
     rows,
     header,
     sourceKind: 'csv',
+    decimalSep,
     metadata,
     hasVendorCue,
   };
@@ -398,10 +448,11 @@ export function parseSeahorseExport(
     throw new Error('Input is not a recognized Seahorse XF Rate CSV/XLSX export.');
   }
 
-  const { rows, header, metadata, sourceKind } = extracted;
+  const { rows, header, metadata, sourceKind, decimalSep, injectionPorts } = extracted;
   const warnings: string[] = [];
   const records: ParsedSeahorseRecord[] = [];
   let backgroundRowCount = 0;
+  const missingWellOcc = new Map<string, number>();
 
   for (let r = header.headerRowIndex + 1; r < rows.length; r++) {
     const row = rows[r];
@@ -415,26 +466,32 @@ export function parseSeahorseExport(
 
     const rawMeas = header.measurementIdx >= 0 ? (row[header.measurementIdx] ?? '').trim() : '';
     const rawTime = header.timeIdx >= 0 ? (row[header.timeIdx] ?? '').trim() : '';
-    const measNum = parseLocaleNumber(rawMeas, '.');
-    const timeNum = parseLocaleNumber(rawTime, '.');
+    const measNum = parseLocaleNumber(rawMeas, decimalSep);
+    const timeNum = parseLocaleNumber(rawTime, decimalSep);
 
     if (measNum === null && timeNum === null) continue;
 
     const measurement = measNum ?? Math.round((timeNum ?? r) * 100) / 100;
     const time = timeNum ?? measNum ?? r;
     const group = rawGroup || 'Sample';
-    const well = header.wellIdx >= 0 ? (row[header.wellIdx] ?? '').trim() || `W${r}` : `W${r}`;
+    let well = header.wellIdx >= 0 ? (row[header.wellIdx] ?? '').trim() : '';
+    if (!well) {
+      const occKey = `${group}::${measurement}`;
+      const occ = (missingWellOcc.get(occKey) ?? 0) + 1;
+      missingWellOcc.set(occKey, occ);
+      well = `Rep${occ}`;
+    }
 
     const ocrRaw = (row[header.ocrIdx] ?? '').trim();
     const ecarRaw = (row[header.ecarIdx] ?? '').trim();
 
     const ocrFlaggedToken = ocrRaw !== '' && QC_FLAG_RE.test(ocrRaw);
-    const ocrVal = ocrFlaggedToken ? null : parseLocaleNumber(ocrRaw, '.');
+    const ocrVal = ocrFlaggedToken ? null : parseLocaleNumber(ocrRaw, decimalSep);
     const ocrArtifact = ocrVal !== null && ocrVal < -25;
     const ocrFlagged = ocrFlaggedToken || ocrArtifact;
 
     const ecarFlaggedToken = ecarRaw !== '' && QC_FLAG_RE.test(ecarRaw);
-    const ecarVal = ecarFlaggedToken ? null : parseLocaleNumber(ecarRaw, '.');
+    const ecarVal = ecarFlaggedToken ? null : parseLocaleNumber(ecarRaw, decimalSep);
     const ecarFlagged = ecarFlaggedToken;
 
     records.push({
@@ -563,6 +620,19 @@ export function parseSeahorseExport(
     }
   }
 
+  // Drop completely empty groups (0 finite OCR observations, e.g. all-ERR sensor groups) so stats never emit NaN
+  const nonEmptyOcrSeries = ocrSeries.filter((s) =>
+    s.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+  );
+  if (nonEmptyOcrSeries.length < ocrSeries.length) {
+    warnings.push(
+      `Skipped ${ocrSeries.length - nonEmptyOcrSeries.length} Seahorse group(s) with no finite OCR measurements.`,
+    );
+  }
+  const activeOcrSeries = nonEmptyOcrSeries.length > 0 ? nonEmptyOcrSeries : ocrSeries;
+  const keptOcrSeriesIds = new Set(activeOcrSeries.map((s) => s.seriesId));
+  const keptOcrExclusions = ocrExclusions.filter((e) => keptOcrSeriesIds.has(e.cellRef.columnId));
+
   if (ocrExclusions.length > 0) {
     warnings.push(
       `Auto-excluded ${ocrExclusions.length} QC-flagged OCR reading(s) non-destructively.`,
@@ -586,64 +656,118 @@ export function parseSeahorseExport(
     yUnits: 'pmol/min',
     subcolumnFormat: 'replicates',
     subcolumnCount: maxReplicates,
-    series: ocrSeries.map((s) => ({
+    series: activeOcrSeries.map((s) => ({
       id: s.seriesId,
       name: s.groupName,
       subcolumns: s.subcolumns,
       subcolumnLabels: s.subcolumnLabels,
     })),
-    exclusions: ocrExclusions,
+    exclusions: keptOcrExclusions,
     metadata: {
       instrument: 'Seahorse XF',
       sourceFormat: sourceKind,
       measurements: sortedCycles.length,
-      groups: groupOrder.length,
+      groups: activeOcrSeries.length,
     },
   };
 
-  // Phase boundaries for standard 4-phase Mito Stress Test (Basal, Oligomycin, FCCP, Rot/AA)
+  // Determine injection phase boundaries from Assay Configuration when available, else 4-phase heuristic
   const nCycles = sortedCycles.length;
-  const phaseSize = nCycles >= 4 ? Math.max(1, Math.floor(nCycles / 4)) : 1;
-  const b1 = Math.min(phaseSize, nCycles - 1);
-  const b2 = Math.min(phaseSize * 2, nCycles - 1);
-  const b3 = Math.min(phaseSize * 3, nCycles - 1);
-
   const injectionRefLines: ReferenceLineSpec[] = [];
-  if (nCycles >= 4 && b1 > 0 && b1 < nCycles) {
-    injectionRefLines.push({
-      id: 'inj-oligomycin',
-      axis: 'x',
-      value: round3((xValues[b1 - 1] + xValues[b1]) / 2),
-      label: 'Oligomycin',
-      color: '#475569',
-      dashArray: '2 1.5',
-      strokeWidthPt: 0.65,
-    });
-  }
-  if (nCycles >= 6 && b2 > b1 && b2 < nCycles) {
-    injectionRefLines.push({
-      id: 'inj-fccp',
-      axis: 'x',
-      value: round3((xValues[b2 - 1] + xValues[b2]) / 2),
-      label: 'FCCP',
-      color: '#475569',
-      dashArray: '2 1.5',
-      strokeWidthPt: 0.65,
-    });
-  }
-  if (nCycles >= 8 && b3 > b2 && b3 < nCycles) {
-    injectionRefLines.push({
-      id: 'inj-rotaa',
-      axis: 'x',
-      value: round3((xValues[b3 - 1] + xValues[b3]) / 2),
-      label: 'Rot/AA',
-      color: '#475569',
-      dashArray: '2 1.5',
-      strokeWidthPt: 0.65,
-    });
+  let bOligo = 0;
+  let bFccp = 0;
+  let bRot = 0;
+  let hasMitoPhases = nCycles >= 4;
+
+  const hasAssayConfigPorts = Boolean(injectionPorts && injectionPorts.length >= 3);
+  if (hasAssayConfigPorts && injectionPorts && nCycles >= injectionPorts.length + 1) {
+    const totalPhases = injectionPorts.length + 1;
+    const phaseLen = Math.max(1, Math.floor(nCycles / totalPhases));
+    const portStarts = new Map<string, number>();
+    for (let pi = 0; pi < injectionPorts.length; pi++) {
+      const startIdx = Math.min((pi + 1) * phaseLen, nCycles - 1);
+      portStarts.set(injectionPorts[pi].port, startIdx);
+      if (startIdx > 0 && startIdx < nCycles) {
+        injectionRefLines.push({
+          id: `inj-port-${injectionPorts[pi].port.toLowerCase()}`,
+          axis: 'x',
+          value: round3((xValues[startIdx - 1] + xValues[startIdx]) / 2),
+          label: injectionPorts[pi].compound,
+          color: '#475569',
+          dashArray: '2 1.5',
+          strokeWidthPt: 0.65,
+        });
+      }
+    }
+    const oligoPort = injectionPorts.find((p) => /oligo/i.test(p.compound));
+    const fccpPort = injectionPorts.find((p) => /fccp|bam15|dnp|uncoupler/i.test(p.compound));
+    const rotPort = injectionPorts.find((p) => /rot|antimycin|\baa\b/i.test(p.compound));
+    if (oligoPort && fccpPort && rotPort) {
+      bOligo = portStarts.get(oligoPort.port)!;
+      bFccp = portStarts.get(fccpPort.port)!;
+      bRot = portStarts.get(rotPort.port)!;
+    } else {
+      bOligo = portStarts.get(injectionPorts[0].port) ?? Math.min(phaseLen, nCycles - 1);
+      bFccp = portStarts.get(injectionPorts[1].port) ?? Math.min(phaseLen * 2, nCycles - 1);
+      bRot = portStarts.get(injectionPorts[2].port) ?? Math.min(phaseLen * 3, nCycles - 1);
+    }
+  } else if (nCycles >= 4) {
+    const phaseSize = Math.max(1, Math.floor(nCycles / 4));
+    bOligo = Math.min(phaseSize, nCycles - 1);
+    bFccp = Math.min(phaseSize * 2, nCycles - 1);
+    bRot = Math.min(phaseSize * 3, nCycles - 1);
+    if (nCycles !== 12 && !hasAssayConfigPorts) {
+      warnings.push(
+        `No Assay Configuration injection schedule found (${nCycles} cycles); assumed equal 4-phase Mito Stress Test boundaries.`,
+      );
+    }
+    if (bOligo > 0 && bOligo < nCycles) {
+      injectionRefLines.push({
+        id: 'inj-oligomycin',
+        axis: 'x',
+        value: round3((xValues[bOligo - 1] + xValues[bOligo]) / 2),
+        label: 'Oligomycin',
+        color: '#475569',
+        dashArray: '2 1.5',
+        strokeWidthPt: 0.65,
+      });
+    }
+    if (nCycles >= 6 && bFccp > bOligo && bFccp < nCycles) {
+      injectionRefLines.push({
+        id: 'inj-fccp',
+        axis: 'x',
+        value: round3((xValues[bFccp - 1] + xValues[bFccp]) / 2),
+        label: 'FCCP',
+        color: '#475569',
+        dashArray: '2 1.5',
+        strokeWidthPt: 0.65,
+      });
+    }
+    if (nCycles >= 8 && bRot > bFccp && bRot < nCycles) {
+      injectionRefLines.push({
+        id: 'inj-rotaa',
+        axis: 'x',
+        value: round3((xValues[bRot - 1] + xValues[bRot]) / 2),
+        label: 'Rot/AA',
+        color: '#475569',
+        dashArray: '2 1.5',
+        strokeWidthPt: 0.65,
+      });
+    }
+  } else {
+    hasMitoPhases = false;
+    warnings.push(
+      `Only ${nCycles} measurement cycle(s) detected (< 4); skipping derived Mito Stress bioenergetic metrics.`,
+    );
   }
 
   // Derive Bioenergetic Metrics GroupedTable (Basal, ATP-Linked, Maximal, Spare Capacity)
+  // Agilent Wave formulas:
+  //   Non-Mito = min(Rot/AA phase)
+  //   Basal = last_pre_Oligo - Non-Mito
+  //   ATP-Linked = last_pre_Oligo - min(Oligo phase)
+  //   Maximal = max(FCCP phase) - Non-Mito  (null if FCCP phase has no valid readings)
+  //   Spare Capacity = Maximal - Basal      (may be negative if FCCP < Basal)
   const metricLabels = ['Basal', 'ATP-Linked', 'Maximal', 'Spare Capacity'];
   const activeOcrExclusions = new Set(
     ocrExclusions
@@ -651,7 +775,7 @@ export function parseSeahorseExport(
       .map((e) => `${e.cellRef.columnId}:${e.cellRef.subcolumnIndex}:${e.cellRef.rowIndex}`),
   );
 
-  const metricGroups = ocrSeries.map((s, gi) => {
+  const metricGroups = activeOcrSeries.map((s, gi) => {
     const subcolumns: CellValue[][] = Array.from({ length: maxReplicates }, () => [
       null,
       null,
@@ -659,41 +783,37 @@ export function parseSeahorseExport(
       null,
     ]);
 
-    for (let wi = 0; wi < s.wells.length; wi++) {
-      const readPhase = (start: number, end: number): number[] => {
-        const vals: number[] = [];
-        for (let r = start; r < Math.min(end, nCycles); r++) {
-          if (activeOcrExclusions.has(`${s.seriesId}:${wi}:${r}`)) continue;
-          const v = s.subcolumns[wi][r];
-          if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
-        }
-        return vals;
-      };
+    if (hasMitoPhases) {
+      for (let wi = 0; wi < s.wells.length; wi++) {
+        const readPhase = (start: number, end: number): number[] => {
+          const vals: number[] = [];
+          for (let r = start; r < Math.min(end, nCycles); r++) {
+            if (activeOcrExclusions.has(`${s.seriesId}:${wi}:${r}`)) continue;
+            const v = s.subcolumns[wi][r];
+            if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+          }
+          return vals;
+        };
 
-      const p1 = readPhase(0, b1);
-      const p2 = readPhase(b1, b2);
-      const p3 = readPhase(b2, b3);
-      const p4 = readPhase(b3, nCycles);
+        const pBasal = readPhase(0, bOligo);
+        const pOligo = readPhase(bOligo, bFccp);
+        const pFccp = readPhase(bFccp, bRot);
+        const pRot = readPhase(bRot, nCycles);
 
-      const nonMito = p4.length > 0 ? (minOf(p4) ?? 0) : 0;
-      const basalRaw = p1.length > 0 ? p1[p1.length - 1] : null;
-      const oligoMin = minOf(p2);
-      const fccpMax = maxOf(p3);
+        const nonMito = pRot.length > 0 ? (minOf(pRot) ?? 0) : 0;
+        const basalRaw = pBasal.length > 0 ? pBasal[pBasal.length - 1] : null;
+        const oligoMin = minOf(pOligo);
+        const fccpMax = maxOf(pFccp);
 
-      const basal = basalRaw !== null ? round3(Math.max(0, basalRaw - nonMito)) : null;
-      const protonLeak = oligoMin !== null ? Math.max(0, oligoMin - nonMito) : null;
-      const atpLinked =
-        basal !== null && protonLeak !== null ? round3(Math.max(0, basal - protonLeak)) : null;
-      const maximal =
-        fccpMax !== null
-          ? round3(Math.max(0, fccpMax - nonMito))
-          : basal !== null
-            ? basal
-            : null;
-      const spareCapacity =
-        maximal !== null && basal !== null ? round3(Math.max(0, maximal - basal)) : null;
+        const basal = basalRaw !== null ? round3(basalRaw - nonMito) : null;
+        const atpLinked =
+          basalRaw !== null && oligoMin !== null ? round3(basalRaw - oligoMin) : null;
+        const maximal = fccpMax !== null ? round3(fccpMax - nonMito) : null;
+        const spareCapacity =
+          maximal !== null && basal !== null ? round3(maximal - basal) : null;
 
-      subcolumns[wi] = [basal, atpLinked, maximal, spareCapacity];
+        subcolumns[wi] = [basal, atpLinked, maximal, spareCapacity];
+      }
     }
 
     return {

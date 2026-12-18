@@ -31,39 +31,90 @@ function colorToPdfRgb(color: string | undefined): string {
   return `${(r / 255).toFixed(3)} ${(g / 255).toFixed(3)} ${(b / 255).toFixed(3)}`;
 }
 
+const SUBSCRIPT_MAP: Record<string, string> = {
+  '₀': '0',
+  '₁': '1',
+  '₂': '2',
+  '₃': '3',
+  '₄': '4',
+  '₅': '5',
+  '₆': '6',
+  '₇': '7',
+  '₈': '8',
+  '₉': '9',
+  '₊': '+',
+  '₋': '-',
+  '₍': '(',
+  '₎': ')',
+  'ₐ': 'a',
+  'ₑ': 'e',
+  'ᵢ': 'i',
+  'ₙ': 'n',
+  'ₓ': 'x',
+};
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '⁰': '0',
+  '¹': '1',
+  '²': '2',
+  '³': '3',
+  '⁴': '4',
+  '⁵': '5',
+  '⁶': '6',
+  '⁷': '7',
+  '⁸': '8',
+  '⁹': '9',
+  '⁺': '+',
+  '⁻': '-',
+  'ⁿ': 'n',
+};
+
 /**
  * Convert Unicode scientific strings to PDF WinAnsiEncoding literal string bytes.
  * WinAnsi natively supports `±` (0xB1), `µ` (0xB5), `×` (0xD7), `°` (0xB0), `²` (0xB2), `³` (0xB3), `·` (0xB7), `–` (0x96).
+ * Preserves subscripts (`IC₅₀` -> `IC50`, `log₁₀` -> `log10`), collapses contiguous superscript
+ * runs (`10⁻⁶` -> `10^-6`, `10⁻¹⁰` -> `10^-10`), and transliterates Greek (`Δ` -> `Delta`, `η` -> `eta`).
  */
 function encodePdfWinAnsi(text: string): string {
-  const mapped = text
+  // Collapse contiguous superscript runs of >= 1 non-WinAnsi superscript chars (or multi-char runs like ⁻⁶, ⁻¹⁰) into a single `^...`
+  let mapped = text.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ]+/g, (run) => {
+    // Keep standalone WinAnsi-native `²` or `³` intact
+    if (run === '²' || run === '³') return run;
+    let body = '';
+    for (const ch of run) {
+      body += SUPERSCRIPT_MAP[ch] ?? ch;
+    }
+    return `^${body}`;
+  });
+  // Transliterate Unicode subscripts cleanly (so `IC₅₀` -> `IC50`, `log₁₀` -> `log10`)
+  mapped = mapped.replace(/[₀₁₂₃₄₅₆₇₈₉₊₋₍₎ₐₑᵢₙₓ]/g, (ch) => SUBSCRIPT_MAP[ch] ?? ch);
+
+  mapped = mapped
     .replaceAll('−', '-')
     .replaceAll('—', '-')
     .replaceAll('–', '-')
     .replaceAll('≤', '<=')
     .replaceAll('≥', '>=')
     .replaceAll('≠', '!=')
-    .replaceAll('α', 'a')
-    .replaceAll('β', 'b')
-    .replaceAll('γ', 'g')
-    .replaceAll('δ', 'd')
-    .replaceAll('Δ', 'd')
-    .replaceAll('ε', 'e')
-    .replaceAll('η', 'n')
+    .replaceAll('≈', '~=')
+    .replaceAll('∞', 'Inf')
+    .replaceAll('α', 'alpha')
+    .replaceAll('β', 'beta')
+    .replaceAll('γ', 'gamma')
+    .replaceAll('δ', 'delta')
+    .replaceAll('Δ', 'Delta')
+    .replaceAll('ε', 'eps')
+    .replaceAll('η', 'eta')
+    .replaceAll('κ', 'kappa')
+    .replaceAll('λ', 'lambda')
     .replaceAll('μ', 'µ')
-    .replaceAll('ρ', 'r')
-    .replaceAll('σ', 's')
-    .replaceAll('χ', 'X')
-    .replaceAll('Ω', 'Ohm')
-    .replaceAll('⁰', '^0')
-    .replaceAll('¹', '^1')
-    .replaceAll('⁴', '^4')
-    .replaceAll('⁵', '^5')
-    .replaceAll('⁶', '^6')
-    .replaceAll('⁷', '^7')
-    .replaceAll('⁸', '^8')
-    .replaceAll('⁹', '^9')
-    .replaceAll('⁻', '^-');
+    .replaceAll('π', 'pi')
+    .replaceAll('ρ', 'rho')
+    .replaceAll('σ', 'sigma')
+    .replaceAll('τ', 'tau')
+    .replaceAll('χ', 'chi')
+    .replaceAll('ω', 'omega')
+    .replaceAll('Ω', 'Ohm');
 
   let out = '';
   for (let i = 0; i < mapped.length; i++) {
@@ -402,7 +453,7 @@ export function exportSceneToPdf(doc: SceneDocument): Uint8Array {
         if (hasClip) {
           const c = clipMap.get(node.clipId!)!;
           cmds.push(
-            `q ${fmtPdf(toX(c.x + offsetXMm))} ${fmtPdf(toY(c.y + offsetYMm + c.height))} ${fmtPdf(c.width * MM_TO_PT)} ${fmtPdf(c.height * MM_TO_PT)} re W n`,
+            `q ${fmtPdf(toX(c.x + nextX))} ${fmtPdf(toY(c.y + nextY + c.height))} ${fmtPdf(c.width * MM_TO_PT)} ${fmtPdf(c.height * MM_TO_PT)} re W n`,
           );
         }
         for (const ch of node.children) {

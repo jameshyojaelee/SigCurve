@@ -311,14 +311,26 @@ function plateResultToImport(
 const HOUSEKEEPING_GENES = [
   'GAPDH',
   'ACTB',
+  'BETA-ACTIN',
+  'B-ACTIN',
+  'Β-ACTIN',
   'B2M',
   '18S',
+  '18S RRNA',
+  'RN18S1',
   'RPLP0',
+  'HPRT',
   'HPRT1',
   'TBP',
+  'YWHAZ',
   'UBC',
   'PPIA',
   'RPL13A',
+  'TUBA1A',
+  'SDHA',
+  'HMBS',
+  'PGK1',
+  'GUSB',
 ];
 
 const CALIBRATOR_PATTERNS = [
@@ -340,11 +352,16 @@ function detectQuantStudio(input: string | Uint8Array, filename?: string): Instr
   const text = decodeInstrumentText(input);
   if (!text.trim()) return { matched: false, confidence: 0, summary: '' };
 
-  const hasResults = /^\s*\[Results\]/m.test(text);
-  const hasAmp = /^\s*\[Amplification Data\]/m.test(text);
+  const hasResults = /(?:^|[\r\n])\s*\[Results\]/i.test(text);
+  const hasAmp = /(?:^|[\r\n])\s*\[Amplification Data\]/i.test(text);
   const hasVendor = /QuantStudio/i.test(text);
+  const hasQpcrHeaders =
+    /\b(?:Sample\s*Name|Target\s*Name|Well\s*Position)\b/i.test(text) &&
+    /\b(?:C[rR]?[tTqQ]|Cycle|Delta\s*Rn|ΔRn|Reporter|Task)\b/i.test(text);
+  const hasAmpHeaders = /\bCycle\b/i.test(text) && /\b(?:Rn|Delta\s*Rn|ΔRn)\b/i.test(text);
 
-  if (!hasResults && !hasAmp && !hasVendor) {
+  // Require actual QuantStudio section/header structure (never hijack plain CSV notes or generic INI `[Results]`)
+  if (!((hasResults && hasQpcrHeaders) || (hasAmp && hasAmpHeaders))) {
     return { matched: false, confidence: 0, summary: '' };
   }
 
@@ -399,10 +416,39 @@ function parseQuantStudioAdapter(
     );
   }
 
-  // Pick housekeeping reference gene & calibrator sample
-  const referenceGene =
-    qpcr.targets.find((t) => HOUSEKEEPING_GENES.includes(t.trim().toUpperCase())) ??
-    qpcr.targets[0];
+  // Pick housekeeping reference gene (canonical list, then lowest-SD variance fallback with explicit warning)
+  let referenceGene = qpcr.targets.find((t) =>
+    HOUSEKEEPING_GENES.includes(t.trim().toUpperCase()),
+  );
+  if (!referenceGene && qpcr.targets.length >= 2) {
+    let bestTarget: string | undefined;
+    let bestSd = Number.POSITIVE_INFINITY;
+    for (const t of qpcr.targets) {
+      const vals = qpcr.results
+        .filter(
+          (r) =>
+            r.targetName === t &&
+            r.ct !== null &&
+            Number.isFinite(r.ct) &&
+            r.task.toUpperCase() !== 'NTC' &&
+            r.sampleName.toUpperCase() !== 'NTC',
+        )
+        .map((r) => r.ct!);
+      if (vals.length < 2) continue;
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const sd = Math.sqrt(vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (vals.length - 1));
+      if (sd < bestSd) {
+        bestSd = sd;
+        bestTarget = t;
+      }
+    }
+    referenceGene = bestTarget ?? qpcr.targets[0];
+    warnings.push(
+      `No canonical housekeeping gene matched; auto-selected "${referenceGene}" as reference gene${bestTarget ? ` (lowest Ct SD = ${bestSd.toFixed(2)})` : ''}. Verify reference gene selection before publication.`,
+    );
+  } else if (!referenceGene) {
+    referenceGene = qpcr.targets[0];
+  }
   const calibratorSample =
     activeSamples.find((s) => CALIBRATOR_PATTERNS.some((re) => re.test(s.trim()))) ??
     activeSamples[0];
@@ -504,6 +550,10 @@ function parseQuantStudioAdapter(
 
     if (nonEmptyPerTarget.length === 1 && ddct.calculations.length > 0) {
       const targetTable = nonEmptyPerTarget[0];
+      const resolvedTargetName =
+        (typeof targetTable.metadata?.targetGene === 'string' && targetTable.metadata.targetGene) ||
+        targetTable.name.replace(/\s+Relative Expression.*$/, '').trim() ||
+        nonRefTargets[0];
       ws.tables.push(targetTable, rawCtTable);
       primaryTableId = targetTable.id;
 
@@ -516,7 +566,7 @@ function parseQuantStudioAdapter(
         canAnova
           ? {
               id: analysisId,
-              name: `One-Way ANOVA (${nonRefTargets[0]} 2⁻ΔΔCt)`,
+              name: `One-Way ANOVA (${resolvedTargetName} 2⁻ΔΔCt)`,
               sourceId: targetTable.id,
               spec: {
                 kind: 'one_way_anova',
@@ -529,7 +579,7 @@ function parseQuantStudioAdapter(
           : canTTest
             ? {
                 id: analysisId,
-                name: `Welch's t-Test (${nonRefTargets[0]} 2⁻ΔΔCt)`,
+                name: `Welch's t-Test (${resolvedTargetName} 2⁻ΔΔCt)`,
                 sourceId: targetTable.id,
                 spec: {
                   kind: 'two_sample_test',
@@ -551,8 +601,8 @@ function parseQuantStudioAdapter(
 
       const plot = createDefaultPlotSpec({
         id: primaryPlotId,
-        name: `${nonRefTargets[0]} Relative Expression`,
-        title: `${nonRefTargets[0]} mRNA Expression (ref: ${referenceGene})`,
+        name: `${resolvedTargetName} Relative Expression`,
+        title: `${resolvedTargetName} mRNA Expression (ref: ${referenceGene})`,
         sourceId: targetTable.id,
         kind: 'column',
         representation: 'points_mean_sd',
@@ -666,12 +716,15 @@ function parseQuantStudioAdapter(
   ws.computedSnapshot = evaluated.snapshot;
 
   const autoExcludedCount = ntcUndetermined.length + nonNtcUndetermined.length;
+  const isRawCtFallback = primaryTableId === rawCtTable.id;
   return {
     instrumentId: 'quantstudio',
     displayName: 'QuantStudio qPCR',
     category: 'qpcr',
-    recipeLabel: 'Livak 2⁻ΔΔCt Fold-Change + ANOVA',
-    summary: `${nonRefTargets.join(', ') || qpcr.targets.join(', ')} across ${activeSamples.length} sample(s) (ref: ${referenceGene}, cal: ${calibratorSample})`,
+    recipeLabel: isRawCtFallback ? 'QuantStudio Raw Ct (Unnormalized)' : 'Livak 2⁻ΔΔCt Fold-Change + ANOVA',
+    summary: isRawCtFallback
+      ? `Raw Ct across ${activeSamples.length} sample(s) and ${qpcr.targets.length} target(s)`
+      : `${nonRefTargets.join(', ') || qpcr.targets.join(', ')} across ${activeSamples.length} sample(s) (ref: ${referenceGene}, cal: ${calibratorSample})`,
     workspace: ws,
     primaryTableId,
     primaryPlotId,
@@ -706,23 +759,24 @@ export const biotekGen5Adapter: InstrumentAdapter = {
     if (!text.trim()) return { matched: false, confidence: 0, summary: '' };
 
     const head = text.slice(0, 6000);
-    const hasReadBlock = /^\s*Read\s+\d+\s*:/im.test(text);
-    const hasVendor = /BioTek|\bGen5\b|\bSynergy\b|\bCytation\b|\bEpoch\b/i.test(head);
+    const hasReadBlock = /(?:^|[\r\n])\s*Read\s+\d+\s*:/i.test(text);
+    const hasStrongVendor = /\bBioTek\b|\bGen5\b|\bCytation\b|\bSynergy\s*(?:H[14]|HTX?|MX|Neo\d?|LX|2)\b|\bEpoch\s*2?\s*(?:Reader|Microplate|BioTek)\b/i.test(head);
+    const hasPlateMatrix = /(?:^|[\r\n])\s*[\t,;]\s*1[\t,;]\s*2[\t,;]\s*3\b/.test(text) && /(?:^|[\r\n])\s*A[\t,;]/i.test(text);
     const hasModernGen5Header =
       /Software\s+Version/i.test(head) &&
       /(?:Procedure\s+Details|Protocol\s+File\s+Path\s*:|Experiment\s+File\s+Path\s*:)/i.test(head) &&
-      /(?:Plate\s+Number|Reader\s+Type\s*:|^\s*Results\b)/im.test(head);
+      /(?:Plate\s+Number|Reader\s+Type\s*:|(?:^|[\r\n])\s*Results\b)/i.test(head);
 
-    if (!hasReadBlock && !hasVendor && !hasModernGen5Header) {
+    if (!hasReadBlock && !hasModernGen5Header && !(hasStrongVendor && hasPlateMatrix)) {
       return { matched: false, confidence: 0, summary: '' };
     }
     const filenameCue = filename ? /biotek|gen5|synergy|cytation|epoch/i.test(filename) : false;
     const confidence =
-      (hasReadBlock || hasModernGen5Header) && (hasVendor || filenameCue)
+      (hasReadBlock || hasModernGen5Header) && (hasStrongVendor || filenameCue)
         ? 0.97
         : hasReadBlock || hasModernGen5Header
           ? 0.94
-          : 0.88;
+          : 0.9;
     return {
       matched: true,
       confidence,
@@ -795,9 +849,11 @@ export const tecanMagellanAdapter: InstrumentAdapter = {
     }
     const text = decodeInstrumentText(input);
     if (!text.trim()) return { matched: false, confidence: 0, summary: '' };
-    const hasVendor = /Tecan|Magellan|i-control|SparkControl/i.test(text);
-    const hasCornerGrid = /^\s*<>\s*[\t,;]\s*1\b/m.test(text);
-    if (!hasVendor && !hasCornerGrid) {
+    const hasVendor = /\b(?:Tecan|Magellan|i-control|SparkControl)\b/i.test(text);
+    const hasCornerGrid = /(?:^|[\r\n])\s*<>\s*[\t,;]\s*1\b/.test(text);
+    const hasCycleHeader = /(?:^|[\r\n])\s*Cycle\s+Nr\.?[\t,;]/i.test(text);
+    const hasPlateGrid = /(?:^|[\r\n])\s*[\t,;]\s*1[\t,;]\s*2\b/.test(text) && /(?:^|[\r\n])\s*A[\t,;]/i.test(text);
+    if (!hasCornerGrid && !(hasVendor && (hasCycleHeader || hasPlateGrid))) {
       return { matched: false, confidence: 0, summary: '' };
     }
     const filenameCue = filename ? /tecan|magellan|icontrol|infinite|spark/i.test(filename) : false;

@@ -48,6 +48,7 @@ import {
   type ParsedQuantStudioQpcr,
   type PlateOverflowWell,
 } from '@sigcurve/stat-data';
+import { isDesktopRuntime, saveFileWithDesktopDialog } from './desktopBridge';
 
 export type DetectedImportKind =
   | 'sigcurve'
@@ -370,7 +371,66 @@ export function buildWorkspaceFromPreview(preview: DryRunImportPreview): SigCurv
 // Browser Download & Publication Export Helpers
 // ============================================================================
 
-export function triggerFileDownload(
+interface SaveFilePickerWritable {
+  write: (data: Blob | Uint8Array | string) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+interface SaveFilePickerHandle {
+  createWritable: () => Promise<SaveFilePickerWritable>;
+}
+
+interface SaveFilePickerAcceptType {
+  description?: string;
+  accept: Record<string, string[]>;
+}
+
+interface WindowWithSaveFilePicker extends Window {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    types?: SaveFilePickerAcceptType[];
+  }) => Promise<SaveFilePickerHandle>;
+}
+
+function buildSaveFilePickerTypes(
+  filename: string,
+  mimeType: string,
+): SaveFilePickerAcceptType[] | undefined {
+  const baseMime = mimeType.split(';')[0]?.trim() || 'application/octet-stream';
+  const extMatch = filename.match(/(\.[a-z0-9]+)$/i);
+  if (!extMatch) return undefined;
+  const ext = extMatch[1].toLowerCase();
+  const descriptions: Record<string, string> = {
+    '.svg': 'SVG Vector Image',
+    '.pdf': 'Vector PDF Document',
+    '.eps': 'PostScript EPS Image',
+    '.png': 'PNG Image',
+    '.tiff': 'TIFF Image',
+    '.tif': 'TIFF Image',
+    '.json': 'SigCurve / JSON File',
+    '.pzfx': 'GraphPad Prism XML (.pzfx)',
+    '.prism': 'GraphPad Prism 10 Archive (.prism)',
+    '.xlsx': 'Excel Workbook (.xlsx)',
+    '.csv': 'CSV Table (.csv)',
+    '.tsv': 'TSV Table (.tsv)',
+    '.zip': 'ZIP Archive (.zip)',
+    '.eln': 'RO-Crate ELN Archive (.eln)',
+    '.md': 'Markdown Document (.md)',
+    '.tex': 'LaTeX Document (.tex)',
+    '.qmd': 'Quarto Document (.qmd)',
+    '.ipynb': 'Jupyter Notebook (.ipynb)',
+    '.r': 'R Script (.R)',
+    '.py': 'Python Script (.py)',
+  };
+  return [
+    {
+      description: descriptions[ext] ?? `${ext.slice(1).toUpperCase()} File`,
+      accept: { [baseMime]: [ext] },
+    },
+  ];
+}
+
+function triggerAnchorDownload(
   filename: string,
   content: string | Uint8Array,
   mimeType: string,
@@ -387,6 +447,55 @@ export function triggerFileDownload(
   a.click();
   document.body.removeChild(a);
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function triggerFileDownload(
+  filename: string,
+  content: string | Uint8Array,
+  mimeType: string,
+): void {
+  if (typeof window === 'undefined') return;
+
+  // 1. Tauri Desktop runtime -> true native OS "Save As..." folder picker (remembers last folder)
+  if (isDesktopRuntime()) {
+    const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
+    void saveFileWithDesktopDialog(filename, bytes, mimeType).catch(() => {
+      triggerAnchorDownload(filename, content, mimeType);
+    });
+    return;
+  }
+
+  // 2. Real non-automated browser with File System Access API -> native Save As picker
+  const pickerWin = window as WindowWithSaveFilePicker;
+  const isAutomated = typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
+  if (typeof pickerWin.showSaveFilePicker === 'function' && !isAutomated) {
+    const types = buildSaveFilePickerTypes(filename, mimeType);
+    const blobPart: BlobPart =
+      typeof content === 'string' ? content : new Uint8Array(content).buffer;
+    const blob = new Blob([blobPart], { type: mimeType });
+    void (async () => {
+      try {
+        const handle = await pickerWin.showSaveFilePicker!({
+          suggestedName: filename,
+          types,
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      } catch (err) {
+        // User clicked Cancel -> abort silently without dumping into ~/Downloads
+        if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'AbortError') {
+          return;
+        }
+        // SecurityError or unsupported picker fallback -> standard <a download>
+        triggerAnchorDownload(filename, content, mimeType);
+      }
+    })();
+    return;
+  }
+
+  // 3. Fallback for Safari, Firefox, and headless Playwright E2E tests
+  triggerAnchorDownload(filename, content, mimeType);
 }
 
 export function slugFilename(name: string, ext: string): string {

@@ -49,6 +49,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     '--ws-port',
     '--ws-url',
     '--workspace-root',
+    '--allowed-origin',
   ]);
   const flagValues = new Map<string, string>();
   const boolFlags = new Set<string>();
@@ -103,6 +104,14 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   const workspaceRoot = rawWorkspaceRoot ?? process.cwd();
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'SIGCURVE_MCP_TOKEN');
   const token = rawToken ?? (hasEnvToken ? process.env.SIGCURVE_MCP_TOKEN : undefined);
+  const insecureNoAuth = boolFlags.has('--insecure-no-auth');
+  const rawAllowedOrigin = flagValues.get('--allowed-origin');
+  const allowedOrigins = rawAllowedOrigin
+    ? rawAllowedOrigin
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
   const noWs = boolFlags.has('--no-ws');
   const noFixtures =
     boolFlags.has('--no-fixtures') ||
@@ -157,6 +166,8 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       port,
       workspaceRoot,
       token,
+      insecureNoAuth,
+      allowedOrigins,
       wsBridge,
       preloadStarterFixture: !noFixtures,
     });
@@ -168,6 +179,15 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     process.stderr.write(
       `[sigcurve-mcp] Streamable HTTP MCP listening on http://${formatUrlHost(srv.host)}:${srv.port}/mcp\n`,
     );
+    if (srv.tokenPath) {
+      process.stderr.write(
+        `[sigcurve-mcp] Bearer auth enabled (0600 token saved to ${srv.tokenPath})\n`,
+      );
+    } else if (insecureNoAuth) {
+      process.stderr.write(
+        `[sigcurve-mcp] WARNING: running with --insecure-no-auth (Bearer auth disabled)\n`,
+      );
+    }
   } else {
     const onSignal = () => {
       void shutdownBridge().finally(() => process.exit(0));

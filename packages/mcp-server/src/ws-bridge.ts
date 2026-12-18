@@ -154,6 +154,7 @@ export interface CanvasWsBridgeOptions {
   wsUrl?: string;
   maxPayloadBytes?: number;
   maxClients?: number;
+  allowedOrigins?: readonly string[];
   onMessage?: (msg: WsBridgeMessage) => void;
 }
 
@@ -233,7 +234,9 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly maxPayloadBytes: number;
+  private readonly maxOutboundBytes: number;
   private readonly maxClients: number;
+  private readonly allowedOrigins?: readonly string[];
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
   private server: http.Server | null = null;
   private clients = new Set<WsClient>();
@@ -248,7 +251,9 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     this.host = endpoint.host;
     this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 2 * 1024 * 1024; // 2 MiB
+    this.maxOutboundBytes = 4 * this.maxPayloadBytes;
     this.maxClients = options.maxClients ?? 16;
+    this.allowedOrigins = options.allowedOrigins;
     this.onMessage = options.onMessage;
   }
 
@@ -267,7 +272,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       if (
         hasDuplicateOriginHeader(req.rawHeaders) ||
         hasDuplicateHostHeader(req.rawHeaders) ||
-        !isAllowedOrigin(req.headers.origin) ||
+        !isAllowedOrigin(req.headers.origin, this.allowedOrigins) ||
         !isAllowedHost(req.headers.host, this.actualPort || undefined)
       ) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
@@ -296,7 +301,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       if (
         hasDuplicateOriginHeader(req.rawHeaders) ||
         hasDuplicateHostHeader(req.rawHeaders) ||
-        !isAllowedOrigin(req.headers.origin) ||
+        !isAllowedOrigin(req.headers.origin, this.allowedOrigins) ||
         !isAllowedHost(req.headers.host, this.actualPort || undefined)
       ) {
         socket.write(
@@ -450,6 +455,18 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         return;
       }
 
+      // RFC 6455 Section 5.5: Control frames (0x8, 0x9, 0xa) MUST have FIN=1 and payload <= 125 bytes.
+      const isControlFrame = (opcode & 0x08) !== 0;
+      if (isControlFrame) {
+        if (!fin || payloadLen > 125 || (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa)) {
+          this.closeClient(client, 1002, 'Invalid WebSocket control frame');
+          return;
+        }
+      } else if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2) {
+        this.closeClient(client, 1002, 'Unsupported WebSocket opcode');
+        return;
+      }
+
       const maskLen = 4;
       const totalFrameLen = offset + maskLen + payloadLen;
       if (client.rxBytes < totalFrameLen) {
@@ -469,7 +486,9 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         return;
       }
       if (opcode === 0x9) {
-        if (!client.closed) client.socket.write(encodeServerFrame(0xa, payload));
+        if (!client.closed) {
+          this.writeFrameWithBackpressure(client, encodeServerFrame(0xa, payload));
+        }
         continue;
       }
       if (opcode === 0xa) {
@@ -570,10 +589,20 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     });
   }
 
+  private writeFrameWithBackpressure(client: WsClient, frame: Buffer): boolean {
+    if (client.closed || client.socket.destroyed) return false;
+    if (client.socket.writableLength + frame.length > this.maxOutboundBytes) {
+      this.closeClient(client, 1008, 'Slow consumer backpressure limit exceeded');
+      return false;
+    }
+    client.socket.write(frame);
+    return true;
+  }
+
   private sendToClient(client: WsClient, msg: WsBridgeMessage): void {
     if (client.closed || client.socket.destroyed) return;
     const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8'));
-    client.socket.write(frame);
+    this.writeFrameWithBackpressure(client, frame);
   }
 
   private closeClient(client: WsClient, code: number, reason: string): void {
@@ -594,11 +623,11 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     };
     const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(enriched), 'utf8'));
     let count = 0;
-    for (const c of this.clients) {
+    for (const c of [...this.clients]) {
       if (excludeClientId && c.id === excludeClientId) continue;
-      if (c.closed || c.socket.destroyed) continue;
-      c.socket.write(frame);
-      count++;
+      if (this.writeFrameWithBackpressure(c, frame)) {
+        count++;
+      }
     }
     return count;
   }

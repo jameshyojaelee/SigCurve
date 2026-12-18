@@ -102,6 +102,7 @@ function brentProfileRoot(
   let d = b - a;
   let e = d;
 
+  const spanScale = Math.abs(bInit - aInit);
   for (let iter = 0; iter < maxIter; iter++) {
     if (fb * fc > 0) {
       c = a;
@@ -118,7 +119,7 @@ function brentProfileRoot(
       fc = fa;
     }
 
-    const absTol = relTol * Math.max(1, Math.abs(b));
+    const absTol = relTol * Math.max(Math.abs(b), spanScale, 1e-300);
     const tol1 = 2 * Number.EPSILON * Math.abs(b) + 0.5 * absTol;
     const xm = 0.5 * (c - b);
     if (Math.abs(xm) <= tol1 || fb === 0) {
@@ -229,8 +230,11 @@ export function computeProfileLikelihoodCIs(
   for (let j = 0; j < pAll; j++) {
     const spec = eq.parameters[j]!;
     const estInfo = paramInfoMap.get(spec.name);
-    fullBest[j] = fit.parameters[spec.name] ?? estInfo?.estimate ?? 0;
-    const c = constraints[spec.name];
+    fullBest[j] =
+      (Object.hasOwn(fit.parameters, spec.name) ? fit.parameters[spec.name] : undefined) ??
+      estInfo?.estimate ??
+      0;
+    const c = Object.hasOwn(constraints, spec.name) ? constraints[spec.name] : undefined;
     const fixed =
       estInfo?.fixed === true ||
       (c?.fixed !== undefined && Number.isFinite(c.fixed)) ||
@@ -428,13 +432,16 @@ export function computeProfileLikelihoodCIs(
     const collectedRight: ProfileCurvePoint[] = [];
 
     const se = estInfo?.se ?? Infinity;
-    const scaleEst = Math.max(1, Math.abs(est));
     const seValid = Number.isFinite(se) && se > 0;
+    const scaleEst =
+      Math.abs(est) > 0 || seValid
+        ? Math.max(Math.abs(est), seValid ? se : 0, 1e-30)
+        : 1;
     const initStep = seValid
       ? Math.min(Math.max(0.35 * se, 1e-6 * scaleEst), 5 * scaleEst)
       : 0.2 * scaleEst;
     const maxExcursion = Math.min(
-      1e12,
+      1e12 * Math.max(1, scaleEst),
       Math.max(maxStepMultiplier * scaleEst, seValid ? 500 * se : 1e5 * scaleEst),
     );
     const deltaSS = Math.max(ssTarget - ssMin, 1e-30);
@@ -445,7 +452,8 @@ export function computeProfileLikelihoodCIs(
       const traceBuf = dir < 0 ? collectedLeft : collectedRight;
 
       // Already pinned at the hard boundary on this side
-      if (hasFiniteBound && dir * (hardBound - est) <= 1e-13 * Math.max(1, Math.abs(hardBound))) {
+      const boundScale = Math.max(Math.abs(hardBound), Math.abs(est), seValid ? se : 0, 1e-30);
+      if (hasFiniteBound && dir * (hardBound - est) <= 1e-13 * boundScale) {
         return null;
       }
 
@@ -573,7 +581,7 @@ export function computeProfileLikelihoodCIs(
     }
 
     const asymmetryRatio =
-      lower !== null && upper !== null && est - lower > 1e-15
+      lower !== null && upper !== null && est - lower > 1e-15 * scaleEst
         ? (upper - est) / (est - lower)
         : null;
 

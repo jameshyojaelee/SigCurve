@@ -158,11 +158,13 @@ const ALLOWED_ROBUST_LOSS = [
 
 const SAFE_ID_STR = z.string().trim().min(1).max(120);
 const SAFE_LABEL_STR = z.string().max(240);
+const OPT_ID = SAFE_ID_STR.nullish().transform((v) => (v === null ? undefined : v));
+const OPT_LABEL = SAFE_LABEL_STR.nullish().transform((v) => (v === null ? undefined : v));
 
 const SetPlotStyleActionSchema = z
   .object({
     op: z.literal('set_plot_style'),
-    plotId: SAFE_ID_STR.optional(),
+    plotId: OPT_ID,
     representation: z.enum(ALLOWED_REPRESENTATIONS),
   })
   .strict();
@@ -170,7 +172,7 @@ const SetPlotStyleActionSchema = z
 const SetPaletteActionSchema = z
   .object({
     op: z.literal('set_palette'),
-    plotId: SAFE_ID_STR.optional(),
+    plotId: OPT_ID,
     palette: z.enum(ALLOWED_PALETTES),
   })
   .strict();
@@ -178,7 +180,7 @@ const SetPaletteActionSchema = z
 const SetErrorBarActionSchema = z
   .object({
     op: z.literal('set_error_bar'),
-    plotId: SAFE_ID_STR.optional(),
+    plotId: OPT_ID,
     errorBar: z.enum(ALLOWED_ERROR_BARS),
   })
   .strict();
@@ -186,7 +188,7 @@ const SetErrorBarActionSchema = z
 const SetJournalPresetActionSchema = z
   .object({
     op: z.literal('set_journal_preset'),
-    plotId: SAFE_ID_STR.optional(),
+    plotId: OPT_ID,
     journalPreset: z.enum(ALLOWED_JOURNAL_PRESETS),
   })
   .strict();
@@ -194,18 +196,18 @@ const SetJournalPresetActionSchema = z
 const SetTitleActionSchema = z
   .object({
     op: z.literal('set_title'),
-    plotId: SAFE_ID_STR.optional(),
-    title: SAFE_LABEL_STR.optional(),
-    subtitle: SAFE_LABEL_STR.optional(),
-    xTitle: SAFE_LABEL_STR.optional(),
-    yTitle: SAFE_LABEL_STR.optional(),
+    plotId: OPT_ID,
+    title: OPT_LABEL,
+    subtitle: OPT_LABEL,
+    xTitle: OPT_LABEL,
+    yTitle: OPT_LABEL,
   })
   .strict();
 
 const ToggleBracketsActionSchema = z
   .object({
     op: z.literal('toggle_brackets'),
-    plotId: SAFE_ID_STR.optional(),
+    plotId: OPT_ID,
     enabled: z.boolean(),
   })
   .strict();
@@ -213,12 +215,16 @@ const ToggleBracketsActionSchema = z
 const AutoAnalyzeActionSchema = z
   .object({
     op: z.literal('auto_analyze'),
-    tableId: SAFE_ID_STR.optional(),
-    preferNonparametric: z.boolean().optional(),
+    tableId: OPT_ID,
+    preferNonparametric: z.boolean().nullish().transform((v) => (v === null ? undefined : v)),
     intent: z
       .enum(['auto', 'roc', 'dose_response', 'regression', 'pca', 'correlation'])
-      .optional(),
-    journalPreset: z.enum(ALLOWED_JOURNAL_PRESETS).optional(),
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
+    journalPreset: z
+      .enum(ALLOWED_JOURNAL_PRESETS)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
   })
   .strict();
 
@@ -231,12 +237,26 @@ const ApplySafeFixesActionSchema = z
 const RunFitActionSchema = z
   .object({
     op: z.literal('run_fit'),
-    tableId: SAFE_ID_STR.optional(),
+    tableId: OPT_ID,
     equationId: z.enum(ALLOWED_EQUATION_IDS),
-    ciMethod: z.enum(ALLOWED_CI_METHODS).optional(),
-    weighting: z.enum(ALLOWED_WEIGHTING).optional(),
-    robustLoss: z.enum(ALLOWED_ROBUST_LOSS).optional(),
-    alpha: z.number().gt(0).lt(0.5).optional(),
+    ciMethod: z
+      .enum(ALLOWED_CI_METHODS)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
+    weighting: z
+      .enum(ALLOWED_WEIGHTING)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
+    robustLoss: z
+      .enum(ALLOWED_ROBUST_LOSS)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
+    alpha: z
+      .number()
+      .gt(0)
+      .lt(0.5)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
   })
   .strict();
 
@@ -269,8 +289,15 @@ export const AiPatchActionSchema = z
 
 export const AiWorkspacePatchSchema = z
   .object({
-    schemaVersion: z.literal('sigcurve-patch-v1').optional(),
-    summary: z.string().max(400).optional(),
+    schemaVersion: z
+      .literal('sigcurve-patch-v1')
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
+    summary: z
+      .string()
+      .max(400)
+      .nullish()
+      .transform((v) => (v === null ? undefined : v)),
     actions: z.array(AiPatchActionSchema).min(1).max(25),
   })
   .strict();
@@ -547,16 +574,16 @@ export function buildAiSubscriptionContextPack(
     '```',
     '',
     '## Reply Format (Paste-Back Safe Patch Schema)',
-    'After your concise scientific advice, include **one** fenced ```json block matching `sigcurve-patch-v1` using ONLY these allowed operations:',
-    '- `set_plot_style`: `{ "op": "set_plot_style", "plotId"?: string, "representation": "points_mean_sd"|"points_mean_sem"|"points_median_iqr"|"bar_points_sd"|"bar_points_sem"|"box_points"|"violin_points"|"raincloud"|"superplot"|"before_after" }`',
-    '- `set_palette`: `{ "op": "set_palette", "plotId"?: string, "palette": "okabe_ito"|"viridis"|"nature_npg"|"science_aaas"|"lancet"|"prism_classic"|"tol_bright"|"grayscale" }`',
-    '- `set_error_bar`: `{ "op": "set_error_bar", "plotId"?: string, "errorBar": "sd"|"sem"|"ci95"|"iqr"|"range"|"none" }`',
-    '- `set_journal_preset`: `{ "op": "set_journal_preset", "plotId"?: string, "journalPreset": "nature-1col"|"nature-1.5col"|"nature-2col"|"cell-1col"|"cell-2col"|"science-1col"|"science-2col"|"pnas-1col"|"pnas-2col"|"elife-1col"|"elife-2col"|"presentation-16x9" }`',
-    '- `set_title`: `{ "op": "set_title", "plotId"?: string, "title"?: string, "subtitle"?: string, "xTitle"?: string, "yTitle"?: string }`',
-    '- `toggle_brackets`: `{ "op": "toggle_brackets", "plotId"?: string, "enabled": boolean }`',
+    'After your concise scientific advice, include **one** fenced `` ```json `` block matching `sigcurve-patch-v1` using ONLY these allowed operations (omit optional fields rather than adding extra keys; `plotId` may also be `"all"`):',
+    '- `set_plot_style`: `{ "op": "set_plot_style", "plotId"?: string | "all", "representation": "points_mean_sd"|"points_mean_sem"|"points_median_iqr"|"bar_points_sd"|"bar_points_sem"|"box_points"|"violin_points"|"raincloud"|"superplot"|"before_after" }`',
+    '- `set_palette`: `{ "op": "set_palette", "plotId"?: string | "all", "palette": "okabe_ito"|"viridis"|"nature_npg"|"science_aaas"|"lancet"|"prism_classic"|"tol_bright"|"grayscale" }`',
+    '- `set_error_bar`: `{ "op": "set_error_bar", "plotId"?: string | "all", "errorBar": "sd"|"sem"|"ci95"|"iqr"|"range"|"none" }`',
+    '- `set_journal_preset`: `{ "op": "set_journal_preset", "plotId"?: string | "all", "journalPreset": "nature-1col"|"nature-1.5col"|"nature-2col"|"cell-1col"|"cell-2col"|"science-1col"|"science-2col"|"pnas-1col"|"pnas-2col"|"elife-1col"|"elife-2col"|"presentation-16x9" }`',
+    '- `set_title`: `{ "op": "set_title", "plotId"?: string | "all", "title"?: string, "subtitle"?: string, "xTitle"?: string, "yTitle"?: string }`',
+    '- `toggle_brackets`: `{ "op": "toggle_brackets", "plotId"?: string | "all", "enabled": boolean }`',
     '- `auto_analyze`: `{ "op": "auto_analyze", "tableId"?: string, "preferNonparametric"?: boolean, "intent"?: "auto"|"roc"|"dose_response"|"regression"|"pca"|"correlation", "journalPreset"?: string }`',
     '- `apply_safe_fixes`: `{ "op": "apply_safe_fixes" }`',
-    '- `run_fit`: `{ "op": "run_fit", "tableId"?: string, "equationId": "log_inhibitor_4pl"|"log_agonist_4pl"|"asymmetric_5pl"|"michaelis_menten"|"one_site_specific"|"one_phase_decay"|"linear"|..., "ciMethod"?: "profile_likelihood"|"asymptotic", "weighting"?: "none"|"1/Y"|"1/Y2"|"1/X"|"1/X2"|"1/SD2", "robustLoss"?: "none"|"lorentzian"|"huber"|"tukey" }`',
+    `- \`run_fit\`: \`{ "op": "run_fit", "tableId"?: string, "equationId": ${ALLOWED_EQUATION_IDS.map((e) => `"${e}"`).join('|')}, "ciMethod"?: "profile_likelihood"|"asymptotic", "weighting"?: "none"|"1/Y"|"1/Y2"|"1/X"|"1/X2"|"1/SD2", "robustLoss"?: "none"|"lorentzian"|"huber"|"tukey", "alpha"?: number }\``,
     '',
     'Example patch block:',
     '```json',
@@ -572,9 +599,109 @@ export function buildAiSubscriptionContextPack(
   };
 }
 
+const BENIGN_LLM_METADATA_KEYS = new Set(['reason', 'rationale', 'note']);
+
+/**
+ * Strip JS-style `//` and `/* ... *\/` comments and trailing commas outside JSON string literals
+ * so replies from ChatGPT/Claude/Ollama parse reliably without corrupting URLs inside strings.
+ */
+function sanitizeRelaxedJson(raw: string): string {
+  let noComments = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      if (i < raw.length) noComments += '\n';
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    noComments += ch;
+  }
+
+  // Strip trailing commas before `}` or `]` outside string literals
+  let out = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j])) j++;
+      if (noComments[j] === '}' || noComments[j] === ']') {
+        continue; // drop trailing comma
+      }
+    }
+    out += ch;
+  }
+  return out.trim();
+}
+
+function stripBenignMetadataKeys(normalized: unknown): unknown {
+  if (!normalized || typeof normalized !== 'object' || Array.isArray(normalized)) {
+    return normalized;
+  }
+  const src = normalized as Record<string, unknown>;
+  const cleanedRoot: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (BENIGN_LLM_METADATA_KEYS.has(k)) continue;
+    if (k === 'actions' && Array.isArray(v)) {
+      cleanedRoot[k] = v.map((act) => {
+        if (!act || typeof act !== 'object' || Array.isArray(act)) return act;
+        const cleanedAct: Record<string, unknown> = {};
+        for (const [ak, av] of Object.entries(act as Record<string, unknown>)) {
+          if (BENIGN_LLM_METADATA_KEYS.has(ak)) continue;
+          cleanedAct[ak] = av;
+        }
+        return cleanedAct;
+      });
+    } else {
+      cleanedRoot[k] = v;
+    }
+  }
+  return cleanedRoot;
+}
+
 function extractCandidateJsonStrings(rawText: string): string[] {
   const candidates: string[] = [];
-  const fencedRe = /```(?:json|sigcurve-patch)?\s*([\s\S]*?)```/gi;
+  // Match full fenced code blocks anchored at line starts so full info-strings
+  // (e.g. ```json sigcurve-patch-v1 or ```sigcurve-patch-v1) work and inline prose
+  // mentioning `` ```json `` never pairs with an actual opening fence.
+  const fencedRe = /^[ \t]*```[^\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*(?:\r?\n|$)/gm;
   let match: RegExpExecArray | null;
   while ((match = fencedRe.exec(rawText)) !== null) {
     const inner = match[1]?.trim();
@@ -597,7 +724,8 @@ function extractCandidateJsonStrings(rawText: string): string[] {
 
 /**
  * Extract and strictly validate a `sigcurve-patch-v1` JSON patch from a pasted AI chat reply
- * (Claude.ai, ChatGPT web, Gemini web, or raw JSON). Rejects unknown operations or unsafe keys.
+ * (Claude.ai, ChatGPT web, Gemini web, Ollama, or raw JSON). Rejects unknown operations or unsafe keys.
+ * When multiple fenced blocks appear (e.g. a quoted example followed by the real patch), prefers the LAST valid block.
  */
 export function parseAiPatchResponse(rawText: string): AiWorkspacePatch {
   if (typeof rawText !== 'string' || rawText.trim().length === 0) {
@@ -612,19 +740,22 @@ export function parseAiPatchResponse(rawText: string): AiWorkspacePatch {
   }
 
   let lastError = 'Invalid AI patch JSON';
-  for (const candidate of candidates) {
+  // Prefer the LAST valid candidate block in the AI reply
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const candidate = candidates[i];
+    const sanitized = sanitizeRelaxedJson(candidate);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(candidate);
+      parsed = JSON.parse(sanitized);
     } catch (err) {
       lastError = `Malformed JSON in AI response: ${err instanceof Error ? err.message : String(err)}`;
       continue;
     }
 
-    assertNoPrototypePollution(candidate, parsed);
+    assertNoPrototypePollution(sanitized, parsed);
 
     // Allow passing either `{ actions: [...] }` or a bare `[...]` array of allowed actions
-    const normalized = Array.isArray(parsed) ? { actions: parsed } : parsed;
+    const normalized = stripBenignMetadataKeys(Array.isArray(parsed) ? { actions: parsed } : parsed);
     const result = AiWorkspacePatchSchema.safeParse(normalized);
     if (result.success) {
       return result.data;
@@ -685,8 +816,12 @@ export function applyAiPatchToWorkspace(
         const indices = resolveTargetPlotIndices(next, action.plotId);
         for (const i of indices) {
           const p = next.plots[i];
+          const srcTable = next.tables.find((t) => t.id === p.sourceId);
           const updated: PlotSpec = {
             ...p,
+            ...(action.representation === 'superplot' && srcTable?.kind === 'nested'
+              ? { kind: 'superplot' as const }
+              : {}),
             representation: action.representation,
             ...(action.representation === 'superplot' && !p.superplot
               ? {

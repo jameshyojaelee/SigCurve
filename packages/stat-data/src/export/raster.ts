@@ -605,6 +605,63 @@ const GLYPHS: Record<string, VectorGlyph> = {
       [[0.1, 0.96], [0.28, 0.96], [0.14, 0.64], [0.14, 0.28], [0.32, 0.06], [0.54, 0.06], [0.72, 0.28], [0.72, 0.64], [0.58, 0.96], [0.76, 0.96]],
     ],
   },
+  'ω': {
+    advance: 0.82,
+    strokes: [
+      [[0.14, 0.34], [0.1, 0.72], [0.22, 0.96], [0.36, 0.96], [0.42, 0.62], [0.48, 0.96], [0.64, 0.96], [0.74, 0.72], [0.68, 0.34]],
+    ],
+  },
+  '&': {
+    advance: 0.72,
+    strokes: [
+      [[0.64, 0.96], [0.18, 0.36], [0.18, 0.16], [0.32, 0.06], [0.46, 0.16], [0.44, 0.34], [0.12, 0.68], [0.16, 0.9], [0.36, 0.96], [0.56, 0.82], [0.64, 0.6]],
+    ],
+  },
+  '"': {
+    advance: 0.44,
+    strokes: [
+      [[0.14, 0.06], [0.14, 0.32]],
+      [[0.3, 0.06], [0.3, 0.32]],
+    ],
+  },
+  "'": {
+    advance: 0.28,
+    strokes: [[[0.14, 0.06], [0.14, 0.32]]],
+  },
+  '$': {
+    advance: 0.68,
+    strokes: [
+      [[0.56, 0.24], [0.44, 0.14], [0.24, 0.14], [0.12, 0.26], [0.14, 0.42], [0.54, 0.58], [0.56, 0.76], [0.42, 0.88], [0.22, 0.88], [0.1, 0.76]],
+      [[0.34, 0.02], [0.34, 1.02]],
+    ],
+  },
+  '~': {
+    advance: 0.68,
+    strokes: [[[0.08, 0.58], [0.22, 0.44], [0.46, 0.64], [0.6, 0.5]]],
+  },
+  '@': {
+    advance: 0.86,
+    strokes: [
+      [[0.58, 0.4], [0.42, 0.32], [0.28, 0.42], [0.28, 0.66], [0.44, 0.74], [0.58, 0.62], [0.58, 0.34]],
+      [[0.58, 0.62], [0.64, 0.74], [0.76, 0.62], [0.76, 0.28], [0.58, 0.1], [0.28, 0.1], [0.1, 0.3], [0.1, 0.74], [0.28, 0.94], [0.64, 0.94]],
+    ],
+  },
+  '\\': {
+    advance: 0.48,
+    strokes: [[[0.1, 0.04], [0.4, 1.02]]],
+  },
+  '{': {
+    advance: 0.46,
+    strokes: [[[0.36, 0.04], [0.22, 0.12], [0.22, 0.44], [0.1, 0.54], [0.22, 0.64], [0.22, 0.96], [0.36, 1.04]]],
+  },
+  '}': {
+    advance: 0.46,
+    strokes: [[[0.1, 0.04], [0.24, 0.12], [0.24, 0.44], [0.36, 0.54], [0.24, 0.64], [0.24, 0.96], [0.1, 1.04]]],
+  },
+  '|': {
+    advance: 0.32,
+    strokes: [[[0.16, 0.02], [0.16, 1.06]]],
+  },
 };
 
 const SUPER_DIGITS: Record<string, string> = {
@@ -618,7 +675,31 @@ const SUPER_DIGITS: Record<string, string> = {
   '⁷': '7',
   '⁸': '8',
   '⁹': '9',
+  '⁺': '+',
   '⁻': '-',
+  'ⁿ': 'n',
+};
+
+const SUB_DIGITS: Record<string, string> = {
+  '₀': '0',
+  '₁': '1',
+  '₂': '2',
+  '₃': '3',
+  '₄': '4',
+  '₅': '5',
+  '₆': '6',
+  '₇': '7',
+  '₈': '8',
+  '₉': '9',
+  '₊': '+',
+  '₋': '-',
+  '₍': '(',
+  '₎': ')',
+  'ₐ': 'a',
+  'ₑ': 'e',
+  'ᵢ': 'i',
+  'ₙ': 'n',
+  'ₓ': 'x',
 };
 
 function measureVectorTextPx(text: string, heightPx: number): number {
@@ -626,6 +707,9 @@ function measureVectorTextPx(text: string, heightPx: number): number {
   for (const ch of text) {
     if (ch in SUPER_DIGITS) {
       const base = GLYPHS[SUPER_DIGITS[ch]] ?? GLYPHS[' '];
+      w += base.advance * heightPx * 0.62;
+    } else if (ch in SUB_DIGITS) {
+      const base = GLYPHS[SUB_DIGITS[ch]] ?? GLYPHS[' '];
       w += base.advance * heightPx * 0.62;
     } else {
       const g = GLYPHS[ch] ?? GLYPHS[' '];
@@ -945,11 +1029,14 @@ class SoftwareCanvas {
     let cursor = dx;
     for (const ch of text) {
       const isSup = ch in SUPER_DIGITS;
+      const isSub = !isSup && ch in SUB_DIGITS;
       const glyph = isSup
         ? (GLYPHS[SUPER_DIGITS[ch]] ?? GLYPHS[' '])
-        : (GLYPHS[ch] ?? GLYPHS[' ']);
-      const scale = isSup ? 0.6 : 1.0;
-      const yShift = isSup ? -heightPx * 0.18 : 0;
+        : isSub
+          ? (GLYPHS[SUB_DIGITS[ch]] ?? GLYPHS[' '])
+          : (GLYPHS[ch] ?? GLYPHS[' ']);
+      const scale = isSup || isSub ? 0.6 : 1.0;
+      const yShift = isSup ? -heightPx * 0.18 : isSub ? heightPx * 0.44 : 0;
 
       for (const stroke of glyph.strokes) {
         if (stroke.length === 1) {
@@ -969,7 +1056,7 @@ class SoftwareCanvas {
             cursor + stroke[i + 1][0] * heightPx * scale,
             dy + yShift + stroke[i + 1][1] * heightPx * scale,
           );
-          this.drawSegment(ax, ay, bx, by, strokeW * (isSup ? 0.85 : 1), rgb, alpha, 'round');
+          this.drawSegment(ax, ay, bx, by, strokeW * (isSup || isSub ? 0.85 : 1), rgb, alpha, 'round');
         }
       }
       cursor += glyph.advance * heightPx * scale;
@@ -1082,10 +1169,12 @@ export function rasterizeScene(
 
   let outW = Math.max(16, Math.round((doc.widthMm / 25.4) * dpi));
   let outH = Math.max(16, Math.round((doc.heightMm / 25.4) * dpi));
+  let effectiveDpi = dpi;
   if (Math.max(outW, outH) > maxDim) {
     const ratio = maxDim / Math.max(outW, outH);
     outW = Math.max(16, Math.round(outW * ratio));
     outH = Math.max(16, Math.round(outH * ratio));
+    effectiveDpi = Math.round(((outW / doc.widthMm) * 25.4) * 10) / 10;
   }
 
   const renderW = outW * ss;
@@ -1120,13 +1209,15 @@ export function rasterizeScene(
   };
 
   const renderNode = (node: SceneNode, ox: number, oy: number, parentOp: number, inheritedClip?: ClipBoxPx): void => {
+    const clipOx = node.kind === 'group' ? ox + (node.translateX ?? 0) : ox;
+    const clipOy = node.kind === 'group' ? oy + (node.translateY ?? 0) : oy;
     const rawClip = 'clipId' in node && node.clipId ? clipMap.get(node.clipId) : undefined;
     const ownClip: ClipBoxPx | undefined = rawClip
       ? {
-          x0: rawClip.x0 + ox * pxPerMm,
-          y0: rawClip.y0 + oy * pxPerMm,
-          x1: rawClip.x1 + ox * pxPerMm,
-          y1: rawClip.y1 + oy * pxPerMm,
+          x0: rawClip.x0 + clipOx * pxPerMm,
+          y0: rawClip.y0 + clipOy * pxPerMm,
+          x1: rawClip.x1 + clipOx * pxPerMm,
+          y1: rawClip.y1 + clipOy * pxPerMm,
         }
       : undefined;
     const clip = ownClip ?? inheritedClip;
@@ -1251,7 +1342,7 @@ export function rasterizeScene(
   }
 
   const rgba = ss === 2 ? downsample2x(canvas.data, outW, outH) : canvas.data;
-  return { width: outW, height: outH, dpi, rgba };
+  return { width: outW, height: outH, dpi: effectiveDpi, rgba };
 }
 
 // ---------------------------------------------------------------------------

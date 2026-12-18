@@ -34,6 +34,7 @@ import {
   type ProvenanceEntry,
   type SigCurveWorkspace,
   type StudyIntegrityAudit,
+  type SubcolumnFormat,
   type TableKind,
   type TransformNode,
 } from '@sigcurve/stat-core';
@@ -107,6 +108,23 @@ export interface CloneFamilyResult {
   transformIds: string[];
   analysisIds: string[];
   plotIds: string[];
+}
+
+export interface CreateTableOptions {
+  prefillSampleData?: boolean;
+  replicateCount?: number;
+  subcolumnFormat?: Exclude<SubcolumnFormat, 'mean_ci_n'>;
+}
+
+export interface TableMetadataPatch {
+  xTitle?: string;
+  xUnits?: string;
+  yTitle?: string;
+  yUnits?: string;
+  timeTitle?: string;
+  timeUnits?: string;
+  valueTitle?: string;
+  valueUnits?: string;
 }
 
 export interface ApplyAiPatchOutcome {
@@ -279,6 +297,8 @@ export function applyPlotStylePatch(plot: PlotSpec, style: Partial<PlotSpec>): P
           const src = templateSeries[idx] ?? templateSeries[0];
           return {
             ...ss,
+            color: src.color ?? ss.color,
+            symbol: src.symbol ?? ss.symbol,
             lineStyle: src.lineStyle ?? ss.lineStyle,
             lineWidthPt: src.lineWidthPt ?? ss.lineWidthPt,
             symbolSizePt: src.symbolSizePt ?? ss.symbolSizePt,
@@ -316,6 +336,7 @@ export function applyPlotStylePatch(plot: PlotSpec, style: Partial<PlotSpec>): P
     xAxis: style.xAxis
       ? {
           ...plot.xAxis,
+          scale: style.xAxis.scale ?? plot.xAxis.scale,
           showGrid: style.xAxis.showGrid ?? plot.xAxis.showGrid,
           showMinorTicks: style.xAxis.showMinorTicks ?? plot.xAxis.showMinorTicks,
           tickFormat: style.xAxis.tickFormat ?? plot.xAxis.tickFormat,
@@ -324,6 +345,7 @@ export function applyPlotStylePatch(plot: PlotSpec, style: Partial<PlotSpec>): P
     yAxis: style.yAxis
       ? {
           ...plot.yAxis,
+          scale: style.yAxis.scale ?? plot.yAxis.scale,
           showGrid: style.yAxis.showGrid ?? plot.yAxis.showGrid,
           showMinorTicks: style.yAxis.showMinorTicks ?? plot.yAxis.showMinorTicks,
           tickFormat: style.yAxis.tickFormat ?? plot.yAxis.tickFormat,
@@ -458,25 +480,89 @@ function deepCloneJson<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj)) as T;
 }
 
+function clearTableYData(table: DataTable): DataTable {
+  switch (table.kind) {
+    case 'xy':
+      return {
+        ...table,
+        series: table.series.map((ser) => ({
+          ...ser,
+          subcolumns: ser.subcolumns.map((sc) => sc.map(() => null)),
+        })),
+      };
+    case 'column':
+      return {
+        ...table,
+        columns: table.columns.map((c) => ({ ...c, values: c.values.map(() => null) })),
+      };
+    case 'grouped':
+      return {
+        ...table,
+        groups: table.groups.map((g) => ({
+          ...g,
+          subcolumns: g.subcolumns.map((sc) => sc.map(() => null)),
+        })),
+      };
+    case 'nested':
+      return {
+        ...table,
+        groups: table.groups.map((g) => ({
+          ...g,
+          replicates: g.replicates.map((r) => ({ ...r, values: r.values.map(() => null) })),
+        })),
+      };
+    case 'contingency':
+      return {
+        ...table,
+        columns: table.columns.map((c) => ({ ...c, counts: c.counts.map(() => null) })),
+      };
+    case 'survival':
+      return {
+        ...table,
+        arms: table.arms.map((a) => ({
+          ...a,
+          times: a.times.map(() => null),
+          status: a.status.map(() => null),
+        })),
+      };
+    case 'parts_of_whole':
+      return {
+        ...table,
+        slices: table.slices.map((sl) => ({ ...sl, value: null })),
+      };
+    case 'multiple_variables':
+      return {
+        ...table,
+        columns: table.columns.map((c) =>
+          c.kind === 'numeric' ? { ...c, values: c.values.map(() => null) } : c,
+        ),
+      };
+  }
+}
+
 export function cloneFamilyTemplateInWorkspace(
   workspace: SigCurveWorkspace,
   tableId: string,
+  options: { clearYData?: boolean } = {},
 ): { workspace: SigCurveWorkspace; result: CloneFamilyResult; sourceTableName: string } | null {
   const srcTable = workspace.tables.find((t) => t.id === tableId);
   if (!srcTable) return null;
 
+  const clearY = Boolean(options.clearYData);
+  const labelTag = clearY ? 'Template' : 'Copy';
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   const idMap = new Map<string, string>();
 
   const newTableId = `${srcTable.id}-clone-${suffix}`;
   idMap.set(srcTable.id, newTableId);
 
-  const clonedTable: DataTable = {
+  const rawClonedTable: DataTable = {
     ...deepCloneJson(srcTable),
     id: newTableId,
-    name: `${srcTable.name} (Copy)`,
+    name: `${srcTable.name} (${labelTag})`,
     exclusions: [],
   };
+  const clonedTable: DataTable = clearY ? clearTableYData(rawClonedTable) : rawClonedTable;
 
   // Linked transforms (direct and chained)
   const linkedTransforms: TransformNode[] = [];
@@ -604,172 +690,338 @@ export function isNotionEmbedMode(): boolean {
   return new URLSearchParams(window.location.search).get('embed') === 'notion';
 }
 
-export function createBlankTable(kind: TableKind, name: string): DataTable {
+export function createBlankTable(
+  kind: TableKind,
+  name: string,
+  options: CreateTableOptions = {},
+): DataTable {
   const id = `tbl-${kind}-${Date.now().toString(36)}`;
+  const prefill = Boolean(options.prefillSampleData);
+  const repCount = Math.max(1, Math.min(6, Math.round(options.replicateCount ?? 3)));
+  const subFmt: Exclude<SubcolumnFormat, 'mean_ci_n'> = options.subcolumnFormat ?? 'replicates';
+  const isSummary = subFmt !== 'replicates';
+  const effectiveSubCount = isSummary ? 3 : repCount;
+  const subLabels =
+    subFmt === 'mean_sd_n'
+      ? ['Mean', 'SD', 'N']
+      : subFmt === 'mean_sem_n'
+        ? ['Mean', 'SEM', 'N']
+        : Array.from({ length: repCount }, (_, i) => `Rep ${i + 1}`);
+
   switch (kind) {
-    case 'xy':
+    case 'xy': {
+      if (prefill) {
+        const sampleX = [-9, -8, -7, -6, -5, -4];
+        const sampleSubs = isSummary
+          ? [
+              [5, 12.7, 48.3, 86, 97, 99],
+              [1.0, 2.1, 3.5, 2.0, 1.0, 1.0],
+              [3, 3, 3, 3, 3, 3],
+            ]
+          : Array.from({ length: repCount }, (_, idx) => {
+              const offsets = [0, 1.5, -1.2, 0.8, -0.7, 1.1];
+              const delta = offsets[idx % offsets.length];
+              return [5, 12, 48, 86, 97, 99].map((v) => Math.round((v + delta) * 10) / 10);
+            });
+        return {
+          id,
+          name,
+          kind: 'xy',
+          xTitle: 'Log₁₀ [Dose]',
+          xUnits: 'M',
+          xFormat: 'numbers',
+          xValues: sampleX,
+          yTitle: 'Response',
+          yUnits: '%',
+          subcolumnFormat: subFmt,
+          subcolumnCount: effectiveSubCount,
+          series: [
+            {
+              id: 'series-1',
+              name: 'Compound A',
+              subcolumns: sampleSubs,
+              subcolumnLabels: subLabels,
+            },
+          ],
+          exclusions: [],
+        };
+      }
       return {
         id,
         name,
         kind: 'xy',
-        xTitle: 'Log₁₀ [Dose]',
-        xUnits: 'M',
+        xTitle: 'X',
         xFormat: 'numbers',
-        xValues: [-9, -8, -7, -6, -5, -4],
-        yTitle: 'Response',
-        yUnits: '%',
-        subcolumnFormat: 'replicates',
-        subcolumnCount: 3,
+        xValues: Array.from({ length: 6 }, () => null),
+        yTitle: 'Y',
+        subcolumnFormat: subFmt,
+        subcolumnCount: effectiveSubCount,
         series: [
           {
             id: 'series-1',
-            name: 'Compound A',
-            subcolumns: [
-              [5, 12, 48, 86, 97, 99],
-              [6, 15, 52, 84, 96, 100],
-              [4, 11, 45, 88, 98, 98],
-            ],
-            subcolumnLabels: ['Rep 1', 'Rep 2', 'Rep 3'],
+            name: 'Group A',
+            subcolumns: Array.from({ length: effectiveSubCount }, () =>
+              Array.from({ length: 6 }, () => null),
+            ),
+            subcolumnLabels: subLabels,
+          },
+          {
+            id: 'series-2',
+            name: 'Group B',
+            subcolumns: Array.from({ length: effectiveSubCount }, () =>
+              Array.from({ length: 6 }, () => null),
+            ),
+            subcolumnLabels: subLabels,
           },
         ],
         exclusions: [],
       };
+    }
+
     case 'column':
       return {
         id,
         name,
         kind: 'column',
-        yTitle: 'Response',
-        columns: [
-          { id: 'col-ctrl', name: 'Control', values: [10.2, 11.4, 9.8, 10.6, 11.1] },
-          { id: 'col-treat', name: 'Treated', values: [16.4, 15.9, 17.2, 16.1, 15.6] },
-        ],
+        yTitle: prefill ? 'Response' : 'Y',
+        columns: prefill
+          ? [
+              { id: 'col-ctrl', name: 'Control', values: [10.2, 11.4, 9.8, 10.6, 11.1] },
+              { id: 'col-treat', name: 'Treated', values: [16.4, 15.9, 17.2, 16.1, 15.6] },
+            ]
+          : [
+              { id: 'col-1', name: 'Group A', values: Array.from({ length: 6 }, () => null) },
+              { id: 'col-2', name: 'Group B', values: Array.from({ length: 6 }, () => null) },
+            ],
         exclusions: [],
       };
-    case 'grouped':
+
+    case 'grouped': {
+      if (prefill) {
+        const vehSubs = isSummary
+          ? [
+              [1.0, 1.1, 1.2],
+              [0.1, 0.1, 0.1],
+              [3, 3, 3],
+            ]
+          : Array.from({ length: repCount }, (_, i) => [
+              Math.round((1.0 + (i - 1) * 0.08) * 100) / 100,
+              Math.round((1.1 + (i - 1) * 0.08) * 100) / 100,
+              Math.round((1.2 + (i - 1) * 0.08) * 100) / 100,
+            ]);
+        const drugSubs = isSummary
+          ? [
+              [1.0, 2.4, 3.8],
+              [0.1, 0.2, 0.25],
+              [3, 3, 3],
+            ]
+          : Array.from({ length: repCount }, (_, i) => [
+              Math.round((1.0 + (i - 1) * 0.08) * 100) / 100,
+              Math.round((2.4 + (i - 1) * 0.15) * 100) / 100,
+              Math.round((3.8 + (i - 1) * 0.2) * 100) / 100,
+            ]);
+        return {
+          id,
+          name,
+          kind: 'grouped',
+          rowFactorName: 'Timepoint',
+          columnFactorName: 'Treatment',
+          yTitle: 'Signal',
+          rowLabels: ['Baseline', '24 h', '48 h'],
+          subcolumnFormat: subFmt,
+          subcolumnCount: effectiveSubCount,
+          groups: [
+            { id: 'grp-veh', name: 'Vehicle', subcolumns: vehSubs, subcolumnLabels: subLabels },
+            { id: 'grp-drug', name: 'Drug', subcolumns: drugSubs, subcolumnLabels: subLabels },
+          ],
+          exclusions: [],
+        };
+      }
       return {
         id,
         name,
         kind: 'grouped',
-        rowFactorName: 'Timepoint',
-        columnFactorName: 'Treatment',
-        yTitle: 'Signal',
-        rowLabels: ['Baseline', '24 h', '48 h'],
-        subcolumnFormat: 'replicates',
-        subcolumnCount: 3,
+        rowFactorName: 'Row Factor',
+        columnFactorName: 'Column Factor',
+        yTitle: 'Y',
+        rowLabels: ['Row 1', 'Row 2', 'Row 3'],
+        subcolumnFormat: subFmt,
+        subcolumnCount: effectiveSubCount,
         groups: [
           {
-            id: 'grp-veh',
-            name: 'Vehicle',
-            subcolumns: [
-              [1.0, 1.1, 1.2],
-              [0.9, 1.0, 1.1],
-              [1.1, 1.2, 1.3],
-            ],
-            subcolumnLabels: ['Rep 1', 'Rep 2', 'Rep 3'],
+            id: 'grp-1',
+            name: 'Group A',
+            subcolumns: Array.from({ length: effectiveSubCount }, () => [null, null, null]),
+            subcolumnLabels: subLabels,
           },
           {
-            id: 'grp-drug',
-            name: 'Drug',
-            subcolumns: [
-              [1.0, 2.4, 3.8],
-              [1.1, 2.6, 4.1],
-              [0.9, 2.2, 3.6],
-            ],
-            subcolumnLabels: ['Rep 1', 'Rep 2', 'Rep 3'],
+            id: 'grp-2',
+            name: 'Group B',
+            subcolumns: Array.from({ length: effectiveSubCount }, () => [null, null, null]),
+            subcolumnLabels: subLabels,
           },
         ],
         exclusions: [],
       };
-    case 'nested':
+    }
+
+    case 'nested': {
+      if (prefill) {
+        return {
+          id,
+          name,
+          kind: 'nested',
+          yTitle: 'Measurement',
+          groupFactorName: 'Condition',
+          bioReplicateLabel: 'Donor',
+          groups: [
+            {
+              id: 'ng-ctrl',
+              name: 'Control',
+              replicates: Array.from({ length: repCount }, (_, i) => ({
+                id: `r-c${i + 1}`,
+                name: `Donor ${i + 1}`,
+                batchId: `Donor ${i + 1}`,
+                values: [12.1 + i * 1.1, 13.4 + i * 0.9, 11.8 + i * 1.0, 12.9 + i * 0.8].map(
+                  (v) => Math.round(v * 10) / 10,
+                ),
+              })),
+            },
+            {
+              id: 'ng-treat',
+              name: 'Treated',
+              replicates: Array.from({ length: repCount }, (_, i) => ({
+                id: `r-t${i + 1}`,
+                name: `Donor ${i + 1}`,
+                batchId: `Donor ${i + 1}`,
+                values: [21.4 + i * 1.2, 22.8 + i * 1.0, 20.9 + i * 1.1, 21.7 + i * 0.9].map(
+                  (v) => Math.round(v * 10) / 10,
+                ),
+              })),
+            },
+          ],
+          exclusions: [],
+        };
+      }
       return {
         id,
         name,
         kind: 'nested',
-        yTitle: 'Measurement',
+        yTitle: 'Y',
         groupFactorName: 'Condition',
         bioReplicateLabel: 'Donor',
         groups: [
           {
-            id: 'ng-ctrl',
-            name: 'Control',
-            replicates: [
-              { id: 'r-c1', name: 'Donor 1', batchId: 'Donor 1', values: [12.1, 13.4, 11.8, 12.9] },
-              { id: 'r-c2', name: 'Donor 2', batchId: 'Donor 2', values: [14.2, 15.0, 13.7, 14.5] },
-              { id: 'r-c3', name: 'Donor 3', batchId: 'Donor 3', values: [10.8, 11.5, 10.4, 11.2] },
-            ],
+            id: 'ng-1',
+            name: 'Group A',
+            replicates: Array.from({ length: repCount }, (_, i) => ({
+              id: `r-a${i + 1}`,
+              name: `Donor ${i + 1}`,
+              batchId: `Donor ${i + 1}`,
+              values: [null, null, null, null],
+            })),
           },
           {
-            id: 'ng-treat',
-            name: 'Treated',
-            replicates: [
-              { id: 'r-t1', name: 'Donor 1', batchId: 'Donor 1', values: [21.4, 22.8, 20.9, 21.7] },
-              { id: 'r-t2', name: 'Donor 2', batchId: 'Donor 2', values: [24.0, 25.1, 23.2, 24.4] },
-              { id: 'r-t3', name: 'Donor 3', batchId: 'Donor 3', values: [19.2, 20.1, 18.8, 19.6] },
-            ],
+            id: 'ng-2',
+            name: 'Group B',
+            replicates: Array.from({ length: repCount }, (_, i) => ({
+              id: `r-b${i + 1}`,
+              name: `Donor ${i + 1}`,
+              batchId: `Donor ${i + 1}`,
+              values: [null, null, null, null],
+            })),
           },
         ],
         exclusions: [],
       };
+    }
+
     case 'contingency':
       return {
         id,
         name,
         kind: 'contingency',
-        rowFactorName: 'Treatment',
-        columnFactorName: 'Outcome',
-        rowLabels: ['Control', 'Treated'],
-        columns: [
-          { id: 'c-pos', name: 'Responder', counts: [8, 22] },
-          { id: 'c-neg', name: 'Non-Responder', counts: [24, 10] },
-        ],
+        rowFactorName: prefill ? 'Treatment' : 'Row',
+        columnFactorName: prefill ? 'Outcome' : 'Column',
+        rowLabels: prefill ? ['Control', 'Treated'] : ['Row 1', 'Row 2'],
+        columns: prefill
+          ? [
+              { id: 'c-pos', name: 'Responder', counts: [8, 22] },
+              { id: 'c-neg', name: 'Non-Responder', counts: [24, 10] },
+            ]
+          : [
+              { id: 'c-1', name: 'Col A', counts: [null, null] },
+              { id: 'c-2', name: 'Col B', counts: [null, null] },
+            ],
         exclusions: [],
       };
+
     case 'survival':
       return {
         id,
         name,
         kind: 'survival',
         timeTitle: 'Time',
-        timeUnits: 'days',
-        arms: [
-          { id: 'arm-ctrl', name: 'Control', times: [12, 18, 21, 25, 30, 34], status: [1, 1, 0, 1, 1, 1] },
-          { id: 'arm-tx', name: 'Therapy', times: [24, 32, 40, 48, 55, 60], status: [1, 0, 1, 0, 1, 0] },
-        ],
+        timeUnits: prefill ? 'days' : undefined,
+        arms: prefill
+          ? [
+              { id: 'arm-ctrl', name: 'Control', times: [12, 18, 21, 25, 30, 34], status: [1, 1, 0, 1, 1, 1] },
+              { id: 'arm-tx', name: 'Therapy', times: [24, 32, 40, 48, 55, 60], status: [1, 0, 1, 0, 1, 0] },
+            ]
+          : [
+              { id: 'arm-1', name: 'Group A', times: Array.from({ length: 6 }, () => null), status: Array.from({ length: 6 }, () => null) },
+              { id: 'arm-2', name: 'Group B', times: Array.from({ length: 6 }, () => null), status: Array.from({ length: 6 }, () => null) },
+            ],
         exclusions: [],
       };
+
     case 'parts_of_whole':
       return {
         id,
         name,
         kind: 'parts_of_whole',
-        valueTitle: 'Fraction',
-        valueUnits: '%',
-        slices: [
-          { id: 'sl-1', label: 'T cells', value: 48 },
-          { id: 'sl-2', label: 'B cells', value: 22 },
-          { id: 'sl-3', label: 'NK cells', value: 14 },
-          { id: 'sl-4', label: 'Monocytes', value: 16 },
-        ],
+        valueTitle: prefill ? 'Fraction' : 'Value',
+        valueUnits: prefill ? '%' : undefined,
+        slices: prefill
+          ? [
+              { id: 'sl-1', label: 'T cells', value: 48 },
+              { id: 'sl-2', label: 'B cells', value: 22 },
+              { id: 'sl-3', label: 'NK cells', value: 14 },
+              { id: 'sl-4', label: 'Monocytes', value: 16 },
+            ]
+          : [
+              { id: 'sl-1', label: '', value: null },
+              { id: 'sl-2', label: '', value: null },
+              { id: 'sl-3', label: '', value: null },
+              { id: 'sl-4', label: '', value: null },
+            ],
         exclusions: [],
       };
+
     case 'multiple_variables':
       return {
         id,
         name,
         kind: 'multiple_variables',
-        columns: [
-          { id: 'mv-id', name: 'Sample', kind: 'id', values: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'] },
-          {
-            id: 'mv-grp',
-            name: 'Group',
-            kind: 'categorical',
-            values: ['Ctrl', 'Ctrl', 'Ctrl', 'Tx', 'Tx', 'Tx'],
-          },
-          { id: 'mv-x1', name: 'IL-6', kind: 'numeric', units: 'pg/mL', values: [4.2, 5.1, 4.8, 18.4, 21.2, 19.7] },
-          { id: 'mv-x2', name: 'TNF-α', kind: 'numeric', units: 'pg/mL', values: [2.1, 2.5, 2.3, 9.8, 11.4, 10.2] },
-          { id: 'mv-x3', name: 'IFN-γ', kind: 'numeric', units: 'pg/mL', values: [6.0, 5.4, 6.3, 14.5, 16.1, 15.2] },
-        ],
+        columns: prefill
+          ? [
+              { id: 'mv-id', name: 'Sample', kind: 'id', values: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'] },
+              {
+                id: 'mv-grp',
+                name: 'Group',
+                kind: 'categorical',
+                values: ['Ctrl', 'Ctrl', 'Ctrl', 'Tx', 'Tx', 'Tx'],
+              },
+              { id: 'mv-x1', name: 'IL-6', kind: 'numeric', units: 'pg/mL', values: [4.2, 5.1, 4.8, 18.4, 21.2, 19.7] },
+              { id: 'mv-x2', name: 'TNF-α', kind: 'numeric', units: 'pg/mL', values: [2.1, 2.5, 2.3, 9.8, 11.4, 10.2] },
+              { id: 'mv-x3', name: 'IFN-γ', kind: 'numeric', units: 'pg/mL', values: [6.0, 5.4, 6.3, 14.5, 16.1, 15.2] },
+            ]
+          : [
+              { id: 'mv-id', name: 'Sample', kind: 'id', values: Array.from({ length: 6 }, () => null) },
+              { id: 'mv-grp', name: 'Group', kind: 'categorical', values: Array.from({ length: 6 }, () => null) },
+              { id: 'mv-x1', name: 'Var 1', kind: 'numeric', values: Array.from({ length: 6 }, () => null) },
+              { id: 'mv-x2', name: 'Var 2', kind: 'numeric', values: Array.from({ length: 6 }, () => null) },
+            ],
         exclusions: [],
       };
   }
@@ -1114,6 +1366,7 @@ export interface StudioContextValue {
     updater: (prev: SigCurveWorkspace) => SigCurveWorkspace,
     provenance?: { action: string; summary: string; targetId?: string },
     dirtyNodeIds?: string[],
+    options?: { coalesceKey?: string },
   ) => void;
 
   // Domain helpers
@@ -1123,17 +1376,35 @@ export interface StudioContextValue {
   activePlot: PlotSpec | undefined;
   activeLayout: LayoutSpec | undefined;
 
-  createTable: (kind: TableKind, name?: string) => void;
+  createTable: (kind: TableKind, name?: string, options?: CreateTableOptions) => void;
   updateTable: (tableId: string, updater: (t: DataTable) => DataTable, summary?: string) => void;
+  updateTableMetadata: (tableId: string, patch: TableMetadataPatch) => void;
+  renameTableColumn: (
+    tableId: string,
+    target: { columnId: string; subcolumnIndex?: number; level: 'group' | 'sub' },
+    newName: string,
+  ) => void;
+  deleteTable: (tableId: string) => void;
   toggleCellExclusion: (tableId: string, cellRef: CellRef, reason: string, source?: CellExclusion['source'], ruleDetail?: string) => void;
   addTransform: (sourceId: string) => void;
   updateTransform: (transformId: string, updater: (t: TransformNode) => TransformNode) => void;
+  deleteTransform: (transformId: string) => void;
   addAnalysis: (sourceId: string, name: string, spec: AnalysisSpec) => AnalysisNode;
   updateAnalysis: (analysisId: string, updater: (a: AnalysisNode) => AnalysisNode, summary?: string) => void;
+  updateAnalysisSpec: (
+    analysisId: string,
+    updater: (spec: AnalysisSpec) => AnalysisSpec,
+    summary?: string,
+  ) => void;
+  deleteAnalysis: (analysisId: string) => void;
   addPlot: (sourceId: string, options?: { analysisId?: string; name?: string }) => PlotSpec;
   updatePlot: (plotId: string, updater: (p: PlotSpec) => PlotSpec, summary?: string) => void;
+  deletePlot: (plotId: string) => void;
   addLayout: (name?: string) => LayoutSpec;
   updateLayout: (layoutId: string, updater: (l: LayoutSpec) => LayoutSpec, summary?: string) => void;
+  deleteLayout: (layoutId: string) => void;
+  renameEntity: (section: StudioSection, id: string, newName: string) => void;
+  duplicateEntity: (section: StudioSection, id: string) => void;
   applyGuardrailFix: (diag: GuardrailDiagnostic) => void;
   runAutoAnalyze: (tableId?: string) => void;
   critiqueAndFixActivePlot: () => void;
@@ -1143,7 +1414,7 @@ export interface StudioContextValue {
   copiedPlotStyle: Partial<PlotSpec> | null;
   copyPlotStyle: (plotId?: string) => void;
   applyCopiedPlotStyle: (target: string | 'all') => void;
-  cloneFamilyTemplate: (tableId: string) => CloneFamilyResult | null;
+  cloneFamilyTemplate: (tableId: string, options?: { clearYData?: boolean }) => CloneFamilyResult | null;
   hoveredFamilyIds: ReadonlySet<string>;
   setHoveredEntity: (id: string | null) => void;
   applyAiPatchText: (rawText: string) => ApplyAiPatchOutcome;
@@ -1315,6 +1586,7 @@ export function StudioProvider({
   const [wsStatus, setWsStatus] = useState<WsSyncState>('disconnected');
   const [wsLogs, setWsLogs] = useState<WsSyncLogEntry[]>([]);
   const wsClientRef = useRef<SigCurveWsSyncClient | null>(null);
+  const lastUndoCoalesceRef = useRef<{ key: string; at: number } | null>(null);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const snapshotRef = useRef(snapshot);
@@ -1465,7 +1737,9 @@ export function StudioProvider({
     );
   }, [isDesktop, notify, runEvaluation]);
 
-  // Live localhost :47841 WS canvas sync client (disabled in frameless Notion embed)
+  // Live localhost :47841 WS canvas sync client (disabled in frameless Notion embed).
+  // Auto-connect ONLY inside Tauri Desktop runtime; in standalone browser mode, stay silent
+  // until the user explicitly clicks Connect (eliminating console ERR_CONNECTION_REFUSED spam).
   useEffect(() => {
     if (typeof window === 'undefined' || isNotionEmbedMode()) return;
     const isLocalHost =
@@ -1475,46 +1749,53 @@ export function StudioProvider({
       window.location.hostname === 'tauri.localhost';
     if (!isLocalHost) return;
 
-    const client = new SigCurveWsSyncClient(DEFAULT_WS_BRIDGE_URL, {
-      onStatusChange: (st) => setWsStatus(st),
-      onWorkspaceReceived: (incoming, source) => {
-        setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspaceRef.current]);
-        setFuture([]);
-        setWorkspace(incoming);
-        setActiveFixtureId('custom');
-        runEvaluation(incoming);
-        const latestProv = incoming.provenance[incoming.provenance.length - 1];
-        const toolLabel = latestProv?.action || source || 'mcp_sync';
-        const feedSummary = latestProv?.summary || `Synced workspace "${incoming.name}" from ${source}`;
-        pushAgentFeed(toolLabel, feedSummary, latestProv?.timestamp);
-        notify(`Live sync received from ${source}`);
+    const client = new SigCurveWsSyncClient(
+      DEFAULT_WS_BRIDGE_URL,
+      {
+        onStatusChange: (st) => setWsStatus(st),
+        onWorkspaceReceived: (incoming, source) => {
+          lastUndoCoalesceRef.current = null;
+          setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspaceRef.current]);
+          setFuture([]);
+          setWorkspace(incoming);
+          setActiveFixtureId('custom');
+          runEvaluation(incoming);
+          const latestProv = incoming.provenance[incoming.provenance.length - 1];
+          const toolLabel = latestProv?.action || source || 'mcp_sync';
+          const feedSummary = latestProv?.summary || `Synced workspace "${incoming.name}" from ${source}`;
+          pushAgentFeed(toolLabel, feedSummary, latestProv?.timestamp);
+          notify(`Live sync received from ${source}`);
+        },
+        onSelectNode: ({ section: sec, id }) => {
+          if (
+            sec &&
+            (sec === 'tables' || sec === 'transforms' || sec === 'analyses' || sec === 'graphs' || sec === 'layouts') &&
+            id
+          ) {
+            setSection(sec);
+            setActiveId(id);
+            pushAgentFeed('focus_node', `Focused ${sec} · ${id}`);
+          }
+        },
+        onLog: (entry) => {
+          setWsLogs((prev) => [entry, ...prev].slice(0, 60));
+          if (
+            entry.direction === 'in' &&
+            entry.eventType !== 'workspace_sync' &&
+            entry.eventType !== 'workspace' &&
+            entry.eventType !== 'select' &&
+            entry.eventType !== 'select_node'
+          ) {
+            pushAgentFeed(entry.eventType, entry.summary, entry.timestamp);
+          }
+        },
       },
-      onSelectNode: ({ section: sec, id }) => {
-        if (
-          sec &&
-          (sec === 'tables' || sec === 'transforms' || sec === 'analyses' || sec === 'graphs' || sec === 'layouts') &&
-          id
-        ) {
-          setSection(sec);
-          setActiveId(id);
-          pushAgentFeed('focus_node', `Focused ${sec} · ${id}`);
-        }
-      },
-      onLog: (entry) => {
-        setWsLogs((prev) => [entry, ...prev].slice(0, 60));
-        if (
-          entry.direction === 'in' &&
-          entry.eventType !== 'workspace_sync' &&
-          entry.eventType !== 'workspace' &&
-          entry.eventType !== 'select' &&
-          entry.eventType !== 'select_node'
-        ) {
-          pushAgentFeed(entry.eventType, entry.summary, entry.timestamp);
-        }
-      },
-    });
+      { autoReconnect: isDesktop },
+    );
     wsClientRef.current = client;
-    client.connect();
+    if (isDesktop) {
+      client.connect();
+    }
     return () => {
       client.dispose();
       wsClientRef.current = null;
@@ -1567,14 +1848,16 @@ export function StudioProvider({
       updater: (prev: SigCurveWorkspace) => SigCurveWorkspace,
       provenance?: { action: string; summary: string; targetId?: string },
       dirtyNodeIds?: string[],
+      options?: { coalesceKey?: string },
     ) => {
       setWorkspace((prev) => {
-        const now = new Date().toISOString();
+        const nowMs = Date.now();
+        const now = new Date(nowMs).toISOString();
         let next = updater(prev);
         if (next === prev) return prev;
         if (provenance) {
           const entry: ProvenanceEntry = {
-            id: `prov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            id: `prov-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: now,
             actor: 'user',
             action: provenance.action,
@@ -1585,7 +1868,19 @@ export function StudioProvider({
         } else {
           next = { ...next, updatedAt: now };
         }
-        setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), prev]);
+        const coalesceKey = options?.coalesceKey;
+        const shouldCoalesce = Boolean(
+          coalesceKey &&
+            lastUndoCoalesceRef.current &&
+            lastUndoCoalesceRef.current.key === coalesceKey &&
+            nowMs - lastUndoCoalesceRef.current.at <= 600,
+        );
+        if (shouldCoalesce && coalesceKey) {
+          lastUndoCoalesceRef.current = { key: coalesceKey, at: nowMs };
+        } else {
+          setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), prev]);
+          lastUndoCoalesceRef.current = coalesceKey ? { key: coalesceKey, at: nowMs } : null;
+        }
         setFuture([]);
         runEvaluation(next, dirtyNodeIds);
         return next;
@@ -1595,6 +1890,7 @@ export function StudioProvider({
   );
 
   const undo = useCallback(() => {
+    lastUndoCoalesceRef.current = null;
     setPast((prevPast) => {
       if (prevPast.length === 0) return prevPast;
       const previous = prevPast[prevPast.length - 1];
@@ -1607,6 +1903,7 @@ export function StudioProvider({
   }, [workspace, runEvaluation, notify]);
 
   const redo = useCallback(() => {
+    lastUndoCoalesceRef.current = null;
     setFuture((prevFuture) => {
       if (prevFuture.length === 0) return prevFuture;
       const next = prevFuture[0];
@@ -1703,7 +2000,15 @@ export function StudioProvider({
         }
       }
 
-      if (e.key === '?' && !inEditable && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (
+        e.key === '?' &&
+        !inEditable &&
+        !e.defaultPrevented &&
+        !target?.closest('[data-testid="data-grid"]') &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
         e.preventDefault();
         setActiveModal((prev) => (prev === 'help-guide' ? null : 'help-guide'));
         return;
@@ -1728,8 +2033,8 @@ export function StudioProvider({
         return;
       }
 
-      // Cmd/Ctrl + E -> Open Multi-ELN Hub (Notion / Obsidian / Benchling / eLabFTW / Quarto / LaTeX)
-      if (!inEditable && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'e') {
+      // Shift + Cmd/Ctrl + E -> Open Multi-ELN Hub (frees Cmd/Ctrl + E for Prism-style cell exclude in DataGrid)
+      if (!inEditable && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();
         setActiveModal((prev) => (prev === 'notion' ? null : 'notion'));
         return;
@@ -1781,6 +2086,7 @@ export function StudioProvider({
 
   const loadFixture = useCallback(
     (fixtureId: string) => {
+      lastUndoCoalesceRef.current = null;
       const next = buildStudioFixture(fixtureId);
       setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
       setFuture([]);
@@ -1807,6 +2113,7 @@ export function StudioProvider({
         focusId?: string;
       },
     ) => {
+      lastUndoCoalesceRef.current = null;
       setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
       setFuture([]);
       setWorkspace(next);
@@ -1852,18 +2159,23 @@ export function StudioProvider({
     (name: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      commitWorkspace((prev) => ({ ...prev, name: trimmed }), {
-        action: 'rename_workspace',
-        summary: `Renamed workspace to "${trimmed}"`,
-      });
+      commitWorkspace(
+        (prev) => ({ ...prev, name: trimmed }),
+        {
+          action: 'rename_workspace',
+          summary: `Renamed workspace to "${trimmed}"`,
+        },
+        undefined,
+        { coalesceKey: 'workspace:name' },
+      );
     },
     [commitWorkspace],
   );
 
   const createTable = useCallback(
-    (kind: TableKind, name?: string) => {
+    (kind: TableKind, name?: string, options?: CreateTableOptions) => {
       const label = name?.trim() || `${kind.replaceAll('_', ' ').toUpperCase()} Table ${workspace.tables.length + 1}`;
-      const tbl = createBlankTable(kind, label);
+      const tbl = createBlankTable(kind, label, options);
       commitWorkspace(
         (prev) => ({ ...prev, tables: [...prev.tables, tbl] }),
         { action: 'create_table', targetId: tbl.id, summary: `Created ${kind} table "${tbl.name}"` },
@@ -1885,9 +2197,274 @@ export function StudioProvider({
         }),
         summary ? { action: 'edit_table', targetId: tableId, summary } : undefined,
         [tableId],
+        summary ? undefined : { coalesceKey: `table:${tableId}` },
       );
     },
     [commitWorkspace],
+  );
+
+  const updateTableMetadata = useCallback(
+    (tableId: string, patch: TableMetadataPatch) => {
+      const norm = (val: string | undefined): string | undefined =>
+        val === undefined ? undefined : val.trim() || undefined;
+      setLastReactiveEditAt((n) => n + 1);
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          tables: prev.tables.map((t) => {
+            if (t.id !== tableId) return t;
+            switch (t.kind) {
+              case 'xy':
+                return {
+                  ...t,
+                  ...(patch.xTitle !== undefined ? { xTitle: norm(patch.xTitle) } : {}),
+                  ...(patch.xUnits !== undefined ? { xUnits: norm(patch.xUnits) } : {}),
+                  ...(patch.yTitle !== undefined ? { yTitle: norm(patch.yTitle) } : {}),
+                  ...(patch.yUnits !== undefined ? { yUnits: norm(patch.yUnits) } : {}),
+                };
+              case 'column':
+              case 'grouped':
+              case 'nested':
+                return {
+                  ...t,
+                  ...(patch.yTitle !== undefined ? { yTitle: norm(patch.yTitle) } : {}),
+                  ...(patch.yUnits !== undefined ? { yUnits: norm(patch.yUnits) } : {}),
+                };
+              case 'survival':
+                return {
+                  ...t,
+                  ...(patch.timeTitle !== undefined
+                    ? { timeTitle: norm(patch.timeTitle) }
+                    : patch.xTitle !== undefined
+                      ? { timeTitle: norm(patch.xTitle) }
+                      : {}),
+                  ...(patch.timeUnits !== undefined
+                    ? { timeUnits: norm(patch.timeUnits) }
+                    : patch.xUnits !== undefined
+                      ? { timeUnits: norm(patch.xUnits) }
+                      : {}),
+                };
+              case 'parts_of_whole':
+                return {
+                  ...t,
+                  ...(patch.valueTitle !== undefined
+                    ? { valueTitle: norm(patch.valueTitle) }
+                    : patch.yTitle !== undefined
+                      ? { valueTitle: norm(patch.yTitle) }
+                      : {}),
+                  ...(patch.valueUnits !== undefined
+                    ? { valueUnits: norm(patch.valueUnits) }
+                    : patch.yUnits !== undefined
+                      ? { valueUnits: norm(patch.yUnits) }
+                      : {}),
+                };
+              default:
+                return t;
+            }
+          }),
+        }),
+        undefined,
+        [tableId],
+        { coalesceKey: `table-meta:${tableId}` },
+      );
+    },
+    [commitWorkspace],
+  );
+
+  const renameTableColumn = useCallback(
+    (
+      tableId: string,
+      target: { columnId: string; subcolumnIndex?: number; level: 'group' | 'sub' },
+      newName: string,
+    ) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      setLastReactiveEditAt((n) => n + 1);
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          tables: prev.tables.map((t) => {
+            if (t.id !== tableId) return t;
+            switch (t.kind) {
+              case 'xy':
+                if (target.columnId === '__x__') {
+                  return { ...t, xTitle: trimmed };
+                }
+                return {
+                  ...t,
+                  series: t.series.map((ser) => {
+                    if (ser.id !== target.columnId) return ser;
+                    if (target.level === 'sub' && target.subcolumnIndex !== undefined && t.subcolumnFormat === 'replicates') {
+                      const count = Math.max(ser.subcolumns.length, target.subcolumnIndex + 1);
+                      const labels = Array.from(
+                        { length: count },
+                        (_, idx) => ser.subcolumnLabels?.[idx] ?? `Rep ${idx + 1}`,
+                      );
+                      labels[target.subcolumnIndex] = trimmed;
+                      return { ...ser, subcolumnLabels: labels };
+                    }
+                    return { ...ser, name: trimmed };
+                  }),
+                };
+              case 'column':
+                return {
+                  ...t,
+                  columns: t.columns.map((c) => (c.id === target.columnId ? { ...c, name: trimmed } : c)),
+                };
+              case 'grouped':
+                if (target.columnId === '__row_label__') {
+                  return { ...t, rowFactorName: trimmed };
+                }
+                return {
+                  ...t,
+                  groups: t.groups.map((g) => {
+                    if (g.id !== target.columnId) return g;
+                    if (target.level === 'sub' && target.subcolumnIndex !== undefined && t.subcolumnFormat === 'replicates') {
+                      const count = Math.max(g.subcolumns.length, target.subcolumnIndex + 1);
+                      const labels = Array.from(
+                        { length: count },
+                        (_, idx) => g.subcolumnLabels?.[idx] ?? `Rep ${idx + 1}`,
+                      );
+                      labels[target.subcolumnIndex] = trimmed;
+                      return { ...g, subcolumnLabels: labels };
+                    }
+                    return { ...g, name: trimmed };
+                  }),
+                };
+              case 'nested':
+                return {
+                  ...t,
+                  groups: t.groups.map((g) => {
+                    if (g.id !== target.columnId) return g;
+                    if (target.level === 'sub' && target.subcolumnIndex !== undefined) {
+                      return {
+                        ...g,
+                        replicates: g.replicates.map((r, idx) =>
+                          idx === target.subcolumnIndex
+                            ? {
+                                ...r,
+                                name: trimmed,
+                                batchId: r.batchId === r.name || !r.batchId ? trimmed : r.batchId,
+                              }
+                            : r,
+                        ),
+                      };
+                    }
+                    return { ...g, name: trimmed };
+                  }),
+                };
+              case 'contingency':
+                if (target.columnId === '__row_label__') {
+                  return { ...t, rowFactorName: trimmed };
+                }
+                return {
+                  ...t,
+                  columns: t.columns.map((c) => (c.id === target.columnId ? { ...c, name: trimmed } : c)),
+                };
+              case 'survival':
+                return {
+                  ...t,
+                  arms: t.arms.map((a) => (a.id === target.columnId ? { ...a, name: trimmed } : a)),
+                };
+              case 'parts_of_whole':
+                if (target.columnId === 'values') {
+                  return { ...t, valueTitle: trimmed };
+                }
+                return t;
+              case 'multiple_variables':
+                return {
+                  ...t,
+                  columns: t.columns.map((c) => (c.id === target.columnId ? { ...c, name: trimmed } : c)),
+                };
+            }
+          }),
+        }),
+        {
+          action: 'rename_table_column',
+          targetId: tableId,
+          summary: `Renamed column header to "${trimmed}"`,
+        },
+        [tableId],
+      );
+    },
+    [commitWorkspace],
+  );
+
+  const deleteTable = useCallback(
+    (tableId: string) => {
+      const ws = workspaceRef.current;
+      const target = ws.tables.find((t) => t.id === tableId);
+      if (!target) return;
+
+      // Cascade downstream transforms, analyses, plots & layout panels sourcing this table
+      const removedSources = new Set<string>([tableId]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const tr of ws.transforms) {
+          if (removedSources.has(tr.sourceId) && !removedSources.has(tr.id)) {
+            removedSources.add(tr.id);
+            grew = true;
+          }
+        }
+      }
+      const removedAnalysisIds = new Set(
+        ws.analyses.filter((a) => removedSources.has(a.sourceId)).map((a) => a.id),
+      );
+      const removedPlotIds = new Set(
+        ws.plots.filter((p) => removedSources.has(p.sourceId)).map((p) => p.id),
+      );
+      const linkedCount =
+        removedSources.size - 1 + removedAnalysisIds.size + removedPlotIds.size;
+
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          tables: prev.tables.filter((t) => t.id !== tableId),
+          transforms: prev.transforms.filter((tr) => !removedSources.has(tr.id)),
+          analyses: prev.analyses.filter((a) => !removedAnalysisIds.has(a.id)),
+          plots: prev.plots
+            .filter((p) => !removedPlotIds.has(p.id))
+            .map((p) => ({
+              ...p,
+              analysisIds: p.analysisIds.filter((aid) => !removedAnalysisIds.has(aid)),
+            })),
+          layouts: prev.layouts.map((l) => ({
+            ...l,
+            panels: l.panels.filter((panel) => !removedPlotIds.has(panel.plotId)),
+          })),
+        }),
+        {
+          action: 'delete_table',
+          targetId: tableId,
+          summary:
+            linkedCount > 0
+              ? `Deleted table "${target.name}" (+${linkedCount} linked item${linkedCount === 1 ? '' : 's'})`
+              : `Deleted table "${target.name}"`,
+        },
+      );
+
+      if (
+        (section === 'tables' && activeId === tableId) ||
+        (section === 'transforms' && removedSources.has(activeId)) ||
+        (section === 'analyses' && removedAnalysisIds.has(activeId)) ||
+        (section === 'graphs' && removedPlotIds.has(activeId))
+      ) {
+        const nextTable = ws.tables.find((t) => t.id !== tableId);
+        if (nextTable) {
+          setSelection('tables', nextTable.id);
+        } else {
+          setSection('tables');
+          setActiveId('');
+        }
+      }
+      notify(
+        linkedCount > 0
+          ? `Deleted "${target.name}" (+${linkedCount} linked) — ⌘Z to undo`
+          : `Deleted "${target.name}" — ⌘Z to undo`,
+      );
+    },
+    [section, activeId, commitWorkspace, setSelection, notify],
   );
 
   const toggleCellExclusion = useCallback(
@@ -1982,6 +2559,62 @@ export function StudioProvider({
     [commitWorkspace],
   );
 
+  const deleteTransform = useCallback(
+    (transformId: string) => {
+      const ws = workspaceRef.current;
+      const target = ws.transforms.find((t) => t.id === transformId);
+      if (!target) return;
+      const removedIds = new Set<string>([transformId]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const tr of ws.transforms) {
+          if (removedIds.has(tr.sourceId) && !removedIds.has(tr.id)) {
+            removedIds.add(tr.id);
+            grew = true;
+          }
+        }
+      }
+      const removedAnalysisIds = new Set(
+        ws.analyses.filter((a) => removedIds.has(a.sourceId)).map((a) => a.id),
+      );
+      const removedPlotIds = new Set(
+        ws.plots.filter((p) => removedIds.has(p.sourceId)).map((p) => p.id),
+      );
+
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          transforms: prev.transforms.filter((tr) => !removedIds.has(tr.id)),
+          analyses: prev.analyses.filter((a) => !removedAnalysisIds.has(a.id)),
+          plots: prev.plots
+            .filter((p) => !removedPlotIds.has(p.id))
+            .map((p) => ({
+              ...p,
+              analysisIds: p.analysisIds.filter((aid) => !removedAnalysisIds.has(aid)),
+            })),
+          layouts: prev.layouts.map((l) => ({
+            ...l,
+            panels: l.panels.filter((panel) => !removedPlotIds.has(panel.plotId)),
+          })),
+        }),
+        {
+          action: 'delete_transform',
+          targetId: transformId,
+          summary: `Deleted transform "${target.name}"`,
+        },
+      );
+      if (section === 'transforms' && removedIds.has(activeId)) {
+        const nextTr = ws.transforms.find((tr) => !removedIds.has(tr.id));
+        if (nextTr) setSelection('transforms', nextTr.id);
+        else if (ws.tables[0]) setSelection('tables', ws.tables[0].id);
+        else setActiveId('');
+      }
+      notify(`Deleted transform "${target.name}" — ⌘Z to undo`);
+    },
+    [section, activeId, commitWorkspace, setSelection, notify],
+  );
+
   const addAnalysis = useCallback(
     (sourceId: string, name: string, spec: AnalysisSpec): AnalysisNode => {
       const node: AnalysisNode = {
@@ -2012,9 +2645,58 @@ export function StudioProvider({
         }),
         summary ? { action: 'edit_analysis', targetId: analysisId, summary } : undefined,
         [analysisId],
+        summary ? undefined : { coalesceKey: `analysis:${analysisId}` },
       );
     },
     [commitWorkspace],
+  );
+
+  const updateAnalysisSpec = useCallback(
+    (analysisId: string, updater: (spec: AnalysisSpec) => AnalysisSpec, summary?: string) => {
+      updateAnalysis(
+        analysisId,
+        (a) => ({ ...a, spec: updater(a.spec) }),
+        summary,
+      );
+    },
+    [updateAnalysis],
+  );
+
+  const deleteAnalysis = useCallback(
+    (analysisId: string) => {
+      const ws = workspaceRef.current;
+      const target = ws.analyses.find((a) => a.id === analysisId);
+      if (!target) return;
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          analyses: prev.analyses.filter((a) => a.id !== analysisId),
+          plots: prev.plots.map((p) => ({
+            ...p,
+            analysisIds: p.analysisIds.filter((aid) => aid !== analysisId),
+            brackets: p.brackets.map((b) =>
+              b.sourceAnalysisId === analysisId ? { ...b, sourceAnalysisId: undefined } : b,
+            ),
+            annotations: p.annotations.map((ann) =>
+              ann.sourceAnalysisId === analysisId ? { ...ann, sourceAnalysisId: undefined } : ann,
+            ),
+          })),
+        }),
+        {
+          action: 'delete_analysis',
+          targetId: analysisId,
+          summary: `Deleted analysis "${target.name}"`,
+        },
+      );
+      if (section === 'analyses' && activeId === analysisId) {
+        const nextAn = ws.analyses.find((a) => a.id !== analysisId);
+        if (nextAn) setSelection('analyses', nextAn.id);
+        else if (ws.tables[0]) setSelection('tables', ws.tables[0].id);
+        else setActiveId('');
+      }
+      notify(`Deleted analysis "${target.name}" — ⌘Z to undo`);
+    },
+    [section, activeId, commitWorkspace, setSelection, notify],
   );
 
   const addPlot = useCallback(
@@ -2054,9 +2736,42 @@ export function StudioProvider({
           plots: prev.plots.map((p) => (p.id === plotId ? updater(p) : p)),
         }),
         summary ? { action: 'edit_plot', targetId: plotId, summary } : undefined,
+        undefined,
+        summary ? undefined : { coalesceKey: `plot:${plotId}` },
       );
     },
     [commitWorkspace],
+  );
+
+  const deletePlot = useCallback(
+    (plotId: string) => {
+      const ws = workspaceRef.current;
+      const target = ws.plots.find((p) => p.id === plotId);
+      if (!target) return;
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          plots: prev.plots.filter((p) => p.id !== plotId),
+          layouts: prev.layouts.map((l) => ({
+            ...l,
+            panels: l.panels.filter((panel) => panel.plotId !== plotId),
+          })),
+        }),
+        {
+          action: 'delete_plot',
+          targetId: plotId,
+          summary: `Deleted graph "${target.name}"`,
+        },
+      );
+      if (section === 'graphs' && activeId === plotId) {
+        const nextPlot = ws.plots.find((p) => p.id !== plotId);
+        if (nextPlot) setSelection('graphs', nextPlot.id);
+        else if (ws.tables[0]) setSelection('tables', ws.tables[0].id);
+        else setActiveId('');
+      }
+      notify(`Deleted graph "${target.name}" — ⌘Z to undo`);
+    },
+    [section, activeId, commitWorkspace, setSelection, notify],
   );
 
   const addLayout = useCallback(
@@ -2067,7 +2782,7 @@ export function StudioProvider({
         name: name ?? `Figure ${workspace.layouts.length + 1} (Nature 2-Col)`,
         journalPreset: 'nature-2col',
         widthMm: 183,
-        heightMm: 80,
+        heightMm: 120,
       });
       // Auto-populate up to 2 existing plots side by side
       const plots = workspace.plots.slice(0, 2);
@@ -2100,9 +2815,161 @@ export function StudioProvider({
           layouts: prev.layouts.map((l) => (l.id === layoutId ? updater(l) : l)),
         }),
         summary ? { action: 'edit_layout', targetId: layoutId, summary } : undefined,
+        undefined,
+        summary ? undefined : { coalesceKey: `layout:${layoutId}` },
       );
     },
     [commitWorkspace],
+  );
+
+  const deleteLayout = useCallback(
+    (layoutId: string) => {
+      const ws = workspaceRef.current;
+      const target = ws.layouts.find((l) => l.id === layoutId);
+      if (!target) return;
+      commitWorkspace(
+        (prev) => ({
+          ...prev,
+          layouts: prev.layouts.filter((l) => l.id !== layoutId),
+        }),
+        {
+          action: 'delete_layout',
+          targetId: layoutId,
+          summary: `Deleted layout "${target.name}"`,
+        },
+      );
+      if (section === 'layouts' && activeId === layoutId) {
+        const nextLay = ws.layouts.find((l) => l.id !== layoutId);
+        if (nextLay) setSelection('layouts', nextLay.id);
+        else if (ws.plots[0]) setSelection('graphs', ws.plots[0].id);
+        else if (ws.tables[0]) setSelection('tables', ws.tables[0].id);
+        else setActiveId('');
+      }
+      notify(`Deleted layout "${target.name}" — ⌘Z to undo`);
+    },
+    [section, activeId, commitWorkspace, setSelection, notify],
+  );
+
+  const renameEntity = useCallback(
+    (targetSection: StudioSection, id: string, newName: string) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      commitWorkspace(
+        (prev) => {
+          switch (targetSection) {
+            case 'tables':
+              return { ...prev, tables: prev.tables.map((t) => (t.id === id ? { ...t, name: trimmed } : t)) };
+            case 'transforms':
+              return { ...prev, transforms: prev.transforms.map((t) => (t.id === id ? { ...t, name: trimmed } : t)) };
+            case 'analyses':
+              return { ...prev, analyses: prev.analyses.map((a) => (a.id === id ? { ...a, name: trimmed } : a)) };
+            case 'graphs':
+              return { ...prev, plots: prev.plots.map((p) => (p.id === id ? { ...p, name: trimmed } : p)) };
+            case 'layouts':
+              return { ...prev, layouts: prev.layouts.map((l) => (l.id === id ? { ...l, name: trimmed } : l)) };
+          }
+        },
+        {
+          action: 'rename_entity',
+          targetId: id,
+          summary: `Renamed ${targetSection.slice(0, -1)} to "${trimmed}"`,
+        },
+        undefined,
+        { coalesceKey: `rename:${targetSection}:${id}` },
+      );
+    },
+    [commitWorkspace],
+  );
+
+  const duplicateEntity = useCallback(
+    (targetSection: StudioSection, id: string) => {
+      const ws = workspaceRef.current;
+      const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 4)}`;
+      if (targetSection === 'tables') {
+        const src = ws.tables.find((t) => t.id === id);
+        if (!src) return;
+        const copy: DataTable = {
+          ...deepCloneJson(src),
+          id: `${src.id}-copy-${suffix}`,
+          name: `${src.name} (Copy)`,
+        };
+        commitWorkspace(
+          (prev) => ({ ...prev, tables: [...prev.tables, copy] }),
+          { action: 'duplicate_table', targetId: copy.id, summary: `Duplicated table "${src.name}"` },
+          [copy.id],
+        );
+        setSelection('tables', copy.id);
+        notify(`Duplicated "${src.name}"`);
+        return;
+      }
+      if (targetSection === 'transforms') {
+        const src = ws.transforms.find((t) => t.id === id);
+        if (!src) return;
+        const copy: TransformNode = {
+          ...deepCloneJson(src),
+          id: `${src.id}-copy-${suffix}`,
+          name: `${src.name} (Copy)`,
+        };
+        commitWorkspace(
+          (prev) => ({ ...prev, transforms: [...prev.transforms, copy] }),
+          { action: 'duplicate_transform', targetId: copy.id, summary: `Duplicated transform "${src.name}"` },
+          [copy.id],
+        );
+        setSelection('transforms', copy.id);
+        notify(`Duplicated "${src.name}"`);
+        return;
+      }
+      if (targetSection === 'analyses') {
+        const src = ws.analyses.find((a) => a.id === id);
+        if (!src) return;
+        const copy: AnalysisNode = {
+          ...deepCloneJson(src),
+          id: `${src.id}-copy-${suffix}`,
+          name: `${src.name} (Copy)`,
+        };
+        commitWorkspace(
+          (prev) => ({ ...prev, analyses: [...prev.analyses, copy] }),
+          { action: 'duplicate_analysis', targetId: copy.id, summary: `Duplicated analysis "${src.name}"` },
+          [copy.id],
+        );
+        setSelection('analyses', copy.id);
+        notify(`Duplicated "${src.name}"`);
+        return;
+      }
+      if (targetSection === 'graphs') {
+        const src = ws.plots.find((p) => p.id === id);
+        if (!src) return;
+        const copy: PlotSpec = {
+          ...deepCloneJson(src),
+          id: `${src.id}-copy-${suffix}`,
+          name: `${src.name} (Copy)`,
+        };
+        commitWorkspace(
+          (prev) => ({ ...prev, plots: [...prev.plots, copy] }),
+          { action: 'duplicate_plot', targetId: copy.id, summary: `Duplicated graph "${src.name}"` },
+        );
+        setSelection('graphs', copy.id);
+        notify(`Duplicated "${src.name}"`);
+        return;
+      }
+      if (targetSection === 'layouts') {
+        const src = ws.layouts.find((l) => l.id === id);
+        if (!src) return;
+        const copy: LayoutSpec = {
+          ...deepCloneJson(src),
+          id: `${src.id}-copy-${suffix}`,
+          name: `${src.name} (Copy)`,
+          panels: src.panels.map((p, i) => ({ ...deepCloneJson(p), id: `panel-${suffix}-${i + 1}` })),
+        };
+        commitWorkspace(
+          (prev) => ({ ...prev, layouts: [...prev.layouts, copy] }),
+          { action: 'duplicate_layout', targetId: copy.id, summary: `Duplicated layout "${src.name}"` },
+        );
+        setSelection('layouts', copy.id);
+        notify(`Duplicated "${src.name}"`);
+      }
+    },
+    [commitWorkspace, setSelection, notify],
   );
 
   const applyGuardrailFix = useCallback(
@@ -2288,9 +3155,9 @@ export function StudioProvider({
   );
 
   const cloneFamilyTemplate = useCallback(
-    (tableId: string): CloneFamilyResult | null => {
+    (tableId: string, options: { clearYData?: boolean } = {}): CloneFamilyResult | null => {
       const ws = workspaceRef.current;
-      const cloned = cloneFamilyTemplateInWorkspace(ws, tableId);
+      const cloned = cloneFamilyTemplateInWorkspace(ws, tableId, options);
       if (!cloned) {
         notify('Select a data table to clone its Prism family');
         return null;
@@ -2300,12 +3167,13 @@ export function StudioProvider({
         ...cloned.result.transformIds,
         ...cloned.result.analysisIds,
       ];
+      const modeLabel = options.clearYData ? 'empty template (X kept, Y cleared)' : 'family template';
       commitWorkspace(
         () => cloned.workspace,
         {
-          action: 'clone_family_template',
+          action: options.clearYData ? 'clone_empty_template' : 'clone_family_template',
           targetId: cloned.result.tableId,
-          summary: `Cloned family template from "${cloned.sourceTableName}" (${cloned.result.analysisIds.length} analyses, ${cloned.result.plotIds.length} graphs)`,
+          summary: `Cloned ${modeLabel} from "${cloned.sourceTableName}" (${cloned.result.analysisIds.length} analyses, ${cloned.result.plotIds.length} graphs)`,
         },
         dirtyIds,
       );
@@ -2313,7 +3181,9 @@ export function StudioProvider({
       const aCount = cloned.result.analysisIds.length;
       const pCount = cloned.result.plotIds.length;
       notify(
-        `Cloned "${cloned.sourceTableName}" family (+1 table, +${aCount} analysis${aCount === 1 ? '' : 'es'}, +${pCount} graph${pCount === 1 ? '' : 's'})`,
+        options.clearYData
+          ? `Cloned empty template from "${cloned.sourceTableName}" (X kept, Y cleared · +${aCount} analysis${aCount === 1 ? '' : 'es'}, +${pCount} graph${pCount === 1 ? '' : 's'})`
+          : `Cloned "${cloned.sourceTableName}" family (+1 table, +${aCount} analysis${aCount === 1 ? '' : 'es'}, +${pCount} graph${pCount === 1 ? '' : 's'})`,
       );
       return cloned.result;
     },
@@ -2505,15 +3375,25 @@ export function StudioProvider({
       activeLayout,
       createTable,
       updateTable,
+      updateTableMetadata,
+      renameTableColumn,
+      deleteTable,
       toggleCellExclusion,
       addTransform,
       updateTransform,
+      deleteTransform,
       addAnalysis,
       updateAnalysis,
+      updateAnalysisSpec,
+      deleteAnalysis,
       addPlot,
       updatePlot,
+      deletePlot,
       addLayout,
       updateLayout,
+      deleteLayout,
+      renameEntity,
+      duplicateEntity,
       applyGuardrailFix,
       runAutoAnalyze,
       critiqueAndFixActivePlot,
@@ -2592,15 +3472,25 @@ export function StudioProvider({
       activeLayout,
       createTable,
       updateTable,
+      updateTableMetadata,
+      renameTableColumn,
+      deleteTable,
       toggleCellExclusion,
       addTransform,
       updateTransform,
+      deleteTransform,
       addAnalysis,
       updateAnalysis,
+      updateAnalysisSpec,
+      deleteAnalysis,
       addPlot,
       updatePlot,
+      deletePlot,
       addLayout,
       updateLayout,
+      deleteLayout,
+      renameEntity,
+      duplicateEntity,
       applyGuardrailFix,
       runAutoAnalyze,
       critiqueAndFixActivePlot,

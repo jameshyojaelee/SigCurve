@@ -170,7 +170,12 @@ export function compareModels(input: CompareModelsInput): UnifiedModelComparison
 
   const nullSummary = aicc.models[0]!;
   const altSummary = aicc.models[1]!;
-  const deltaAicc = altSummary.aicc - nullSummary.aicc;
+  const deltaAicc =
+    altSummary.aicc === -Infinity && nullSummary.aicc === -Infinity
+      ? 0
+      : altSummary.aicc === Infinity && nullSummary.aicc === Infinity
+        ? Number.NaN
+        : altSummary.aicc - nullSummary.aicc;
   const probabilityAlternative = altSummary.akaikeWeight;
 
   const canFTest = input.nullModel.df > input.altModel.df && input.altModel.df > 0;
@@ -192,10 +197,14 @@ export function compareModels(input: CompareModelsInput): UnifiedModelComparison
         ? 'alternative'
         : 'null';
 
+  const deltaText = Number.isFinite(deltaAicc) ? deltaAicc.toFixed(2) : String(deltaAicc);
+  const probText = Number.isFinite(probabilityAlternative)
+    ? `${(probabilityAlternative * 100).toFixed(1)}%`
+    : 'N/A';
   const summary =
     method === 'extra_ss_f' && fTest
       ? fTest.conclusion
-      : `AICc prefers "${preferredModel === 'alternative' ? altName : nullName}" (Delta AICc = ${deltaAicc.toFixed(2)}, probability alternative = ${(probabilityAlternative * 100).toFixed(1)}%).`;
+      : `AICc prefers "${preferredModel === 'alternative' ? altName : nullName}" (Delta AICc = ${deltaText}, probability alternative = ${probText}).`;
 
   return {
     method,
