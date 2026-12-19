@@ -963,24 +963,27 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
           }
         } else {
           const sum = summarizeValues(includedY);
-          const halfErr =
-            errorMode === 'sem'
-              ? sum.sem
-              : errorMode === 'ci95'
-                ? sum.ci95
-                : errorMode === 'iqr'
-                  ? sum.iqr / 2
-                  : errorMode === 'range'
-                    ? (sum.max - sum.min) / 2
-                    : sum.sd;
           const centerY = errorMode === 'iqr' ? sum.median : sum.mean;
+          let low: number;
+          let high: number;
+          if (errorMode === 'range') {
+            low = sum.min;
+            high = sum.max;
+          } else if (errorMode === 'iqr') {
+            low = sum.q1;
+            high = sum.q3;
+          } else {
+            const halfErr = errorMode === 'sem' ? sum.sem : errorMode === 'ci95' ? sum.ci95 : sum.sd;
+            low = centerY - halfErr;
+            high = centerY + halfErr;
+          }
           if (hasConnectLine) tracePts.push({ x: xv, y: centerY });
           const py = yAxis.toMm(centerY);
-          const topY = yAxis.toMm(centerY + halfErr);
-          const botY = yAxis.toMm(centerY - halfErr);
-          const capW = Math.max(0.8, radiusMm * 1.15);
 
-          if (halfErr > 0) {
+          if (high > low) {
+            const topY = yAxis.toMm(high);
+            const botY = yAxis.toMm(low);
+            const capW = Math.max(0.8, radiusMm * 1.15);
             errorLayer.nodes.push(
               { kind: 'line', x1: px, y1: topY, x2: px, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
               { kind: 'line', x1: px - capW, y1: topY, x2: px + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
