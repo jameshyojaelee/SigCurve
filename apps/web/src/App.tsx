@@ -551,6 +551,165 @@ function HelpGuideModal({ close }: { close: () => void }) {
           </div>
         </div>
       )}
+
+      {/* Version & Privacy-Respecting Release Update Checker */}
+      <div className="sc-updates-card" data-testid="updates-section">
+        <div className="sc-spread" style={{ gap: 10, flexWrap: 'wrap' }}>
+          <div className="sc-row" style={{ gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
+              SigCurve
+            </span>
+            <span className="sc-badge sc-mono" data-testid="app-version-badge">
+              v{s.appVersion}
+            </span>
+            <span
+              className={`sc-badge ${
+                s.strictOffline
+                  ? 'sc-badge-warn'
+                  : s.updateStatus === 'update-available'
+                    ? 'sc-badge-accent'
+                    : s.updateStatus === 'up-to-date'
+                      ? 'sc-badge-success'
+                      : s.updateStatus === 'error'
+                        ? 'sc-badge-error'
+                        : ''
+              }`}
+              data-testid="update-status-badge"
+            >
+              {s.strictOffline
+                ? 'Offline mode active'
+                : s.updateStatus === 'checking'
+                  ? 'Checking...'
+                  : s.updateStatus === 'update-available' && s.availableRelease
+                    ? `v${s.availableRelease.version} available`
+                    : s.updateStatus === 'up-to-date'
+                      ? 'Up to date'
+                      : s.updateStatus === 'error'
+                        ? 'Check failed'
+                        : 'Manual check only'}
+            </span>
+          </div>
+
+          <div className="sc-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+            {!s.strictOffline &&
+              s.updateStatus === 'update-available' &&
+              s.availableRelease && (
+                <>
+                  <a
+                    className="sc-btn sc-btn-sm sc-btn-primary"
+                    data-testid="update-download-link"
+                    href={s.availableRelease.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ textDecoration: 'none' }}
+                    onClick={(e) => {
+                      if (s.isDesktop) {
+                        e.preventDefault();
+                        void s.openUpdateUrl(s.availableRelease!.downloadUrl);
+                      }
+                    }}
+                  >
+                    <Icon name="download" size={12} />
+                    <span>Download v{s.availableRelease.version}</span>
+                  </a>
+                  <a
+                    className="sc-btn sc-btn-sm"
+                    data-testid="update-release-notes-link"
+                    href={s.availableRelease.htmlUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ textDecoration: 'none' }}
+                    onClick={(e) => {
+                      if (s.isDesktop) {
+                        e.preventDefault();
+                        void s.openUpdateUrl(s.availableRelease!.htmlUrl);
+                      }
+                    }}
+                  >
+                    <Icon name="external-link" size={12} />
+                    <span>Release notes</span>
+                  </a>
+                </>
+              )}
+
+            <button
+              type="button"
+              className="sc-btn sc-btn-sm"
+              data-testid="check-updates-btn"
+              disabled={s.strictOffline || s.updateStatus === 'checking'}
+              title={
+                s.strictOffline
+                  ? 'Disable Strict Offline Mode to check GitHub Releases'
+                  : 'Check GitHub Releases for a newer version of SigCurve'
+              }
+              onClick={() => void s.checkForUpdatesNow()}
+            >
+              <Icon name="history" size={12} />
+              <span>{s.updateStatus === 'checking' ? 'Checking...' : 'Check for updates'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="sc-spread" style={{ gap: 12, flexWrap: 'wrap', marginTop: 8 }}>
+          <label
+            className="sc-row"
+            style={{
+              gap: 6,
+              fontSize: 11.5,
+              color: s.strictOffline ? 'var(--mute)' : 'var(--text)',
+              cursor: s.strictOffline ? 'not-allowed' : 'pointer',
+            }}
+            title={
+              s.strictOffline
+                ? 'Blocked while Strict Offline Mode is active'
+                : 'Opt-in: check GitHub Releases once on launch (off by default)'
+            }
+          >
+            <input
+              type="checkbox"
+              data-testid="startup-update-toggle"
+              checked={s.checkUpdatesOnStartup}
+              disabled={s.strictOffline}
+              onChange={(e) => s.setCheckUpdatesOnStartup(e.target.checked)}
+            />
+            <span>Check for updates on startup</span>
+          </label>
+
+          <label
+            className="sc-row"
+            style={{ gap: 6, fontSize: 11.5, color: 'var(--mute)', cursor: 'pointer' }}
+            title="Block all outbound network requests including GitHub release checks"
+          >
+            <input
+              type="checkbox"
+              data-testid="updates-strict-offline-toggle"
+              checked={s.strictOffline}
+              onChange={(e) => void s.toggleStrictOffline(e.target.checked)}
+            />
+            <span>Strict Offline Mode</span>
+          </label>
+        </div>
+
+        {!s.strictOffline && s.updateStatus === 'error' && s.updateError && (
+          <div
+            data-testid="update-error-msg"
+            style={{ marginTop: 6, fontSize: 11.5, color: 'var(--error)' }}
+          >
+            {s.updateError}
+          </div>
+        )}
+
+        <div
+          style={{
+            marginTop: 6,
+            fontSize: 11,
+            color: 'var(--mute)',
+            lineHeight: '15px',
+          }}
+        >
+          Local-first by design: zero background network requests unless you opt in above, and always disabled in Strict Offline Mode.
+        </div>
+      </div>
     </Modal>
   );
 }

@@ -84,6 +84,15 @@ export interface NotionProxyResponse {
   bytesBase64?: string;
 }
 
+export interface DesktopReleaseInfo {
+  tagName: string;
+  version: string;
+  htmlUrl: string;
+  downloadUrl: string;
+  publishedAt: string | null;
+  notes: string;
+}
+
 interface TauriGlobal {
   core: {
     invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -129,6 +138,16 @@ export async function getStrictOffline(): Promise<boolean> {
 export async function setStrictOffline(enabled: boolean): Promise<boolean> {
   if (!isDesktopRuntime()) return enabled;
   return invokeDesktop<boolean>('set_strict_offline', { enabled });
+}
+
+export async function checkLatestReleaseDesktop(): Promise<DesktopReleaseInfo> {
+  return invokeDesktop<DesktopReleaseInfo>('check_latest_release');
+}
+
+export async function openReleaseUrlDesktop(url: string): Promise<boolean> {
+  if (!isDesktopRuntime()) return false;
+  await invokeDesktop<void>('open_release_url', { url });
+  return true;
 }
 
 export async function detectAgentConfigs(): Promise<AgentTargetStatus[]> {

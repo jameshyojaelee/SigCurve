@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" role="img" aria-labelledby="cov-title cov-desc">
+  <title id="cov-title">Verified on 319 Real Public Datasets</title>
+  <desc id="cov-desc">Horizontal bar chart showing 26,262 verified checks across 319 real public datasets with 100% pass rate across Clinical &amp; Omics (12,036), ANOVA, REML &amp; NIST (10,299), Curves &amp; Kinetics (2,239), and Prism &amp; Lab Instruments (1,688), plus 37,734 differential oracle checks with 0 failures.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif; }
+    .num { font-variant-numeric: tabular-nums; }
+    .halo { paint-order: stroke; stroke: #FCFCFB; stroke-width: 4px; stroke-linejoin: round; }
+  </style>
+
+  <defs>
+    <clipPath id="cov-card-clip">
+      <rect x="0.5" y="0.5" width="879" height="359" rx="10" />
+    </clipPath>
+  </defs>
+
+  <!-- Light Paper card -->
+  <rect x="0.5" y="0.5" width="879" height="359" rx="10" fill="#FCFCFB" stroke="#E4E4E7" stroke-width="1" />
+  <rect x="0" y="0" width="880" height="4" fill="#0F766E" clip-path="url(#cov-card-clip)" />
+
+  <!-- Header -->
+  <text x="36" y="42" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#18181B">Verified on 319 Real Public Datasets</text>
+  <text x="36" y="65" font-size="13" fill="#52525B">26,262 checks vs. R 4.4, SciPy &amp; NIST · plus 37,734 differential oracle checks · 0 failures</text>
+  <line x1="36" y1="81" x2="844" y2="81" stroke="#E4E4E7" stroke-width="1" />
+
+  <!-- Column headers -->
+  <text x="36" y="104" font-size="13" font-weight="600" fill="#64748B">Dataset domain</text>
+  <text x="268" y="104" font-size="13" font-weight="600" fill="#64748B">Verified checks</text>
+  <text x="844" y="104" text-anchor="end" font-size="13" font-weight="600" fill="#64748B">Status</text>
+
+  <!-- Gridlines & X ticks -->
+  
+      <line x1="268.0" y1="114" x2="268.0" y2="324" stroke="#CBD5E1" stroke-width="1" />
+      <text x="268.0" y="344" text-anchor="middle" font-size="13" fill="#64748B" class="num">0</text>
+      <line x1="386.7" y1="114" x2="386.7" y2="324" stroke="#ECEEF2" stroke-width="1" />
+      <text x="386.7" y="344" text-anchor="middle" font-size="13" fill="#64748B" class="num">4k</text>
+      <line x1="505.3" y1="114" x2="505.3" y2="324" stroke="#ECEEF2" stroke-width="1" />
+      <text x="505.3" y="344" text-anchor="middle" font-size="13" fill="#64748B" class="num">8k</text>
+      <line x1="624.0" y1="114" x2="624.0" y2="324" stroke="#ECEEF2" stroke-width="1" />
+      <text x="624.0" y="344" text-anchor="middle" font-size="13" fill="#64748B" class="num">12k</text>
+
+  <!-- Rows -->
+  
+    <g>
+      <text x="36" y="141" font-size="14.5" font-weight="600" fill="#18181B">Clinical &amp; Omics</text>
+      <text x="36" y="159" font-size="13" fill="#64748B">Survival, ROC, Fisher, PCA</text>
+
+      <!-- Proportional check bar -->
+      <rect x="268" y="133" width="357.1" height="22" rx="4" fill="#0F766E" />
+      <text x="635.1" y="149" font-size="14" font-weight="700" fill="#18181B" class="num halo">12,036</text>
+
+      <!-- Pass rate pill -->
+      <rect x="738" y="131" width="106" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" />
+      <path d="M751 144.5 l3 3.2 l6.2 -6.8" fill="none" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      <text x="766" y="148.5" font-size="13" font-weight="600" fill="#0F766E" class="num">100% pass</text>
+      <line x1="36" y1="171" x2="844" y2="171" stroke="#F1F5F9" stroke-width="1" />
+    </g>
+    <g>
+      <text x="36" y="193" font-size="14.5" font-weight="600" fill="#18181B">ANOVA, REML &amp; NIST</text>
+      <text x="36" y="211" font-size="13" fill="#64748B">NIST StRD, mixed models</text>
+
+      <!-- Proportional check bar -->
+      <rect x="268" y="185" width="305.5" height="22" rx="4" fill="#0F766E" />
+      <text x="583.5" y="201" font-size="14" font-weight="700" fill="#18181B" class="num halo">10,299</text>
+
+      <!-- Pass rate pill -->
+      <rect x="738" y="183" width="106" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" />
+      <path d="M751 196.5 l3 3.2 l6.2 -6.8" fill="none" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      <text x="766" y="200.5" font-size="13" font-weight="600" fill="#0F766E" class="num">100% pass</text>
+      <line x1="36" y1="223" x2="844" y2="223" stroke="#F1F5F9" stroke-width="1" />
+    </g>
+    <g>
+      <text x="36" y="245" font-size="14.5" font-weight="600" fill="#18181B">Curves &amp; Kinetics</text>
+      <text x="36" y="263" font-size="13" fill="#64748B">IC50, NIST nonlinear, Deming</text>
+
+      <!-- Proportional check bar -->
+      <rect x="268" y="237" width="66.4" height="22" rx="4" fill="#0F766E" />
+      <text x="344.4" y="253" font-size="14" font-weight="700" fill="#18181B" class="num halo">2,239</text>
+
+      <!-- Pass rate pill -->
+      <rect x="738" y="235" width="106" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" />
+      <path d="M751 248.5 l3 3.2 l6.2 -6.8" fill="none" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      <text x="766" y="252.5" font-size="13" font-weight="600" fill="#0F766E" class="num">100% pass</text>
+      <line x1="36" y1="275" x2="844" y2="275" stroke="#F1F5F9" stroke-width="1" />
+    </g>
+    <g>
+      <text x="36" y="297" font-size="14.5" font-weight="600" fill="#18181B">Prism &amp; Lab Instruments</text>
+      <text x="36" y="315" font-size="13" fill="#64748B">.pzfx/.prism, 11 devices, R/Py</text>
+
+      <!-- Proportional check bar -->
+      <rect x="268" y="289" width="50.1" height="22" rx="4" fill="#0F766E" />
+      <text x="328.1" y="305" font-size="14" font-weight="700" fill="#18181B" class="num halo">1,688</text>
+
+      <!-- Pass rate pill -->
+      <rect x="738" y="287" width="106" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" />
+      <path d="M751 300.5 l3 3.2 l6.2 -6.8" fill="none" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      <text x="766" y="304.5" font-size="13" font-weight="600" fill="#0F766E" class="num">100% pass</text>
+      
+    </g>
+</svg>

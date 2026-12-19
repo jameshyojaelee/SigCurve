@@ -60,3 +60,9 @@ The Tauri v2 desktop binary transitively links the following unmodified crates l
 ## 5. License Hygiene Verification
 
 No GPL, LGPL, or AGPL runtime dependencies are bundled in SigCurve's JavaScript packages or Tauri desktop installers.
+
+---
+
+## 6. Public Benchmark Dataset Attribution
+
+Third-party scientific datasets used for differential validation and stress testing (NIST StRD, R/CRAN & Bioconductor packages, `lifelines`, `statsmodels`, UCI ML Repository, PubChem BioAssay, ChEMBL, Zenodo open biomedical archives, and Benchling `allotropy` / public instrument repositories) are **not** bundled or redistributed in this repository; full upstream citations and provenance are documented in [docs/PUBLIC_DATASET_SOURCES.md](docs/PUBLIC_DATASET_SOURCES.md).

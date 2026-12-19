@@ -754,6 +754,43 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           )}
         </div>
 
+        {s.hasVisibleUpdateBanner && s.availableRelease && (
+          <span
+            className="sc-update-pill"
+            data-testid="toolbar-update-pill"
+            role="status"
+            aria-label={`Update v${s.availableRelease.version} available`}
+          >
+            <a
+              className="sc-update-pill-link"
+              data-testid="toolbar-update-link"
+              href={s.availableRelease.downloadUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`Download SigCurve v${s.availableRelease.version} (current v${s.appVersion})`}
+              onClick={(e) => {
+                if (s.isDesktop) {
+                  e.preventDefault();
+                  void s.openUpdateUrl(s.availableRelease!.downloadUrl);
+                }
+              }}
+            >
+              <Icon name="download" size={11} />
+              <span>Update v{s.availableRelease.version}</span>
+            </a>
+            <button
+              type="button"
+              className="sc-update-pill-dismiss"
+              data-testid="toolbar-update-dismiss"
+              aria-label={`Dismiss update v${s.availableRelease.version}`}
+              title={`Dismiss update notice for v${s.availableRelease.version}`}
+              onClick={() => s.dismissUpdateVersion(s.availableRelease!.version)}
+            >
+              <Icon name="close" size={10} />
+            </button>
+          </span>
+        )}
+
         <button
           type="button"
           className={`sc-btn sc-btn-ghost sc-btn-icon ${s.activeModal === 'help-guide' ? 'sc-btn-active' : ''}`}

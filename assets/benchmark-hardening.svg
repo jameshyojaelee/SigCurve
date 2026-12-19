@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="376" viewBox="0 0 880 376" role="img" aria-labelledby="hard-title hard-desc">
+  <title id="hard-title">Real-World Stress Testing: Speed &amp; Accuracy Fixes</title>
+  <desc id="hard-desc">Two side-by-side quantitative charts showing 70 edge-case bugs caught across public datasets and fixed to 0 regressions. Left: log-scale runtime reductions on large datasets from 87x to 840x faster. Right: real-file and script pass rates raised from 94-98% to 100%, plus Large-df and NIST stats reduced from 70 bugs to 0 (exact to 10^-13).</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif; }
+    .num { font-variant-numeric: tabular-nums; }
+    .halo { paint-order: stroke; stroke: #FCFCFB; stroke-width: 4px; stroke-linejoin: round; }
+  </style>
+
+  <defs>
+    <clipPath id="hard-card-clip">
+      <rect x="0.5" y="0.5" width="879" height="375" rx="10" />
+    </clipPath>
+  </defs>
+
+  <!-- Light Paper card -->
+  <rect x="0.5" y="0.5" width="879" height="375" rx="10" fill="#FCFCFB" stroke="#E4E4E7" stroke-width="1" />
+  <rect x="0" y="0" width="880" height="4" fill="#0F766E" clip-path="url(#hard-card-clip)" />
+
+  <!-- Header -->
+  <text x="32" y="38" font-size="20" font-weight="700" letter-spacing="-0.3" fill="#18181B">Real-World Stress Testing: Speed &amp; Accuracy Fixes</text>
+  <text x="32" y="60" font-size="13" fill="#52525B">70 edge-case bugs caught across public datasets and fixed to 0 regressions</text>
+
+  <!-- Shared compact legend (top right) -->
+  <g>
+    <rect x="692" y="25" width="12" height="12" rx="2.5" fill="#E8A855" />
+    <text x="710" y="36" font-size="13" font-weight="600" fill="#B45309">Before</text>
+    <rect x="772" y="25" width="12" height="12" rx="2.5" fill="#0F766E" />
+    <text x="790" y="36" font-size="13" font-weight="600" fill="#0F766E">After</text>
+  </g>
+
+  <line x1="32" y1="74" x2="848" y2="74" stroke="#E4E4E7" stroke-width="1" />
+  <line x1="440" y1="88" x2="440" y2="358" stroke="#E4E4E7" stroke-width="1" />
+
+  <!-- LEFT MINI-CHART: Runtime -->
+  <text x="32" y="98" font-size="14.5" font-weight="700" fill="#18181B">Runtime on large datasets</text>
+  <text x="420" y="98" text-anchor="end" font-size="13" fill="#64748B">log scale</text>
+  
+      <line x1="32.0" y1="112" x2="32.0" y2="338" stroke="#CBD5E1" stroke-width="1" />
+      <text x="32.0" y="356" text-anchor="start" font-size="13" fill="#64748B" class="num">1 ms</text>
+      <line x1="102.9" y1="112" x2="102.9" y2="338" stroke="#ECEEF2" stroke-width="1" />
+      <text x="102.9" y="356" text-anchor="middle" font-size="13" fill="#64748B" class="num">10 ms</text>
+      <line x1="173.7" y1="112" x2="173.7" y2="338" stroke="#ECEEF2" stroke-width="1" />
+      <text x="173.7" y="356" text-anchor="middle" font-size="13" fill="#64748B" class="num">0.1 s</text>
+      <line x1="244.6" y1="112" x2="244.6" y2="338" stroke="#ECEEF2" stroke-width="1" />
+      <text x="244.6" y="356" text-anchor="middle" font-size="13" fill="#64748B" class="num">1 s</text>
+      <line x1="315.5" y1="112" x2="315.5" y2="338" stroke="#ECEEF2" stroke-width="1" />
+      <text x="315.5" y="356" text-anchor="middle" font-size="13" fill="#64748B" class="num">10 s</text>
+  
+    <g>
+      <text x="32" y="126" font-size="13.5" font-weight="600" fill="#18181B">Beeswarm (54k rows)</text>
+      <text x="420" y="126" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">480× faster</text>
+
+      <!-- Before bar -->
+      <rect x="32" y="134" width="310.6" height="11" rx="2.5" fill="#E8A855" />
+      <text x="349.6" y="144" font-size="13" font-weight="600" fill="#B45309" class="num halo">24.1 s</text>
+
+      <!-- After bar -->
+      <rect x="32" y="150" width="120.4" height="11" rx="2.5" fill="#0F766E" />
+      <text x="159.4" y="160" font-size="13" font-weight="700" fill="#0F766E" class="num halo">0.05 s</text>
+    </g>
+    <g>
+      <text x="32" y="182" font-size="13.5" font-weight="600" fill="#18181B">Kendall corr (15k pairs)</text>
+      <text x="420" y="182" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">840× faster</text>
+
+      <!-- Before bar -->
+      <rect x="32" y="190" width="288.0" height="11" rx="2.5" fill="#E8A855" />
+      <text x="327.0" y="200" font-size="13" font-weight="600" fill="#B45309" class="num halo">11.6 s</text>
+
+      <!-- After bar -->
+      <rect x="32" y="206" width="81.2" height="11" rx="2.5" fill="#0F766E" />
+      <text x="120.2" y="216" font-size="13" font-weight="700" fill="#0F766E" class="num halo">0.014 s</text>
+    </g>
+    <g>
+      <text x="32" y="238" font-size="13.5" font-weight="600" fill="#18181B">Cell exclusions (15k×2k)</text>
+      <text x="420" y="238" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">240× faster</text>
+
+      <!-- Before bar -->
+      <rect x="32" y="246" width="236.2" height="11" rx="2.5" fill="#E8A855" />
+      <text x="275.2" y="256" font-size="13" font-weight="600" fill="#B45309" class="num halo">2.15 s</text>
+
+      <!-- After bar -->
+      <rect x="32" y="262" width="67.6" height="11" rx="2.5" fill="#0F766E" />
+      <text x="106.6" y="272" font-size="13" font-weight="700" fill="#0F766E" class="num halo">0.009 s</text>
+    </g>
+    <g>
+      <text x="32" y="294" font-size="13.5" font-weight="600" fill="#18181B">Mann-Whitney (7.9k)</text>
+      <text x="420" y="294" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">87× faster</text>
+
+      <!-- Before bar -->
+      <rect x="32" y="302" width="228.8" height="11" rx="2.5" fill="#E8A855" />
+      <text x="267.8" y="312" font-size="13" font-weight="600" fill="#B45309" class="num halo">1.69 s</text>
+
+      <!-- After bar -->
+      <rect x="32" y="318" width="90.6" height="11" rx="2.5" fill="#0F766E" />
+      <text x="129.6" y="328" font-size="13" font-weight="700" fill="#0F766E" class="num halo">0.019 s</text>
+    </g>
+
+  <!-- RIGHT MINI-CHART: Parity -->
+  <text x="460" y="98" font-size="14.5" font-weight="700" fill="#18181B">Real-file &amp; numerical parity</text>
+  <text x="848" y="98" text-anchor="end" font-size="13" fill="#64748B">pass rate</text>
+  
+      <line x1="460.0" y1="112" x2="460.0" y2="278" stroke="#CBD5E1" stroke-width="1" />
+      <text x="460.0" y="294" text-anchor="start" font-size="13" fill="#64748B" class="num">0%</text>
+      <line x1="621.0" y1="112" x2="621.0" y2="278" stroke="#ECEEF2" stroke-width="1" />
+      <text x="621.0" y="294" text-anchor="middle" font-size="13" fill="#64748B" class="num">50%</text>
+      <line x1="782.0" y1="112" x2="782.0" y2="278" stroke="#ECEEF2" stroke-width="1" />
+      <text x="782.0" y="294" text-anchor="end" font-size="13" fill="#64748B" class="num">100%</text>
+  
+    <g>
+      <text x="460" y="126" font-size="13.5" font-weight="600" fill="#18181B">Real .pzfx &amp; .prism files</text>
+      <text x="848" y="126" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">437 / 437</text>
+
+      <!-- Before bar with shaded failing gap to 100% -->
+      <rect x="460" y="134" width="302.7" height="11" rx="2.5" fill="#E8A855" />
+      <rect x="762.7" y="134.5" width="18.8" height="10" rx="2" fill="#FEF3C7" stroke="#F59E0B" stroke-width="0.9" stroke-dasharray="2.5 2" />
+      <text x="792" y="144" font-size="13" font-weight="600" fill="#B45309" class="num">94%</text>
+
+      <!-- After bar (100% pass) -->
+      <rect x="460" y="150" width="322" height="11" rx="2.5" fill="#0F766E" />
+      <text x="792" y="160" font-size="13" font-weight="700" fill="#0F766E" class="num">100%</text>
+    </g>
+    <g>
+      <text x="460" y="182" font-size="13.5" font-weight="600" fill="#18181B">11 lab instrument exports</text>
+      <text x="848" y="182" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">330 / 330</text>
+
+      <!-- Before bar with shaded failing gap to 100% -->
+      <rect x="460" y="190" width="305.9" height="11" rx="2.5" fill="#E8A855" />
+      <rect x="765.9" y="190.5" width="15.6" height="10" rx="2" fill="#FEF3C7" stroke="#F59E0B" stroke-width="0.9" stroke-dasharray="2.5 2" />
+      <text x="792" y="200" font-size="13" font-weight="600" fill="#B45309" class="num">95%</text>
+
+      <!-- After bar (100% pass) -->
+      <rect x="460" y="206" width="322" height="11" rx="2.5" fill="#0F766E" />
+      <text x="792" y="216" font-size="13" font-weight="700" fill="#0F766E" class="num">100%</text>
+    </g>
+    <g>
+      <text x="460" y="238" font-size="13.5" font-weight="600" fill="#18181B">Live R &amp; Python scripts</text>
+      <text x="848" y="238" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">757 / 757</text>
+
+      <!-- Before bar with shaded failing gap to 100% -->
+      <rect x="460" y="246" width="315.6" height="11" rx="2.5" fill="#E8A855" />
+      <rect x="775.6" y="246.5" width="5.9" height="10" rx="2" fill="#FEF3C7" stroke="#F59E0B" stroke-width="0.9" stroke-dasharray="2.5 2" />
+      <text x="792" y="256" font-size="13" font-weight="600" fill="#B45309" class="num">98%</text>
+
+      <!-- After bar (100% pass) -->
+      <rect x="460" y="262" width="322" height="11" rx="2.5" fill="#0F766E" />
+      <text x="792" y="272" font-size="13" font-weight="700" fill="#0F766E" class="num">100%</text>
+    </g>
+
+  <!-- Right panel Row 4: Large-df & NIST stats bug closure strip -->
+  <g>
+    <rect x="460" y="305" width="388" height="54" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+    <text x="472" y="326" font-size="13.5" font-weight="600" fill="#18181B">Large-df &amp; NIST stats</text>
+    <text x="836" y="326" text-anchor="end" font-size="13" font-weight="700" fill="#0F766E" class="num">exact to 10<tspan dy="-4" font-size="10">−13</tspan></text>
+
+    <!-- Visual bug drop: 70 bugs amber bar -> 0 bugs teal pill -->
+    <rect x="472" y="338" width="146" height="11" rx="2.5" fill="#E8A855" />
+    <text x="626" y="348" font-size="13" font-weight="600" fill="#B45309" class="num">70 bugs</text>
+    <text x="688" y="348" font-size="13" font-weight="600" fill="#94A3B8">→</text>
+
+    <rect x="708" y="333" width="128" height="21" rx="10.5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1" />
+    <path d="M722 343.8 l2.8 3 l5.8 -6.4" fill="none" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="736" y="348" font-size="13" font-weight="700" fill="#0F766E" class="num">0 remaining</text>
+  </g>
+</svg>

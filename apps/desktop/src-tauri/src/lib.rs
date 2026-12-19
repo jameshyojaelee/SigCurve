@@ -26,6 +26,285 @@ use ws_bridge::{
 };
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest";
+pub const SIGCURVE_DOWNLOAD_URL: &str = "https://jameshyojaelee.github.io/SigCurve/download/";
+pub const SIGCURVE_RELEASES_URL: &str = "https://github.com/jameshyojaelee/SigCurve/releases";
+pub const UPDATE_CHECK_TIMEOUT_SECS: u64 = 5;
+pub const MAX_RELEASE_RESPONSE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub html_url: String,
+    pub download_url: String,
+    pub published_at: Option<String>,
+    pub notes: String,
+}
+
+fn parse_strict_https_url(raw_url: &str, label: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return Err(format!(
+            "{label} URL must be non-empty and contain no whitespace, backslashes, or control characters"
+        ));
+    }
+
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Invalid {label} URL '{trimmed}': {e}"))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{label} URL must not contain embedded credentials"));
+    }
+
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Blocked non-HTTPS scheme '{}': {label} requires https:// on port 443",
+            parsed.scheme()
+        ));
+    }
+
+    match parsed.port() {
+        None | Some(443) => Ok(parsed),
+        Some(port) => Err(format!(
+            "{label} port {port} is not permitted (only default port 443 is allowed)"
+        )),
+    }
+}
+
+/// Strictly allowlists ONLY SigCurve's GitHub Releases API endpoint on HTTPS port 443.
+pub fn validate_github_release_api_url(raw_url: &str) -> Result<url::Url, String> {
+    let parsed = parse_strict_https_url(raw_url, "GitHub release API")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "GitHub release API URL is missing a host".to_string())?
+        .to_ascii_lowercase();
+    if host != "api.github.com" {
+        return Err(format!(
+            "Host '{host}' is not allowed: update checks may only contact api.github.com"
+        ));
+    }
+    if parsed.path() != "/repos/jameshyojaelee/SigCurve/releases/latest" {
+        return Err(format!(
+            "Path '{}' is not allowed for SigCurve release checks",
+            parsed.path()
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Strictly allowlists ONLY SigCurve's GitHub Releases pages or official GitHub Pages download URL.
+pub fn validate_sigcurve_release_link(raw_url: &str) -> Result<url::Url, String> {
+    let parsed = parse_strict_https_url(raw_url, "SigCurve release link")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Release link is missing a host".to_string())?
+        .to_ascii_lowercase();
+    let path = parsed.path();
+
+    let is_github_releases = host == "github.com"
+        && (path == "/jameshyojaelee/SigCurve/releases"
+            || path.starts_with("/jameshyojaelee/SigCurve/releases/"));
+    let is_download_page = host == "jameshyojaelee.github.io"
+        && (path == "/SigCurve/download" || path.starts_with("/SigCurve/download/"));
+
+    if !is_github_releases && !is_download_page {
+        return Err(format!(
+            "Blocked untrusted release link '{raw_url}': only official SigCurve release and download URLs are allowed"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Normalizes and validates a SemVer release tag (e.g. `v0.2.0`, `0.3.0-rc.1+build.4`).
+pub fn normalize_release_version(raw_tag: &str) -> Result<String, String> {
+    let trimmed = raw_tag.trim();
+    if trimmed.is_empty() {
+        return Err("release tag is empty".to_string());
+    }
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    let (without_build, build_meta) = match stripped.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (stripped, None),
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((before, pre)) => (before, Some(pre)),
+        None => (without_build, None),
+    };
+
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.len() != 3
+        || core_parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u64>().is_err())
+    {
+        return Err(format!("invalid semantic version core in tag '{raw_tag}'"));
+    }
+
+    let is_valid_ident_list = |s: &str| {
+        !s.is_empty()
+            && s.split('.').all(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+
+    if let Some(pre) = prerelease {
+        if !is_valid_ident_list(pre) {
+            return Err(format!(
+                "invalid semantic version prerelease in tag '{raw_tag}'"
+            ));
+        }
+    }
+    if let Some(build) = build_meta {
+        if !is_valid_ident_list(build) {
+            return Err(format!(
+                "invalid semantic version build metadata in tag '{raw_tag}'"
+            ));
+        }
+    }
+
+    Ok(stripped.to_string())
+}
+
+fn truncate_release_notes(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    format!("{}…", truncated.trim_end())
+}
+
+/// Parses a GitHub `/releases/latest` JSON body into a validated `LatestReleaseInfo`.
+/// Untrusted or missing `html_url` values are safely replaced with `SIGCURVE_RELEASES_URL`.
+pub fn parse_github_latest_release_json(body: &str) -> Result<LatestReleaseInfo, String> {
+    let val: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid GitHub release JSON response: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Expected JSON object from GitHub releases API".to_string())?;
+
+    let tag_name = obj
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub release JSON missing 'tag_name'".to_string())?
+        .to_string();
+
+    let version = normalize_release_version(&tag_name)?;
+
+    let html_url = obj
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| validate_sigcurve_release_link(u).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| SIGCURVE_RELEASES_URL.to_string());
+
+    let published_at = obj
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let notes = obj
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|b| truncate_release_notes(b, 600))
+        .unwrap_or_default();
+
+    Ok(LatestReleaseInfo {
+        tag_name,
+        version,
+        html_url,
+        download_url: SIGCURVE_DOWNLOAD_URL.to_string(),
+        published_at,
+        notes,
+    })
+}
+
+/// Performs a native HTTPS GitHub release check with a strict 5-second timeout and no redirects.
+/// Hard-blocked immediately whenever `state.is_strict_offline()` is `true`.
+pub async fn fetch_latest_release_checked(
+    state: &IntegrationState,
+    api_url: &str,
+    current_version: &str,
+) -> Result<LatestReleaseInfo, String> {
+    if state.is_strict_offline() {
+        return Err(
+            "Strict Offline Mode is active: update checks are blocked. Disable Strict Offline Mode to check GitHub Releases."
+                .to_string(),
+        );
+    }
+
+    let validated_url = validate_github_release_api_url(api_url)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(UPDATE_CHECK_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
+
+    let user_agent = format!("SigCurve/{current_version}");
+    let mut response = client
+        .get(validated_url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "Update check timed out (5 s).".to_string()
+            } else {
+                format!("Update check request failed: {e}")
+            }
+        })?;
+
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Err("No published GitHub release found yet.".to_string());
+    }
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return Err("GitHub API rate limit reached. Try again later.".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "GitHub release check returned HTTP {}",
+            status.as_u16()
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading GitHub release response: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RELEASE_RESPONSE_BYTES {
+            return Err("GitHub release response exceeded size cap".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let body = std::str::from_utf8(&bytes)
+        .map_err(|_| "GitHub release response was not valid UTF-8".to_string())?;
+    parse_github_latest_release_json(body)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1022,6 +1301,41 @@ pub mod commands {
         execute_llm_request(&state, req).await
     }
 
+    #[tauri::command]
+    pub async fn check_latest_release(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, IntegrationState>,
+    ) -> Result<LatestReleaseInfo, String> {
+        require_main_window(&window)?;
+        fetch_latest_release_checked(&state, GITHUB_LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION"))
+            .await
+    }
+
+    #[tauri::command]
+    pub fn open_release_url(
+        window: tauri::WebviewWindow,
+        url: String,
+    ) -> Result<(), String> {
+        require_main_window(&window)?;
+        let validated = validate_sigcurve_release_link(&url)?;
+        let target = validated.as_str();
+
+        #[cfg(target_os = "macos")]
+        let spawn_res = std::process::Command::new("open").arg(target).spawn();
+
+        #[cfg(target_os = "windows")]
+        let spawn_res = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .spawn();
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let spawn_res = std::process::Command::new("xdg-open").arg(target).spawn();
+
+        spawn_res
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open browser for release link: {e}"))
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "camelCase")]
     pub struct PlatformInfo {
@@ -1157,6 +1471,8 @@ pub fn run() {
                 commands::set_strict_offline,
                 commands::notion_api_request,
                 commands::llm_api_request,
+                commands::check_latest_release,
+                commands::open_release_url,
                 commands::get_opened_files,
                 commands::read_opened_file,
                 commands::save_file_with_dialog,
@@ -1604,6 +1920,117 @@ mod tests {
         assert!(
             json.get("handoffToken").is_none(),
             "get_handoff_runtime_info must never expose raw handoffToken"
+        );
+    }
+
+    #[test]
+    fn validates_github_release_api_and_sigcurve_release_links_strictly() {
+        // GitHub API endpoint allowlist
+        assert!(validate_github_release_api_url(GITHUB_LATEST_RELEASE_URL).is_ok());
+        assert!(validate_github_release_api_url(
+            "https://api.github.com:443/repos/jameshyojaelee/SigCurve/releases/latest"
+        )
+        .is_ok());
+        for bad_api in [
+            "http://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest",
+            "https://api.github.com:8443/repos/jameshyojaelee/SigCurve/releases/latest",
+            "https://user:pass@api.github.com/repos/jameshyojaelee/SigCurve/releases/latest",
+            "https://api.github.com/repos/other/repo/releases/latest",
+            "https://evil.example.com/repos/jameshyojaelee/SigCurve/releases/latest",
+            "https://api.github.com.evil.com/repos/jameshyojaelee/SigCurve/releases/latest",
+            "",
+        ] {
+            assert!(
+                validate_github_release_api_url(bad_api).is_err(),
+                "must reject untrusted release API URL: {bad_api}"
+            );
+        }
+
+        // Release & download page link allowlist
+        assert!(validate_sigcurve_release_link(SIGCURVE_DOWNLOAD_URL).is_ok());
+        assert!(validate_sigcurve_release_link(SIGCURVE_RELEASES_URL).is_ok());
+        assert!(validate_sigcurve_release_link(
+            "https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0"
+        )
+        .is_ok());
+        for bad_link in [
+            "http://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0",
+            "https://github.com/other/SigCurve/releases/tag/v0.3.0",
+            "https://github.com.evil.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0",
+            "https://evil.example.com/download.dmg",
+            "javascript:alert(1)",
+            "https://jameshyojaelee.github.io:8443/SigCurve/download/",
+            "https://user@jameshyojaelee.github.io/SigCurve/download/",
+        ] {
+            assert!(
+                validate_sigcurve_release_link(bad_link).is_err(),
+                "must reject untrusted release link: {bad_link}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_github_release_payload_and_normalizes_semver_tags() {
+        assert_eq!(normalize_release_version("v0.2.0").unwrap(), "0.2.0");
+        assert_eq!(normalize_release_version("V0.3.1-rc.2+build.9").unwrap(), "0.3.1-rc.2+build.9");
+        assert_eq!(normalize_release_version("0.2.1").unwrap(), "0.2.1");
+
+        for invalid in ["", "v0.2", "latest", "v1.2.3-", "v1.2.3+", "v-1.0.0", "0.2.0/evil"] {
+            assert!(
+                normalize_release_version(invalid).is_err(),
+                "must reject invalid semver tag: {invalid}"
+            );
+        }
+
+        let valid_json = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0",
+            "published_at": "2026-04-01T12:00:00Z",
+            "body": "Added native updater and improved curve fitting."
+        }"#;
+        let parsed = parse_github_latest_release_json(valid_json).unwrap();
+        assert_eq!(parsed.tag_name, "v0.3.0");
+        assert_eq!(parsed.version, "0.3.0");
+        assert_eq!(
+            parsed.html_url,
+            "https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0"
+        );
+        assert_eq!(parsed.download_url, SIGCURVE_DOWNLOAD_URL);
+        assert_eq!(parsed.published_at.as_deref(), Some("2026-04-01T12:00:00Z"));
+        assert!(parsed.notes.contains("improved curve fitting"));
+
+        // Verify camelCase serialization matches TypeScript DesktopReleaseInfo contract
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["tagName"], "v0.3.0");
+        assert_eq!(serialized["version"], "0.3.0");
+        assert_eq!(serialized["downloadUrl"], SIGCURVE_DOWNLOAD_URL);
+        assert!(serialized.get("htmlUrl").is_some());
+        assert!(serialized.get("publishedAt").is_some());
+
+        // Malicious html_url must fall back to canonical SIGCURVE_RELEASES_URL
+        let spoofed_json = r#"{
+            "tag_name": "v0.3.1",
+            "html_url": "https://evil.example.com/phishing",
+            "body": ""
+        }"#;
+        let sanitized = parse_github_latest_release_json(spoofed_json).unwrap();
+        assert_eq!(sanitized.html_url, SIGCURVE_RELEASES_URL);
+
+        // Missing or invalid tag_name errors cleanly
+        assert!(parse_github_latest_release_json(r#"{"html_url":"https://github.com/jameshyojaelee/SigCurve/releases"}"#).is_err());
+        assert!(parse_github_latest_release_json(r#"{"tag_name":"not-semver"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_latest_release_is_hard_blocked_in_strict_offline_mode() {
+        let state = IntegrationState::new();
+        assert!(state.is_strict_offline());
+        let err = fetch_latest_release_checked(&state, GITHUB_LATEST_RELEASE_URL, "0.2.0")
+            .await
+            .expect_err("strict offline mode must immediately block release checks");
+        assert!(
+            err.to_ascii_lowercase().contains("strict offline"),
+            "expected strict offline error, got: {err}"
         );
     }
 }

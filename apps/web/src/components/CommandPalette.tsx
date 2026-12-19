@@ -744,6 +744,20 @@ export function CommandPalette({
         run: () => s.setActiveModal('help-guide'),
       },
       {
+        id: 'tool-check-updates',
+        group: 'Tools & Export',
+        label: 'Check for Updates',
+        subtitle: `Current version v${s.appVersion} · GitHub Releases (respects Strict Offline Mode)`,
+        icon: 'download',
+        keywords: 'update release version upgrade download github offline',
+        run: () => {
+          s.setActiveModal('help-guide');
+          if (!s.strictOffline) {
+            void s.checkForUpdatesNow();
+          }
+        },
+      },
+      {
         id: 'tool-critique-figure',
         group: 'Tools & Export',
         label: 'Critique & Auto-Fix Figure',

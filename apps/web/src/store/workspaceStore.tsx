@@ -57,12 +57,26 @@ import {
 } from '@sigcurve/stat-data';
 import { computeClient } from '../workers/computeClient';
 import {
+  checkLatestReleaseDesktop,
   getStrictOffline,
   isDesktopRuntime,
+  openReleaseUrlDesktop,
   readOpenedDesktopFile,
   setStrictOffline as setDesktopStrictOffline,
   watchDesktopOpenedFiles,
 } from './desktopBridge';
+import {
+  checkForUpdates,
+  isUpdateDismissed,
+  readCheckUpdatesOnStartup,
+  readDismissedUpdateVersion,
+  SIGCURVE_APP_VERSION,
+  writeCheckUpdatesOnStartup,
+  writeDismissedUpdateVersion,
+  type ReleaseInfo,
+  type UpdateCheckResult,
+  type UpdateCheckStatus,
+} from './updateChecker';
 import { buildStudioFixture, STUDIO_FIXTURES } from './fixtures';
 import {
   buildWorkspaceFromPreview,
@@ -175,6 +189,7 @@ const STORAGE_FONT_KEY = 'sigcurve:font-preset';
 const STORAGE_INSPECTOR_KEY = 'sigcurve:inspector-open:v1';
 const STORAGE_SPLIT_VIEW_KEY = 'sigcurve:split-view:v1';
 const STORAGE_SPLIT_RATIO_KEY = 'sigcurve:split-ratio:v1';
+const STORAGE_STRICT_OFFLINE_KEY = 'sigcurve:strict-offline:v1';
 const MAX_UNDO_HISTORY = 80;
 const MAX_AGENT_FEED = 25;
 
@@ -1411,6 +1426,18 @@ export interface StudioContextValue {
   isDesktop: boolean;
   strictOffline: boolean;
   toggleStrictOffline: (next: boolean) => Promise<void>;
+  appVersion: string;
+  updateStatus: UpdateCheckStatus;
+  availableRelease: ReleaseInfo | null;
+  updateError: string | null;
+  updateLastCheckedAt: string | null;
+  checkUpdatesOnStartup: boolean;
+  dismissedUpdateVersion: string | null;
+  hasVisibleUpdateBanner: boolean;
+  setCheckUpdatesOnStartup: (enabled: boolean) => void;
+  checkForUpdatesNow: () => Promise<UpdateCheckResult>;
+  dismissUpdateVersion: (version: string) => void;
+  openUpdateUrl: (url: string) => Promise<void>;
   wsStatus: WsSyncState;
   wsLogs: readonly WsSyncLogEntry[];
   reconnectWs: () => void;
@@ -1708,7 +1735,21 @@ export function StudioProvider({
   const agentFeedSeqRef = useRef<number>(0);
 
   const isDesktop = isDesktopRuntime();
-  const [strictOffline, setStrictOfflineState] = useState<boolean>(true);
+  const [strictOffline, setStrictOfflineState] = useState<boolean>(() =>
+    isDesktop ? true : readStorage(STORAGE_STRICT_OFFLINE_KEY) === 'true',
+  );
+  const [desktopOfflineHydrated, setDesktopOfflineHydrated] = useState<boolean>(() => !isDesktop);
+  const [updateStatus, setUpdateStatus] = useState<UpdateCheckStatus>('idle');
+  const [availableRelease, setAvailableRelease] = useState<ReleaseInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateLastCheckedAt, setUpdateLastCheckedAt] = useState<string | null>(null);
+  const [checkUpdatesOnStartup, setCheckUpdatesOnStartupState] = useState<boolean>(() =>
+    readCheckUpdatesOnStartup(),
+  );
+  const [dismissedUpdateVersion, setDismissedUpdateVersionState] = useState<string | null>(() =>
+    readDismissedUpdateVersion(),
+  );
+  const startupUpdateCheckedRef = useRef(false);
   const [wsStatus, setWsStatus] = useState<WsSyncState>('disconnected');
   const [wsLogs, setWsLogs] = useState<WsSyncLogEntry[]>([]);
   const wsClientRef = useRef<SigCurveWsSyncClient | null>(null);
@@ -1963,8 +2004,13 @@ export function StudioProvider({
   useEffect(() => {
     if (!isDesktop) return;
     void getStrictOffline()
-      .then((val) => setStrictOfflineState(val))
-      .catch(() => {});
+      .then((val) => {
+        setStrictOfflineState(val);
+        setDesktopOfflineHydrated(true);
+      })
+      .catch(() => {
+        setDesktopOfflineHydrated(true);
+      });
 
     return watchDesktopOpenedFiles(
       (entries) => {
@@ -3306,13 +3352,103 @@ export function StudioProvider({
 
   const toggleStrictOffline = useCallback(
     async (next: boolean) => {
-      if (!isDesktop) return;
-      const val = await setDesktopStrictOffline(next);
-      setStrictOfflineState(val);
-      notify(val ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled (Notion API allowed)');
+      if (isDesktop) {
+        const val = await setDesktopStrictOffline(next);
+        setStrictOfflineState(val);
+        if (val) {
+          setUpdateStatus((prev) => (prev === 'checking' ? 'offline' : prev));
+        }
+        notify(val ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled (allowlisted HTTPS enabled)');
+        return;
+      }
+      setStrictOfflineState(next);
+      writeStorage(STORAGE_STRICT_OFFLINE_KEY, next ? 'true' : 'false');
+      if (next) {
+        setUpdateStatus((prev) => (prev === 'checking' ? 'offline' : prev));
+      }
+      notify(next ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled');
     },
     [isDesktop, notify],
   );
+
+  const setCheckUpdatesOnStartup = useCallback((enabled: boolean) => {
+    setCheckUpdatesOnStartupState(enabled);
+    writeCheckUpdatesOnStartup(enabled);
+  }, []);
+
+  const dismissUpdateVersion = useCallback((version: string) => {
+    writeDismissedUpdateVersion(version);
+    setDismissedUpdateVersionState(version);
+  }, []);
+
+  const checkForUpdatesNow = useCallback(async (): Promise<UpdateCheckResult> => {
+    if (strictOffline) {
+      setUpdateStatus('offline');
+      setUpdateError(null);
+      return {
+        status: 'offline',
+        currentVersion: SIGCURVE_APP_VERSION,
+      };
+    }
+
+    setUpdateStatus('checking');
+    setUpdateError(null);
+
+    const res = await checkForUpdates({
+      currentVersion: SIGCURVE_APP_VERSION,
+      strictOffline: false,
+      isDesktop,
+      invokeDesktopCheck: isDesktop ? checkLatestReleaseDesktop : undefined,
+    });
+
+    setUpdateStatus(res.status);
+    setUpdateLastCheckedAt(res.checkedAt ?? null);
+    if (res.release) {
+      setAvailableRelease(res.release);
+    }
+    setUpdateError(res.error ?? null);
+    return res;
+  }, [isDesktop, strictOffline]);
+
+  const openUpdateUrl = useCallback(
+    async (url: string) => {
+      if (isDesktop) {
+        try {
+          await openReleaseUrlDesktop(url);
+          return;
+        } catch (err) {
+          notify(
+            `Could not open release link: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [isDesktop, notify],
+  );
+
+  // Opt-in startup update check ONLY (strictly zero background requests by default)
+  useEffect(() => {
+    if (
+      !desktopOfflineHydrated ||
+      !checkUpdatesOnStartup ||
+      strictOffline ||
+      isNotionEmbedMode() ||
+      startupUpdateCheckedRef.current
+    ) {
+      return;
+    }
+    startupUpdateCheckedRef.current = true;
+    void checkForUpdatesNow();
+  }, [desktopOfflineHydrated, checkUpdatesOnStartup, strictOffline, checkForUpdatesNow]);
+
+  const hasVisibleUpdateBanner =
+    updateStatus === 'update-available' &&
+    availableRelease !== null &&
+    !isUpdateDismissed(availableRelease.version, dismissedUpdateVersion);
 
   const dismissGuardrail = useCallback((id: string) => {
     setDismissedGuardrails((prev) => {
@@ -3653,6 +3789,18 @@ export function StudioProvider({
       isDesktop,
       strictOffline,
       toggleStrictOffline,
+      appVersion: SIGCURVE_APP_VERSION,
+      updateStatus,
+      availableRelease,
+      updateError,
+      updateLastCheckedAt,
+      checkUpdatesOnStartup,
+      dismissedUpdateVersion,
+      hasVisibleUpdateBanner,
+      setCheckUpdatesOnStartup,
+      checkForUpdatesNow,
+      dismissUpdateVersion,
+      openUpdateUrl,
       wsStatus,
       wsLogs,
       reconnectWs,
@@ -3752,6 +3900,17 @@ export function StudioProvider({
       isDesktop,
       strictOffline,
       toggleStrictOffline,
+      updateStatus,
+      availableRelease,
+      updateError,
+      updateLastCheckedAt,
+      checkUpdatesOnStartup,
+      dismissedUpdateVersion,
+      hasVisibleUpdateBanner,
+      setCheckUpdatesOnStartup,
+      checkForUpdatesNow,
+      dismissUpdateVersion,
+      openUpdateUrl,
       wsStatus,
       wsLogs,
       reconnectWs,

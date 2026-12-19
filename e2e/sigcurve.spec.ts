@@ -3066,3 +3066,78 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
     await expect(modal).toBeHidden();
   });
 });
+
+// ============================================================================
+// 25. Privacy-Respecting GitHub Release Update Checker (Zero-Background + Offline Guard)
+// ============================================================================
+
+test.describe('25. GitHub Release Update Checker', () => {
+  test('makes zero background requests on launch, respects Strict Offline Mode, and shows dismissible Update pill', async ({
+    page,
+  }) => {
+    let releaseApiCalls = 0;
+    await page.route(
+      'https://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest',
+      async (route) => {
+        releaseApiCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            tag_name: 'v0.3.0',
+            html_url: 'https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0',
+            published_at: '2026-04-15T12:00:00Z',
+            body: 'New pharmacology curves and desktop refinements.',
+          }),
+        });
+      },
+    );
+
+    await page.goto('/');
+    await expect(page.getByTestId('sigcurve-studio')).toBeVisible();
+    await waitForDagSettled(page);
+
+    // Zero background calls by default, and no update pill on launch
+    expect(releaseApiCalls).toBe(0);
+    await expect(page.getByTestId('toolbar-update-pill')).toHaveCount(0);
+
+    // Open Help & Updates modal
+    await page.getByTestId('toolbar-help-btn').click();
+    const guide = page.getByTestId('help-guide-modal');
+    await expect(guide).toBeVisible();
+    await expect(guide.getByTestId('app-version-badge')).toHaveText('v0.2.0');
+    await expect(guide.getByTestId('startup-update-toggle')).not.toBeChecked();
+
+    // Enable Strict Offline Mode -> button disabled, status says Offline mode active, 0 API calls
+    await guide.getByTestId('updates-strict-offline-toggle').check();
+    await expect(guide.getByTestId('update-status-badge')).toHaveText('Offline mode active');
+    await expect(guide.getByTestId('check-updates-btn')).toBeDisabled();
+    expect(releaseApiCalls).toBe(0);
+
+    // Disable Strict Offline Mode -> manual check detects v0.3.0
+    await guide.getByTestId('updates-strict-offline-toggle').uncheck();
+    await expect(guide.getByTestId('check-updates-btn')).toBeEnabled();
+    await guide.getByTestId('check-updates-btn').click();
+
+    await expect(guide.getByTestId('update-status-badge')).toHaveText('v0.3.0 available');
+    expect(releaseApiCalls).toBe(1);
+
+    const downloadLink = guide.getByTestId('update-download-link');
+    await expect(downloadLink).toBeVisible();
+    await expect(downloadLink).toHaveAttribute(
+      'href',
+      'https://jameshyojaelee.github.io/SigCurve/download/',
+    );
+    await expect(downloadLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    await page.keyboard.press('Escape');
+    await expect(guide).toBeHidden();
+
+    // Compact non-intrusive Update pill appears in TopToolbar and is dismissible per version
+    const pill = page.getByTestId('toolbar-update-pill');
+    await expect(pill).toBeVisible();
+    await expect(pill.getByTestId('toolbar-update-link')).toContainText('Update v0.3.0');
+    await pill.getByTestId('toolbar-update-dismiss').click();
+    await expect(pill).toHaveCount(0);
+  });
+});
