@@ -1367,4 +1367,81 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
 
     expect(received.some((m) => m.type === 'workspace:update')).toBe(true);
   });
+
+  it('attaches methodSignature provenance to MCP analysis tools and SHA-256 certificate digest to run_self_test', async () => {
+    const root = makeTempDir('sigcurve-mcp-provenance-');
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+
+    // 1. fit_curve returns methodSignature on top-level and inside result
+    const fitRes = await engine.executeTool('fit_curve', {
+      equationId: 'log_inhibitor_4pl',
+      ciMethod: 'profile_likelihood',
+    });
+    expect(fitRes.isError).toBeUndefined();
+    const fitJson = JSON.parse(String(fitRes.content[0]!.text));
+    expect(fitJson.methodSignature).toBeDefined();
+    expect(fitJson.result.methodSignature).toBeDefined();
+    expect(typeof fitJson.methodSignature.algorithmId).toBe('string');
+    expect(typeof fitJson.methodSignature.formulaSummary).toBe('string');
+    expect(typeof fitJson.methodSignature.citation).toBe('string');
+    expect(typeof fitJson.methodSignature.rEquivalent).toBe('string');
+    expect(typeof fitJson.methodSignature.pythonEquivalent).toBe('string');
+    expect(Array.isArray(fitJson.methodSignature.knownDivergences)).toBe(true);
+
+    // 2. compare_models returns methodSignature
+    const cmpRes = await engine.executeTool('compare_models', {
+      nullEquationId: 'log_inhibitor_3pl',
+      altEquationId: 'log_inhibitor_4pl',
+    });
+    expect(cmpRes.isError).toBeUndefined();
+    const cmpJson = JSON.parse(String(cmpRes.content[0]!.text));
+    expect(cmpJson.methodSignature?.algorithmId).toBe('nlreg_model_compare');
+
+    // 3. Column table analyses (descriptive, assumptions, outliers, hypothesis test, ANOVA, auto_analyze_study)
+    await engine.executeTool('create_table', {
+      id: 'tbl-prov-col',
+      name: 'Provenance Test',
+      kind: 'column',
+      columns: [
+        { id: 'g1', name: 'Ctrl', values: [10.2, 11.1, 9.8, 10.6, 10.9, 10.4] },
+        { id: 'g2', name: 'Trt', values: [16.4, 17.2, 15.9, 16.8, 17.5, 16.1] },
+      ],
+    });
+
+    const descRes = await engine.executeTool('run_descriptive', { sourceId: 'tbl-prov-col' });
+    expect(JSON.parse(String(descRes.content[0]!.text)).methodSignature?.algorithmId).toBe('descriptive');
+
+    const outlRes = await engine.executeTool('detect_outliers', { sourceId: 'tbl-prov-col', method: 'rout' });
+    const outlJson = JSON.parse(String(outlRes.content[0]!.text));
+    expect(outlJson.methodSignature?.algorithmId).toBe('rout_outliers');
+    expect(outlJson.result.methodSignature?.algorithmId).toBe('rout_outliers');
+
+    const htestRes = await engine.executeTool('run_hypothesis_test', {
+      sourceId: 'tbl-prov-col',
+      kind: 'two_sample_test',
+      method: 'welch_t',
+      groupAId: 'g1',
+      groupBId: 'g2',
+    });
+    const htestJson = JSON.parse(String(htestRes.content[0]!.text));
+    expect(htestJson.methodSignature?.algorithmId).toBe('welch_t');
+    expect(htestJson.result.methodSignature?.algorithmId).toBe('welch_t');
+
+    const autoRes = await engine.executeTool('auto_analyze_study', {
+      tableId: 'tbl-prov-col',
+      apply: false,
+    });
+    const autoJson = JSON.parse(String(autoRes.content[0]!.text));
+    expect(autoJson.methodSignature).toBeDefined();
+    expect(autoJson.evaluatedResult.methodSignature).toBeDefined();
+
+    // 4. run_self_test includes algorithmRegistryCount, certificateSchema, and deterministic 64-hex sha256
+    const stRes = await engine.executeTool('run_self_test', {});
+    expect(stRes.isError).toBeUndefined();
+    const stJson = JSON.parse(String(stRes.content[0]!.text));
+    expect(stJson.passed).toBe(true);
+    expect(stJson.certificateSchema).toBe('sigcurve-validation-certificate-v1');
+    expect(stJson.algorithmRegistryCount).toBeGreaterThanOrEqual(25);
+    expect(stJson.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
 });

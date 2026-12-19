@@ -2160,6 +2160,19 @@ button.sc-magic-pill:hover:not(:disabled) {
   gap: 16px;
 }
 
+.sc-analysis-body > * {
+  flex-shrink: 0;
+}
+
+.sc-analysis-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .sc-card {
   background: var(--elev);
   border: 1px solid var(--edge);
@@ -3949,4 +3962,288 @@ button.sc-magic-pill:hover:not(:disabled) {
   justify-content: center;
   padding: var(--space-5);
   gap: var(--space-4);
+}
+
+/* ============================================================================
+ * Algorithm Provenance Pill, Disclosure Panel & Verify Math Registry
+ * Zero external URLs, Light Paper + Dark Graphite contrast, 0 overflow.
+ * ============================================================================ */
+
+.sc-provenance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  box-shadow: var(--shadow-sm);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.sc-provenance-pill:hover {
+  border-color: var(--control);
+  background: var(--hover-bg);
+  color: var(--ink);
+}
+
+.sc-provenance-pill[aria-expanded='true'] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--active);
+  color: var(--accent);
+}
+
+.sc-provenance-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-provenance-pill-sep {
+  color: var(--control);
+}
+
+.sc-provenance-pill-status {
+  color: var(--mute);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-provenance-pill[aria-expanded='true'] .sc-provenance-pill-status {
+  color: var(--accent);
+}
+
+.sc-provenance-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--control);
+}
+
+.sc-provenance-dot.exact {
+  background: var(--success);
+}
+
+.sc-provenance-dot.documented_variant {
+  background: var(--accent);
+}
+
+.sc-provenance-dot.sigcurve_enhanced {
+  background: var(--fit);
+}
+
+.sc-provenance-panel {
+  flex-shrink: 0;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+  background: var(--elev);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  min-width: 0;
+  animation: sc-view-enter var(--dur-fast) var(--ease-spring) both;
+}
+
+.sc-provenance-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sc-provenance-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sc-provenance-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+@media (max-width: 960px) {
+  .sc-provenance-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.sc-provenance-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sc-provenance-k {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--mute);
+}
+
+.sc-provenance-v {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.sc-provenance-code-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sc-provenance-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.sc-provenance-note {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.sc-provenance-divergences {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning-line);
+  background: var(--warning-bg);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.sc-provenance-divergences-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber);
+}
+
+.sc-provenance-divergences-list {
+  margin: 4px 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--ink);
+}
+
+.sc-verify-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.sc-verify-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 380px;
+}
+
+.sc-verify-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--mute);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.sc-verify-search-input {
+  width: 100%;
+  min-width: 0;
+  padding-left: 28px;
+}
+
+.sc-verify-sha-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--elev);
+  color: var(--mute);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-registry-table td {
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.sc-registry-row {
+  cursor: pointer;
+}
+
+.sc-registry-row[aria-expanded='true'] {
+  background: var(--subtle-bg);
+}
+
+.sc-registry-detail-row td {
+  background: var(--panel);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--edge);
 }

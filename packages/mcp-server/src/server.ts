@@ -20,8 +20,11 @@ import {
   evaluateWorkspace,
   fitNonlinear,
   generateWorkspaceMethodsSection,
+  getAlgorithmSignature,
   getEffectiveCellValue,
+  getMethodSignatureForAnalysis,
   interpolateUnknowns,
+  listAlgorithmRegistry,
   listEquations,
   proposeFigureCritique,
   runScientificSelfTest,
@@ -41,6 +44,7 @@ import {
   type JournalPresetId,
   type LayoutPanel,
   type LayoutSpec,
+  type MethodSignature,
   type NonlinearRegressionResult,
   type NonlinearRegressionSpec,
   type PaletteId,
@@ -722,7 +726,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'run_self_test',
     description:
-      'Run SigCurve deterministic NIST StRD + R/SciPy golden numerical verification battery directly on the active engine.',
+      'Run SigCurve deterministic NIST StRD + R/SciPy golden numerical verification battery directly on the active engine, returning algorithmRegistryCount and a deterministic SHA-256 validation certificate digest.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2138,6 +2142,11 @@ export class SigCurveMcpEngine {
           },
         };
         const result = evaluateAnalysisNode(node, table);
+        const methodSignature =
+          result.methodSignature ?? getMethodSignatureForAnalysis(node.spec, result);
+        const enrichedResult: AnalysisResult = result.methodSignature
+          ? result
+          : { ...result, methodSignature };
         let excludedCount = 0;
         if (Boolean(args.autoExclude) && result.kind === 'outliers') {
           const rawTable = this.workspace.tables.find((t) => t.id === table.id);
@@ -2175,7 +2184,7 @@ export class SigCurveMcpEngine {
             }
           }
         }
-        return { result, autoExcludedCount: excludedCount };
+        return { methodSignature, result: enrichedResult, autoExcludedCount: excludedCount };
       }
 
       case 'run_hypothesis_test': {
@@ -2434,7 +2443,13 @@ export class SigCurveMcpEngine {
           method: args.method as 'extra_ss_f' | 'aicc' | undefined,
           alpha: typeof args.alpha === 'number' ? args.alpha : 0.05,
         });
-        return { comparison: cmp, nullFit: { equation: nullEq, rSquared: fitNull.rSquared, aicc: fitNull.aicc }, altFit: { equation: altEq, rSquared: fitAlt.rSquared, aicc: fitAlt.aicc } };
+        const methodSignature = getAlgorithmSignature('nlreg_model_compare');
+        return {
+          ...(methodSignature ? { methodSignature } : {}),
+          comparison: cmp,
+          nullFit: { equation: nullEq, rSquared: fitNull.rSquared, aicc: fitNull.aicc },
+          altFit: { equation: altEq, rSquared: fitAlt.rSquared, aicc: fitAlt.aicc },
+        };
       }
 
       case 'interpolate_unknowns': {
@@ -2751,12 +2766,13 @@ export class SigCurveMcpEngine {
             ? { includeExtendedStats: args.includeExtendedStats }
             : {}),
         });
+        let effectiveReport = report;
         if (Array.isArray(args.categories) && args.categories.length > 0) {
           const allowed = new Set(args.categories.map((c) => String(c)));
           const checks = report.checks.filter((c) => allowed.has(c.category));
           const passedChecks = checks.filter((c) => c.passed).length;
           const failedChecks = checks.length - passedChecks;
-          return {
+          effectiveReport = {
             ...report,
             checks,
             totalChecks: checks.length,
@@ -2765,7 +2781,39 @@ export class SigCurveMcpEngine {
             passed: failedChecks === 0 && checks.length > 0,
           };
         }
-        return report;
+        const algorithmRegistry = listAlgorithmRegistry();
+        const certPayload = {
+          schema: 'sigcurve-validation-certificate-v1' as const,
+          engineName: effectiveReport.engineName,
+          engineVersion: effectiveReport.engineVersion || SERVER_VERSION,
+          schemaVersion: effectiveReport.schemaVersion,
+          generatedAt: effectiveReport.timestamp,
+          status: effectiveReport.passed ? 'PASS' : 'FAIL',
+          summary: {
+            passed: effectiveReport.passedChecks,
+            failed: effectiveReport.failedChecks,
+            total: effectiveReport.totalChecks,
+            passRate:
+              effectiveReport.totalChecks > 0
+                ? effectiveReport.passedChecks / effectiveReport.totalChecks
+                : 0,
+            allPassed: effectiveReport.passed,
+            elapsedMs: effectiveReport.totalElapsedMs,
+            algorithmRegistryCount: algorithmRegistry.length,
+          },
+          checks: effectiveReport.checks,
+          algorithmRegistry,
+        };
+        const sha256 = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(certPayload), 'utf8')
+          .digest('hex');
+        return {
+          ...effectiveReport,
+          certificateSchema: certPayload.schema,
+          algorithmRegistryCount: algorithmRegistry.length,
+          sha256,
+        };
       }
 
       case 'notion_publish': {
@@ -2871,10 +2919,18 @@ export class SigCurveMcpEngine {
         }
 
         const { applyToWorkspace: _applyFn, ...serializable } = analysis;
+        const methodSignature =
+          analysis.evaluatedResult.methodSignature ??
+          getMethodSignatureForAnalysis(analysis.chosenSpec, analysis.evaluatedResult);
+        const enrichedAutoResult: AnalysisResult = analysis.evaluatedResult.methodSignature
+          ? analysis.evaluatedResult
+          : { ...analysis.evaluatedResult, methodSignature };
         return {
           ok: true,
           applied: apply,
+          methodSignature,
           ...serializable,
+          evaluatedResult: enrichedAutoResult,
         };
       }
 
@@ -3639,7 +3695,7 @@ export class SigCurveMcpEngine {
     save: boolean,
     explicitId?: string,
     toolName?: SigCurveToolName,
-  ): { analysisId?: string; sourceId: string; result: AnalysisResult } {
+  ): { analysisId?: string; sourceId: string; methodSignature: MethodSignature; result: AnalysisResult } {
     const table = this.resolveSourceTable(sourceId);
     const id = explicitId ?? `an-${spec.kind}-${crypto.randomBytes(3).toString('hex')}`;
     const node: AnalysisNode = {
@@ -3663,6 +3719,11 @@ export class SigCurveMcpEngine {
         this.recompute();
         throw new Error(evalRes.errors[id] ?? `Analysis "${id}" produced no result`);
       }
+      const methodSignature =
+        result.methodSignature ?? getMethodSignatureForAnalysis(spec, result);
+      const enrichedResult: AnalysisResult = result.methodSignature
+        ? result
+        : { ...result, methodSignature };
       const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}"`;
       this.appendProvenance('run_analysis', summary, id);
       const actorTool: SigCurveToolName = toolName ?? inferAnalysisToolName(spec.kind);
@@ -3675,11 +3736,16 @@ export class SigCurveMcpEngine {
         workspace: this.workspace,
       });
       this.emitAgentActivity(actorTool, summary, { tableId: table.id });
-      return { analysisId: id, sourceId: table.id, result };
+      return { analysisId: id, sourceId: table.id, methodSignature, result: enrichedResult };
     }
 
     const result = evaluateAnalysisNode(node, table);
-    return { sourceId: table.id, result };
+    const methodSignature =
+      result.methodSignature ?? getMethodSignatureForAnalysis(spec, result);
+    const enrichedResult: AnalysisResult = result.methodSignature
+      ? result
+      : { ...result, methodSignature };
+    return { sourceId: table.id, methodSignature, result: enrichedResult };
   }
 }
 

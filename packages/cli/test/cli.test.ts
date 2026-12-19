@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -752,6 +753,79 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
 
       await expect(execCli(['git-init', repoDir, '--json'])).rejects.toThrow(/symbolic link/i);
       expect(fs.readFileSync(path.join(outside, 'config'), 'utf8')).not.toContain('[diff "sigcurve"]');
+    }
+  });
+
+  it('exports SHA-256 GxP validation certificate (--certificate) and runs live Python/R parity cross-check (--parity)', async () => {
+    const dir = makeTempDir('sigcurve-cli-verify-');
+    const certPath = path.join(dir, 'sigcurve-validation-certificate.json');
+
+    // 1. verify --certificate <path> --json
+    const certRes = await execCli(['verify', '--certificate', certPath, '--json']);
+    expect(certRes.code).toBe(EXIT_OK);
+    const certOut = JSON.parse(certRes.stdout);
+    expect(certOut.passed).toBe(true);
+    expect(certOut.certificateSchema).toBe('sigcurve-validation-certificate-v1');
+    expect(certOut.certificatePath).toBe(path.resolve(certPath));
+    expect(certOut.algorithmRegistryCount).toBeGreaterThanOrEqual(25);
+    expect(certOut.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    expect(fs.existsSync(certPath)).toBe(true);
+    const certDoc = JSON.parse(fs.readFileSync(certPath, 'utf8'));
+    expect(certDoc.schema).toBe('sigcurve-validation-certificate-v1');
+    expect(certDoc.engineVersion).toBe('0.2.0');
+    expect(typeof certDoc.generatedAt).toBe('string');
+    expect(certDoc.summary.passed).toBe(certDoc.summary.total);
+    expect(certDoc.summary.passRate).toBe(1);
+    expect(certDoc.checks.length).toBeGreaterThanOrEqual(45);
+    expect(certDoc.algorithmRegistry.length).toBeGreaterThanOrEqual(25);
+    expect(certDoc.sha256).toBe(certOut.sha256);
+
+    // Independently verify SHA-256 over canonical payload (exact certificate without sha256)
+    const { sha256, ...canonicalPayload } = certDoc;
+    const recomputed = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(canonicalPayload), 'utf8')
+      .digest('hex');
+    expect(sha256).toBe(recomputed);
+
+    // 2. verify --parity --json (live Python/R cross-check on built-in reference workspaces)
+    const parityRes = await execCli(['verify', '--parity', '--json']);
+    expect(parityRes.code).toBe(EXIT_OK);
+    const parityJson = JSON.parse(parityRes.stdout);
+    expect(parityJson.passed).toBe(true);
+    expect(parityJson.parity).toBeDefined();
+    expect(parityJson.parity.passed).toBe(true);
+    expect(parityJson.parity.checks.length).toBeGreaterThanOrEqual(10);
+    for (const chk of parityJson.parity.checks) {
+      expect(Number.isFinite(chk.sigcurve)).toBe(true);
+      expect(['pass', 'skipped']).toContain(chk.python.status);
+      expect(['pass', 'skipped']).toContain(chk.r.status);
+      expect(chk.passed).toBe(true);
+    }
+
+    // Also verify human output renders cleanly
+    const parityHuman = await execCli(['verify', '--parity']);
+    expect(parityHuman.code).toBe(EXIT_OK);
+    expect(parityHuman.stdout).toContain('Live External Parity Cross-Check: PASS');
+
+    // 3. Graceful skip behavior when external runtimes are unavailable
+    const prevPy = process.env.SIGCURVE_PYTHON;
+    const prevR = process.env.SIGCURVE_RSCRIPT;
+    process.env.SIGCURVE_PYTHON = 'none';
+    process.env.SIGCURVE_RSCRIPT = 'none';
+    try {
+      const skippedRes = await execCli(['verify', '--parity', '--json']);
+      expect(skippedRes.code).toBe(EXIT_OK);
+      const skippedJson = JSON.parse(skippedRes.stdout);
+      expect(skippedJson.parity.passed).toBe(true);
+      expect(skippedJson.parity.engines.python.status).toBe('skipped');
+      expect(skippedJson.parity.engines.r.status).toBe('skipped');
+    } finally {
+      if (prevPy === undefined) delete process.env.SIGCURVE_PYTHON;
+      else process.env.SIGCURVE_PYTHON = prevPy;
+      if (prevR === undefined) delete process.env.SIGCURVE_RSCRIPT;
+      else process.env.SIGCURVE_RSCRIPT = prevR;
     }
   });
 });

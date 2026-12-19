@@ -349,6 +349,7 @@ export function computeProfileLikelihoodCIs(
       val: number,
       warmStart: Float64Array,
       maxIter = 120,
+      altWarmStart?: Float64Array,
     ): ProfileEvalOutcome => {
       if (!Number.isFinite(val)) {
         return { ss: Infinity, nuisance: warmStart, ok: false };
@@ -401,25 +402,46 @@ export function computeProfileLikelihoodCIs(
           }
         : undefined;
 
-      const problem: RawLMProblem = {
+      const makeProblem = (seed: Float64Array): RawLMProblem => ({
         nObs: n,
         nFree: nNuisance,
-        initialFree: warmStart,
+        initialFree: seed,
         lowerBounds: nuisanceLB,
         upperBounds: nuisanceUB,
         baseWeights: weights,
         evalResiduals,
         ...(evalJacobian ? { evalJacobian } : {}),
-      };
+      });
 
-      let sol = runLevenbergMarquardt(problem, weights, maxIter, 1e-11);
-      // Fallback to bestNuisance if warm-start failed or hit a bad region
-      if (!Number.isFinite(sol.ssWeighted)) {
-        const fallbackProb: RawLMProblem = {
-          ...problem,
-          initialFree: bestNuisance,
-        };
-        sol = runLevenbergMarquardt(fallbackProb, weights, maxIter, 1e-11);
+      let sol = runLevenbergMarquardt(makeProblem(warmStart), weights, maxIter, 1e-11);
+
+      // Guard against poisoned warm-starts getting trapped in a higher local basin:
+      // whenever primary solve is non-finite, did not converge, or approaches/exceeds ssTarget,
+      // also solve from `altWarmStart` (if distinct) and `bestNuisance`, keeping the strictly lowest SSR.
+      const needsFallbackCheck =
+        !Number.isFinite(sol.ssWeighted) ||
+        !sol.converged ||
+        sol.ssWeighted >= ssTarget * 0.9;
+
+      if (needsFallbackCheck) {
+        if (altWarmStart && altWarmStart !== warmStart) {
+          const altSol = runLevenbergMarquardt(makeProblem(altWarmStart), weights, maxIter, 1e-11);
+          if (
+            Number.isFinite(altSol.ssWeighted) &&
+            (!Number.isFinite(sol.ssWeighted) || altSol.ssWeighted < sol.ssWeighted)
+          ) {
+            sol = altSol;
+          }
+        }
+        if (warmStart !== bestNuisance && altWarmStart !== bestNuisance) {
+          const baseSol = runLevenbergMarquardt(makeProblem(bestNuisance), weights, maxIter, 1e-11);
+          if (
+            Number.isFinite(baseSol.ssWeighted) &&
+            (!Number.isFinite(sol.ssWeighted) || baseSol.ssWeighted < sol.ssWeighted)
+          ) {
+            sol = baseSol;
+          }
+        }
       }
 
       if (!Number.isFinite(sol.ssWeighted)) {
@@ -504,22 +526,51 @@ export function computeProfileLikelihoodCIs(
 
         const gTrial = outcome.ss - ssTarget;
         if (gTrial >= 0) {
-          // Bracket found: [prevV, trialV] where g(prevV) < 0 <= g(trialV)
+          // Bracket found: [prevV, trialV] where g(prevV) < 0 <= g(trialV).
+          // Dynamically track the tightest inner/outer nuisance vectors and refuse linear
+          // interpolation across extreme outer nuisance excursions (e.g. hard-bound spikes).
           const leftV = prevV;
           const rightV = trialV;
-          const leftNuis = prevNuisance;
-          const rightNuis = outcome.nuisance;
-          const spanV = rightV - leftV;
+          let innerV = leftV;
+          let innerNuis: Float64Array = new Float64Array(prevNuisance);
+          let outerV = rightV;
+          let outerNuis: Float64Array = new Float64Array(outcome.nuisance);
           const warmScratch = new Float64Array(nNuisance);
+
+          const isNuisanceWellBehaved = (a: Float64Array, b: Float64Array): boolean => {
+            for (let k = 0; k < nNuisance; k++) {
+              const refScale = Math.max(Math.abs(a[k]!), Math.abs(bestNuisance[k]!), 1);
+              if (!Number.isFinite(b[k]!) || Math.abs(b[k]! - a[k]!) > 10 * refScale) {
+                return false;
+              }
+            }
+            return true;
+          };
 
           const root = brentProfileRoot(
             (v) => {
-              const t = Math.abs(spanV) > 1e-300 ? Math.max(0, Math.min(1, (v - leftV) / spanV)) : 0.5;
-              for (let k = 0; k < nNuisance; k++) {
-                warmScratch[k] = leftNuis[k]! * (1 - t) + rightNuis[k]! * t;
+              const curSpan = outerV - innerV;
+              const useInterp =
+                Math.abs(curSpan) > 1e-300 && isNuisanceWellBehaved(innerNuis, outerNuis);
+              if (useInterp) {
+                const t = Math.max(0, Math.min(1, (v - innerV) / curSpan));
+                for (let k = 0; k < nNuisance; k++) {
+                  warmScratch[k] = innerNuis[k]! * (1 - t) + outerNuis[k]! * t;
+                }
+              } else {
+                warmScratch.set(innerNuis);
               }
-              const res = evalProfile(v, warmScratch, 150);
-              return res.ok ? res.ss - ssTarget : Number.NaN;
+              const res = evalProfile(v, warmScratch, 150, innerNuis);
+              if (!res.ok) return Number.NaN;
+              const gVal = res.ss - ssTarget;
+              if (gVal < 0 && Math.abs(v - outerV) < Math.abs(innerV - outerV)) {
+                innerV = v;
+                innerNuis = new Float64Array(res.nuisance);
+              } else if (gVal >= 0 && Math.abs(v - innerV) < Math.abs(outerV - innerV)) {
+                outerV = v;
+                outerNuis = new Float64Array(res.nuisance);
+              }
+              return gVal;
             },
             leftV,
             rightV,

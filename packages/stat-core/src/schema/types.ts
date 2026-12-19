@@ -527,6 +527,8 @@ export interface OneSampleTestSpec {
   alpha?: number;
   tail?: TailDirection;
   columnIds?: string[];
+  continuityCorrection?: boolean;
+  zeroHandling?: 'wilcoxon' | 'pratt';
 }
 
 export interface TwoSampleTestSpec {
@@ -685,6 +687,23 @@ export interface AnalysisNode {
   enabled: boolean;
 }
 
+// --- Algorithm Provenance & Parity Signature ---
+
+export type ParityStatus = 'exact' | 'documented_variant' | 'sigcurve_enhanced';
+
+export interface MethodSignature {
+  algorithmId: string;
+  displayName: string;
+  variant: string;
+  formulaSummary: string;
+  citation: string;
+  rEquivalent: string;
+  pythonEquivalent: string;
+  prismParityStatus: ParityStatus;
+  prismParityNote: string;
+  knownDivergences: string[];
+}
+
 // --- AnalysisResult Discriminated Union ---
 
 export interface DescriptiveSummary {
@@ -716,6 +735,7 @@ export interface DescriptiveAnalysisResult {
   alpha: number;
   ciLevel: number;
   groups: DescriptiveSummary[];
+  methodSignature?: MethodSignature;
 }
 
 export interface GroupAssumptionsResult {
@@ -743,6 +763,7 @@ export interface AssumptionsAnalysisResult {
     levene?: { f: number; df1: number; df2: number; pValue: number; passed: boolean };
     bartlett?: { chi2: number; df: number; pValue: number; passed: boolean };
   };
+  methodSignature?: MethodSignature;
 }
 
 export interface OutliersGroupResult {
@@ -768,6 +789,7 @@ export interface OutliersAnalysisResult {
   qPercent?: number;
   alpha?: number;
   perGroup: OutliersGroupResult[];
+  methodSignature?: MethodSignature;
 }
 
 export interface OneSampleGroupResult {
@@ -799,6 +821,7 @@ export interface OneSampleTestResult {
   alpha: number;
   tail: TailDirection;
   results: OneSampleGroupResult[];
+  methodSignature?: MethodSignature;
 }
 
 export interface TwoSampleTestResult {
@@ -840,6 +863,7 @@ export interface TwoSampleTestResult {
     df2: number;
     pValue: number;
   };
+  methodSignature?: MethodSignature;
 }
 
 export interface AnovaTableRow {
@@ -881,6 +905,7 @@ export interface OneWayAnovaResult {
   };
   groupSummaries: DescriptiveSummary[];
   postHoc?: PostHocResult;
+  methodSignature?: MethodSignature;
 }
 
 export interface TwoWayAnovaEffect {
@@ -912,6 +937,7 @@ export interface TwoWayAnovaResult {
     summary: DescriptiveSummary;
   }>;
   postHoc?: PostHocResult;
+  methodSignature?: MethodSignature;
 }
 
 export interface RemlMixedResult {
@@ -951,6 +977,7 @@ export interface RemlMixedResult {
     ciUpper: number;
   }>;
   postHoc?: PostHocResult;
+  methodSignature?: MethodSignature;
 }
 
 export interface NestedModelResult {
@@ -994,6 +1021,7 @@ export interface NestedModelResult {
     ciUpper: number;
   }>;
   postHoc?: PostHocResult;
+  methodSignature?: MethodSignature;
 }
 
 export interface IntervalEstimate {
@@ -1024,6 +1052,7 @@ export interface ContingencyAnalysisResult {
     sensitivity?: IntervalEstimate;
     specificity?: IntervalEstimate;
   };
+  methodSignature?: MethodSignature;
 }
 
 export interface SurvivalCurvePoint {
@@ -1076,6 +1105,7 @@ export interface SurvivalAnalysisResult {
     mantelHaenszel: { hr: number; ciLower: number; ciUpper: number };
     logRank: { hr: number; ciLower: number; ciUpper: number };
   };
+  methodSignature?: MethodSignature;
 }
 
 export interface RocCurvePoint {
@@ -1123,6 +1153,7 @@ export interface RocAnalysisResult {
     significant: boolean;
     stars: SignificanceStars;
   };
+  methodSignature?: MethodSignature;
 }
 
 export interface CorrelationPairResult {
@@ -1152,6 +1183,7 @@ export interface CorrelationAnalysisResult {
   qMatrix?: (number | null)[][];
   nMatrix: number[][];
   pairs: CorrelationPairResult[];
+  methodSignature?: MethodSignature;
 }
 
 export interface PcaAnalysisResult {
@@ -1168,6 +1200,7 @@ export interface PcaAnalysisResult {
   cumulativeVariance: number[];
   scores: number[][];
   loadings: number[][];
+  methodSignature?: MethodSignature;
 }
 
 export type ParameterCiStatus =
@@ -1267,6 +1300,7 @@ export interface NonlinearRegressionResult {
     probabilityAlternative: number;
     summary: string;
   };
+  methodSignature?: MethodSignature;
 }
 
 export type AnalysisResult =

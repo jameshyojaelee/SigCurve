@@ -18,11 +18,13 @@ import {
   type PostHocMethod,
   type SigCurveWorkspace,
 } from '../schema/index.js';
+import { getMethodSignatureForAnalysis } from './provenance.js';
 
 export interface MethodsProseOptions {
   readonly softwareVersion?: string;
   readonly includeDataPresentation?: boolean;
   readonly includeExclusions?: boolean;
+  readonly includeMethodProvenance?: boolean;
 }
 
 const POST_HOC_LABELS: Readonly<Record<PostHocMethod, string>> = {
@@ -126,6 +128,7 @@ export function generateMethodsParagraph(
   const version = context.options?.softwareVersion ?? '0.2.0';
   const includeExclusions = context.options?.includeExclusions ?? true;
   const includePresentation = context.options?.includeDataPresentation ?? true;
+  const includeMethodProvenance = context.options?.includeMethodProvenance ?? true;
 
   const sentences: string[] = [];
   sentences.push(
@@ -453,6 +456,13 @@ export function generateMethodsParagraph(
       }
       break;
     }
+  }
+
+  if (includeMethodProvenance) {
+    const sig = result.methodSignature ?? getMethodSignatureForAnalysis(node.spec, result);
+    const variantClean = sig.variant.replace(/\.+$/, '');
+    const citationClean = sig.citation.replace(/\.+$/, '');
+    sentences.push(`Method specification: ${variantClean} (${citationClean}).`);
   }
 
   if (includeExclusions) {

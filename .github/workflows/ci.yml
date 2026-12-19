@@ -101,10 +101,12 @@ jobs:
             r-cran-emmeans \
             r-cran-lme4 \
             r-cran-proc \
-            r-cran-mvtnorm
+            r-cran-mvtnorm \
+            r-cran-ggplot2 \
+            r-cran-tibble
 
       - name: Install Python scientific oracle packages
-        run: python3 -m pip install --quiet numpy scipy pandas
+        run: python3 -m pip install --quiet numpy scipy pandas matplotlib statsmodels lifelines
 
       - name: Install npm dependencies
         run: npm ci
@@ -127,8 +129,17 @@ jobs:
       - name: Verify Linux desktop binary compiles with Tauri context
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-      - name: Run Python + R differential math oracle smoke check
-        run: python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 200
+      - name: Run Ejected R/Python Live Numerical Parity Gate
+        run: |
+          python3 -c "import numpy, scipy, pandas, matplotlib, statsmodels, lifelines"
+          Rscript --vanilla -e 'stopifnot(all(vapply(c("ggplot2","tibble","survival","car","emmeans","nlme","lme4","pROC","mvtnorm","jsonlite"), requireNamespace, logical(1), quietly = TRUE)))'
+          npx vitest run packages/stat-data/test/eject-numerical-parity.test.ts
+
+      - name: Run Live CLI Parity & GxP Certificate Gate
+        run: node packages/cli/dist/index.js verify --parity --certificate /tmp/sigcurve-ci-cert.json
+
+      - name: Run Expanded Python + R Differential Math Oracle Gate
+        run: python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 400
 
       - name: Cache Playwright browsers
         id: playwright-cache

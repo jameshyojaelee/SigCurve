@@ -10,7 +10,11 @@
  * Pure TypeScript (zero DOM, zero Node builtins).
  */
 
-import { evaluateGuardrails, generateWorkspaceMethodsSection } from '../guardrails/index.js';
+import {
+  evaluateGuardrails,
+  generateWorkspaceMethodsSection,
+  getMethodSignatureForAnalysis,
+} from '../guardrails/index.js';
 import { tQuantile } from '../math/index.js';
 import {
   compareModels,
@@ -1074,6 +1078,8 @@ function evaluateOneSampleSpec(table: DataTable, spec: OneSampleTestSpec): Analy
     return runOneSampleWilcoxon(groups, spec.hypotheticalMean, {
       alpha: spec.alpha,
       tail: spec.tail,
+      continuityCorrection: spec.continuityCorrection,
+      zeroHandling: spec.zeroHandling,
     });
   }
   return runOneSampleTTests(groups, spec.hypotheticalMean, {
@@ -1649,71 +1655,93 @@ function evaluatePcaSpec(table: DataTable, spec: PcaAnalysisSpec): AnalysisResul
 }
 
 /**
- * Evaluate a single AnalysisNode against its resolved source DataTable.
+ * Evaluate a single AnalysisNode against its resolved source DataTable,
+ * automatically attaching a verified `MethodSignature` provenance record.
  */
 export function evaluateAnalysisNode(
   node: AnalysisNode,
   sourceTable: DataTable,
 ): AnalysisResult {
   const spec = node.spec;
+  let result: AnalysisResult;
   switch (spec.kind) {
     case 'descriptive':
-      return runDescriptiveAnalysis(extractNamedNumericGroups(sourceTable, spec.columnIds), {
+      result = runDescriptiveAnalysis(extractNamedNumericGroups(sourceTable, spec.columnIds), {
         alpha: spec.alpha,
         ciLevel: spec.ciLevel,
       });
+      break;
 
     case 'assumptions':
-      return runAssumptionsAnalysis(extractNamedNumericGroups(sourceTable, spec.columnIds), {
+      result = runAssumptionsAnalysis(extractNamedNumericGroups(sourceTable, spec.columnIds), {
         alpha: spec.alpha,
         tests: spec.tests,
       });
+      break;
 
     case 'outliers': {
       const groups = extractNamedNumericGroups(sourceTable, spec.columnIds);
-      return runOutliersAnalysis(groups, {
+      result = runOutliersAnalysis(groups, {
         method: spec.method,
         qPercent: spec.qPercent,
         alpha: spec.alpha,
       });
+      break;
     }
 
     case 'one_sample_test':
-      return evaluateOneSampleSpec(sourceTable, spec);
+      result = evaluateOneSampleSpec(sourceTable, spec);
+      break;
 
     case 'two_sample_test':
-      return evaluateTwoSampleSpec(sourceTable, spec);
+      result = evaluateTwoSampleSpec(sourceTable, spec);
+      break;
 
     case 'one_way_anova':
-      return evaluateOneWayAnovaSpec(sourceTable, spec);
+      result = evaluateOneWayAnovaSpec(sourceTable, spec);
+      break;
 
     case 'two_way_anova':
-      return evaluateTwoWayAnovaSpec(sourceTable, spec);
+      result = evaluateTwoWayAnovaSpec(sourceTable, spec);
+      break;
 
     case 'reml_mixed':
-      return evaluateRemlMixedSpec(sourceTable, spec);
+      result = evaluateRemlMixedSpec(sourceTable, spec);
+      break;
 
     case 'nested_model':
-      return evaluateNestedSpec(sourceTable, spec.method, spec.alpha, spec.postHoc);
+      result = evaluateNestedSpec(sourceTable, spec.method, spec.alpha, spec.postHoc);
+      break;
 
     case 'contingency':
-      return evaluateContingencySpec(sourceTable, spec);
+      result = evaluateContingencySpec(sourceTable, spec);
+      break;
 
     case 'survival':
-      return evaluateSurvivalSpec(sourceTable, spec);
+      result = evaluateSurvivalSpec(sourceTable, spec);
+      break;
 
     case 'roc':
-      return evaluateRocSpec(sourceTable, spec);
+      result = evaluateRocSpec(sourceTable, spec);
+      break;
 
     case 'correlation':
-      return evaluateCorrelationSpec(sourceTable, spec);
+      result = evaluateCorrelationSpec(sourceTable, spec);
+      break;
 
     case 'pca':
-      return evaluatePcaSpec(sourceTable, spec);
+      result = evaluatePcaSpec(sourceTable, spec);
+      break;
 
     case 'nonlinear_regression':
-      return evaluateNonlinearRegressionSpec(sourceTable, spec);
+      result = evaluateNonlinearRegressionSpec(sourceTable, spec);
+      break;
   }
+
+  return {
+    ...result,
+    methodSignature: getMethodSignatureForAnalysis(spec, result),
+  };
 }
 
 // ============================================================================
@@ -1856,7 +1884,11 @@ export function evaluateWorkspace(
       !dirtySet.has(aNode.id) &&
       options.previousSnapshot?.results[aNode.id]
     ) {
-      results[aNode.id] = structuredClone(options.previousSnapshot.results[aNode.id]!);
+      const cached = structuredClone(options.previousSnapshot.results[aNode.id]!);
+      if (!cached.methodSignature) {
+        cached.methodSignature = getMethodSignatureForAnalysis(aNode.spec, cached);
+      }
+      results[aNode.id] = cached;
       skippedAnalysisIds.push(aNode.id);
       continue;
     }

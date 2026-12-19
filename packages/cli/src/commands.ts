@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   applyAllSafeIntegrityFixes,
   auditStudyIntegrity,
@@ -14,16 +16,22 @@ import {
   formatSelfTestCertificateJson,
   formatSelfTestCertificateMarkdown,
   generateWorkspaceMethodsSection,
+  getEffectiveCellValue,
+  listAlgorithmRegistry,
   runScientificSelfTest,
+  shapiroWilk,
+  welchTTest,
   type AnalysisNode,
   type AnalysisSpec,
   type AutoAnalyzeOptions,
   type ConfidenceIntervalMethod,
   type EquationId,
   type JournalPresetId,
+  type MethodSignature,
   type NonlinearRegressionSpec,
   type PostHocMethod,
   type RobustLossMode,
+  type ScientificSelfTestReport,
   type SigCurveWorkspace,
   type TableKind,
   type WeightingMode,
@@ -149,6 +157,7 @@ const VALUE_FLAGS = new Set([
   'goal',
   'assistant',
   'instrument',
+  'certificate',
 ]);
 
 export interface ParsedCliArgs {
@@ -417,7 +426,7 @@ function printHelp(io: CliIo): void {
       '  bundle <file> --out <repro.zip>        Export reproducible .zip (data.csv, R, Python, SVG, methods, batch, README)',
       '  pivot <tidy.csv> [--target <kind>]     Auto-pivot tidy R/pandas CSV to Prism xy|column|grouped|nested workspace',
       '  ai-context <file> [--out <prompt.md>]  Build zero-API-key context pack for Claude.ai / ChatGPT / Gemini web',
-      '  verify                                 Run NIST StRD + R/SciPy self-test battery (exit 0 pass / 3 fail)',
+      '  verify [--certificate <p>] [--parity]  Run NIST StRD self-test, SHA-256 GxP certificate & live Python/R parity',
       '  diff <a.sigcurve.json> <b.sigcurve.json> Semantic workspace diff (cells, exclusions, parameter/p deltas)',
       '  git-init [dir]                         Configure Git semantic diff driver for .sigcurve.json/.pzfx/.prism',
       '  eln export <file> --format <fmt>       Export to notion|obsidian|benchling|elabftw|ro-crate|quarto|jupyter|latex',
@@ -1252,9 +1261,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     case 'verify': {
-      const report = runScientificSelfTest();
+      const report = runScientificSelfTest({ engineVersion: CLI_VERSION });
       const format = (flagStr(parsed.flags, 'format') ?? 'json').toLowerCase();
       const outPath = flagStr(parsed.flags, 'out');
+      const certPath = flagStr(parsed.flags, 'certificate');
+      const runParity = Boolean(parsed.flags.parity);
+
+      const cert = buildValidationCertificate(report);
+      if (certPath) {
+        writeFileAtomicSafe(path.resolve(certPath), cert.json);
+      }
       if (outPath) {
         const content =
           format === 'markdown' || outPath.toLowerCase().endsWith('.md')
@@ -1262,12 +1278,40 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             : formatSelfTestCertificateJson(report);
         writeFileAtomicSafe(path.resolve(outPath), content);
       }
-      const human =
-        format === 'markdown'
-          ? formatSelfTestCertificateMarkdown(report)
-          : `SigCurve Scientific Self-Test: ${report.passed ? 'PASS' : 'FAIL'} (${report.passedChecks}/${report.totalChecks} checks passed, ${report.failedChecks} failed, ${report.totalElapsedMs.toFixed(1)} ms)`;
-      emit(report, human);
-      return report.passed ? EXIT_OK : EXIT_VERIFY_FAIL;
+
+      const parity = runParity ? runLiveParityCrossCheck() : undefined;
+      const allPassed = report.passed && (parity ? parity.passed : true);
+
+      const jsonPayload = {
+        ...report,
+        passed: allPassed,
+        selfTestPassed: report.passed,
+        certificateSchema: cert.certificate.schema,
+        algorithmRegistryCount: cert.certificate.algorithmRegistry.length,
+        sha256: cert.sha256,
+        ...(certPath ? { certificatePath: path.resolve(certPath) } : {}),
+        ...(parity ? { parity } : {}),
+      };
+
+      const humanLines: string[] = [];
+      if (format === 'markdown') {
+        humanLines.push(formatSelfTestCertificateMarkdown(report));
+      } else {
+        humanLines.push(
+          `SigCurve Scientific Self-Test: ${report.passed ? 'PASS' : 'FAIL'} (${report.passedChecks}/${report.totalChecks} checks passed, ${report.failedChecks} failed, ${report.totalElapsedMs.toFixed(1)} ms)`,
+        );
+      }
+      if (certPath) {
+        humanLines.push(
+          `Validation Certificate (${cert.certificate.schema}): ${path.resolve(certPath)} [sha256: ${cert.sha256.slice(0, 16)}…, ${cert.certificate.algorithmRegistry.length} algorithms]`,
+        );
+      }
+      if (parity) {
+        humanLines.push(formatLiveParityHumanSummary(parity));
+      }
+
+      emit(jsonPayload, humanLines.join('\n'));
+      return allPassed ? EXIT_OK : EXIT_VERIFY_FAIL;
     }
 
     case 'diff': {
@@ -1729,4 +1773,676 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     default:
       throw new CliError(`Unknown command "${parsed.command}". Run "sigcurve --help" for usage.`, EXIT_USAGE);
   }
+}
+
+export interface ValidationCertificatePayload {
+  schema: 'sigcurve-validation-certificate-v1';
+  engineName: string;
+  engineVersion: string;
+  schemaVersion: string;
+  generatedAt: string;
+  status: 'PASS' | 'FAIL';
+  summary: {
+    passed: number;
+    failed: number;
+    total: number;
+    passRate: number;
+    allPassed: boolean;
+    elapsedMs: number;
+    algorithmRegistryCount: number;
+  };
+  checks: ScientificSelfTestReport['checks'];
+  algorithmRegistry: MethodSignature[];
+}
+
+export interface ValidationCertificate extends ValidationCertificatePayload {
+  sha256: string;
+}
+
+function buildValidationCertificate(report: ScientificSelfTestReport): {
+  certificate: ValidationCertificate;
+  sha256: string;
+  json: string;
+} {
+  const algorithmRegistry = listAlgorithmRegistry();
+  const payload: ValidationCertificatePayload = {
+    schema: 'sigcurve-validation-certificate-v1',
+    engineName: report.engineName,
+    engineVersion: report.engineVersion || CLI_VERSION,
+    schemaVersion: report.schemaVersion,
+    generatedAt: report.timestamp,
+    status: report.passed ? 'PASS' : 'FAIL',
+    summary: {
+      passed: report.passedChecks,
+      failed: report.failedChecks,
+      total: report.totalChecks,
+      passRate: report.totalChecks > 0 ? report.passedChecks / report.totalChecks : 0,
+      allPassed: report.passed,
+      elapsedMs: report.totalElapsedMs,
+      algorithmRegistryCount: algorithmRegistry.length,
+    },
+    checks: report.checks,
+    algorithmRegistry,
+  };
+  const sha256 = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload), 'utf8')
+    .digest('hex');
+  const certificate: ValidationCertificate = {
+    ...payload,
+    sha256,
+  };
+  return {
+    certificate,
+    sha256,
+    json: JSON.stringify(certificate, null, 2) + '\n',
+  };
+}
+
+export interface ParityEngineCheckOutcome {
+  value: number | null;
+  delta: number | null;
+  tolerance: number;
+  status: 'pass' | 'fail' | 'skipped';
+  note?: string;
+}
+
+export interface ParityCheckEntry {
+  id: string;
+  fixtureId: string;
+  analysisKind: string;
+  metric: string;
+  sigcurve: number;
+  python: ParityEngineCheckOutcome;
+  r: ParityEngineCheckOutcome;
+  passed: boolean;
+}
+
+export interface ParityEngineSummary {
+  available: boolean;
+  status: 'passed' | 'failed' | 'skipped';
+  executable?: string;
+  version?: string;
+  reason?: string;
+  passedChecks: number;
+  failedChecks: number;
+  skippedChecks: number;
+  totalChecks: number;
+  maxDelta: number;
+}
+
+export interface LiveParityReport {
+  passed: boolean;
+  elapsedMs: number;
+  engines: {
+    python: ParityEngineSummary;
+    r: ParityEngineSummary;
+  };
+  checks: ParityCheckEntry[];
+}
+
+interface ReferenceCheckSpec {
+  id: string;
+  fixtureId: string;
+  analysisKind: string;
+  metric: string;
+  sigcurve: number;
+  tolerance: number;
+}
+
+function collectVenvPythonCandidates(): string[] {
+  const candidates: string[] = [];
+  const rel = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python');
+  const roots = [process.cwd()];
+  try {
+    roots.push(path.dirname(fileURLToPath(import.meta.url)));
+  } catch {
+    // ignore non-file URL
+  }
+  const seen = new Set<string>();
+  for (const start of roots) {
+    let dir = path.resolve(start);
+    for (let depth = 0; depth < 5; depth++) {
+      const candidate = path.join(dir, rel);
+      if (!seen.has(candidate) && fs.existsSync(candidate)) {
+        seen.add(candidate);
+        candidates.push(candidate);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return candidates;
+}
+
+function resolvePythonParityExecutable():
+  | { executable: string; version: string }
+  | { reason: string } {
+  const envOverride = process.env.SIGCURVE_PYTHON?.trim();
+  if (envOverride !== undefined) {
+    if (envOverride === '' || envOverride.toLowerCase() === 'none' || envOverride.toLowerCase() === 'disabled') {
+      return { reason: 'Python parity disabled via SIGCURVE_PYTHON' };
+    }
+    const probe = spawnSync(
+      envOverride,
+      ['-c', 'import sys, numpy, scipy; print(f"Python {sys.version.split()[0]} (SciPy {scipy.__version__})")'],
+      { encoding: 'utf8', timeout: 5000 },
+    );
+    if (probe.status === 0 && probe.stdout.trim()) {
+      return { executable: envOverride, version: probe.stdout.trim() };
+    }
+    return {
+      reason: `Configured SIGCURVE_PYTHON="${envOverride}" unavailable or missing numpy/scipy`,
+    };
+  }
+
+  const candidates = [...collectVenvPythonCandidates(), 'python3', 'python'];
+  let foundWithoutScipy = false;
+  for (const bin of candidates) {
+    const probe = spawnSync(
+      bin,
+      ['-c', 'import sys, numpy, scipy; print(f"Python {sys.version.split()[0]} (SciPy {scipy.__version__})")'],
+      { encoding: 'utf8', timeout: 5000 },
+    );
+    if (probe.status === 0 && probe.stdout.trim()) {
+      return { executable: bin, version: probe.stdout.trim() };
+    }
+    if (!probe.error) {
+      foundWithoutScipy = true;
+    }
+  }
+  return {
+    reason: foundWithoutScipy
+      ? 'Python found, but numpy/scipy is not installed in the active environment'
+      : 'python3 not found in PATH or local .venv',
+  };
+}
+
+function resolveRParityExecutable():
+  | { executable: string; version: string }
+  | { reason: string } {
+  const envOverride = process.env.SIGCURVE_RSCRIPT?.trim();
+  if (envOverride !== undefined) {
+    if (envOverride === '' || envOverride.toLowerCase() === 'none' || envOverride.toLowerCase() === 'disabled') {
+      return { reason: 'R parity disabled via SIGCURVE_RSCRIPT' };
+    }
+  }
+  const bin = envOverride && envOverride.length > 0 ? envOverride : 'Rscript';
+  const probe = spawnSync(bin, ['--vanilla', '-e', 'cat(R.version.string)'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  if (probe.status === 0 && probe.stdout.trim()) {
+    return { executable: bin, version: probe.stdout.trim() };
+  }
+  return { reason: `${bin} not found or not executable` };
+}
+
+const PY_PARITY_SCRIPT = `
+import json, sys, numpy as np
+from scipy import stats, optimize
+
+payload = json.load(sys.stdin)
+out = {}
+notes = {}
+
+# 1. 4PL dose-response curve fit (drug-a excluding routed outlier)
+xs = np.array(payload["dose_x"], dtype=float)
+ys = np.array(payload["dose_y"], dtype=float)
+def f4(x, bot, top, log_ic50, hill):
+    return bot + (top - bot) / (1.0 + np.power(10.0, (log_ic50 - x) * hill))
+popt, _ = optimize.curve_fit(
+    f4, xs, ys,
+    p0=[float(np.min(ys)), float(np.max(ys)), float(np.median(xs)), -1.0],
+    maxfev=20000,
+)
+yhat = f4(xs, *popt)
+r2 = float(1.0 - np.sum((ys - yhat) ** 2) / np.sum((ys - np.mean(ys)) ** 2))
+out["dose_4pl_log_ic50"] = float(popt[2])
+out["dose_4pl_hill_slope"] = float(popt[3])
+out["dose_4pl_r_squared"] = r2
+
+# 2. Ratio paired t-test (ln(week12 / baseline))
+ba_a = np.array(payload["before_a"], dtype=float)
+ba_b = np.array(payload["before_b"], dtype=float)
+rt = stats.ttest_rel(np.log(ba_b), np.log(ba_a))
+out["ratio_paired_t_stat"] = float(rt.statistic)
+out["ratio_paired_t_p"] = float(rt.pvalue)
+
+# 3. 2x2 Fisher exact & sample cross-product OR
+c = payload["contingency"]
+ft = stats.fisher_exact([[c[0], c[1]], [c[2], c[3]]], alternative="two-sided")
+out["fisher_exact_p"] = float(ft.pvalue)
+out["fisher_sample_or"] = float((c[0] * c[3]) / (c[1] * c[2]))
+
+# 4. ROC AUC, Welch t-test & Shapiro-Wilk on roc-diagnostic
+ctrl = np.array(payload["roc_ctrl"], dtype=float)
+case = np.array(payload["roc_case"], dtype=float)
+mw = stats.mannwhitneyu(case, ctrl, alternative="two-sided")
+out["roc_auc"] = float(mw.statistic / (len(case) * len(ctrl)))
+wt = stats.ttest_ind(ctrl, case, equal_var=False)
+out["welch_t_stat"] = float(wt.statistic)
+out["welch_t_p"] = float(wt.pvalue)
+sw = stats.shapiro(ctrl)
+out["shapiro_wilk_w"] = float(sw.statistic)
+
+# 5. Kaplan-Meier + Log-rank via lifelines (optional)
+try:
+    from lifelines import KaplanMeierFitter
+    from lifelines.statistics import logrank_test
+    t1 = np.array(payload["km_t1"], dtype=float)
+    s1 = np.array(payload["km_s1"], dtype=int)
+    t2 = np.array(payload["km_t2"], dtype=float)
+    s2 = np.array(payload["km_s2"], dtype=int)
+    lr = logrank_test(t1, t2, event_observed_A=s1, event_observed_B=s2)
+    kmf = KaplanMeierFitter().fit(t1, event_observed=s1)
+    out["km_logrank_chi2"] = float(lr.test_statistic)
+    out["km_logrank_p"] = float(lr.p_value)
+    out["km_control_median"] = float(kmf.median_survival_time_)
+except Exception:
+    for k in ("km_logrank_chi2", "km_logrank_p", "km_control_median"):
+        notes[k] = "lifelines not installed"
+
+print(json.dumps({"values": out, "notes": notes}))
+`;
+
+const R_PARITY_SCRIPT = `
+lines <- readLines(file("stdin"), warn = FALSE)
+kv <- list()
+for (ln in lines) {
+  pos <- regexpr("=", ln, fixed = TRUE)
+  if (pos > 1) {
+    k <- substr(ln, 1, pos - 1)
+    v <- substr(ln, pos + 1, nchar(ln))
+    kv[[k]] <- as.numeric(strsplit(v, ",", fixed = TRUE)[[1]])
+  }
+}
+emit <- function(k, v) cat(sprintf("%s=%.15g\\n", k, as.numeric(v)))
+
+# 1. 4PL dose-response curve fit
+x <- kv[["dose_x"]]
+y <- kv[["dose_y"]]
+fit <- nls(
+  y ~ Bottom + (Top - Bottom) / (1 + 10^((LogIC50 - x) * HillSlope)),
+  start = list(Bottom = min(y), Top = max(y), LogIC50 = median(x), HillSlope = -1.0)
+)
+cf <- coef(fit)
+r2 <- 1 - sum(resid(fit)^2) / sum((y - mean(y))^2)
+emit("dose_4pl_log_ic50", cf[["LogIC50"]])
+emit("dose_4pl_hill_slope", cf[["HillSlope"]])
+emit("dose_4pl_r_squared", r2)
+
+# 2. Ratio paired t-test
+rt <- t.test(log(kv[["before_b"]]), log(kv[["before_a"]]), paired = TRUE)
+emit("ratio_paired_t_stat", unname(rt$statistic))
+emit("ratio_paired_t_p", rt$p.value)
+
+# 3. 2x2 Fisher exact & sample cross-product OR
+cc <- kv[["contingency"]]
+m <- matrix(c(cc[1], cc[3], cc[2], cc[4]), nrow = 2)
+ft <- fisher.test(m)
+emit("fisher_exact_p", ft$p.value)
+emit("fisher_sample_or", (cc[1] * cc[4]) / (cc[2] * cc[3]))
+
+# 4. ROC AUC, Welch t-test & Shapiro-Wilk
+ctrl <- kv[["roc_ctrl"]]
+cs <- kv[["roc_case"]]
+rks <- rank(c(cs, ctrl))
+auc <- (sum(rks[seq_along(cs)]) - length(cs) * (length(cs) + 1) / 2) / (length(cs) * length(ctrl))
+wt <- t.test(ctrl, cs, var.equal = FALSE)
+sw <- shapiro.test(ctrl)
+emit("roc_auc", auc)
+emit("welch_t_stat", unname(wt$statistic))
+emit("welch_t_p", wt$p.value)
+emit("shapiro_wilk_w", unname(sw$statistic))
+
+# 5. Kaplan-Meier + Log-rank (built-in Recommended package survival)
+if (requireNamespace("survival", quietly = TRUE)) {
+  t1 <- kv[["km_t1"]]; s1 <- kv[["km_s1"]]
+  t2 <- kv[["km_t2"]]; s2 <- kv[["km_s2"]]
+  sd <- survival::survdiff(survival::Surv(c(t1, t2), c(s1, s2)) ~ factor(c(rep(0, length(t1)), rep(1, length(t2)))))
+  sf <- survival::survfit(survival::Surv(t1, s1) ~ 1)
+  med <- unname(summary(sf)$table["median"])
+  emit("km_logrank_chi2", sd$chisq)
+  emit("km_logrank_p", pchisq(sd$chisq, df = 1, lower.tail = FALSE))
+  emit("km_control_median", med)
+} else {
+  cat("NOTE:km_logrank_chi2=survival package not installed\\n")
+  cat("NOTE:km_logrank_p=survival package not installed\\n")
+  cat("NOTE:km_control_median=survival package not installed\\n")
+}
+`;
+
+function runLiveParityCrossCheck(): LiveParityReport {
+  const t0 = performance.now();
+
+  // 1. Evaluate SigCurve built-in reference workspaces
+  const doseWs = getFixtureWorkspace('dose-response-4pl');
+  const beforeWs = getFixtureWorkspace('pharma-before-after');
+  const contWs = getFixtureWorkspace('pharma-contingency-or');
+  const kmWs = getFixtureWorkspace('kaplan-meier-survival');
+  const rocWs = getFixtureWorkspace('roc-diagnostic');
+  if (!doseWs || !beforeWs || !contWs || !kmWs || !rocWs) {
+    throw new CliError('Missing built-in reference workspaces for live parity check', EXIT_ERROR);
+  }
+
+  const doseEval = evaluateWorkspace(doseWs);
+  const doseTable = doseWs.tables[0]!;
+  if (doseTable.kind !== 'xy') throw new CliError('Unexpected dose-response table kind', EXIT_ERROR);
+  const drugA = doseTable.series[0]!;
+  const doseX: number[] = [];
+  const doseY: number[] = [];
+  for (let r = 0; r < doseTable.xValues.length; r++) {
+    const xVal = getEffectiveCellValue(doseTable, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+    if (typeof xVal !== 'number' || !Number.isFinite(xVal)) continue;
+    for (let sc = 0; sc < drugA.subcolumns.length; sc++) {
+      const yVal = getEffectiveCellValue(doseTable, { columnId: drugA.id, subcolumnIndex: sc, rowIndex: r });
+      if (typeof yVal === 'number' && Number.isFinite(yVal)) {
+        doseX.push(xVal);
+        doseY.push(yVal);
+      }
+    }
+  }
+  const doseRes = doseEval.snapshot.results['an-4pl'];
+  if (!doseRes || doseRes.kind !== 'nonlinear_regression' || !doseRes.fits[0]) {
+    throw new CliError('Failed to evaluate dose-response-4pl reference workspace', EXIT_ERROR);
+  }
+  const doseFitA = doseRes.fits[0];
+  const scLogIc50 = doseFitA.parameters.find((p) => p.name === 'LogIC50')?.value ?? Number.NaN;
+  const scHill = doseFitA.parameters.find((p) => p.name === 'HillSlope')?.value ?? Number.NaN;
+  const scR2 = doseFitA.rSquared;
+
+  const beforeEval = evaluateWorkspace(beforeWs);
+  const beforeTable = beforeWs.tables[0]!;
+  if (beforeTable.kind !== 'column') throw new CliError('Unexpected before-after table kind', EXIT_ERROR);
+  const beforeA = beforeTable.columns[0]!.values.filter((v): v is number => typeof v === 'number');
+  const beforeB = beforeTable.columns[1]!.values.filter((v): v is number => typeof v === 'number');
+  const beforeRes = beforeEval.snapshot.results['an-ratio-paired-t'];
+  if (!beforeRes || beforeRes.kind !== 'two_sample_test') {
+    throw new CliError('Failed to evaluate pharma-before-after reference workspace', EXIT_ERROR);
+  }
+
+  const contEval = evaluateWorkspace(contWs);
+  const contTable = contWs.tables[0]!;
+  if (contTable.kind !== 'contingency') throw new CliError('Unexpected contingency table kind', EXIT_ERROR);
+  const c00 = contTable.columns[0]!.counts[0] ?? 0;
+  const c01 = contTable.columns[1]!.counts[0] ?? 0;
+  const c10 = contTable.columns[0]!.counts[1] ?? 0;
+  const c11 = contTable.columns[1]!.counts[1] ?? 0;
+  const contRes = contEval.snapshot.results['an-contingency-fisher'];
+  if (!contRes || contRes.kind !== 'contingency') {
+    throw new CliError('Failed to evaluate pharma-contingency-or reference workspace', EXIT_ERROR);
+  }
+
+  const kmEval = evaluateWorkspace(kmWs);
+  const kmTable = kmWs.tables[0]!;
+  if (kmTable.kind !== 'survival') throw new CliError('Unexpected survival table kind', EXIT_ERROR);
+  const kmT1 = kmTable.arms[0]!.times.filter((v): v is number => typeof v === 'number');
+  const kmS1 = kmTable.arms[0]!.status.filter((v): v is 0 | 1 => v === 0 || v === 1);
+  const kmT2 = kmTable.arms[1]!.times.filter((v): v is number => typeof v === 'number');
+  const kmS2 = kmTable.arms[1]!.status.filter((v): v is 0 | 1 => v === 0 || v === 1);
+  const kmRes = kmEval.snapshot.results['an-km'];
+  if (!kmRes || kmRes.kind !== 'survival' || !kmRes.comparison || !kmRes.curves[0]) {
+    throw new CliError('Failed to evaluate kaplan-meier-survival reference workspace', EXIT_ERROR);
+  }
+
+  const rocEval = evaluateWorkspace(rocWs);
+  const rocTable = rocWs.tables[0]!;
+  if (rocTable.kind !== 'column') throw new CliError('Unexpected ROC table kind', EXIT_ERROR);
+  const rocCtrl = rocTable.columns[0]!.values.filter((v): v is number => typeof v === 'number');
+  const rocCase = rocTable.columns[1]!.values.filter((v): v is number => typeof v === 'number');
+  const rocRes = rocEval.snapshot.results['an-roc'];
+  if (!rocRes || rocRes.kind !== 'roc' || !rocRes.curves[0]) {
+    throw new CliError('Failed to evaluate roc-diagnostic reference workspace', EXIT_ERROR);
+  }
+  const welchRes = welchTTest(rocCtrl, rocCase);
+  const swRes = shapiroWilk(rocCtrl);
+
+  const specs: ReferenceCheckSpec[] = [
+    { id: 'dose_4pl_log_ic50', fixtureId: 'dose-response-4pl', analysisKind: 'nonlinear_regression', metric: '4PL LogIC50', sigcurve: scLogIc50, tolerance: 1e-3 },
+    { id: 'dose_4pl_hill_slope', fixtureId: 'dose-response-4pl', analysisKind: 'nonlinear_regression', metric: '4PL HillSlope', sigcurve: scHill, tolerance: 1e-3 },
+    { id: 'dose_4pl_r_squared', fixtureId: 'dose-response-4pl', analysisKind: 'nonlinear_regression', metric: '4PL R²', sigcurve: scR2, tolerance: 1e-4 },
+    { id: 'ratio_paired_t_stat', fixtureId: 'pharma-before-after', analysisKind: 'two_sample_test', metric: 'Ratio paired t', sigcurve: beforeRes.statistic, tolerance: 1e-6 },
+    { id: 'ratio_paired_t_p', fixtureId: 'pharma-before-after', analysisKind: 'two_sample_test', metric: 'Ratio paired p', sigcurve: beforeRes.pValue, tolerance: 1e-6 },
+    { id: 'fisher_exact_p', fixtureId: 'pharma-contingency-or', analysisKind: 'contingency', metric: "Fisher's exact p", sigcurve: contRes.pValue, tolerance: 1e-6 },
+    { id: 'fisher_sample_or', fixtureId: 'pharma-contingency-or', analysisKind: 'contingency', metric: '2×2 Odds Ratio', sigcurve: contRes.effectSizes?.oddsRatio?.estimate ?? Number.NaN, tolerance: 1e-6 },
+    { id: 'roc_auc', fixtureId: 'roc-diagnostic', analysisKind: 'roc', metric: 'ROC DeLong AUC', sigcurve: rocRes.curves[0].auc, tolerance: 1e-6 },
+    { id: 'welch_t_stat', fixtureId: 'roc-diagnostic', analysisKind: 'two_sample_test', metric: "Welch's t", sigcurve: welchRes.statistic, tolerance: 1e-6 },
+    { id: 'welch_t_p', fixtureId: 'roc-diagnostic', analysisKind: 'two_sample_test', metric: "Welch's p", sigcurve: welchRes.pValue, tolerance: 1e-6 },
+    { id: 'shapiro_wilk_w', fixtureId: 'roc-diagnostic', analysisKind: 'assumptions', metric: 'Shapiro–Wilk W', sigcurve: swRes.w, tolerance: 1e-5 },
+    { id: 'km_logrank_chi2', fixtureId: 'kaplan-meier-survival', analysisKind: 'survival', metric: 'Log-rank χ²', sigcurve: kmRes.comparison.chi2, tolerance: 1e-5 },
+    { id: 'km_logrank_p', fixtureId: 'kaplan-meier-survival', analysisKind: 'survival', metric: 'Log-rank p', sigcurve: kmRes.comparison.pValue, tolerance: 1e-5 },
+    { id: 'km_control_median', fixtureId: 'kaplan-meier-survival', analysisKind: 'survival', metric: 'KM Control median', sigcurve: kmRes.curves[0].medianSurvival ?? Number.NaN, tolerance: 1e-6 },
+  ];
+
+  // 2. Run Python parity engine if available
+  const pyProbe = resolvePythonParityExecutable();
+  let pyValues: Record<string, number> = {};
+  let pyNotes: Record<string, string> = {};
+  let pyRunError: string | undefined;
+  if ('executable' in pyProbe) {
+    const pyInput = JSON.stringify({
+      dose_x: doseX,
+      dose_y: doseY,
+      before_a: beforeA,
+      before_b: beforeB,
+      contingency: [c00, c01, c10, c11],
+      roc_ctrl: rocCtrl,
+      roc_case: rocCase,
+      km_t1: kmT1,
+      km_s1: kmS1,
+      km_t2: kmT2,
+      km_s2: kmS2,
+    });
+    const res = spawnSync(pyProbe.executable, ['-c', PY_PARITY_SCRIPT], {
+      input: pyInput,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    if (res.status === 0 && res.stdout.trim()) {
+      try {
+        const parsedOut = JSON.parse(res.stdout.trim()) as {
+          values?: Record<string, number>;
+          notes?: Record<string, string>;
+        };
+        pyValues = parsedOut.values ?? {};
+        pyNotes = parsedOut.notes ?? {};
+      } catch (err) {
+        pyRunError = `Invalid JSON from Python parity helper: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } else {
+      pyRunError = (res.stderr || res.error?.message || `Python exited with status ${String(res.status)}`).trim();
+    }
+  }
+
+  // 3. Run R parity engine if available
+  const rProbe = resolveRParityExecutable();
+  const rValues: Record<string, number> = {};
+  const rNotes: Record<string, string> = {};
+  let rRunError: string | undefined;
+  if ('executable' in rProbe) {
+    const rInput = [
+      `dose_x=${doseX.join(',')}`,
+      `dose_y=${doseY.join(',')}`,
+      `before_a=${beforeA.join(',')}`,
+      `before_b=${beforeB.join(',')}`,
+      `contingency=${[c00, c01, c10, c11].join(',')}`,
+      `roc_ctrl=${rocCtrl.join(',')}`,
+      `roc_case=${rocCase.join(',')}`,
+      `km_t1=${kmT1.join(',')}`,
+      `km_s1=${kmS1.join(',')}`,
+      `km_t2=${kmT2.join(',')}`,
+      `km_s2=${kmS2.join(',')}`,
+    ].join('\n');
+    const res = spawnSync(rProbe.executable, ['--vanilla', '-e', R_PARITY_SCRIPT], {
+      input: rInput,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    if (res.status === 0) {
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('NOTE:')) {
+          const rest = line.slice(5);
+          const eq = rest.indexOf('=');
+          if (eq > 0) rNotes[rest.slice(0, eq)] = rest.slice(eq + 1);
+          continue;
+        }
+        const eq = line.indexOf('=');
+        if (eq > 0) {
+          const k = line.slice(0, eq);
+          const v = Number(line.slice(eq + 1));
+          if (Number.isFinite(v)) rValues[k] = v;
+        }
+      }
+    } else {
+      rRunError = (res.stderr || res.error?.message || `Rscript exited with status ${String(res.status)}`).trim();
+    }
+  }
+
+  // 4. Assemble per-check outcomes & engine summaries
+  const evaluateOutcome = (
+    available: boolean,
+    skipReason: string | undefined,
+    runErr: string | undefined,
+    val: number | undefined,
+    note: string | undefined,
+    sigcurveVal: number,
+    tolerance: number,
+  ): ParityEngineCheckOutcome => {
+    if (!available) {
+      return { value: null, delta: null, tolerance, status: 'skipped', note: skipReason };
+    }
+    if (runErr) {
+      return { value: null, delta: null, tolerance, status: 'fail', note: runErr };
+    }
+    if (note && (val === undefined || !Number.isFinite(val))) {
+      return { value: null, delta: null, tolerance, status: 'skipped', note };
+    }
+    if (val === undefined || !Number.isFinite(val) || !Number.isFinite(sigcurveVal)) {
+      return { value: null, delta: null, tolerance, status: 'fail', note: 'Non-finite comparison value' };
+    }
+    const delta = Math.abs(sigcurveVal - val);
+    return {
+      value: val,
+      delta,
+      tolerance,
+      status: delta <= tolerance ? 'pass' : 'fail',
+    };
+  };
+
+  const pyAvailable = 'executable' in pyProbe;
+  const rAvailable = 'executable' in rProbe;
+
+  const checks: ParityCheckEntry[] = specs.map((spec) => {
+    const pyOut = evaluateOutcome(
+      pyAvailable,
+      pyAvailable ? undefined : pyProbe.reason,
+      pyRunError,
+      pyValues[spec.id],
+      pyNotes[spec.id],
+      spec.sigcurve,
+      spec.tolerance,
+    );
+    const rOut = evaluateOutcome(
+      rAvailable,
+      rAvailable ? undefined : rProbe.reason,
+      rRunError,
+      rValues[spec.id],
+      rNotes[spec.id],
+      spec.sigcurve,
+      spec.tolerance,
+    );
+    return {
+      ...spec,
+      python: pyOut,
+      r: rOut,
+      passed: pyOut.status !== 'fail' && rOut.status !== 'fail',
+    };
+  });
+
+  const summarizeEngine = (
+    probe: { executable: string; version: string } | { reason: string },
+    runErr: string | undefined,
+    pick: (c: ParityCheckEntry) => ParityEngineCheckOutcome,
+  ): ParityEngineSummary => {
+    if (!('executable' in probe)) {
+      return {
+        available: false,
+        status: 'skipped',
+        reason: probe.reason,
+        passedChecks: 0,
+        failedChecks: 0,
+        skippedChecks: checks.length,
+        totalChecks: checks.length,
+        maxDelta: 0,
+      };
+    }
+    let passedChecks = 0;
+    let failedChecks = 0;
+    let skippedChecks = 0;
+    let maxDelta = 0;
+    for (const c of checks) {
+      const o = pick(c);
+      if (o.status === 'pass') {
+        passedChecks++;
+        if (o.delta !== null && o.delta > maxDelta) maxDelta = o.delta;
+      } else if (o.status === 'fail') {
+        failedChecks++;
+        if (o.delta !== null && o.delta > maxDelta) maxDelta = o.delta;
+      } else {
+        skippedChecks++;
+      }
+    }
+    return {
+      available: true,
+      status: failedChecks > 0 || runErr ? 'failed' : passedChecks > 0 ? 'passed' : 'skipped',
+      executable: probe.executable,
+      version: probe.version,
+      ...(runErr ? { reason: runErr } : {}),
+      passedChecks,
+      failedChecks,
+      skippedChecks,
+      totalChecks: checks.length,
+      maxDelta,
+    };
+  };
+
+  const pySummary = summarizeEngine(pyProbe, pyRunError, (c) => c.python);
+  const rSummary = summarizeEngine(rProbe, rRunError, (c) => c.r);
+
+  return {
+    passed: checks.every((c) => c.passed) && pySummary.status !== 'failed' && rSummary.status !== 'failed',
+    elapsedMs: Number((performance.now() - t0).toFixed(1)),
+    engines: {
+      python: pySummary,
+      r: rSummary,
+    },
+    checks,
+  };
+}
+
+function formatLiveParityHumanSummary(parity: LiveParityReport): string {
+  const fmtEngine = (label: string, eng: ParityEngineSummary): string => {
+    if (!eng.available) return `  ${label}: SKIPPED (${eng.reason ?? 'not installed'})`;
+    return `  ${label}: ${eng.status.toUpperCase()} (${eng.passedChecks}/${eng.totalChecks} passed${eng.skippedChecks > 0 ? `, ${eng.skippedChecks} skipped` : ''}, max Δ = ${eng.maxDelta.toExponential(2)}) — ${eng.version ?? eng.executable}`;
+  };
+  const fmtDelta = (o: ParityEngineCheckOutcome): string => {
+    if (o.status === 'skipped') return 'skipped';
+    const d = o.delta !== null ? o.delta.toExponential(1) : 'n/a';
+    return `${o.status === 'pass' ? 'PASS' : 'FAIL'} (Δ=${d})`;
+  };
+
+  const lines = [
+    `Live External Parity Cross-Check: ${parity.passed ? 'PASS' : 'FAIL'} (${parity.elapsedMs} ms)`,
+    fmtEngine('Python', parity.engines.python),
+    fmtEngine('R     ', parity.engines.r),
+    ...parity.checks.map(
+      (c) =>
+        `    ${c.metric.padEnd(20)} sigcurve=${c.sigcurve.toPrecision(7).padEnd(12)} py=${fmtDelta(c.python).padEnd(18)} r=${fmtDelta(c.r)}`,
+    ),
+  ];
+  return lines.join('\n');
 }

@@ -2067,6 +2067,57 @@ export function fitNonlinear(
     }
   }
 
+  // Canonicalize exact 4PL mirror symmetry:
+  //   f(x; Bottom, Top, LogEC50, HillSlope) === f(x; Top, Bottom, LogEC50, -HillSlope)
+  // When Bottom > Top and swapping (Bottom, Top) + negating HillSlope respects all constraints,
+  // map to the canonical Bottom <= Top basin so agonist curves keep HillSlope > 0 and
+  // inhibitor curves keep HillSlope < 0 (matching Prism 10, R, and Python).
+  if (
+    (eq.id === 'dose_response_4pl_log_agonist' ||
+      eq.id === 'dose_response_4pl_log_inhibitor') &&
+    nFree > 0
+  ) {
+    const kBottom = freeToAll.indexOf(0);
+    const kTop = freeToAll.indexOf(1);
+    const kHill = freeToAll.indexOf(3);
+    if (kBottom >= 0 && kTop >= 0 && kHill >= 0) {
+      const bVal = bestSol.freeParams[kBottom]!;
+      const tVal = bestSol.freeParams[kTop]!;
+      const hVal = bestSol.freeParams[kHill]!;
+      if (bVal > tVal) {
+        const swapB = tVal;
+        const swapT = bVal;
+        const swapH = -hVal;
+        const fitsBounds =
+          swapB >= lowerBounds[kBottom]! &&
+          swapB <= upperBounds[kBottom]! &&
+          swapT >= lowerBounds[kTop]! &&
+          swapT <= upperBounds[kTop]! &&
+          swapH >= lowerBounds[kHill]! &&
+          swapH <= upperBounds[kHill]!;
+        if (fitsBounds) {
+          const canonParams = new Float64Array(bestSol.freeParams);
+          canonParams[kBottom] = swapB;
+          canonParams[kTop] = swapT;
+          canonParams[kHill] = swapH;
+          const canonRes = new Float64Array(n);
+          if (evalResiduals(canonParams, canonRes)) {
+            const { ssW: cSSW, ssU: cSSU } = computeWeightedSSR(canonRes, finalWeights);
+            if (Number.isFinite(cSSW) && cSSW <= bestSol.ssWeighted * (1 + 1e-12) + 1e-15) {
+              bestSol = {
+                ...bestSol,
+                freeParams: canonParams,
+                residuals: canonRes,
+                ssWeighted: cSSW,
+                ssUnweighted: cSSU,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Assemble final full parameters
   const finalFull = new Float64Array(pAll);
   for (let j = 0; j < pAll; j++) {
@@ -2499,6 +2550,90 @@ export function fitGlobalNonlinear(
     finalWeights = rob.finalWeights;
   } else {
     sol = runLevenbergMarquardt(problem, allWeights, maxIterations, tolerance);
+  }
+
+  // Canonicalize exact 4PL mirror symmetry in global fits when feasible under shared/box constraints
+  if (
+    (eq.id === 'dose_response_4pl_log_agonist' ||
+      eq.id === 'dose_response_4pl_log_inhibitor') &&
+    nFree > 0
+  ) {
+    const canonParams = new Float64Array(sol.freeParams);
+    let mutated = false;
+    const bShared = sharedSlot.has(0);
+    const tShared = sharedSlot.has(1);
+    if (bShared && tShared) {
+      const sB = sharedSlot.get(0)!;
+      const sT = sharedSlot.get(1)!;
+      const bVal = canonParams[sB]!;
+      const tVal = canonParams[sT]!;
+      if (bVal > tVal) {
+        const hillSlots = new Set<number>();
+        let allHillsFree = true;
+        for (let d = 0; d < m; d++) {
+          const sH = slotMap[d]![3]!;
+          if (sH < 0) {
+            allHillsFree = false;
+            break;
+          }
+          hillSlots.add(sH);
+        }
+        if (
+          allHillsFree &&
+          tVal >= lowerBounds[sB]! &&
+          tVal <= upperBounds[sB]! &&
+          bVal >= lowerBounds[sT]! &&
+          bVal <= upperBounds[sT]! &&
+          Array.from(hillSlots).every(
+            (sH) => -canonParams[sH]! >= lowerBounds[sH]! && -canonParams[sH]! <= upperBounds[sH]!,
+          )
+        ) {
+          canonParams[sB] = tVal;
+          canonParams[sT] = bVal;
+          for (const sH of hillSlots) canonParams[sH] = -canonParams[sH]!;
+          mutated = true;
+        }
+      }
+    } else if (!bShared && !tShared && !sharedSlot.has(3)) {
+      for (let d = 0; d < m; d++) {
+        const sB = slotMap[d]![0]!;
+        const sT = slotMap[d]![1]!;
+        const sH = slotMap[d]![3]!;
+        if (sB < 0 || sT < 0 || sH < 0) continue;
+        const bVal = canonParams[sB]!;
+        const tVal = canonParams[sT]!;
+        const hVal = canonParams[sH]!;
+        if (
+          bVal > tVal &&
+          tVal >= lowerBounds[sB]! &&
+          tVal <= upperBounds[sB]! &&
+          bVal >= lowerBounds[sT]! &&
+          bVal <= upperBounds[sT]! &&
+          -hVal >= lowerBounds[sH]! &&
+          -hVal <= upperBounds[sH]!
+        ) {
+          canonParams[sB] = tVal;
+          canonParams[sT] = bVal;
+          canonParams[sH] = -hVal;
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) {
+      const canonRes = new Float64Array(totalN);
+      if (evalResiduals(canonParams, canonRes)) {
+        const { ssW: cSSW, ssU: cSSU } = computeWeightedSSR(canonRes, finalWeights);
+        if (Number.isFinite(cSSW) && cSSW <= sol.ssWeighted * (1 + 1e-12) + 1e-15) {
+          sol = {
+            ...sol,
+            freeParams: canonParams,
+            residuals: canonRes,
+            ssWeighted: cSSW,
+            ssUnweighted: cSSU,
+          };
+        }
+      }
+    }
   }
 
   // Compute global weighted Jacobian for covariance

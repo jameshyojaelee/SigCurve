@@ -7,6 +7,7 @@ import {
   generateMethodsParagraph,
   getEffectiveCellValue,
   getEquation,
+  getMethodSignatureForAnalysis,
   interpolateUnknowns,
   isCellExcluded,
   listEquations,
@@ -24,6 +25,7 @@ import {
   type EquationDefinition,
   type GlobalDatasetInput,
   type InterpolatedPoint,
+  type MethodSignature,
   type NlregParameterConstraint,
   type NlregWeightingMode,
   type NonlinearFitResult,
@@ -33,6 +35,7 @@ import {
   type OutliersAnalysisResult,
   type ParameterConstraint,
   type ParameterConstraintMode,
+  type ParityStatus,
   type PostHocFamily,
   type PostHocMethod,
   type PostHocResult,
@@ -1311,6 +1314,147 @@ function buildHeroKpis(
   }
 }
 
+function parityPillStatusLabel(status: ParityStatus): string {
+  switch (status) {
+    case 'exact':
+      return 'Exact R/Prism match';
+    case 'documented_variant':
+      return 'Documented variant';
+    case 'sigcurve_enhanced':
+      return 'SigCurve enhanced';
+  }
+}
+
+function parityBadgeMeta(status: ParityStatus): { label: string; className: string } {
+  switch (status) {
+    case 'exact':
+      return { label: 'Exact R / Prism Match', className: 'sc-badge sc-badge-pill sc-badge-success' };
+    case 'documented_variant':
+      return { label: 'Documented Variant', className: 'sc-badge sc-badge-pill sc-badge-accent' };
+    case 'sigcurve_enhanced':
+      return { label: 'SigCurve Enhanced', className: 'sc-badge sc-badge-pill sc-badge-fit' };
+  }
+}
+
+function AnalysisProvenancePanel({
+  id,
+  signature,
+  onClose,
+}: {
+  id: string;
+  signature: MethodSignature;
+  onClose: () => void;
+}) {
+  const s = useStudio();
+  const badge = parityBadgeMeta(signature.prismParityStatus);
+
+  const handleCopySnippet = async (label: string, text: string) => {
+    const ok = await copyToClipboard(text);
+    s.notify(ok ? `Copied ${label} equivalent` : `Could not copy ${label}`);
+  };
+
+  return (
+    <div
+      id={id}
+      className="sc-provenance-panel"
+      data-testid="analysis-provenance-detail"
+      role="region"
+      aria-label="Algorithm formula and cross-software parity details"
+    >
+      <div className="sc-provenance-head">
+        <div className="sc-row" style={{ gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+          <Icon name="shield-check" size={14} />
+          <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>{signature.displayName}</strong>
+          <span className="sc-badge sc-mono">{signature.algorithmId}</span>
+        </div>
+        <div className="sc-row" style={{ gap: 6, flexShrink: 0 }}>
+          <span className={badge.className}>{badge.label}</span>
+          <button
+            type="button"
+            className="sc-btn sc-btn-ghost sc-btn-sm sc-btn-icon"
+            aria-label="Close formula and parity panel"
+            title="Collapse provenance details"
+            onClick={onClose}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div className="sc-provenance-body">
+        <div className="sc-provenance-grid">
+          <div className="sc-provenance-field">
+            <span className="sc-provenance-k">Exact Algorithm Variant</span>
+            <span className="sc-provenance-v">{signature.variant}</span>
+          </div>
+          <div className="sc-provenance-field">
+            <span className="sc-provenance-k">Literature Citation</span>
+            <span className="sc-provenance-v">{signature.citation}</span>
+          </div>
+        </div>
+
+        <div className="sc-provenance-field">
+          <span className="sc-provenance-k">Formula Summary</span>
+          <pre className="sc-provenance-code">{signature.formulaSummary}</pre>
+        </div>
+
+        <div className="sc-provenance-grid">
+          <div className="sc-provenance-field">
+            <span className="sc-provenance-k">R 4.4 Equivalent</span>
+            <div className="sc-provenance-code-row">
+              <pre className="sc-provenance-code">{signature.rEquivalent}</pre>
+              <button
+                type="button"
+                className="sc-btn sc-btn-sm sc-btn-icon"
+                title="Copy R 4.4 call"
+                aria-label="Copy R 4.4 equivalent"
+                onClick={() => void handleCopySnippet('R 4.4', signature.rEquivalent)}
+              >
+                <Icon name="copy" size={11} />
+              </button>
+            </div>
+          </div>
+
+          <div className="sc-provenance-field">
+            <span className="sc-provenance-k">Python Equivalent</span>
+            <div className="sc-provenance-code-row">
+              <pre className="sc-provenance-code">{signature.pythonEquivalent}</pre>
+              <button
+                type="button"
+                className="sc-btn sc-btn-sm sc-btn-icon"
+                title="Copy Python call"
+                aria-label="Copy Python equivalent"
+                onClick={() => void handleCopySnippet('Python', signature.pythonEquivalent)}
+              >
+                <Icon name="copy" size={11} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="sc-provenance-note">
+          <strong style={{ color: 'var(--ink)' }}>GraphPad Prism 10 Parity: </strong>
+          {signature.prismParityNote}
+        </div>
+
+        {signature.knownDivergences.length > 0 && (
+          <div className="sc-provenance-divergences">
+            <div className="sc-provenance-divergences-title">
+              <Icon name="info" size={12} />
+              <span>Known Prism / R / Python Divergence Notes</span>
+            </div>
+            <ul className="sc-provenance-divergences-list">
+              {signature.knownDivergences.map((note, idx) => (
+                <li key={idx}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
   const s = useStudio();
   const result: AnalysisResult | undefined = s.snapshot.results[analysis.id];
@@ -1320,11 +1464,18 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
 
   const [activeTab, setActiveTab] = useState<AnalysisSubTab>('results');
   const [selectedFitIndex, setSelectedFitIndex] = useState(0);
+  const [provenanceOpen, setProvenanceOpen] = useState(false);
 
   useEffect(() => {
     setActiveTab('results');
     setSelectedFitIndex(0);
+    setProvenanceOpen(false);
   }, [analysis.id]);
+
+  const methodSignature = useMemo<MethodSignature | null>(() => {
+    if (!result) return null;
+    return result.methodSignature ?? getMethodSignatureForAnalysis(analysis.spec, result);
+  }, [analysis.spec, result]);
 
   // Grouped equations by human category
   const groupedEquations = useMemo(() => {
@@ -1773,7 +1924,7 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
             )}
 
             {/* 3. Clean 3-Tab Segmented Control */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div className="sc-analysis-subbar">
               <div
                 className="sc-subtabs"
                 role="tablist"
@@ -1825,7 +1976,37 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
                   <span>Settings</span>
                 </button>
               </div>
+
+              {methodSignature && (
+                <button
+                  type="button"
+                  className="sc-provenance-pill"
+                  data-testid="analysis-provenance-pill"
+                  aria-expanded={provenanceOpen}
+                  aria-controls={`provenance-detail-${analysis.id}`}
+                  title="Inspect exact mathematical formula, literature citation, R/Python equivalents, and Prism parity notes"
+                  onClick={() => setProvenanceOpen((v) => !v)}
+                >
+                  <span className={`sc-provenance-dot ${methodSignature.prismParityStatus}`} aria-hidden="true" />
+                  <span className="sc-provenance-pill-label">Formula &amp; Parity</span>
+                  <span className="sc-provenance-pill-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="sc-provenance-pill-status">
+                    {parityPillStatusLabel(methodSignature.prismParityStatus)}
+                  </span>
+                  <Icon name={provenanceOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                </button>
+              )}
             </div>
+
+            {provenanceOpen && methodSignature && (
+              <AnalysisProvenancePanel
+                id={`provenance-detail-${analysis.id}`}
+                signature={methodSignature}
+                onClose={() => setProvenanceOpen(false)}
+              />
+            )}
 
             {/* Tab Panel Body with smooth spring entrance */}
             <div key={activeTab} className="sc-view-enter">

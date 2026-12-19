@@ -15,6 +15,8 @@ import {
   type DataTable,
   type GuardrailDiagnostic,
   type LayoutSpec,
+  type MethodSignature,
+  type ParityStatus,
   type PlotSpec,
   type PostHocResult,
   type PostHocSpec,
@@ -529,6 +531,8 @@ export const AnalysisSpecSchema = z.discriminatedUnion('kind', [
     alpha: z.number().gt(0).lt(1).optional(),
     tail: TailDirectionSchema.optional(),
     columnIds: z.array(z.string()).optional(),
+    continuityCorrection: z.boolean().optional(),
+    zeroHandling: z.enum(['wilcoxon', 'pratt']).optional(),
   }),
   z.object({
     kind: z.literal('two_sample_test'),
@@ -709,12 +713,32 @@ const IntervalEstimateSchema = z.object({
   method: z.string().optional(),
 });
 
+export const ParityStatusSchema = z.enum([
+  'exact',
+  'documented_variant',
+  'sigcurve_enhanced',
+]) satisfies z.ZodType<ParityStatus>;
+
+export const MethodSignatureSchema = z.object({
+  algorithmId: z.string().min(1),
+  displayName: z.string().min(1),
+  variant: z.string().min(1),
+  formulaSummary: z.string().min(1),
+  citation: z.string().min(1),
+  rEquivalent: z.string().min(1),
+  pythonEquivalent: z.string().min(1),
+  prismParityStatus: ParityStatusSchema,
+  prismParityNote: z.string().min(1),
+  knownDivergences: z.array(z.string()),
+}) satisfies z.ZodType<MethodSignature>;
+
 export const AnalysisResultSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('descriptive'),
     alpha: z.number(),
     ciLevel: z.number(),
     groups: z.array(DescriptiveSummarySchema),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('assumptions'),
@@ -755,6 +779,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
           .optional(),
       })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('outliers'),
@@ -781,6 +806,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         ),
       }),
     ),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('one_sample_test'),
@@ -811,6 +837,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         stars: SignificanceStarsSchema,
       }),
     ),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('two_sample_test'),
@@ -855,6 +882,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
     fTestVariance: z
       .object({ f: z.number(), df1: z.number(), df2: z.number(), pValue: z.number() })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('one_way_anova'),
@@ -895,6 +923,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
       .optional(),
     groupSummaries: z.array(DescriptiveSummarySchema),
     postHoc: PostHocResultSchema.optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('two_way_anova'),
@@ -927,6 +956,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
       }),
     ),
     postHoc: PostHocResultSchema.optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('reml_mixed'),
@@ -971,6 +1001,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
       }),
     ),
     postHoc: PostHocResultSchema.optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('nested_model'),
@@ -1017,6 +1048,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
       }),
     ),
     postHoc: PostHocResultSchema.optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('contingency'),
@@ -1043,6 +1075,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         specificity: IntervalEstimateSchema.optional(),
       })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('survival'),
@@ -1100,6 +1133,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         logRank: z.object({ hr: z.number(), ciLower: z.number(), ciUpper: z.number() }),
       })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('roc'),
@@ -1148,6 +1182,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         stars: SignificanceStarsSchema,
       })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('correlation'),
@@ -1176,6 +1211,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         stars: SignificanceStarsSchema,
       }),
     ),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('pca'),
@@ -1191,6 +1227,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
     cumulativeVariance: z.array(z.number()),
     scores: z.array(z.array(z.number())),
     loadings: z.array(z.array(z.number())),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
   z.object({
     kind: z.literal('nonlinear_regression'),
@@ -1312,6 +1349,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         summary: z.string(),
       })
       .optional(),
+    methodSignature: MethodSignatureSchema.optional(),
   }),
 ]) satisfies z.ZodType<AnalysisResult>;
 

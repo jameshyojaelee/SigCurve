@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2856,5 +2857,212 @@ test.describe('FlowCyto -> SigCurve 1-Click Live Handoff (URL Hash & BroadcastCh
     await page.getByTestId('undo-btn').click();
     await waitForDagSettled(page);
     await expect(page.getByTestId('split-pane-data')).toContainText('27.5');
+  });
+});
+
+// ============================================================================
+// 24. Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Certificate
+// ============================================================================
+
+test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validation Certificate', () => {
+  for (const [width, height] of [
+    [1280, 800],
+    [1440, 900],
+  ] as const) {
+    test(`verifies Formula & Parity pill collapsed-by-default, clean expansion with citation & Prism/R/Python notes, and 0 overflow at ${width}x${height}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height });
+      await page.goto('/');
+      await waitForDagSettled(page);
+
+      // 1. 4PL Dose-Response Analysis: Formula & Parity pill collapsed by default
+      await selectFixture(page, 'dose-response-4pl');
+      await page.getByTestId('nav-analyses-an-4pl').click();
+      const analysisView = page.getByTestId('analysis-view');
+      await expect(analysisView).toBeVisible();
+
+      const pill = analysisView.getByTestId('analysis-provenance-pill');
+      await expect(pill).toBeVisible();
+      await expect(pill).toContainText('Formula & Parity');
+      await expect(pill).toHaveAttribute('aria-expanded', 'false');
+      await expect(analysisView.getByTestId('analysis-provenance-detail')).toHaveCount(0);
+
+      // Expand and verify non-collapsed visible geometry + citation + Prism/R/Python parity notes
+      await pill.click();
+      await expect(pill).toHaveAttribute('aria-expanded', 'true');
+      const detail = analysisView.getByTestId('analysis-provenance-detail');
+      await expect(detail).toBeVisible();
+
+      const detailMetrics = await detail.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          height: rect.height,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+          clientWidth: el.clientWidth,
+          scrollWidth: el.scrollWidth,
+        };
+      });
+      expect(detailMetrics.height, `Provenance panel collapsed at ${width}x${height}`).toBeGreaterThan(150);
+      expect(detailMetrics.scrollHeight - detailMetrics.clientHeight).toBeLessThanOrEqual(2);
+      expect(detailMetrics.scrollWidth - detailMetrics.clientWidth).toBeLessThanOrEqual(2);
+
+      await expect(detail).toContainText('Exact Algorithm Variant');
+      await expect(detail).toContainText('Literature Citation');
+      await expect(detail).toContainText('Formula Summary');
+      await expect(detail).toContainText('R 4.4 Equivalent');
+      await expect(detail).toContainText('Python Equivalent');
+      await expect(detail).toContainText('GraphPad Prism 10 Parity:');
+      await expect(detail).toContainText(/Motulsky|Bates|profile-likelihood|Wald/i);
+
+      // Zero horizontal overflow across studio, analysis container, and provenance panel
+      await assertCleanLayoutAndNoOverlap(page, `Provenance Expanded ${width}x${height}`);
+      const analysisOverflow = await page
+        .locator('.sc-analysis-wrap, .sc-analysis-body, .sc-provenance-panel')
+        .evaluateAll((nodes) =>
+          nodes
+            .filter((el) => el.scrollWidth > el.clientWidth + 2)
+            .map((el) => `${el.className} (${el.scrollWidth} > ${el.clientWidth})`),
+        );
+      expect(analysisOverflow, `Horizontal overflow in Analysis provenance at ${width}x${height}`).toEqual([]);
+
+      // Verify clean Dark Graphite rendering with zero overflow as well
+      await page.getByTestId('theme-toggle').click();
+      await expect(page.getByTestId('sigcurve-studio')).toHaveAttribute('data-theme', 'dark');
+      await expect(detail).toBeVisible();
+      await assertCleanLayoutAndNoOverlap(page, `Provenance Expanded Dark ${width}x${height}`);
+      await page.getByTestId('theme-toggle').click();
+
+      // Collapse back cleanly
+      await pill.click();
+      await expect(pill).toHaveAttribute('aria-expanded', 'false');
+      await expect(analysisView.getByTestId('analysis-provenance-detail')).toHaveCount(0);
+
+      // 2. Switch to 2x2 Contingency fixture -> verifies Baptista-Pike vs Cornfield divergence notes
+      await selectFixture(page, 'pharma-contingency-or');
+      await page.getByTestId('workflow-step-analyze').click();
+      await expect(pill).toHaveAttribute('aria-expanded', 'false');
+      await pill.click();
+      await expect(detail).toBeVisible();
+      await expect(detail).toContainText(/Baptista|Fisher/i);
+      await expect(detail).toContainText(/Cornfield|fisher\.test/i);
+      await expect(detail).toContainText('GraphPad Prism 10 Parity:');
+    });
+  }
+
+  test('verifies VerifyMathModal Self-Test Checks & Algorithm Registry tabs, method filtering, and SHA-256 GxP certificate download', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await waitForDagSettled(page);
+
+    await openToolsMenu(page);
+    await page.getByTestId('toolbar-verify-btn').click();
+    const modal = page.getByTestId('verify-math-modal');
+    await expect(modal).toBeVisible();
+
+    // 1. Self-Test Checks tab active by default, passes 45/45 checks, displays SHA-256 preview
+    const selfTestTab = modal.getByTestId('verify-tab-selftest');
+    const registryTab = modal.getByTestId('verify-tab-registry');
+    await expect(selfTestTab).toHaveAttribute('aria-selected', 'true');
+    await expect(registryTab).toHaveAttribute('aria-selected', 'false');
+    await expect(modal.getByTestId('verify-summary')).toContainText('PASS', { timeout: 15_000 });
+    await expect(modal.getByTestId('verify-summary')).toContainText('45 / 45 checks passed');
+    await expect(modal.getByTestId('verify-sha256')).toContainText(/SHA-256:\s*[0-9a-f]{16}/);
+
+    // 2. Switch to Algorithm Registry & Parity tab
+    await registryTab.click();
+    await expect(registryTab).toHaveAttribute('aria-selected', 'true');
+    await expect(modal.getByTestId('verify-registry-panel')).toBeVisible();
+
+    const allRows = modal.locator('[data-testid^="registry-row-"]');
+    const totalCount = await allRows.count();
+    expect(totalCount).toBeGreaterThanOrEqual(46);
+
+    // Zero horizontal overflow in VerifyMathModal at 1280x800
+    const modalOverflow = await modal.evaluate((el) => el.scrollWidth > el.clientWidth + 2);
+    expect(modalOverflow, 'VerifyMathModal should not overflow horizontally at 1280x800').toBe(false);
+
+    // 3. Filter methods cleanly via search input and expand row details
+    const searchInput = modal.getByTestId('verify-registry-search');
+    await searchInput.fill('Baptista');
+    await expect(allRows).toHaveCount(1);
+    const bpRow = modal.getByTestId('registry-row-baptista_pike_or');
+    await expect(bpRow).toBeVisible();
+    await bpRow.click();
+    const bpDetail = modal.getByTestId('registry-detail-baptista_pike_or');
+    await expect(bpDetail).toBeVisible();
+    await expect(bpDetail).toContainText('Formula Summary');
+    await expect(bpDetail).toContainText('R 4.4 Equivalent');
+    await expect(bpDetail).toContainText('Python Equivalent');
+    await expect(bpDetail).toContainText('Prism 10 Parity:');
+
+    await searchInput.fill('DeLong');
+    expect(await allRows.count()).toBeGreaterThanOrEqual(1);
+    await expect(modal.getByTestId('registry-row-roc_delong')).toBeVisible();
+
+    // Clear search and verify parity chip filter narrows cleanly
+    await searchInput.fill('');
+    await expect(allRows).toHaveCount(totalCount);
+    await modal.getByRole('button', { name: 'Documented Variant' }).click();
+    const docVariantCount = await allRows.count();
+    expect(docVariantCount).toBeGreaterThan(0);
+    expect(docVariantCount).toBeLessThan(totalCount);
+
+    // Switch back to Self-Test Checks cleanly
+    await selfTestTab.click();
+    await expect(selfTestTab).toHaveAttribute('aria-selected', 'true');
+    await expect(modal.getByTestId('verify-summary')).toContainText('45 / 45 checks passed');
+
+    // 4. Download sigcurve-validation-certificate.json and verify schema + exact SHA-256 integrity
+    const [certDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      modal.getByTestId('verify-download-json').click(),
+    ]);
+    expect(certDownload.suggestedFilename()).toBe('sigcurve-validation-certificate.json');
+    expect(await certDownload.failure()).toBeNull();
+
+    const certRaw = fs.readFileSync((await certDownload.path())!, 'utf8');
+    const cert = JSON.parse(certRaw) as Record<string, unknown>;
+    expect(cert.schema).toBe('sigcurve-validation-certificate-v1');
+    expect(cert.engineVersion).toBe('0.2.0');
+    expect(cert.status).toBe('PASS');
+
+    const summary = cert.summary as {
+      passed: number;
+      failed: number;
+      total: number;
+      passRate: number;
+      allPassed: boolean;
+      algorithmRegistryCount: number;
+    };
+    expect(summary.passed).toBe(45);
+    expect(summary.failed).toBe(0);
+    expect(summary.total).toBe(45);
+    expect(summary.passRate).toBe(1);
+    expect(summary.allPassed).toBe(true);
+    expect(summary.algorithmRegistryCount).toBe(totalCount);
+
+    expect(Array.isArray(cert.checks)).toBe(true);
+    expect((cert.checks as unknown[]).length).toBe(45);
+    expect(Array.isArray(cert.algorithmRegistry)).toBe(true);
+    expect((cert.algorithmRegistry as unknown[]).length).toBe(totalCount);
+
+    const sha256 = cert.sha256;
+    expect(typeof sha256).toBe('string');
+    expect(sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // Independently recompute canonical SHA-256 digest and assert exact byte-for-byte match
+    const { sha256: _digest, ...payloadWithoutSha256 } = cert;
+    const expectedSha = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(payloadWithoutSha256))
+      .digest('hex');
+    expect(sha256).toBe(expectedSha);
+
+    await page.keyboard.press('Escape');
+    await expect(modal).toBeHidden();
   });
 });

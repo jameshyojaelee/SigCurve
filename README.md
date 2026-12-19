@@ -23,7 +23,7 @@
     <img src="https://img.shields.io/badge/license-MIT-1d4ed8.svg" alt="MIT License" />
     <img src="https://img.shields.io/badge/Prism%20Tables-.pzfx%20%7C%20.prism-0f766e.svg" alt="Prism .pzfx (v5–9) and .prism (v10) table import/export" />
     <img src="https://img.shields.io/badge/Lab%20Instruments-11%20Auto--Plot%20Parsers-1d4ed8.svg" alt="11 Bench Instrument Auto-Plot Parsers" />
-    <img src="https://img.shields.io/badge/Verified-27%2C912%20R%204.4%20%2B%20SciPy%20checks-166534.svg" alt="27,912 R 4.4 + SciPy checks" />
+    <img src="https://img.shields.io/badge/Verified-37%2C734%20R%204.4%20%2B%20SciPy%20checks-166534.svg" alt="37,734 R 4.4 + SciPy checks" />
     <img src="https://img.shields.io/badge/MCP-37%20Tools%20%C2%B7%2011%20AI%20Clients-b45309.svg" alt="MCP 37 Tools · 11 AI Clients" />
     <img src="https://img.shields.io/badge/Studio-15%20Pharma%20%26%20Lab%20Demos-1d4ed8.svg" alt="15 Pharma &amp; Lab Demos" />
   </p>
@@ -39,7 +39,9 @@
 - **Reviewer #2** audits study integrity and figure layout. Export the analysis with R and Python scripts, data and figures in one reproducible `.zip`.
 - **Multi-ELN** supports Notion, Obsidian, Benchling, eLabFTW, RO-Crate `.eln`, Quarto, Jupyter and LaTeX. [See export formats and commands](docs/AGENT_INTEGRATION.md).
 - **Zero-Setup AI Subscriptions & Local Ollama** let you copy a context pack to an existing Claude, ChatGPT or Gemini subscription, or connect a local Ollama model. The [MCP server](#cli--mcp-for-ai-agents) exposes **37 tools** with an installer for **11 AI clients**.
-- **27,912 checks passed** in the [R 4.4 + SciPy differential suite](scripts/r_scipy_diff_fuzz.py) with `--seed 42 --cases 2000`, including NIST StRD benchmarks. Tolerances vary by method.
+- **37,734 checks passed (0 failures)** in the [R 4.4 + SciPy/statsmodels/lifelines differential suite](scripts/r_scipy_diff_fuzz.py) with `--seed 42 --cases 2000`, including all 7 NIST StRD benchmarks, across **49 verified algorithms** documented in the [Algorithm Parity Matrix](docs/ALGORITHM_PARITY_MATRIX.md).
+
+> **Zero Black-Box Statistics:** Every statistical test, variance estimator, degrees-of-freedom rule, tie/zero convention, and curve parameterization in `@sigcurve/stat-core` is recorded in the **49-entry `ALGORITHM_REGISTRY`**, surfaced on every analysis via the in-app **Formula & Parity** pill, embedded in Methods prose and ejected R/Python headers, and verified against **R 4.4**, **Python (`scipy`/`statsmodels`/`lifelines`)**, and **NIST StRD**. See the full [**Algorithm Parity Matrix**](docs/ALGORITHM_PARITY_MATRIX.md) (including 11 famous Prism → Python pitfalls), generate a SHA-256 GxP validation certificate with `sigcurve verify --certificate cert.json`, or run live local Python/R cross-checks with `sigcurve verify --parity`.
 
 <table>
   <tr>
@@ -69,7 +71,7 @@
 | **Honest Plots &amp; Guardrails** | **Points + Mean ± SD default**, first-class **SuperPlots**, small-$n$ / pseudoreplication / assumption guardrails, **1-click Methods Paragraph** | Manual styling; easy to hide small-$n$ behind bar-only plots |
 | **Reproducible Code Ejection** | **1-click standalone R (`ggplot2`+`ggprism`+`drc`/`emmeans`) &amp; Python (`matplotlib`+`scipy`/`statsmodels`/`lifelines`)** | Not available |
 | **Headless CLI &amp; AI Agents** | **Full `sigcurve` CLI + `sigcurve-mcp` (37 tools, multimodal PNG vision, 11-client installer, `:47841` live canvas sync)** | GUI-only (limited Prism scripts) |
-| **Verification** | **Continuous differential fuzzing vs. R 4.4 + Python SciPy + NIST StRD** + in-app **Verify Math** certificate | No user-runnable differential verifier |
+| **Verification** | **37,734-check differential fuzzing vs. R 4.4 + Python + NIST StRD**, **49-entry `ALGORITHM_REGISTRY`** ([Parity Matrix](docs/ALGORITHM_PARITY_MATRIX.md)), SHA-256 `sigcurve verify --certificate` &amp; live `--parity` | No user-runnable differential verifier |
 
 ---
 
@@ -77,9 +79,9 @@
 
 | Domain | Capabilities &amp; Supported Standards |
 | :--- | :--- |
-| **Biostatistics &amp; Mixed-Effects** | All 8 Prism table archetypes (`xy`, `column`, `grouped`, `nested`, `contingency`, `survival`, `parts_of_whole`, `multiple_variables`); non-destructive audited cell exclusions; Shapiro-Wilk (AS R94), D'Agostino-Pearson $K^2$, Anderson-Darling $A^2$, Brown-Forsythe, Levene, Bartlett; **ROUT ($Q=1\%$)** &amp; Grubbs outliers; Student/Welch/Paired/Ratio-Paired $t$, Mann-Whitney, Wilcoxon, Hodges-Lehmann, Cohen's $d$ / Hedges' $g$; 1-way &amp; **Type III 2-way ANOVA**, Geisser-Greenhouse / Huynh-Feldt RM-ANOVA, **REML mixed-effects** (missing RM cells, Satterthwaite df), **Nested $t$-test &amp; Nested ANOVA** (ICC); all 9 post-hoc methods (Tukey HSD, Dunnett, Šídák, Holm-Šídák, Bonferroni, Games-Howell, Dunnett T3, Dunn, BH &amp; BKY FDR) |
+| **Biostatistics &amp; Mixed-Effects** | All 8 Prism table archetypes (`xy`, `column`, `grouped`, `nested`, `contingency`, `survival`, `parts_of_whole`, `multiple_variables`); non-destructive audited cell exclusions; Shapiro-Wilk (AS R94), D'Agostino-Pearson $K^2$, Anderson-Darling $A^2$, Brown-Forsythe, Levene, Bartlett; **ROUT ($Q=1\%$)** &amp; Grubbs outliers; Student/Welch/Paired/Ratio-Paired $t$, Mann-Whitney, Wilcoxon (drop-zero &amp; Pratt), Hodges-Lehmann, Cohen's $d$ / Hedges' $g$; 1-way &amp; **Type III 2-way ANOVA**, Geisser-Greenhouse / Lecoutre Huynh-Feldt RM-ANOVA, **REML mixed-effects** (missing RM cells, Fai-Cornelius Satterthwaite df), **Nested $t$-test &amp; Nested ANOVA** (ICC); all 10 post-hoc methods (Tukey HSD, Dunnett, Šídák, Holm-Šídák, Bonferroni, Games-Howell, Dunnett T3, Dunn, BH &amp; BKY FDR) |
 | **Survival, ROC, Contingency &amp; Multivariate** | Kaplan-Meier with Greenwood SE, asymmetric log-log 95% CIs, Brookmeyer-Crowley median CI, risk tables, **Log-rank (Mantel-Cox)** &amp; **Gehan-Breslow-Wilcoxon**, Mantel-Haenszel &amp; Log-rank Hazard Ratios; **DeLong exact ROC** SE &amp; 2-curve AUC comparison, Wilson CIs, Youden's $J$; 2×2 &amp; $R\times C$ Fisher's exact, $\chi^2$, Cochran-Armitage trend, **Baptista-Pike exact OR CIs**; Pearson / Spearman / Kendall matrices (BH-FDR); SVD **PCA** biplots |
-| **Nonlinear Regression** | QR-scaled damped Levenberg-Marquardt with deterministic multi-start initialization across **25+ pharmacology, enzyme-kinetics, receptor-binding, exponential &amp; growth models** (4PL, 5PL, Michaelis-Menten, competitive/mixed inhibition, $K_i$, 1/2-phase decay, logistic/Gompertz, Deming Type II) + **safe AST custom equations (zero `eval`)**; weighting ($1/Y^2$, $1/\text{SD}^2$), Lorentzian/Huber robust fitting, **global shared-parameter fits**, extra sum-of-squares $F$-test &amp; $\text{AIC}_c$, **asymmetric profile-likelihood 95% CIs** |
+| **Nonlinear Regression** | QR-scaled damped Levenberg-Marquardt with deterministic multi-start initialization across **43 pharmacology, enzyme-kinetics, receptor-binding, exponential &amp; growth models** (4PL, true-`LogEC50` 5PL, Michaelis-Menten, competitive/mixed inhibition, $K_i$, 1/2-phase decay, logistic/Gompertz, Deming Type II, Passing-Bablok) + **safe AST custom equations (zero `eval`)**; weighting ($1/Y^2$, $1/\text{SD}^2$), Lorentzian/Huber/Tukey robust fitting, **global shared-parameter fits**, extra sum-of-squares $F$-test &amp; $\text{AIC}_c$, **asymmetric profile-likelihood 95% CIs** |
 | **Publication Graphing &amp; Composer** | Physical millimeter `SceneGraph` (default `89 × 65 mm`), direct-manipulation significance brackets &amp; legends with magnetic snap guides, first-class **SuperPlots**, Okabe-Ito / Viridis / Nature NPG / Science AAAS / Lancet / Prism Classic palettes + live CVD simulator, Multi-Panel Figure Composer (`Nature`, `Cell`, `Science`, `PNAS`, `eLife` presets), **Illustrator/Figma-clean Layered SVG**, **Vector PDF 1.4**, **EPS**, and **300/600 DPI PNG &amp; TIFF** |
 | **Codecs, 11 Bench Instruments &amp; ELN** | Lossless **`.sigcurve.json`**, **Prism `.pzfx` (v5–9) &amp; `.prism` (v10) table import/export** (incl. **FlowCyto** `.pzfx` handoff), **`.xlsx`** (zero gene-name date mangling), CSV/TSV + Tidy R/pandas auto-pivot; **11 auto-detecting bench instruments** (TapeStation, Qubit, NanoDrop, Bio-Rad CFX, QuantStudio, Seahorse XF, Incucyte, BMG LABTECH, BioTek Gen5, SoftMax Pro, Tecan Magellan); **1-click R &amp; Python code ejection**; **Multi-ELN** (Notion, Obsidian, Benchling, eLabFTW, RO-Crate `.eln`, Quarto, Jupyter, LaTeX) |
 
@@ -152,8 +154,8 @@ sigcurve batch templates/ic50_template.sigcurve.json ./plates/*.txt --out ./batc
 sigcurve eject ic50_plate.sigcurve.json --lang r --out reproduce_fig1.R
 sigcurve eject ic50_plate.sigcurve.json --lang python --out reproduce_fig1.py
 
-# Run the deterministic 45-check NIST StRD + R/SciPy self-test battery (exit 0 pass / 3 fail)
-sigcurve verify --json
+# Run 45-check NIST StRD self-test, SHA-256 GxP certificate & live Python/R parity (exit 0 pass / 3 fail)
+sigcurve verify --certificate sigcurve_validation_certificate.json --parity --json
 
 # Semantic Git diff driver for lab repositories
 sigcurve git-init .
@@ -193,12 +195,14 @@ SigCurve/
 ├── apps/
 │   ├── web/              # React 19 + Vite 7 + Tailwind v4 Paper Studio (Web Workers, interactive SVG canvas, Figure Composer, ?embed=notion, /download/ portal)
 │   └── desktop/          # Thin Tauri v2 native shell (`org.sigcurve.desktop`, Rust vault, :47841 WS bridge, strict-offline Notion proxy, 11-client installer, bundled CLI/MCP)
-├── docs/                 # FORMAT_SPEC.md, MIGRATION_GUIDE.md, AGENT_INTEGRATION.md, ARCHITECTURE_PLAN.md, VISUAL_DESIGN_SPEC.md
+├── docs/                 # ALGORITHM_PARITY_MATRIX.md, FORMAT_SPEC.md, MIGRATION_GUIDE.md, AGENT_INTEGRATION.md, ARCHITECTURE_PLAN.md, VISUAL_DESIGN_SPEC.md
 ├── scripts/              # Dual R 4.4 + SciPy differential fuzzer, deterministic icon generator, commercial and walkthrough recorders
 └── assets/               # Geometric vector icon, README CTA buttons, Light/Dark screenshots, commercial, walkthrough & static posters
 ```
 
 ## Documentation
+
+- [**Algorithm Parity Matrix & Verification Reference**](docs/ALGORITHM_PARITY_MATRIX.md) — Transparent formula, citation, R 4.4, Python (`scipy`/`statsmodels`/`lifelines`), and GraphPad Prism 10 parity matrix for all 49 algorithms, 11 famous Prism → Python pitfalls, and GxP / IQ-OQ validation commands.
 
 - [**Format & Interoperability Specification**](docs/FORMAT_SPEC.md) — Canonical `.sigcurve.json` v1.0.0 schema, 8 table archetypes, exclusions audit trail, Prism `.pzfx` (v5–9) & `.prism` (v10) table import/export, FlowCyto handoff, and all 11 bench instrument parsers.
 - [**Migration Guide**](docs/MIGRATION_GUIDE.md) — Zero-friction migration from GraphPad Prism 5–10, SigmaPlot, OriginPro, Excel, all 11 bench instruments (TapeStation, Qubit, NanoDrop, QuantStudio, Bio-Rad CFX, Seahorse XF, Incucyte, BMG, BioTek, SoftMax Pro, Tecan), and FlowCyto.

@@ -5,6 +5,8 @@ import {
   buildPlotScene,
   DEFAULT_COLUMN_REPRESENTATION,
   evaluateWorkspace,
+  getMethodSignatureForAnalysis,
+  listAlgorithmRegistry,
   type GuardrailDiagnostic,
 } from '@sigcurve/stat-core';
 import {
@@ -789,5 +791,73 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
       <App initialWorkspace={buildStudioFixture('dose-response-4pl')} />,
     );
     expect(unlinkedHtml).not.toContain('data-testid="suite-handoff-badge"');
+  });
+
+  it('renders Formula & Parity provenance pill collapsed by default and VerifyMathModal 2-tab Registry & GxP Certificate controls', () => {
+    // 1. Algorithm Registry exposes all 49 verified entries with complete provenance metadata
+    const registry = listAlgorithmRegistry();
+    expect(registry.length).toBeGreaterThanOrEqual(46);
+    for (const entry of registry) {
+      expect(entry.algorithmId.length).toBeGreaterThan(0);
+      expect(entry.displayName.length).toBeGreaterThan(0);
+      expect(entry.variant.length).toBeGreaterThan(0);
+      expect(entry.formulaSummary.length).toBeGreaterThan(0);
+      expect(entry.citation.length).toBeGreaterThan(0);
+      expect(entry.rEquivalent.length).toBeGreaterThan(0);
+      expect(entry.pythonEquivalent.length).toBeGreaterThan(0);
+      expect(entry.prismParityNote.length).toBeGreaterThan(0);
+    }
+
+    // 2. AnalysisView renders Formula & Parity pill collapsed by default across distinct analysis families
+    for (const fixtureId of [
+      'dose-response-4pl',
+      'nested-superplot',
+      'kaplan-meier-survival',
+      'pharma-contingency-or',
+    ] as const) {
+      const ws = buildStudioFixture(fixtureId);
+      const evalRes = evaluateWorkspace(ws);
+      const analysis = ws.analyses[0]!;
+      const result = evalRes.snapshot.results[analysis.id];
+      expect(result, `Missing evaluated result for ${fixtureId}`).toBeDefined();
+
+      const sig = result!.methodSignature ?? getMethodSignatureForAnalysis(analysis.spec, result);
+      expect(sig.citation.length).toBeGreaterThan(0);
+      expect(sig.prismParityNote.length).toBeGreaterThan(0);
+      expect(sig.rEquivalent.length).toBeGreaterThan(0);
+      expect(sig.pythonEquivalent.length).toBeGreaterThan(0);
+
+      const analysisHtml = renderToStaticMarkup(
+        <ToastProvider>
+          <StudioProvider initialWorkspace={ws}>
+            <AnalysisView analysis={analysis} />
+          </StudioProvider>
+        </ToastProvider>,
+      );
+      expect(analysisHtml).toContain('data-testid="analysis-provenance-pill"');
+      expect(analysisHtml).toContain('Formula &amp; Parity');
+      expect(analysisHtml).toContain('aria-expanded="false"');
+      // Collapsed by default: disclosure panel must not render until clicked
+      expect(analysisHtml).not.toContain('data-testid="analysis-provenance-detail"');
+      expect(analysisHtml.toLowerCase()).not.toContain('prism magic');
+    }
+
+    // 3. VerifyMathModal renders both Self-Test Checks and Algorithm Registry & Parity tabs + Download Certificate action
+    const doseWs = buildStudioFixture('dose-response-4pl');
+    const verifyHtml = renderToStaticMarkup(
+      <ToastProvider>
+        <StudioProvider initialWorkspace={doseWs}>
+          <VerifyMathModal close={() => {}} />
+        </StudioProvider>
+      </ToastProvider>,
+    );
+    expect(verifyHtml).toContain('data-testid="verify-tab-selftest"');
+    expect(verifyHtml).toContain('data-testid="verify-tab-registry"');
+    expect(verifyHtml).toContain('Self-Test Checks');
+    expect(verifyHtml).toContain('Algorithm Registry &amp; Parity');
+    expect(verifyHtml).toContain(`>${registry.length}<`);
+    expect(verifyHtml).toContain('data-testid="verify-download-json"');
+    expect(verifyHtml).toContain('Download Certificate');
+    expect(verifyHtml.toLowerCase()).not.toContain('prism magic');
   });
 });

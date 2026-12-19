@@ -10,30 +10,41 @@ Architecture (inspired by pStash/scripts/biopython_diff_fuzz.py):
     (works with `.venv/bin/python` AND gracefully falls back on system `python3`
     when optional packages drc / statsmodels / lifelines are absent)
 
-Coverage (>= 2,000 randomized + adversarial cases across 8 categories):
+Coverage (>= 2,000 randomized + adversarial cases across 8 categories — 100% of stat-core):
   1. Special functions & distributions (t, F, chi2, normal, beta, gamma,
-     studentized range, Dunnett multivariate-t)                             < 1e-10
-  2. Descriptive, Shapiro-Wilk, D'Agostino-Pearson, Anderson-Darling,
-     Lognormal AICc, Brown-Forsythe, Levene, Bartlett, Grubbs, ROUT         < 1e-10 (ROUT < 1e-6)
+     studentized range, Dunnett multivariate-t, SMM)                        < 1e-10
+  2. Descriptive (incl. skewness/kurtosis), Shapiro-Wilk, D'Agostino-Pearson,
+     Anderson-Darling, Lognormal AICc, Brown-Forsythe, Levene, Bartlett,
+     Grubbs, 1D ROUT                                                        < 1e-10 (ROUT < 1e-6)
   3. 1- & 2-sample tests: Unpaired/Welch/Paired/Ratio-Paired/1-sample t,
-     Mann-Whitney, Wilcoxon signed-rank, Hodges-Lehmann, Cohen d / Hedges g < 1e-10
-  4. ANOVA & Post-hoc: 1-way (ordinary, Welch, BF, RM GG/HF eps),
-     Kruskal-Wallis, Friedman, 2-way Ordinary ANOVA Type III SS,
-     Tukey HSD, Dunnett, Sidak/Holm-Sidak/Bonferroni/BH/BKY FDR,
-     Games-Howell, Dunnett T3, Dunn's                                       < 1e-10 (post-hoc < 1e-8)
-  5. REML Mixed-Effects (1-way & 2-way missing RM cells vs nlme/lme4)
-     & Nested t-test / Nested 1-way ANOVA                                   < 1e-6
-  6. Contingency (Fisher 2x2 & RxC, chi2, Cochran-Armitage trend, OR/RR +
-     Woolf & Baptista-Pike exact CI), ROC (AUC, DeLong SE & 2-curve test vs
-     pROC), Survival (KM S(t), Greenwood SE, log-log CI, Log-rank & GBW vs
-     survival/lifelines), Correlation (Pearson/Spearman/Kendall) & PCA      < 1e-10 (BP < 1e-8)
-  7. Nonlinear regression (4PL, 5PL, Michaelis-Menten, 1-phase decay,
-     global shared fits, asymmetric profile-likelihood CIs, Deming Type II)
-     + all 7 official NIST StRD certified benchmarks                        < 1e-6
-  8. Adversarial edge-case battery: ties, zeros, n=2/3, extreme scales
-     (1e-12 to 1e9), zero-variance arms, all-censored survival arms,
-     unbalanced missing RM cells, singular variance boundaries, gross
-     pipetting outliers, flat/unbounded plateaus.
+     Mann-Whitney (exact, asymp, HL CI), Wilcoxon signed-rank (both classic
+     drop-zero & Pratt zero-handling with exact zeros + ties, paired & 1-samp),
+     Cohen d / Hedges g / rank-biserial r                                   < 1e-10
+  4. ANOVA & Post-hoc: 1-way (ordinary, Welch, BF, RM GG/HF Lecoutre eps),
+     Kruskal-Wallis, Friedman (+ Dunn-Friedman), 2-way Ordinary Type III SS,
+     2-way Mixed RM & Doubly-RM (GG/HF), all 10 post-hoc methods (Tukey HSD,
+     Dunnett, Sidak, Holm-Sidak, Bonferroni, BH, BKY 2-stage FDR,
+     Games-Howell, Dunnett T3, Dunn's w/ heavy ties & multi-adjustments)    < 1e-10 (post-hoc < 1e-8)
+  5. REML Mixed-Effects (1-way RM, 2-way split-plot RM, 2-way doubly RM
+     with missing cells & Fai-Cornelius Satterthwaite df vs nlme/lme4)
+     & Nested t-test / Nested 1-way ANOVA                                   < 1e-6 (3-VC < 1e-3)
+  6. Contingency (Fisher 2x2 & RxC, chi2, Yates, Cochran-Armitage trend,
+     OR/RR + Woolf & Baptista-Pike exact CI, Wilson sens/spec CI),
+     ROC (AUC, DeLong SE, paired & unpaired 2-curve DeLong vs pROC),
+     Survival (KM S(t), Greenwood SE, log-log & plain CI, Brookmeyer-Crowley
+     median 95% CI, Log-rank, GBW, trend, Mantel-Haenszel & Log-rank HR+CI
+     vs survival/lifelines), Correlation (Pearson+CI/Spearman/Kendall), PCA < 1e-10 (BP < 1e-8)
+  7. Nonlinear regression (4PL, 5PL true LogEC50 asymmetric parameterization,
+     weighted 1/Y^2 & 1/SD^2, robust Lorentzian + Curve ROUT, Michaelis-Menten,
+     1-phase decay, global shared fits, asymmetrical profile-likelihood 95% CIs
+     across all params + exact F-threshold contour check, extra-SS F & AICc
+     model compare, unknowns interpolation, Simple Linear + ANCOVA, Deming
+     Type II w/ Linnet jackknife CI, Passing-Bablok w/ CI) + all 7 NIST StRD < 1e-6
+  8. Adversarial edge-case battery: ties, Pratt vs drop-zero Wilcoxon,
+     heavy-tie Dunn's, steep asymmetric 4PL profile-CI vs Wald, n=2/3,
+     extreme scales (1e-12 to 1e9), zero-variance arms, all-censored KM,
+     unbalanced missing RM cells, singular boundaries, gross outliers,
+     flat/unbounded plateaus, boundary-zero OR.
 
 Usage:
   .venv/bin/python scripts/r_scipy_diff_fuzz.py --seed 42 --cases 2000
@@ -416,6 +427,15 @@ for (tc in inp$cat3) {
       res$p <- safe_num(t1$p.value)
       res$ci <- safe_vec(t1$conf.int)
     }
+    wx1_cc <- tryCatch(wilcox.test(x, mu = mu, exact = FALSE, correct = TRUE), error = function(e) NULL)
+    wx1_nocc <- tryCatch(wilcox.test(x, mu = mu, exact = FALSE, correct = FALSE), error = function(e) NULL)
+    if (!is.null(wx1_cc)) {
+      res$wilcox_w <- safe_num(wx1_cc$statistic)
+      res$wilcox_p_cc <- safe_num(wx1_cc$p.value)
+    }
+    if (!is.null(wx1_nocc)) {
+      res$wilcox_p_nocc <- safe_num(wx1_nocc$p.value)
+    }
   }
   out$cat3[[length(out$cat3) + 1]] <- res
 }
@@ -523,6 +543,31 @@ for (tc in inp$cat4) {
           res$gg_p <- safe_num(pa["cond", "Pr(>F[GG])"])
           res$hf_eps <- safe_num(pa["cond", "HF eps"])
           res$hf_p <- safe_num(pa["cond", "Pr(>F[HF])"])
+        }
+      }
+    }
+  } else if (k == "rm_twoway_both" && has_car) {
+    nR <- as.integer(tc$nR); nC <- as.integer(tc$nC)
+    mat <- do.call(rbind, lapply(tc$matrix, num_vec))
+    idata <- expand.grid(
+      C = factor(paste0("C", seq_len(nC)), levels = paste0("C", seq_len(nC))),
+      R = factor(paste0("R", seq_len(nR)), levels = paste0("R", seq_len(nR)))
+    )
+    mod <- lm(mat ~ 1)
+    av <- tryCatch(car::Anova(mod, idata = idata, idesign = ~R * C, type = "III"), error = function(e) NULL)
+    if (!is.null(av)) {
+      s <- summary(av, multivariate = FALSE)
+      ut <- s$univariate.tests
+      pa <- s$pval.adjustments
+      for (nm in c("R", "C", "R:C")) {
+        pfx <- if (nm == "R:C") "rc" else tolower(nm)
+        res[[paste0(pfx, "_f")]] <- safe_num(ut[nm, "F value"])
+        res[[paste0(pfx, "_p")]] <- safe_num(ut[nm, "Pr(>F)"])
+        if (!is.null(pa) && nm %in% rownames(pa)) {
+          res[[paste0(pfx, "_gg_eps")]] <- safe_num(pa[nm, "GG eps"])
+          res[[paste0(pfx, "_gg_p")]] <- safe_num(pa[nm, "Pr(>F[GG])"])
+          res[[paste0(pfx, "_hf_eps")]] <- safe_num(pa[nm, "HF eps"])
+          res[[paste0(pfx, "_hf_p")]] <- safe_num(pa[nm, "Pr(>F[HF])"])
         }
       }
     }
@@ -655,6 +700,26 @@ for (tc in inp$cat5) {
         res$lme_p <- safe_num(an["grp", "p-value"])
       }
     }
+  } else if (k == "reml_rm2_both" && has_lme4) {
+    df_b <- data.frame(
+      y = num_vec(tc$y),
+      subj = factor(unlist(tc$subj)),
+      A = factor(unlist(tc$A), levels = unique(unlist(tc$A))),
+      B = factor(unlist(tc$B), levels = unique(unlist(tc$B)))
+    )
+    fit <- tryCatch(
+      lme4::lmer(y ~ A * B + (1 | subj) + (1 | subj:A) + (1 | subj:B), data = df_b, REML = TRUE),
+      error = function(e) NULL
+    )
+    if (!is.null(fit)) {
+      vc <- as.data.frame(lme4::VarCorr(fit))
+      vc_map <- setNames(vc$vcov, vc$grp)
+      res$var_subj <- safe_num(vc_map[["subj"]])
+      res$var_subj_A <- safe_num(vc_map[["subj:A"]])
+      res$var_subj_B <- safe_num(vc_map[["subj:B"]])
+      res$var_res <- safe_num(vc_map[["Residual"]])
+      res$singular <- isTRUE(lme4::isSingular(fit, tol = 1e-6))
+    }
   }
   out$cat5[[length(out$cat5) + 1]] <- res
 }
@@ -721,6 +786,18 @@ for (tc in inp$cat6) {
         res$delong_paired_p <- safe_num(rt$p.value)
       }
     }
+    if (!is.null(tc$labels2) && !is.null(tc$scores2_unp)) {
+      lbl2 <- as.integer(unlist(tc$labels2))
+      s2u <- num_vec(tc$scores2_unp)
+      r2u <- pROC::roc(lbl2, s2u, direction = "<", quiet = TRUE)
+      res$auc2_unp <- safe_num(as.numeric(pROC::auc(r2u)))
+      res$delong_se2_unp <- safe_num(sqrt(as.numeric(pROC::var(r2u, method = "delong"))))
+      rtu <- tryCatch(pROC::roc.test(r1, r2u, method = "delong", paired = FALSE), error = function(e) NULL)
+      if (!is.null(rtu)) {
+        res$delong_unpaired_z <- safe_num(rtu$statistic)
+        res$delong_unpaired_p <- safe_num(rtu$p.value)
+      }
+    }
   } else if (k == "survival" && has_survival) {
     t_all <- num_vec(tc$time)
     e_all <- as.integer(unlist(tc$event))
@@ -728,6 +805,7 @@ for (tc in inp$cat6) {
     # KM for group 1
     g1_idx <- which(g_all == levels(g_all)[1])
     sf1 <- survival::survfit(Surv(t_all[g1_idx], e_all[g1_idx]) ~ 1, conf.type = "log-log")
+    sf1_plain <- survival::survfit(Surv(t_all[g1_idx], e_all[g1_idx]) ~ 1, conf.type = "plain")
     res$km_time <- safe_vec(sf1$time)
     res$km_n_risk <- safe_vec(sf1$n.risk)
     res$km_n_event <- safe_vec(sf1$n.event)
@@ -736,6 +814,12 @@ for (tc in inp$cat6) {
     res$km_greenwood_se <- safe_vec(sf1$surv * sf1$std.err)
     res$km_lower <- safe_vec(sf1$lower)
     res$km_upper <- safe_vec(sf1$upper)
+    res$km_plain_lower <- safe_vec(sf1_plain$lower)
+    res$km_plain_upper <- safe_vec(sf1_plain$upper)
+    sf1_tbl <- summary(sf1)$table
+    res$km_median <- safe_num(sf1_tbl[["median"]])
+    res$km_med_lcl <- safe_num(sf1_tbl[["0.95LCL"]])
+    res$km_med_ucl <- safe_num(sf1_tbl[["0.95UCL"]])
     if (length(levels(g_all)) >= 2) {
       sd_lr <- tryCatch(survival::survdiff(Surv(t_all, e_all) ~ g_all, rho = 0), error = function(e) NULL)
       if (!is.null(sd_lr)) {
@@ -753,6 +837,7 @@ for (tc in inp$cat6) {
     if (!is.null(cp)) {
       res$pearson_r <- safe_num(cp$estimate)
       res$pearson_p <- safe_num(cp$p.value)
+      res$pearson_ci <- safe_vec(cp$conf.int)
     }
     if (!is.null(cs)) {
       res$spearman_rho <- safe_num(cs$estimate)
@@ -796,7 +881,7 @@ for (tc in inp$cat7) {
     df_nl <- data.frame(x = num_vec(tc$x), y = num_vec(tc$y))
     p0 <- num_vec(tc$init)
     fit <- tryCatch(
-      stats::nls(y ~ bottom + (top - bottom) / ((1 + 10^((logec50 - x) * hill))^sasym),
+      stats::nls(y ~ bottom + (top - bottom) / ((1 + 10^(((logec50 + log10(2^(1 / sasym) - 1) / hill) - x) * hill))^sasym),
           data = df_nl,
           start = list(bottom = p0[1], top = p0[2], logec50 = p0[3], hill = p0[4], sasym = p0[5]),
           control = nls.control(maxiter = 500, tol = 1e-9, minFactor = 1e-10, warnOnly = TRUE)),
@@ -806,6 +891,20 @@ for (tc in inp$cat7) {
       res$params <- safe_vec(coef(fit))
       res$rss <- safe_num(sum(residuals(fit)^2))
     }
+  } else if (kind7 == "linear_ancova") {
+    xs <- unlist(lapply(tc$datasets, function(d) num_vec(d$x)))
+    ys <- unlist(lapply(tc$datasets, function(d) num_vec(d$y)))
+    gs <- factor(unlist(lapply(seq_along(tc$datasets), function(i) rep(paste0("D", i), length(tc$datasets[[i]]$x)))))
+    m1 <- lm(ys ~ xs)
+    m2 <- lm(ys ~ xs + gs)
+    m3 <- lm(ys ~ xs * gs)
+    a_slope <- anova(m2, m3)
+    a_int <- anova(m1, m2)
+    res$slope_f <- safe_num(a_slope$F[2])
+    res$slope_p <- safe_num(a_slope$`Pr(>F)`[2])
+    res$intercept_f <- safe_num(a_int$F[2])
+    res$intercept_p <- safe_num(a_int$`Pr(>F)`[2])
+    res$pooled_slope <- safe_num(coef(m2)[["xs"]])
   } else if (kind7 == "nlreg_mm") {
     df_nl <- data.frame(x = num_vec(tc$x), y = num_vec(tc$y))
     p0 <- num_vec(tc$init)
@@ -947,6 +1046,10 @@ def py_descriptive(x: np.ndarray, alpha: float = 0.05) -> dict[str, Any]:
         lx = np.log(x)
         out["geomean"] = float(math.exp(float(np.mean(lx))))
         out["geosdf"] = float(math.exp(float(np.std(lx, ddof=1)))) if n > 1 else 1.0
+    if n >= 3 and sd > 0:
+        out["skewness"] = float(stats.skew(x, bias=False))
+    if n >= 4 and sd > 0:
+        out["kurtosis"] = float(stats.kurtosis(x, bias=False, fisher=True))
     return out
 
 
@@ -1098,7 +1201,9 @@ def py_posthoc_all(groups: list[np.ndarray], alpha: float = 0.05) -> dict[str, A
             se_gh = math.sqrt(0.5 * (vi + vj))
             q_gh = abs(diff) / se_gh if se_gh > 0 else float("inf")
             p_gh = float(stats.studentized_range.sf(q_gh, k, df_w_ij)) if math.isfinite(q_gh) else 0.0
-            games_howell.append({"i": i, "j": j, "diff": diff, "q": q_gh, "df": df_w_ij, "p_adj": p_gh})
+            q_crit_gh = float(stats.studentized_range.ppf(1.0 - alpha, k, df_w_ij))
+            half_gh = q_crit_gh * se_gh
+            games_howell.append({"i": i, "j": j, "diff": diff, "q": q_gh, "df": df_w_ij, "p_adj": p_gh, "ci": [diff - half_gh, diff + half_gh]})
 
             se_t3 = math.sqrt(vi + vj)
             t_t3 = abs(diff) / se_t3 if se_t3 > 0 else float("inf")
@@ -1115,7 +1220,7 @@ def py_posthoc_all(groups: list[np.ndarray], alpha: float = 0.05) -> dict[str, A
         p_adj = py_dunnett_sf(abs(t_val), ns[0], trt_ns, df_w, two_sided=True) if math.isfinite(t_val) else 0.0
         dunnett.append({"i": j, "ctrl": 0, "diff": diff, "t": t_val, "p_adj": p_adj})
 
-    # Dunn's test (post-Kruskal-Wallis, tie-adjusted)
+    # Dunn's test (post-Kruskal-Wallis, tie-adjusted, all adjustments)
     all_vals = np.concatenate(groups)
     ranks = stats.rankdata(all_vals, method="average")
     _, counts = np.unique(all_vals, return_counts=True)
@@ -1136,6 +1241,20 @@ def py_posthoc_all(groups: list[np.ndarray], alpha: float = 0.05) -> dict[str, A
             dunn_raw_p.append(p_raw)
             dunn.append({"i": i, "j": j, "rank_diff": mean_ranks[i] - mean_ranks[j], "z": z_d, "p_raw": p_raw, "p_bonf": min(1.0, p_raw * m_pairs)})
 
+    dunn_padj = py_padjust_all(dunn_raw_p, q=alpha)
+    for idx_d, d_item in enumerate(dunn):
+        d_item["p_sidak"] = dunn_padj["sidak"][idx_d]
+        d_item["p_bh"] = dunn_padj["bh"][idx_d]
+    # Holm step-down for Dunn
+    d_order = np.argsort(dunn_raw_p)
+    d_holm = [0.0] * len(dunn_raw_p)
+    rmax = 0.0
+    for pos, idx_d in enumerate(d_order):
+        rmax = max(rmax, min(1.0, (len(dunn_raw_p) - pos) * dunn_raw_p[idx_d]))
+        d_holm[idx_d] = rmax
+    for idx_d, d_item in enumerate(dunn):
+        d_item["p_holm"] = d_holm[idx_d]
+
     padj = py_padjust_all(raw_pvals, q=alpha)
     return {
         "pairs": pair_ids,
@@ -1149,31 +1268,76 @@ def py_posthoc_all(groups: list[np.ndarray], alpha: float = 0.05) -> dict[str, A
     }
 
 
-def py_deming(x: np.ndarray, y: np.ndarray, lam: float = 1.0) -> dict[str, float]:
-    """Exact closed-form Deming Type II linear regression (variance ratio lambda = var_y / var_x)."""
-    x = np.asarray(x, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    mx, my = float(np.mean(x)), float(np.mean(y))
-    sxx = float(np.var(x, ddof=1))
-    syy = float(np.var(y, ddof=1))
-    sxy = float(np.cov(x, y, ddof=1)[0, 1])
-    diff = syy - lam * sxx
-    slope = (diff + math.sqrt(diff * diff + 4.0 * lam * sxy * sxy)) / (2.0 * sxy) if sxy != 0 else 0.0
-    intercept = my - slope * mx
-    return {"slope": slope, "intercept": intercept}
+def py_dunn_friedman(mat: np.ndarray) -> list[dict[str, Any]]:
+    """Exact tie-adjusted Dunn's post-hoc for Friedman repeated-measures designs."""
+    n_subj, k = mat.shape
+    rank_sums = np.zeros(k, dtype=np.float64)
+    tie_sum = 0.0
+    for i in range(n_subj):
+        row = mat[i]
+        r = stats.rankdata(row, method="average")
+        rank_sums += r
+        _, cnts = np.unique(row, return_counts=True)
+        tie_sum += float(np.sum(cnts ** 3 - cnts))
+    se = math.sqrt(max(0.0, (n_subj * k * (k + 1.0) - tie_sum / (k - 1.0)) / 6.0))
+    m_pairs = k * (k - 1) // 2
+    out = []
+    for i in range(k):
+        for j in range(i + 1, k):
+            z = float((rank_sums[i] - rank_sums[j]) / se) if se > 0 else 0.0
+            p_raw = float(2.0 * stats.norm.sf(abs(z)))
+            out.append({"i": i, "j": j, "z": z, "p_raw": p_raw, "p_bonf": min(1.0, p_raw * m_pairs)})
+    return out
 
 
-def py_passing_bablok(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
-    """Exact Passing-Bablok (1983) nonparametric regression slope & intercept."""
+def py_deming(x: np.ndarray, y: np.ndarray, lam: float = 1.0, alpha: float = 0.05) -> dict[str, Any]:
+    """Exact closed-form Deming Type II linear regression + Linnet leave-one-out jackknife SE & CI."""
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     n = len(x)
+
+    def core(xv: np.ndarray, yv: np.ndarray) -> tuple[float, float]:
+        mx, my = float(np.mean(xv)), float(np.mean(yv))
+        sxx = float(np.var(xv, ddof=1))
+        syy = float(np.var(yv, ddof=1))
+        sxy = float(np.cov(xv, yv, ddof=1)[0, 1])
+        diff = syy - lam * sxx
+        slope = (diff + math.sqrt(diff * diff + 4.0 * lam * sxy * sxy)) / (2.0 * sxy) if sxy != 0 else 0.0
+        return slope, my - slope * mx
+
+    slope, intercept = core(x, y)
+    j_slopes = np.empty(n, dtype=np.float64)
+    j_ints = np.empty(n, dtype=np.float64)
+    mask = np.ones(n, dtype=bool)
+    for leave in range(n):
+        mask[leave] = False
+        j_slopes[leave], j_ints[leave] = core(x[mask], y[mask])
+        mask[leave] = True
+    fac = (n - 1.0) / n
+    slope_se = math.sqrt(max(0.0, fac * float(np.sum((j_slopes - np.mean(j_slopes)) ** 2))))
+    int_se = math.sqrt(max(0.0, fac * float(np.sum((j_ints - np.mean(j_ints)) ** 2))))
+    t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df=n - 2))
+    return {
+        "slope": slope,
+        "intercept": intercept,
+        "slope_se": slope_se,
+        "intercept_se": int_se,
+        "slope_ci": [slope - t_crit * slope_se, slope + t_crit * slope_se],
+        "intercept_ci": [intercept - t_crit * int_se, intercept + t_crit * int_se],
+    }
+
+
+def py_passing_bablok(x: np.ndarray, y: np.ndarray, alpha: float = 0.05) -> dict[str, Any]:
+    """Exact Passing-Bablok (1983) nonparametric regression slope, intercept, and 95% CIs."""
+    pts = sorted(zip(np.asarray(x, dtype=np.float64).tolist(), np.asarray(y, dtype=np.float64).tolist()))
+    n = len(pts)
     slopes = []
     k_neg = 0
     for i in range(n):
+        xi, yi = pts[i]
         for j in range(i + 1, n):
-            dx = x[j] - x[i]
-            dy = y[j] - y[i]
+            dx = pts[j][0] - xi
+            dy = pts[j][1] - yi
             if dx == 0.0 and dy == 0.0:
                 continue
             if dx == 0.0:
@@ -1187,14 +1351,29 @@ def py_passing_bablok(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
             slopes.append(s)
     slopes.sort()
     m = len(slopes)
-    # Shifted median: 1-based position (m+1)/2 + k_neg
     if m % 2 == 1:
         slope = slopes[(m - 1) // 2 + k_neg]
     else:
         idx = m // 2 - 1 + k_neg
         slope = 0.5 * (slopes[idx] + slopes[idx + 1])
-    intercept = float(np.median(y - slope * x))
-    return {"slope": float(slope), "intercept": intercept}
+    xv = np.asarray(x, dtype=np.float64)
+    yv = np.asarray(y, dtype=np.float64)
+    intercept = float(np.median(yv - slope * xv))
+    z_crit = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    c_gamma = z_crit * math.sqrt(n * (n - 1) * (2 * n + 5) / 18.0)
+    m1 = int(math.floor((m - c_gamma) / 2.0 + 0.5))
+    m2 = m - m1 + 1
+    idx_lo = m1 + k_neg - 1
+    idx_hi = m2 + k_neg - 1
+    s_lo = slopes[idx_lo] if (0 <= idx_lo < m and math.isfinite(slopes[idx_lo])) else None
+    s_hi = slopes[idx_hi] if (0 <= idx_hi < m and math.isfinite(slopes[idx_hi])) else None
+    if s_lo is not None and s_hi is not None:
+        a1 = float(np.median(yv - s_hi * xv))
+        a2 = float(np.median(yv - s_lo * xv))
+        int_ci: list[float | None] = [min(a1, a2), max(a1, a2)]
+    else:
+        int_ci = [None, None]
+    return {"slope": float(slope), "intercept": intercept, "slope_ci": [s_lo, s_hi], "intercept_ci": int_ci}
 
 
 def py_global_4pl(x: np.ndarray, y1: np.ndarray, y2: np.ndarray) -> dict[str, Any]:
@@ -1533,6 +1712,30 @@ def py_delong_roc(labels: np.ndarray, scores1: np.ndarray, scores2: np.ndarray |
     return out
 
 
+def py_wilson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float, float]:
+    if n <= 0:
+        return float("nan"), float("nan"), float("nan")
+    p = k / n
+    z = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))
+    return p, max(0.0, center - half), min(1.0, center + half)
+
+
+def py_delong_unpaired(
+    labels_a: np.ndarray, scores_a: np.ndarray, labels_b: np.ndarray, scores_b: np.ndarray
+) -> dict[str, float]:
+    """Exact unpaired 2-curve DeLong test on independent cohorts."""
+    da = py_delong_roc(labels_a, scores_a)
+    db = py_delong_roc(labels_b, scores_b)
+    se_diff = math.sqrt(da["delong_se1"] ** 2 + db["delong_se1"] ** 2)
+    z = (da["auc1"] - db["auc1"]) / se_diff if se_diff > 0 else 0.0
+    p = float(2.0 * stats.norm.sf(abs(z)))
+    return {"auc_a": da["auc1"], "auc_b": db["auc1"], "z": z, "p": p}
+
+
 def py_survival_km_and_tests(
     times: np.ndarray, events: np.ndarray, groups: list[str]
 ) -> dict[str, Any]:
@@ -1577,6 +1780,31 @@ def py_survival_km_and_tests(
         km_lo.append(lo)
         km_hi.append(hi)
 
+    # Exact median survival (R survival::survfit midpoint rule) & Brookmeyer-Crowley 95% CI
+    km_median: float | None = None
+    for idx_m, sv_m in enumerate(km_s):
+        if abs(sv_m - 0.5) <= 1e-14:
+            next_t = None
+            for j_m in range(idx_m + 1, len(km_s)):
+                if km_s[j_m] < 0.5 - 1e-14:
+                    next_t = km_t[j_m]
+                    break
+            km_median = 0.5 * (km_t[idx_m] + next_t) if next_t is not None else km_t[idx_m]
+            break
+        if sv_m < 0.5:
+            km_median = km_t[idx_m]
+            break
+
+    km_med_lcl: float | None = None
+    km_med_ucl: float | None = None
+    for idx_m in range(len(km_t)):
+        if km_s[idx_m] <= 0.0:
+            continue
+        if km_med_lcl is None and math.isfinite(km_lo[idx_m]) and km_lo[idx_m] <= 0.5 + 1e-14:
+            km_med_lcl = km_t[idx_m]
+        if km_med_ucl is None and math.isfinite(km_hi[idx_m]) and km_hi[idx_m] <= 0.5 + 1e-14:
+            km_med_ucl = km_t[idx_m]
+
     out: dict[str, Any] = {
         "km_time": km_t,
         "km_n_risk": km_n,
@@ -1585,6 +1813,9 @@ def py_survival_km_and_tests(
         "km_greenwood_se": km_se,
         "km_lower": km_lo,
         "km_upper": km_hi,
+        "km_median": km_median,
+        "km_med_lcl": km_med_lcl,
+        "km_med_ucl": km_med_ucl,
     }
 
     # Weighted k-arm Log-rank (w=1) & Gehan-Breslow-Wilcoxon (w=N_j)
@@ -1752,11 +1983,83 @@ def py_wald_f(beta: np.ndarray, cov_beta: np.ndarray, L: np.ndarray) -> float:
     return float(Lb.T @ np.linalg.solve(V, Lb) / L.shape[0])
 
 
+def py_reml_satterthwaite_df(
+    X: np.ndarray, group_ids: np.ndarray, var_u: float, var_e: float, L: np.ndarray
+) -> float:
+    """Independent dense-matrix Fai-Cornelius (1996) Satterthwaite denominator df oracle
+    for y = X beta + u_g + e, verifying SigCurve's O(N) Sherman-Morrison analytical Fisher info."""
+    N, p = X.shape
+    uniq_g = np.unique(group_ids)
+    G0 = np.zeros((N, N), dtype=np.float64)
+    for g in uniq_g:
+        idx = np.where(group_ids == g)[0]
+        G0[np.ix_(idx, idx)] = 1.0
+    G1 = np.eye(N, dtype=np.float64)
+    V = var_u * G0 + var_e * G1
+    Vinv = np.linalg.inv(V)
+    C = np.linalg.inv(X.T @ Vinv @ X)  # Cov(beta)
+    P = Vinv - Vinv @ X @ C @ X.T @ Vinv
+    if var_u < 1e-12 * max(1.0, var_e):
+        return float(N - p)
+    PG0 = P @ G0
+    PG1 = P @ G1
+    I_mat = 0.5 * np.array(
+        [[float(np.sum(PG0 * PG0.T)), float(np.sum(PG0 * PG1.T))],
+         [float(np.sum(PG1 * PG0.T)), float(np.sum(PG1 * PG1.T))]],
+        dtype=np.float64,
+    )
+    if np.linalg.det(I_mat) <= 1e-18:
+        return float(N - p)
+    A = np.linalg.inv(I_mat)
+    W = Vinv @ X
+    dC0 = C @ (W.T @ G0 @ W) @ C
+    dC1 = C @ (W.T @ G1 @ W) @ C
+
+    def df_1d(c: np.ndarray) -> float:
+        v = float(c @ C @ c)
+        if v <= 0:
+            return float(N - p)
+        g = np.array([float(c @ dC0 @ c), float(c @ dC1 @ c)], dtype=np.float64)
+        den = float(g @ A @ g)
+        if den <= 0:
+            return float(N - p)
+        return max(1.0, min(float(N - p), (2.0 * v * v) / den))
+
+    q = L.shape[0]
+    if q == 1:
+        return df_1d(L[0])
+    LCL = L @ C @ L.T
+    _, vecs = np.linalg.eigh(LCL)
+    PtL = vecs.T @ L
+    nus = [df_1d(PtL[m]) for m in range(q)]
+    if all(nu > 2.0 for nu in nus):
+        esum = sum(nu / (nu - 2.0) for nu in nus)
+        if esum > q:
+            return max(1.0, min(float(N - p), (2.0 * esum) / (esum - q)))
+    return max(1.0, min(float(N - p), float(np.mean(nus))))
+
+
+def py_5pl_logec50(b: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Exact Prism/SigCurve 5PL parameterized in true LogEC50 where f(LogEC50) == (Bottom + Top)/2."""
+    bottom, top, logec50, hill, s = b
+    log_xb = logec50 + math.log10(math.expm1(math.log(2.0) / s)) / hill
+    t = (log_xb - x) * hill * math.log(10.0)
+    # overflow-safe exp(-s * log1p(exp(t)))
+    lp = np.where(t > 35.0, t, np.where(t < -35.0, np.exp(t), np.logaddexp(0.0, t)))
+    return bottom + (top - bottom) * np.exp(-s * lp)
+
+
 def py_nlreg_fit_and_profile_ci(
-    model_fn, x: np.ndarray, y: np.ndarray, p0: list[float], compute_profile_idx: int | None = None
+    model_fn,
+    x: np.ndarray,
+    y: np.ndarray,
+    p0: list[float],
+    compute_profile_idx: int | list[int] | None = None,
+    weights: np.ndarray | None = None,
 ) -> dict[str, Any]:
+    sqrt_w = np.sqrt(weights) if weights is not None else np.ones_like(x, dtype=np.float64)
     res = optimize.least_squares(
-        lambda b: model_fn(b, x) - y,
+        lambda b: sqrt_w * (model_fn(b, x) - y),
         np.asarray(p0, dtype=np.float64),
         method="lm",
         xtol=1e-13,
@@ -1771,52 +2074,102 @@ def py_nlreg_fit_and_profile_ci(
     out: dict[str, Any] = {"params": b_hat.tolist(), "rss": rss}
 
     if compute_profile_idx is not None and df >= 1 and rss > 0:
-        j = compute_profile_idx
+        idx_list = [compute_profile_idx] if isinstance(compute_profile_idx, int) else list(compute_profile_idx)
         f_crit = float(stats.f.ppf(0.95, 1, df))
         ss_thresh = rss * (1.0 + f_crit / df)
-        # Approximate Wald SE for step sizing
+        out["ss_target"] = ss_thresh
         try:
             jtj_inv = np.linalg.pinv(res.jac.T @ res.jac)
-            se_j = math.sqrt(max(1e-16, (rss / df) * jtj_inv[j, j]))
         except Exception:
-            se_j = max(0.1, abs(b_hat[j]) * 0.1)
+            jtj_inv = np.eye(p)
 
-        def profile_rss(val_j: float, warm: np.ndarray) -> tuple[float, np.ndarray]:
-            free_idx = [i for i in range(p) if i != j]
-            def sub_res(sub_b: np.ndarray) -> np.ndarray:
-                full = np.empty(p, dtype=np.float64)
-                full[j] = val_j
-                full[free_idx] = sub_b
-                return model_fn(full, x) - y
-            r_sub = optimize.least_squares(sub_res, warm, method="lm", xtol=1e-11, ftol=1e-11, gtol=1e-11, max_nfev=2000)
-            return float(np.sum(r_sub.fun ** 2)), r_sub.x
+        profile_map: dict[int, list[float | None]] = {}
+        for j in idx_list:
+            se_j = math.sqrt(max(1e-16, (rss / df) * max(float(jtj_inv[j, j]), 1e-16)))
 
-        def trace_side(direction: float) -> float | None:
-            free_idx = [i for i in range(p) if i != j]
-            warm = b_hat[free_idx].copy()
-            step = max(se_j * 0.5, 1e-4)
-            prev_v = b_hat[j]
-            cur_v = b_hat[j]
-            for _ in range(40):
-                cur_v = prev_v + direction * step
-                cur_rss, warm = profile_rss(cur_v, warm)
-                if cur_rss >= ss_thresh:
-                    # Brent root refine between prev_v and cur_v
-                    lo_v, hi_v = (prev_v, cur_v) if prev_v < cur_v else (cur_v, prev_v)
-                    root = optimize.brentq(
-                        lambda v: profile_rss(v, warm)[0] - ss_thresh,
-                        lo_v,
-                        hi_v,
-                        xtol=1e-10,
-                        rtol=1e-10,
-                    )
-                    return float(root)
-                prev_v = cur_v
-                step *= 1.6
-            return None  # Unbounded
+            def profile_rss(val_j: float, warm: np.ndarray, _j: int = j) -> tuple[float, np.ndarray]:
+                free_idx = [i for i in range(p) if i != _j]
+                def sub_res(sub_b: np.ndarray) -> np.ndarray:
+                    full = np.empty(p, dtype=np.float64)
+                    full[_j] = val_j
+                    full[free_idx] = sub_b
+                    return sqrt_w * (model_fn(full, x) - y)
+                r_sub = optimize.least_squares(sub_res, warm, method="lm", xtol=1e-11, ftol=1e-11, gtol=1e-11, max_nfev=2000)
+                return float(np.sum(r_sub.fun ** 2)), r_sub.x
 
-        out["profile_ci"] = [trace_side(-1.0), trace_side(1.0)]
+            def trace_side(direction: float, _j: int = j, _se: float = se_j) -> float | None:
+                free_idx = [i for i in range(p) if i != _j]
+                warm = b_hat[free_idx].copy()
+                step = max(_se * 0.5, 1e-4)
+                prev_v = float(b_hat[_j])
+                cur_v = prev_v
+                for _ in range(40):
+                    cur_v = prev_v + direction * step
+                    cur_rss, warm = profile_rss(cur_v, warm)
+                    if cur_rss >= ss_thresh:
+                        lo_v, hi_v = (prev_v, cur_v) if prev_v < cur_v else (cur_v, prev_v)
+                        root = optimize.brentq(
+                            lambda v: profile_rss(v, warm)[0] - ss_thresh,
+                            lo_v,
+                            hi_v,
+                            xtol=1e-10,
+                            rtol=1e-10,
+                        )
+                        return float(root)
+                    prev_v = cur_v
+                    step *= 1.6
+                return None
+
+            profile_map[j] = [trace_side(-1.0), trace_side(1.0)]
+
+        if isinstance(compute_profile_idx, int):
+            out["profile_ci"] = profile_map[compute_profile_idx]
+        else:
+            out["profile_cis"] = profile_map
     return out
+
+
+def py_profile_ss_at_bound(
+    model_fn, x: np.ndarray, y: np.ndarray, b_hat: np.ndarray, j: int, bound_val: float
+) -> float:
+    """Direct exact F-threshold contour verification: fix theta_j = bound_val and minimize RSS over theta_{-j}."""
+    p = len(b_hat)
+    free_idx = [i for i in range(p) if i != j]
+    warm = b_hat[free_idx].copy()
+    def sub_res(sub_b: np.ndarray) -> np.ndarray:
+        full = np.empty(p, dtype=np.float64)
+        full[j] = bound_val
+        full[free_idx] = sub_b
+        return model_fn(full, x) - y
+    r_sub = optimize.least_squares(sub_res, warm, method="lm", xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=3000)
+    return float(np.sum(r_sub.fun ** 2))
+
+
+def py_model_compare(
+    ss_null: float, df_null: int, k_null: int, ss_alt: float, df_alt: int, k_alt: int, n: int
+) -> dict[str, float]:
+    """Exact extra sum-of-squares F-test and Burnham-Anderson AICc Akaike weights."""
+    df_num = df_null - df_alt
+    f_stat = ((ss_null - ss_alt) / df_num) / (ss_alt / df_alt)
+    p_val = float(stats.f.sf(f_stat, df_num, df_alt))
+    def aicc_of(ss: float, n_free: int) -> float:
+        k = n_free + 1
+        aic = n * math.log(ss / n) + 2.0 * k
+        return aic + (2.0 * k * (k + 1.0)) / (n - k - 1.0)
+    aicc_null = aicc_of(ss_null, k_null)
+    aicc_alt = aicc_of(ss_alt, k_alt)
+    min_a = min(aicc_null, aicc_alt)
+    w_null = math.exp(-0.5 * (aicc_null - min_a))
+    w_alt = math.exp(-0.5 * (aicc_alt - min_a))
+    prob_alt = w_alt / (w_null + w_alt)
+    return {
+        "f_stat": f_stat,
+        "p_val": p_val,
+        "aicc_null": aicc_null,
+        "aicc_alt": aicc_alt,
+        "delta_aicc": aicc_alt - aicc_null,
+        "prob_alt": prob_alt,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1828,7 +2181,7 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
     np_rng = np.random.default_rng(seed)
 
     # Distribute total_cases across all 8 domains cleanly
-    weights = [0.16, 0.15, 0.16, 0.17, 0.07, 0.17, 0.07, 0.05]
+    weights = [0.15, 0.14, 0.16, 0.17, 0.08, 0.17, 0.08, 0.05]
     counts = [max(10, int(round(total_cases * w))) for w in weights]
     counts[0] += max(0, total_cases - sum(counts))
     n1, n2, n3, n4, n5, n6, n7, n8 = counts
@@ -1952,28 +2305,44 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
                 b = np.round(b, 1)
             cat3.append({"id": cid, "kind": k, "a": a.tolist(), "b": b.tolist()})
         elif k == "paired":
-            n = rng.randint(4, 22)
+            n = rng.randint(5, 22)
             a = np_rng.lognormal(2.0, 0.3, size=n)
             b = a * np.exp(np_rng.normal(rng.uniform(-0.4, 0.4), 0.15, size=n))
-            if i % 6 == 0:  # inject exact zero diffs & ties
-                b[0] = a[0]
+            if i % 2 == 0:  # vigorously fuzz Pratt vs drop-zero Wilcoxon + ties!
+                a = np.round(a, 1)
+                b = np.round(b, 1)
+                n_zeros = rng.randint(1, min(3, n - 3))
+                for z_i in range(n_zeros):
+                    b[z_i] = a[z_i]
+                # Inject tied nonzero difference
+                if n >= 6:
+                    b[n - 1] = a[n - 1] + (b[n - 2] - a[n - 2])
+                    if b[n - 1] <= 0:
+                        b[n - 1] = a[n - 1] + 0.5
             cat3.append({"id": cid, "kind": k, "a": a.tolist(), "b": b.tolist()})
         else:
-            n = rng.randint(3, 30)
+            n = rng.randint(4, 30)
             mu = rng.uniform(-5, 5) * scale
             x = np_rng.normal(mu + rng.uniform(-2, 2) * scale, 1.5 * scale, size=n)
+            if i % 3 == 0 and scale == 1.0:  # inject exact zeros (x == mu) & ties for 1-sample Wilcoxon Pratt
+                x = np.round(x, 1)
+                mu = round(mu, 1)
+                x[0] = mu
+                if n >= 6:
+                    x[1] = mu
             cat3.append({"id": cid, "kind": k, "x": x.tolist(), "mu": mu})
 
     # --- Category 4: ANOVA & Post-Hoc ---
-    kinds4 = ["oneway", "rm_oneway", "rm_twoway", "twoway_type3", "padjust"]
+    kinds4 = ["oneway", "rm_oneway", "rm_twoway", "rm_twoway_both", "twoway_type3", "padjust"]
     for i in range(n4):
         k = kinds4[i % len(kinds4)]
         cid = f"c4_{k}_{i}"
         if k == "oneway":
             kg = rng.randint(3, 6)
             groups = [np_rng.normal(rng.uniform(0, 10), rng.uniform(0.8, 3.0), size=rng.randint(4, 14)).tolist() for _ in range(kg)]
-            if i % 5 == 0:
-                groups = [np.round(g, 1).tolist() for g in groups]
+            if i % 3 == 0:  # heavy discrete ties for Kruskal-Wallis & Dunn's tie-corrected SE
+                groups = [np.round(np.asarray(g) * 2.0) / 2.0 for g in groups]
+                groups = [g.tolist() for g in groups]
             cat4.append({"id": cid, "kind": k, "groups": groups})
         elif k == "rm_oneway":
             n_subj = rng.randint(5, 16)
@@ -1981,6 +2350,8 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
             subj_eff = np_rng.normal(0.0, 3.0, size=(n_subj, 1))
             cond_eff = np_rng.normal(0.0, 2.0, size=(1, n_cond))
             mat = 20.0 + subj_eff + cond_eff + np_rng.normal(0.0, 1.2, size=(n_subj, n_cond))
+            if i % 3 == 0:  # inject within-subject ties for Friedman & Dunn-Friedman
+                mat = np.round(mat, 0)
             cat4.append({"id": cid, "kind": k, "matrix": mat.tolist()})
         elif k == "rm_twoway":
             n_grp = rng.choice([2, 3])
@@ -1994,6 +2365,22 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
                     mat_rows.append(row)
                     bet.append(f"G{g_i}")
             cat4.append({"id": cid, "kind": k, "matrix": mat_rows, "between": bet})
+        elif k == "rm_twoway_both":
+            n_subj = rng.randint(6, 12)
+            nR = rng.choice([2, 3])
+            nC = rng.choice([2, 3])
+            s_eff = np_rng.normal(0.0, 2.5, size=(n_subj, 1, 1))
+            r_eff = np_rng.normal(0.0, 1.5, size=(1, nR, 1))
+            c_eff = np_rng.normal(0.0, 1.2, size=(1, 1, nC))
+            tensor = 20.0 + s_eff + r_eff + c_eff + np_rng.normal(0.0, 0.9, size=(n_subj, nR, nC))
+            cat4.append({
+                "id": cid,
+                "kind": k,
+                "nR": nR,
+                "nC": nC,
+                "tensor": tensor.tolist(),
+                "matrix": tensor.reshape(n_subj, nR * nC).tolist(),
+            })
         elif k == "twoway_type3":
             nA = rng.choice([2, 3])
             nB = rng.choice([2, 3])
@@ -2016,7 +2403,7 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
 
     # --- Category 5: REML Mixed-Effects & Nested Models ---
     for i in range(n5):
-        mode5 = i % 3
+        mode5 = i % 4
         if mode5 == 0:
             cid = f"c5_reml_rm1_{i}"
             n_subj = rng.randint(6, 14)
@@ -2057,6 +2444,28 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
                         As.append(f"A{a_i}")
                         Bs.append(f"B{b_i}")
             cat5.append({"id": cid, "kind": "reml_rm2", "y": ys, "subj": subjs, "A": As, "B": Bs})
+        elif mode5 == 2:
+            cid = f"c5_reml_rm2_both_{i}"
+            n_subj = rng.randint(7, 10)
+            nA, nB = 2, 3
+            sd_s = rng.uniform(1.5, 3.0)
+            sd_sa = rng.uniform(0.7, 1.4)
+            sd_sb = rng.uniform(0.6, 1.2)
+            ys, subjs, As, Bs = [], [], [], []
+            for s in range(n_subj):
+                s_e = float(np_rng.normal(0.0, sd_s))
+                sa_e = np_rng.normal(0.0, sd_sa, size=nA)
+                sb_e = np_rng.normal(0.0, sd_sb, size=nB)
+                drop_cell = (rng.randint(0, nA - 1), rng.randint(0, nB - 1)) if (s >= 3 and rng.random() < 0.35) else (-1, -1)
+                for a_i in range(nA):
+                    for b_i in range(nB):
+                        if (a_i, b_i) == drop_cell:
+                            continue
+                        ys.append(float(20.0 + 2.5 * a_i + 1.5 * b_i + 0.8 * a_i * b_i + s_e + sa_e[a_i] + sb_e[b_i] + np_rng.normal(0.0, 0.5)))
+                        subjs.append(f"S{s}")
+                        As.append(f"A{a_i}")
+                        Bs.append(f"B{b_i}")
+            cat5.append({"id": cid, "kind": "reml_rm2_both", "y": ys, "subj": subjs, "A": As, "B": Bs})
         else:
             cid = f"c5_nested_{i}"
             n_grp = rng.choice([2, 3, 4])  # 2 => Nested t-test, >=3 => Nested 1-way ANOVA
@@ -2082,8 +2491,10 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
         k = kinds6[i % len(kinds6)]
         cid = f"c6_{k}_{i}"
         if k == "contingency_2x2":
-            if i % 8 == 0:  # boundary zero cell
+            if i % 6 == 0:  # boundary zero cell
                 tbl = [0, rng.randint(4, 15), rng.randint(3, 15), rng.randint(5, 20)]
+            elif i % 6 == 1:  # small counts where Baptista-Pike diverges sharply from Woolf
+                tbl = [rng.randint(1, 7) for _ in range(4)]
             else:
                 tbl = [rng.randint(1, 35) for _ in range(4)]
             cat6.append({"id": cid, "kind": k, "table": tbl})
@@ -2099,10 +2510,15 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
             lbl = [0] * n_neg + [1] * n_pos
             s1 = np.concatenate([np_rng.normal(0.0, 1.0, n_neg), np_rng.normal(1.2, 1.1, n_pos)])
             s2 = 0.6 * s1 + 0.8 * np.concatenate([np_rng.normal(0.0, 1.0, n_neg), np_rng.normal(0.7, 1.0, n_pos)])
+            n_pos2 = rng.randint(10, 35)
+            n_neg2 = rng.randint(10, 35)
+            lbl2 = [0] * n_neg2 + [1] * n_pos2
+            s2u = np.concatenate([np_rng.normal(0.0, 1.0, n_neg2), np_rng.normal(0.9, 1.0, n_pos2)])
             if i % 4 == 0:
                 s1 = np.round(s1, 1)
                 s2 = np.round(s2, 1)
-            cat6.append({"id": cid, "kind": k, "labels": lbl, "scores1": s1.tolist(), "scores2": s2.tolist()})
+                s2u = np.round(s2u, 1)
+            cat6.append({"id": cid, "kind": k, "labels": lbl, "scores1": s1.tolist(), "scores2": s2.tolist(), "labels2": lbl2, "scores2_unp": s2u.tolist()})
         elif k == "survival":
             n_arms = rng.choice([2, 3])
             times_l, events_l, groups_l = [], [], []
@@ -2132,21 +2548,53 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
             mat = np_rng.normal(0, 1, size=(n_obs, n_var)) @ np_rng.normal(0, 1, size=(n_var, n_var))
             cat6.append({"id": cid, "kind": k, "matrix": mat.tolist(), "standardize": (i % 2 == 0)})
 
-    # --- Category 7: Nonlinear Regression + NIST StRD ---
-    kinds7 = ["nlreg_4pl", "nlreg_5pl", "nlreg_mm", "nlreg_decay1", "nlreg_global_4pl", "deming"]
+    # --- Category 7: Nonlinear Regression + Profile CIs + Weighted/ROUT/Compare/ANCOVA + NIST StRD ---
+    kinds7 = [
+        "nlreg_4pl", "nlreg_5pl", "nlreg_weighted_4pl", "nlreg_rout_4pl",
+        "nlreg_mm", "nlreg_decay1", "nlreg_global_4pl", "nlreg_compare",
+        "linear_ancova", "deming",
+    ]
+    n4pl_seen = 0
     for i in range(n7):
         k = kinds7[i % len(kinds7)]
         cid = f"c7_{k}_{i}"
         if k == "nlreg_4pl":
+            n4pl_seen += 1
             x = np.linspace(-9.0, -3.0, 12)
-            bottom, top, logec50, hill = rng.uniform(0, 15), rng.uniform(80, 120), rng.uniform(-7.0, -5.0), rng.uniform(0.7, 2.5)
+            bottom, top, logec50, hill = rng.uniform(2, 15), rng.uniform(80, 120), rng.uniform(-7.0, -5.0), rng.uniform(0.7, 2.5)
             y = bottom + (top - bottom) / (1.0 + 10.0 ** ((logec50 - x) * hill)) + np_rng.normal(0, 1.2, size=len(x))
-            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(), "init": [bottom + 1.0, top - 1.0, logec50 + 0.1, hill * 0.9], "profile_idx": 2 if i < 20 else None})
+            prof_idxs = [0, 1, 2, 3] if n4pl_seen <= 6 else [2]
+            cat7.append({
+                "id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(),
+                "init": [bottom + 1.0, top - 1.0, logec50 + 0.1, hill * 0.9],
+                "profile_idxs": prof_idxs,
+                "unk_x": [logec50 - 0.5, logec50 + 0.5],
+                "unk_y": [bottom + 0.35 * (top - bottom), bottom + 0.65 * (top - bottom)],
+            })
         elif k == "nlreg_5pl":
-            x = np.linspace(-9.0, -3.0, 16)
-            bottom, top, logec50, hill, s_asym = 5.0, 100.0, rng.uniform(-6.8, -5.2), rng.uniform(0.8, 2.0), rng.uniform(0.5, 2.5)
-            y = bottom + (top - bottom) / ((1.0 + 10.0 ** ((logec50 - x) * hill)) ** s_asym) + np_rng.normal(0, 0.8, size=len(x))
-            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(), "init": [bottom + 1.0, top - 1.0, logec50, hill, s_asym]})
+            # Strongly asymmetric 5PL generated directly in true LogEC50 parameterization!
+            x = np.linspace(-9.5, -2.5, 18)
+            bottom, top, logec50, hill = 5.0, 100.0, rng.uniform(-6.6, -5.4), rng.uniform(0.9, 1.8)
+            s_asym = rng.uniform(0.35, 0.6) if (i % 2 == 0) else rng.uniform(1.8, 3.0)
+            y = py_5pl_logec50(np.array([bottom, top, logec50, hill, s_asym]), x) + np_rng.normal(0, 0.35, size=len(x))
+            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(), "init": [bottom + 0.5, top - 0.5, logec50 + 0.05, hill, s_asym]})
+        elif k == "nlreg_weighted_4pl":
+            x = np.linspace(-9.0, -3.0, 12)
+            bottom, top, logec50, hill = rng.uniform(8, 18), rng.uniform(90, 130), rng.uniform(-6.8, -5.2), rng.uniform(0.8, 2.0)
+            y_true = bottom + (top - bottom) / (1.0 + 10.0 ** ((logec50 - x) * hill))
+            # Heteroscedastic proportional noise (SD proportional to Y -> 1/Y^2 weighting!)
+            y = np.maximum(2.0, y_true * (1.0 + np_rng.normal(0, 0.03, size=len(x))))
+            sd_vec = np.maximum(0.5, y_true * 0.05)
+            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(), "sd": sd_vec.tolist(), "init": [bottom, top, logec50, hill]})
+        elif k == "nlreg_rout_4pl":
+            x = np.linspace(-9.0, -3.0, 14)
+            bottom, top, logec50, hill = 5.0, 100.0, rng.uniform(-6.8, -5.2), rng.uniform(0.9, 1.8)
+            y = bottom + (top - bottom) / (1.0 + 10.0 ** ((logec50 - x) * hill)) + np_rng.normal(0, 0.8, size=len(x))
+            # Inject 1 or 2 gross pipetting outliers cleanly away from endpoints
+            out_idxs = [4] if (i % 2 == 0) else [3, 9]
+            for oi in out_idxs:
+                y[oi] = y[oi] + (65.0 if y[oi] < 50.0 else -65.0)
+            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist(), "true_logec50": logec50, "outliers": out_idxs})
         elif k == "nlreg_mm":
             x = np.array([0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0])
             vmax, km = rng.uniform(40, 150), rng.uniform(5, 35)
@@ -2164,6 +2612,23 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
             y1 = bottom + (top - bottom) / (1.0 + 10.0 ** ((ec1 - x) * hill)) + np_rng.normal(0, 1.0, size=len(x))
             y2 = bottom + (top - bottom) / (1.0 + 10.0 ** ((ec2 - x) * hill)) + np_rng.normal(0, 1.0, size=len(x))
             cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y1": y1.tolist(), "y2": y2.tolist()})
+        elif k == "nlreg_compare":
+            x = np.linspace(-9.0, -3.0, 14)
+            bottom, top, logec50 = 5.0, 100.0, rng.uniform(-6.5, -5.5)
+            hill = 1.0 if (i % 2 == 0) else rng.uniform(1.8, 2.6)
+            y = bottom + (top - bottom) / (1.0 + 10.0 ** ((logec50 - x) * hill)) + np_rng.normal(0, 1.0, size=len(x))
+            cat7.append({"id": cid, "kind": k, "x": x.tolist(), "y": y.tolist()})
+        elif k == "linear_ancova":
+            k_ds = rng.choice([2, 3])
+            ds_list = []
+            for d_i in range(k_ds):
+                n_pts = rng.randint(8, 16)
+                xd = np.linspace(1.0, 20.0, n_pts)
+                sl = 1.5 + (0.6 * d_i if (i % 2 == 0) else 0.0)
+                ic = 3.0 + 2.5 * d_i
+                yd = ic + sl * xd + np_rng.normal(0, 1.2, size=n_pts)
+                ds_list.append({"id": f"D{d_i}", "x": xd.tolist(), "y": yd.tolist()})
+            cat7.append({"id": cid, "kind": k, "datasets": ds_list})
         else:  # deming
             n = rng.randint(10, 30)
             x_true = np.linspace(1.0, 50.0, n)
@@ -2177,6 +2642,7 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
     adv_kinds = [
         "zero_var_t", "all_censored_km", "n2_ttest", "extreme_scale_1e_12",
         "extreme_scale_1e9", "heavy_ties_mw", "zero_diffs_wilcoxon",
+        "pratt_zeros_ties_wilcoxon", "heavy_ties_dunn", "steep_asymmetric_profile_ci",
         "flat_plateau_4pl", "gross_outliers_rout", "boundary_zero_or",
     ]
     for i in range(n8):
@@ -2196,6 +2662,15 @@ def build_cases(seed: int, total_cases: int) -> dict[str, Any]:
             cat8.append({"id": cid, "kind": ak, "a": [1.0, 1.0, 2.0, 2.0, 2.0, 3.0], "b": [2.0, 2.0, 3.0, 3.0, 4.0, 4.0]})
         elif ak == "zero_diffs_wilcoxon":
             cat8.append({"id": cid, "kind": ak, "a": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "b": [1.0, 2.0, 3.5, 4.0, 6.0, 8.0]})
+        elif ak == "pratt_zeros_ties_wilcoxon":
+            cat8.append({"id": cid, "kind": ak, "a": [10.0, 12.0, 14.0, 15.0, 18.0, 20.0, 22.0, 25.0, 28.0, 30.0], "b": [10.0, 12.0, 15.0, 16.0, 19.0, 22.0, 25.0, 24.0, 31.0, 35.0]})
+        elif ak == "heavy_ties_dunn":
+            cat8.append({"id": cid, "kind": ak, "groups": [[1.0, 1.0, 1.0, 2.0, 2.0, 2.0], [2.0, 2.0, 3.0, 3.0, 3.0, 3.0], [3.0, 3.0, 4.0, 4.0, 5.0, 5.0], [5.0, 5.0, 5.0, 5.0, 6.0, 6.0]]})
+        elif ak == "steep_asymmetric_profile_ci":
+            # Steep HillSlope + sparse upper transition where profile CI is strongly asymmetric vs Wald!
+            x = [-9.0, -8.0, -7.0, -6.5, -6.2, -5.9, -5.6, -5.2, -4.5]
+            y = [4.8, 5.4, 5.9, 11.2, 29.0, 64.5, 86.2, 95.1, 98.4]
+            cat8.append({"id": cid, "kind": ak, "x": x, "y": y})
         elif ak == "flat_plateau_4pl":
             x = [-9.0, -8.0, -7.0, -6.0, -5.0, -4.0]
             y = [5.1, 4.9, 5.2, 6.2, 9.5, 19.0]  # mathematically unbounded upper plateau!
@@ -2418,6 +2893,8 @@ def run_oracle_self_check(seed: int, total_cases: int, verbose: bool) -> int:
     r5_map = {x["id"]: x for x in r_out["cat5"]}
     for tc in cases["cat5"]:
         rr = r5_map[tc["id"]]
+        if tc["kind"] == "reml_rm2_both":
+            continue
         y = np.asarray(tc["y"], dtype=np.float64)
         if tc["kind"] == "reml_rm2":
             lvA = list(dict.fromkeys(tc["A"]))
@@ -2497,11 +2974,10 @@ def run_oracle_self_check(seed: int, total_cases: int, verbose: bool) -> int:
         k = tc["kind"]
         if k == "nlreg_4pl" and isinstance(rr.get("rss"), (int, float)):
             fn = lambda b, x: b[0] + (b[1] - b[0]) / (1.0 + 10.0 ** ((b[2] - x) * b[3]))
-            fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"], tc.get("profile_idx"))
+            fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"], None)
             check("cat7_nlreg", tc["id"], "4pl_rss", fit["rss"], rr["rss"], 1e-6)
         elif k == "nlreg_5pl" and isinstance(rr.get("rss"), (int, float)):
-            fn = lambda b, x: b[0] + (b[1] - b[0]) / ((1.0 + 10.0 ** ((b[2] - x) * b[3])) ** b[4])
-            fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"])
+            fit = py_nlreg_fit_and_profile_ci(py_5pl_logec50, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"])
             check("cat7_nlreg", tc["id"], "5pl_rss", fit["rss"], rr["rss"], 1e-5)
         elif k == "nlreg_mm" and isinstance(rr.get("rss"), (int, float)):
             fn = lambda b, x: b[0] * x / (b[1] + x)
@@ -2585,6 +3061,7 @@ import {
   grubbsTest,
   routOutliers,
   oneSampleTTest,
+  oneSampleWilcoxon,
   studentTTest,
   welchTTest,
   pairedTTest,
@@ -2598,6 +3075,7 @@ import {
   friedmanTest,
   rmOneWayAnova,
   rmTwoWayMixedAnova,
+  rmTwoWayBothAnova,
   twoWayAnovaType3,
   adjustBonferroni,
   adjustSidak,
@@ -2610,6 +3088,11 @@ import {
   gamesHowell,
   dunnettT3,
   dunnTest,
+  dunnFriedmanTest,
+  bonferroniPostHoc,
+  sidakPostHoc,
+  holmSidakPostHoc,
+  fdrPostHoc,
   fitRemlOneWayRM,
   fitRemlTwoWayRM,
   nestedModelFromTidy,
@@ -2623,6 +3106,8 @@ import {
   computeRocCurve,
   hanleyMcNeilSE,
   compareRocCurvesDeLongPaired,
+  compareRocCurvesDeLongUnpaired,
+  wilsonCI,
   kaplanMeier,
   compareSurvivalCurves,
   survivalHazardRatios,
@@ -2634,6 +3119,12 @@ import {
   fitNonlinear,
   fitGlobalNonlinear,
   computeProfileLikelihoodCIs,
+  compareModelsFTest,
+  compareModelsAICc,
+  fitSimpleLinearRegression,
+  compareLinearSlopesAncova,
+  interpolateYFromX,
+  interpolateXFromY,
   demingRegression,
   passingBablokRegression,
   compileCustomEquation,
@@ -2730,6 +3221,8 @@ for (const tc of inp.cat2) {
       r.geomean = sn(desc.geometricMean);
       r.geosdf = sn(desc.geometricSdFactor);
       r.cv_pct = sn(desc.cvPercent);
+      r.skewness = sn(desc.skewness);
+      r.kurtosis = sn(desc.kurtosis);
       const sw = shapiroWilk(tc.x);
       r.sw_w = sn(sw.w);
       r.sw_p = sn(sw.pValue);
@@ -2818,17 +3311,30 @@ for (const tc of inp.cat3) {
       const wxAuto = wilcoxonSignedRank(tc.a, tc.b, { continuityCorrection: true });
       const wxCc = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: true });
       const wxNoCc = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: false });
+      const wxPrattCc = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: true, zeroHandling: "pratt" });
+      const wxPrattNoCc = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: false, zeroHandling: "pratt" });
       r.wilcox_w = sn(wxAuto.statistic);
       r.wilcox_exact = Boolean(wxAuto.exact);
       r.wilcox_p_auto = sn(wxAuto.pValue);
       r.wilcox_p_cc = sn(wxCc.pValue);
       r.wilcox_p_nocc = sn(wxNoCc.pValue);
+      r.pratt_w = sn(wxPrattCc.statistic);
+      r.pratt_p_cc = sn(wxPrattCc.pValue);
+      r.pratt_p_nocc = sn(wxPrattNoCc.pValue);
     } else if (k === "one_sample") {
       const t1 = oneSampleTTest(tc.x, tc.mu);
       r.t = sn(t1.statistic);
       r.df = sn(t1.df);
       r.p = sn(t1.pValue);
       r.ci = [sn(t1.ciLower), sn(t1.ciUpper)];
+      const wx1Cc = oneSampleWilcoxon(tc.x, tc.mu, { exact: false, continuityCorrection: true, zeroHandling: "wilcoxon" });
+      const wx1NoCc = oneSampleWilcoxon(tc.x, tc.mu, { exact: false, continuityCorrection: false, zeroHandling: "wilcoxon" });
+      const wx1PrattCc = oneSampleWilcoxon(tc.x, tc.mu, { exact: false, continuityCorrection: true, zeroHandling: "pratt" });
+      const wx1PrattNoCc = oneSampleWilcoxon(tc.x, tc.mu, { exact: false, continuityCorrection: false, zeroHandling: "pratt" });
+      r.wx1_p_cc = sn(wx1Cc.pValue);
+      r.wx1_p_nocc = sn(wx1NoCc.pValue);
+      r.wx1_pratt_p_cc = sn(wx1PrattCc.pValue);
+      r.wx1_pratt_p_nocc = sn(wx1PrattNoCc.pValue);
     }
   } catch (err) {
     r.error = String(err);
@@ -2884,16 +3390,36 @@ for (const tc of inp.cat4) {
       }));
       const gh = gamesHowell(named);
       r.games_howell = gh.comparisons.map((c) => ({
-        a: c.groupAId, b: c.groupBId, diff: sn(c.meanDiff), q: sn(c.statistic), df: sn(c.df), p: sn(c.adjustedPValue),
+        a: c.groupAId, b: c.groupBId, diff: sn(c.meanDiff), q: sn(c.statistic), df: sn(c.df), p: sn(c.adjustedPValue), ci: [sn(c.ciLower), sn(c.ciUpper)],
       }));
       const t3 = dunnettT3(named);
       r.dunnett_t3 = t3.comparisons.map((c) => ({
         a: c.groupAId, b: c.groupBId, diff: sn(c.meanDiff), t: sn(c.statistic), df: sn(c.df), p: sn(c.adjustedPValue),
       }));
       const dunn = dunnTest(named, { adjustment: "bonferroni" });
-      r.dunn = dunn.comparisons.map((c) => ({
-        a: c.groupAId, b: c.groupBId, z: sn(c.statistic), p_raw: sn(c.rawPValue), p_bonf: sn(c.adjustedPValue),
+      const dunnHolm = dunnTest(named, { adjustment: "holm" });
+      const dunnBh = dunnTest(named, { adjustment: "bh" });
+      const dunnSidak = dunnTest(named, { adjustment: "sidak" });
+      r.dunn = dunn.comparisons.map((c, idx) => ({
+        a: c.groupAId,
+        b: c.groupBId,
+        z: sn(c.statistic),
+        p_raw: sn(c.rawPValue),
+        p_bonf: sn(c.adjustedPValue),
+        p_holm: sn(dunnHolm.comparisons[idx]?.adjustedPValue),
+        p_bh: sn(dunnBh.comparisons[idx]?.adjustedPValue),
+        p_sidak: sn(dunnSidak.comparisons[idx]?.adjustedPValue),
       }));
+      const phBonf = bonferroniPostHoc(named);
+      const phSidak = sidakPostHoc(named);
+      const phHs = holmSidakPostHoc(named);
+      const phBh = fdrPostHoc(named, "bh_fdr");
+      const phBky = fdrPostHoc(named, "bky_fdr");
+      r.ph_bonf = phBonf.comparisons.map((c) => sn(c.adjustedPValue));
+      r.ph_sidak = phSidak.comparisons.map((c) => sn(c.adjustedPValue));
+      r.ph_hs = phHs.comparisons.map((c) => sn(c.adjustedPValue));
+      r.ph_bh = phBh.comparisons.map((c) => sn(c.adjustedPValue));
+      r.ph_bky = phBky.comparisons.map((c) => sn(c.adjustedPValue));
     } else if (k === "rm_oneway") {
       const rmGG = rmOneWayAnova(tc.matrix, { sphericityCorrection: "geisser_greenhouse" });
       const rmHF = rmOneWayAnova(tc.matrix, { sphericityCorrection: "huynh_feldt" });
@@ -2910,6 +3436,12 @@ for (const tc of inp.cat4) {
       r.friedman_q = sn(fr.omnibus.statistic);
       r.friedman_df = sn(fr.omnibus.df1);
       r.friedman_p = sn(fr.omnibus.pValue);
+      const nCond = (tc.matrix[0] as number[]).length;
+      const cIds = Array.from({ length: nCond }, (_, j) => `C${j}`);
+      const dfr = dunnFriedmanTest(tc.matrix, cIds, cIds);
+      r.dunn_friedman = dfr.comparisons.map((c) => ({
+        a: c.groupAId, b: c.groupBId, z: sn(c.statistic), p_raw: sn(c.rawPValue), p_bonf: sn(c.adjustedPValue),
+      }));
     } else if (k === "rm_twoway") {
       const mat = tc.matrix as number[][];
       const bet = tc.between as string[];
@@ -2934,6 +3466,21 @@ for (const tc of inp.cat4) {
       r.gg_w_p = sn(effBy(rmGG, "column_factor")?.pValue);
       r.hf_eps = sn(effBy(rmHF, "column_factor")?.epsilonHF);
       r.hf_w_p = sn(effBy(rmHF, "column_factor")?.pValue);
+    } else if (k === "rm_twoway_both") {
+      const rowLevels = Array.from({ length: tc.nR }, (_, i) => `R${i}`);
+      const colLevels = Array.from({ length: tc.nC }, (_, j) => `C${j}`);
+      const rmNo = rmTwoWayBothAnova({ subjects: tc.tensor, rowLevels, colLevels, sphericityCorrection: "none" });
+      const rmGG = rmTwoWayBothAnova({ subjects: tc.tensor, rowLevels, colLevels, sphericityCorrection: "geisser_greenhouse" });
+      const rmHF = rmTwoWayBothAnova({ subjects: tc.tensor, rowLevels, colLevels, sphericityCorrection: "huynh_feldt" });
+      const effBy = (res: typeof rmNo, src: string) => res.effects.find((e) => e.source === src);
+      for (const [src, pfx] of [["row_factor", "r"], ["column_factor", "c"], ["interaction", "rc"]] as const) {
+        r[`${pfx}_f`] = sn(effBy(rmNo, src)?.f);
+        r[`${pfx}_p`] = sn(effBy(rmNo, src)?.pValue);
+        r[`${pfx}_gg_eps`] = sn(effBy(rmGG, src)?.epsilonGG);
+        r[`${pfx}_gg_p`] = sn(effBy(rmGG, src)?.pValue);
+        r[`${pfx}_hf_eps`] = sn(effBy(rmHF, src)?.epsilonHF);
+        r[`${pfx}_hf_p`] = sn(effBy(rmHF, src)?.pValue);
+      }
     } else if (k === "twoway_type3") {
       const obs = (tc.y as number[]).map((y, idx) => ({
         y,
@@ -2991,6 +3538,7 @@ for (const tc of inp.cat5) {
       r.var_subj = sn(fit.varianceComponents[0]?.variance);
       r.var_res = sn(fit.varianceComponents[1]?.variance);
       r.f = sn(fit.fixedEffects[0]?.f);
+      r.df_den = sn(fit.fixedEffects[0]?.dfDen);
       r.p = sn(fit.fixedEffects[0]?.pValue);
       r.emmeans = fit.marginalMeans.map((m) => sn(m.estimate));
       r.emmeans_se = fit.marginalMeans.map((m) => sn(m.se));
@@ -3010,6 +3558,20 @@ for (const tc of inp.cat5) {
       r.f_A = sn(fit.fixedEffects.find((e) => e.source === "A")?.f);
       r.f_B = sn(fit.fixedEffects.find((e) => e.source === "B")?.f);
       r.f_AB = sn(fit.fixedEffects.find((e) => e.source.includes("×"))?.f);
+    } else if (k === "reml_rm2_both") {
+      const obs = (tc.y as number[]).map((y, i) => ({
+        y,
+        subject: tc.subj[i] as string,
+        row: tc.A[i] as string,
+        col: tc.B[i] as string,
+      }));
+      const fit = fitRemlTwoWayRM(obs, { design: "two_way_rm_both", rowFactorName: "A", colFactorName: "B" });
+      r.converged = fit.converged;
+      r.singular = fit.singularBoundary;
+      r.var_subj = sn(fit.varianceComponents[0]?.variance);
+      r.var_subj_A = sn(fit.varianceComponents[1]?.variance);
+      r.var_subj_B = sn(fit.varianceComponents[2]?.variance);
+      r.var_res = sn(fit.varianceComponents[3]?.variance);
     } else if (k === "nested") {
       const uniqG = Array.from(new Set<string>(tc.grp));
       const fit = nestedModelFromTidy(tc.y, tc.grp, tc.bio, {
@@ -3022,6 +3584,7 @@ for (const tc of inp.cat5) {
       r.icc = sn(fit.icc);
       r.stat = sn(fit.fixedEffect.statistic);
       r.stat_name = fit.fixedEffect.statisticName;
+      r.df_den = sn(fit.fixedEffect.dfDen);
       r.p = sn(fit.fixedEffect.pValue);
       r.emmeans = fit.groupSummaries.map((g) => sn(g.grandMean));
     }
@@ -3054,6 +3617,8 @@ for (const tc of inp.cat6) {
       r.woolf_ci = [sn(wf.ciLower), sn(wf.ciUpper)];
       r.rr = sn(rr.estimate);
       r.rr_ci = [sn(rr.ciLower), sn(rr.ciUpper)];
+      const wSens = wilsonCI(a, a + c, 0.05);
+      r.wilson_sens = [sn(wSens.proportion), sn(wSens.ciLower), sn(wSens.ciUpper)];
     } else if (k === "contingency_rxc") {
       const cNo = pearsonChiSquare(tc.table, { yatesCorrection: false });
       const ft = fisherExactRxC(tc.table);
@@ -3082,6 +3647,16 @@ for (const tc of inp.cat6) {
       r.auc2 = sn(cmp.aucB);
       r.delong_paired_z = sn(cmp.z);
       r.delong_paired_p = sn(cmp.pValue);
+      if (tc.labels2 && tc.scores2_unp) {
+        const lbl2 = tc.labels2 as number[];
+        const s2u = tc.scores2_unp as number[];
+        const ctrl2 = s2u.filter((_, i) => lbl2[i] === 0);
+        const case2 = s2u.filter((_, i) => lbl2[i] === 1);
+        const cmpU = compareRocCurvesDeLongUnpaired(ctrl1, case1, ctrl2, case2);
+        r.auc2_unp = sn(cmpU.aucB);
+        r.delong_unpaired_z = sn(cmpU.z);
+        r.delong_unpaired_p = sn(cmpU.pValue);
+      }
     } else if (k === "survival") {
       const tAll = tc.time as number[];
       const eAll = tc.event as number[];
@@ -3099,11 +3674,17 @@ for (const tc of inp.cat6) {
         return { id: gn, name: gn, times, status };
       });
       const km1 = kaplanMeier(arms[0]!.times, arms[0]!.status, { ciType: "log_log" });
+      const km1Plain = kaplanMeier(arms[0]!.times, arms[0]!.status, { ciType: "asymptotic" });
       r.km_time = km1.points.map((p) => sn(p.time));
       r.km_surv = km1.points.map((p) => sn(p.survival));
       r.km_se = km1.points.map((p) => sn(p.se));
       r.km_lower = km1.points.map((p) => sn(p.ciLower));
       r.km_upper = km1.points.map((p) => sn(p.ciUpper));
+      r.km_plain_lower = km1Plain.points.map((p) => sn(p.ciLower));
+      r.km_plain_upper = km1Plain.points.map((p) => sn(p.ciUpper));
+      r.km_median = sn(km1.medianSurvival);
+      r.km_med_lcl = sn(km1.medianCiLower);
+      r.km_med_ucl = sn(km1.medianCiUpper);
       const lr = compareSurvivalCurves(arms, { test: "log_rank" });
       const gbw = compareSurvivalCurves(arms, { test: "gehan_breslow_wilcoxon" });
       const tr = compareSurvivalCurves(arms, { test: "log_rank_trend" });
@@ -3126,6 +3707,7 @@ for (const tc of inp.cat6) {
       const ck = kendallTauB(tc.x, tc.y);
       r.pearson_r = sn(cp.r);
       r.pearson_p = sn(cp.pValue);
+      r.pearson_ci = [sn(cp.ciLower), sn(cp.ciUpper)];
       r.spearman_rho = sn(cs.r);
       r.spearman_p = sn(cs.pValue);
       r.kendall_tau = sn(ck.r);
@@ -3154,23 +3736,94 @@ for (const tc of inp.cat7) {
       r.converged = fit.converged;
       r.rss = sn(fit.ssUnweighted);
       r.params = [sn(fit.parameters.Bottom), sn(fit.parameters.Top), sn(fit.parameters.LogEC50), sn(fit.parameters.HillSlope)];
-      if (tc.profile_idx !== null && tc.profile_idx !== undefined) {
+      const pNames = ["Bottom", "Top", "LogEC50", "HillSlope"];
+      const reqIdxs = (tc.profile_idxs ?? []) as number[];
+      if (reqIdxs.length > 0) {
         const pci = computeProfileLikelihoodCIs(tc.x, tc.y, "dose_response_4pl_log_agonist", fit, {
-          parameters: ["LogEC50"],
+          parameters: reqIdxs.map((idx) => pNames[idx]!),
           useDefaultBounds: false,
         });
-        const lp = pci.parameters.LogEC50;
-        r.profile_ci = lp ? [sn(lp.lower), sn(lp.upper)] : null;
-        r.profile_status = lp?.status ?? null;
+        const pcMap: Record<string, unknown> = {};
+        for (const idx of reqIdxs) {
+          const nm = pNames[idx]!;
+          const entry = pci.parameters[nm];
+          pcMap[String(idx)] = entry ? { lo: sn(entry.lower), hi: sn(entry.upper), status: entry.status, wald_lo: sn(entry.waldLower), wald_hi: sn(entry.waldUpper) } : null;
+        }
+        r.profile_cis = pcMap;
+        r.ss_target = sn(pci.ssTarget);
+      }
+      if (tc.unk_x && tc.unk_y) {
+        const iy = interpolateYFromX(tc.unk_x, "dose_response_4pl_log_agonist", fit, [-9, -3]);
+        const ix = interpolateXFromY(tc.unk_y, "dose_response_4pl_log_agonist", fit, [-9, -3]);
+        r.interp_y = iy.map((p) => ({ v: sn(p.interpolated), se: sn(p.se), lo: sn(p.ciLower), hi: sn(p.ciUpper) }));
+        r.interp_x = ix.map((p) => ({ v: sn(p.interpolated), se: sn(p.se), lo: sn(p.ciLower), hi: sn(p.ciUpper) }));
       }
     } else if (k === "nlreg_5pl") {
-      // Convert oracle init [bottom, top, logXb, hill, S] -> Prism LogEC50 = logXb - log10(2^(1/S)-1)/hill
-      const logEc50Init = tc.init[2] - Math.log10(Math.expm1(Math.LN2 / tc.init[4])) / tc.init[3];
+      // tc.init is already [Bottom, Top, LogEC50, HillSlope, S] in true LogEC50 parameterization!
       const fit = fitNonlinear(tc.x, tc.y, "dose_response_5pl", {
-        initialValues: { Bottom: tc.init[0], Top: tc.init[1], LogEC50: logEc50Init, HillSlope: tc.init[3], S: tc.init[4] },
+        initialValues: { Bottom: tc.init[0], Top: tc.init[1], LogEC50: tc.init[2], HillSlope: tc.init[3], S: tc.init[4] },
       });
       r.converged = fit.converged;
       r.rss = sn(fit.ssUnweighted);
+      r.params = [sn(fit.parameters.Bottom), sn(fit.parameters.Top), sn(fit.parameters.LogEC50), sn(fit.parameters.HillSlope), sn(fit.parameters.S)];
+      r.derived_logxb = sn(fit.derivedParameters.LogXb);
+    } else if (k === "nlreg_weighted_4pl") {
+      const fY2 = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", {
+        initialValues: { Bottom: tc.init[0], Top: tc.init[1], LogEC50: tc.init[2], HillSlope: tc.init[3] },
+        weighting: "1/Y^2",
+        useDefaultBounds: false,
+      });
+      const fSD2 = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", {
+        initialValues: { Bottom: tc.init[0], Top: tc.init[1], LogEC50: tc.init[2], HillSlope: tc.init[3] },
+        weighting: "1/SD^2",
+        sd: tc.sd,
+        useDefaultBounds: false,
+      });
+      r.y2_rss = sn(fY2.ssWeighted);
+      r.y2_params = [sn(fY2.parameters.Bottom), sn(fY2.parameters.Top), sn(fY2.parameters.LogEC50), sn(fY2.parameters.HillSlope)];
+      r.sd2_rss = sn(fSD2.ssWeighted);
+      r.sd2_params = [sn(fSD2.parameters.Bottom), sn(fSD2.parameters.Top), sn(fSD2.parameters.LogEC50), sn(fSD2.parameters.HillSlope)];
+    } else if (k === "nlreg_rout_4pl") {
+      const fRob = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", {
+        robustLoss: "lorentzian",
+        routQ: 0.01,
+      });
+      r.converged = fRob.converged;
+      r.logec50 = sn(fRob.parameters.LogEC50);
+      r.outlier_indices = [...(fRob.routOutliers?.outlierIndices ?? [])].sort((a, b) => a - b);
+    } else if (k === "nlreg_compare") {
+      const f3 = fitNonlinear(tc.x, tc.y, "dose_response_3pl_log_agonist", { useDefaultBounds: false });
+      const f4 = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", { useDefaultBounds: false });
+      const cmpF = compareModelsFTest(
+        { ssWeighted: f3.ssWeighted, df: f3.df },
+        { ssWeighted: f4.ssWeighted, df: f4.df },
+      );
+      const cmpA = compareModelsAICc([
+        { id: "3pl", name: "3PL", n: f3.n, nFreeParams: f3.nFreeParams, ssWeighted: f3.ssWeighted },
+        { id: "4pl", name: "4PL", n: f4.n, nFreeParams: f4.nFreeParams, ssWeighted: f4.ssWeighted },
+      ]);
+      r.ss3 = sn(f3.ssWeighted);
+      r.df3 = f3.df;
+      r.k3 = f3.nFreeParams;
+      r.ss4 = sn(f4.ssWeighted);
+      r.df4 = f4.df;
+      r.k4 = f4.nFreeParams;
+      r.n = f4.n;
+      r.f_stat = sn(cmpF.fStat);
+      r.f_p = sn(cmpF.pValue);
+      r.aicc_null = sn(cmpA.models[0]?.aicc);
+      r.aicc_alt = sn(cmpA.models[1]?.aicc);
+      r.prob_alt = sn(cmpA.models[1]?.akaikeWeight);
+    } else if (k === "linear_ancova") {
+      const anc = compareLinearSlopesAncova(tc.datasets);
+      const sl0 = fitSimpleLinearRegression(tc.datasets[0].x, tc.datasets[0].y);
+      r.slope0 = sn(sl0.slope);
+      r.slope0_se = sn(sl0.slopeSE);
+      r.slope_f = sn(anc.slopeTest.fStat);
+      r.slope_p = sn(anc.slopeTest.pValue);
+      r.intercept_f = sn(anc.interceptTest?.fStat);
+      r.intercept_p = sn(anc.interceptTest?.pValue);
+      r.pooled_slope = sn(anc.interceptTest?.pooledSlope);
     } else if (k === "nlreg_mm") {
       const fit = fitNonlinear(tc.x, tc.y, "michaelis_menten", {
         initialValues: { Vmax: tc.init[0], Km: tc.init[1] },
@@ -3210,8 +3863,14 @@ for (const tc of inp.cat7) {
       const pb = passingBablokRegression(tc.x, tc.y);
       r.deming_slope = sn(dm.slope);
       r.deming_intercept = sn(dm.intercept);
+      r.deming_slope_se = sn(dm.slopeSE);
+      r.deming_int_se = sn(dm.interceptSE);
+      r.deming_slope_ci = [sn(dm.slopeCI[0]), sn(dm.slopeCI[1])];
+      r.deming_int_ci = [sn(dm.interceptCI[0]), sn(dm.interceptCI[1])];
       r.pb_slope = sn(pb.slope);
       r.pb_intercept = sn(pb.intercept);
+      r.pb_slope_ci = [sn(pb.slopeCI[0]), sn(pb.slopeCI[1])];
+      r.pb_int_ci = [sn(pb.interceptCI[0]), sn(pb.interceptCI[1])];
     }
   } catch (err) {
     r.error = String(err);
@@ -3290,6 +3949,27 @@ for (const tc of inp.cat8) {
       const wx = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: true });
       r.w = sn(wx.statistic);
       r.p = sn(wx.pValue);
+    } else if (k === "pratt_zeros_ties_wilcoxon") {
+      const wxP = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: true, zeroHandling: "pratt" });
+      const wxW = wilcoxonSignedRank(tc.a, tc.b, { exact: false, continuityCorrection: true, zeroHandling: "wilcoxon" });
+      r.pratt_p = sn(wxP.pValue);
+      r.wilc_p = sn(wxW.pValue);
+    } else if (k === "heavy_ties_dunn") {
+      const named = (tc.groups as number[][]).map((vals, i) => ({ id: `G${i}`, name: `G${i}`, values: vals }));
+      const dn = dunnTest(named, { adjustment: "bonferroni" });
+      r.dunn = dn.comparisons.map((c) => ({ a: c.groupAId, b: c.groupBId, z: sn(c.statistic), p: sn(c.adjustedPValue) }));
+    } else if (k === "steep_asymmetric_profile_ci") {
+      const fit = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", { useDefaultBounds: false });
+      const pci = computeProfileLikelihoodCIs(tc.x, tc.y, "dose_response_4pl_log_agonist", fit, {
+        parameters: ["LogEC50", "HillSlope"],
+        useDefaultBounds: false,
+      });
+      r.params = [sn(fit.parameters.Bottom), sn(fit.parameters.Top), sn(fit.parameters.LogEC50), sn(fit.parameters.HillSlope)];
+      r.rss = sn(fit.ssUnweighted);
+      r.ss_target = sn(pci.ssTarget);
+      r.ec50_ci = [sn(pci.parameters.LogEC50?.lower), sn(pci.parameters.LogEC50?.upper)];
+      r.hill_ci = [sn(pci.parameters.HillSlope?.lower), sn(pci.parameters.HillSlope?.upper)];
+      r.hill_wald = [sn(pci.parameters.HillSlope?.waldLower), sn(pci.parameters.HillSlope?.waldUpper)];
     } else if (k === "flat_plateau_4pl") {
       const fit = fitNonlinear(tc.x, tc.y, "dose_response_4pl_log_agonist", { useDefaultBounds: false });
       const pci = computeProfileLikelihoodCIs(tc.x, tc.y, "dose_response_4pl_log_agonist", fit, {
@@ -3506,6 +4186,10 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             if "geomean" in desc:
                 check_val("cat2_desc_diag", tc["id"], "geomean", tr.get("geomean"), desc["geomean"], 1e-10)
                 check_val("cat2_desc_diag", tc["id"], "geosdf", tr.get("geosdf"), desc["geosdf"], 1e-10)
+            if "skewness" in desc:
+                check_val("cat2_desc_diag", tc["id"], "skewness", tr.get("skewness"), desc["skewness"], 1e-10)
+            if "kurtosis" in desc:
+                check_val("cat2_desc_diag", tc["id"], "kurtosis", tr.get("kurtosis"), desc["kurtosis"], 1e-10)
             # Shapiro-Wilk vs R Royston AS R94
             if rr.get("sw_w") is not None:
                 check_val("cat2_desc_diag", tc["id"], "shapiro_w", tr.get("sw_w"), rr["sw_w"], 1e-10)
@@ -3599,10 +4283,25 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 check_val("cat3_twosample", tc["id"], "wilcox_p_exact", tr.get("wilcox_p_auto"), rr["wilcox_p_exact"], 1e-10)
             check_val("cat3_twosample", tc["id"], "wilcox_p_cc", tr.get("wilcox_p_cc"), rr.get("wilcox_p_cc"), 1e-10)
             check_val("cat3_twosample", tc["id"], "wilcox_p_nocc", tr.get("wilcox_p_nocc"), rr.get("wilcox_p_nocc"), 1e-10)
+            # Pratt zero-handling paired Wilcoxon vs SciPy zero_method='pratt'
+            d_pair = np.asarray(tc["b"], dtype=np.float64) - np.asarray(tc["a"], dtype=np.float64)
+            if np.any(d_pair != 0):
+                sp_pratt_cc = stats.wilcoxon(d_pair, zero_method="pratt", method="approx", correction=True)
+                sp_pratt_nocc = stats.wilcoxon(d_pair, zero_method="pratt", method="approx", correction=False)
+                check_val("cat3_twosample", tc["id"], "pratt_p_cc", tr.get("pratt_p_cc"), float(sp_pratt_cc.pvalue), 1e-10)
+                check_val("cat3_twosample", tc["id"], "pratt_p_nocc", tr.get("pratt_p_nocc"), float(sp_pratt_nocc.pvalue), 1e-10)
         elif k == "one_sample":
             check_val("cat3_twosample", tc["id"], "one_sample_t", tr.get("t"), rr.get("t"), 1e-10)
             check_val("cat3_twosample", tc["id"], "one_sample_df", tr.get("df"), rr.get("df"), 1e-10)
             check_val("cat3_twosample", tc["id"], "one_sample_p", tr.get("p"), rr.get("p"), 1e-10)
+            d1 = np.asarray(tc["x"], dtype=np.float64) - float(tc["mu"])
+            if np.any(d1 != 0):
+                check_val("cat3_twosample", tc["id"], "wx1_p_cc", tr.get("wx1_p_cc"), rr.get("wilcox_p_cc"), 1e-10)
+                check_val("cat3_twosample", tc["id"], "wx1_p_nocc", tr.get("wx1_p_nocc"), rr.get("wilcox_p_nocc"), 1e-10)
+                sp1_pratt_cc = stats.wilcoxon(d1, zero_method="pratt", method="approx", correction=True)
+                sp1_pratt_nocc = stats.wilcoxon(d1, zero_method="pratt", method="approx", correction=False)
+                check_val("cat3_twosample", tc["id"], "wx1_pratt_p_cc", tr.get("wx1_pratt_p_cc"), float(sp1_pratt_cc.pvalue), 1e-10)
+                check_val("cat3_twosample", tc["id"], "wx1_pratt_p_nocc", tr.get("wx1_pratt_p_nocc"), float(sp1_pratt_nocc.pvalue), 1e-10)
 
     # ---------------- Cat 4: ANOVA & All 9 Post-Hoc Methods
     ts4_map = {x["id"]: x for x in ts_out["cat4"]}
@@ -3648,6 +4347,9 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 if c:
                     check_val("cat4_posthoc", tc["id"], f"tukey_p_{pt['i']}_{pt['j']}", c["p"], pt["p_adj"], 1e-8)
                     check_val("cat4_posthoc", tc["id"], f"tukey_q_{pt['i']}_{pt['j']}", c["q"], pt["q"], 1e-10)
+                    if isinstance(c.get("ci"), list) and c["a"] == f"G{pt['i']}":
+                        check_val("cat4_posthoc", tc["id"], f"tukey_ci_lo_{pt['i']}_{pt['j']}", c["ci"][0], pt["ci"][0], 1e-8)
+                        check_val("cat4_posthoc", tc["id"], f"tukey_ci_hi_{pt['i']}_{pt['j']}", c["ci"][1], pt["ci"][1], 1e-8)
             dn_list = tr.get("dunnett", [])
             dn_by_trt = {}
             for c in dn_list:
@@ -3663,6 +4365,9 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 if c:
                     check_val("cat4_posthoc", tc["id"], f"gh_p_{pg['i']}_{pg['j']}", c["p"], pg["p_adj"], 1e-8)
                     check_val("cat4_posthoc", tc["id"], f"gh_df_{pg['i']}_{pg['j']}", c["df"], pg["df"], 1e-10)
+                    if isinstance(c.get("ci"), list) and c["a"] == f"G{pg['i']}":
+                        check_val("cat4_posthoc", tc["id"], f"gh_ci_lo_{pg['i']}_{pg['j']}", c["ci"][0], pg["ci"][0], 1e-8)
+                        check_val("cat4_posthoc", tc["id"], f"gh_ci_hi_{pg['i']}_{pg['j']}", c["ci"][1], pg["ci"][1], 1e-8)
             t3_by_pair = {(c["a"], c["b"]): c for c in tr.get("dunnett_t3", [])}
             for pt3 in ph["dunnett_t3"]:
                 c = t3_by_pair.get((f"G{pt3['i']}", f"G{pt3['j']}")) or t3_by_pair.get((f"G{pt3['j']}", f"G{pt3['i']}"))
@@ -3676,10 +4381,19 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                     c = dunn_by_pair[key_fwd]
                     check_val("cat4_posthoc", tc["id"], f"dunn_z_{pdunn['i']}_{pdunn['j']}", c["z"], pdunn["z"], 1e-10)
                     check_val("cat4_posthoc", tc["id"], f"dunn_p_{pdunn['i']}_{pdunn['j']}", c["p_bonf"], pdunn["p_bonf"], 1e-10)
+                    check_val("cat4_posthoc", tc["id"], f"dunn_holm_{pdunn['i']}_{pdunn['j']}", c["p_holm"], pdunn["p_holm"], 1e-10)
+                    check_val("cat4_posthoc", tc["id"], f"dunn_bh_{pdunn['i']}_{pdunn['j']}", c["p_bh"], pdunn["p_bh"], 1e-10)
+                    check_val("cat4_posthoc", tc["id"], f"dunn_sidak_{pdunn['i']}_{pdunn['j']}", c["p_sidak"], pdunn["p_sidak"], 1e-10)
                 elif key_rev in dunn_by_pair:
                     c = dunn_by_pair[key_rev]
                     check_val("cat4_posthoc", tc["id"], f"dunn_z_{pdunn['i']}_{pdunn['j']}", c["z"], -pdunn["z"], 1e-10)
                     check_val("cat4_posthoc", tc["id"], f"dunn_p_{pdunn['i']}_{pdunn['j']}", c["p_bonf"], pdunn["p_bonf"], 1e-10)
+            for idx_p in range(len(ph["raw_pvals"])):
+                check_val("cat4_posthoc", tc["id"], f"ph_bonf_{idx_p}", tr["ph_bonf"][idx_p], ph["padj"]["bonferroni"][idx_p], 1e-10)
+                check_val("cat4_posthoc", tc["id"], f"ph_sidak_{idx_p}", tr["ph_sidak"][idx_p], ph["padj"]["sidak"][idx_p], 1e-10)
+                check_val("cat4_posthoc", tc["id"], f"ph_hs_{idx_p}", tr["ph_hs"][idx_p], ph["padj"]["holm_sidak"][idx_p], 1e-10)
+                check_val("cat4_posthoc", tc["id"], f"ph_bh_{idx_p}", tr["ph_bh"][idx_p], ph["padj"]["bh"][idx_p], 1e-10)
+                check_val("cat4_posthoc", tc["id"], f"ph_bky_{idx_p}", tr["ph_bky"][idx_p], ph["padj"]["bky_stage2"][idx_p], 1e-10)
         elif k == "rm_oneway":
             check_val("cat4_anova", tc["id"], "rm_ss", tr.get("rm_ss"), rr.get("rm_ss"), 1e-10)
             check_val("cat4_anova", tc["id"], "rm_err_ss", tr.get("rm_err_ss"), rr.get("rm_err_ss"), 1e-10)
@@ -3692,6 +4406,13 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             check_val("cat4_anova", tc["id"], "hf_p", tr.get("hf_p"), rr.get("hf_p"), 1e-10)
             check_val("cat4_anova", tc["id"], "friedman_q", tr.get("friedman_q"), rr.get("friedman_q"), 1e-10)
             check_val("cat4_anova", tc["id"], "friedman_p", tr.get("friedman_p"), rr.get("friedman_p"), 1e-10)
+            dfr_py = py_dunn_friedman(np.asarray(tc["matrix"], dtype=np.float64))
+            dfr_map = {(c["a"], c["b"]): c for c in tr.get("dunn_friedman", [])}
+            for pdfr in dfr_py:
+                c = dfr_map.get((f"C{pdfr['i']}", f"C{pdfr['j']}"))
+                if c:
+                    check_val("cat4_posthoc", tc["id"], f"dunn_fr_z_{pdfr['i']}_{pdfr['j']}", c["z"], pdfr["z"], 1e-10)
+                    check_val("cat4_posthoc", tc["id"], f"dunn_fr_p_{pdfr['i']}_{pdfr['j']}", c["p_bonf"], pdfr["p_bonf"], 1e-10)
         elif k == "rm_twoway":
             check_val("cat4_anova", tc["id"], "rm2_b_f", tr.get("b_f"), rr.get("b_f"), 1e-10)
             check_val("cat4_anova", tc["id"], "rm2_b_p", tr.get("b_p"), rr.get("b_p"), 1e-10)
@@ -3704,6 +4425,17 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             r_hf_c = min(1.0, float(rr["hf_eps"])) if isinstance(rr.get("hf_eps"), (int, float)) else None
             check_val("cat4_anova", tc["id"], "rm2_hf_eps", tr.get("hf_eps"), r_hf_c, 1e-10)
             check_val("cat4_anova", tc["id"], "rm2_hf_w_p", tr.get("hf_w_p"), rr.get("hf_w_p"), 1e-10)
+        elif k == "rm_twoway_both":
+            for pfx in ("r", "c", "rc"):
+                check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_f", tr.get(f"{pfx}_f"), rr.get(f"{pfx}_f"), 1e-10)
+                check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_p", tr.get(f"{pfx}_p"), rr.get(f"{pfx}_p"), 1e-10)
+                if isinstance(rr.get(f"{pfx}_gg_eps"), (int, float)):
+                    check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_gg_eps", tr.get(f"{pfx}_gg_eps"), rr.get(f"{pfx}_gg_eps"), 1e-10)
+                    check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_gg_p", tr.get(f"{pfx}_gg_p"), rr.get(f"{pfx}_gg_p"), 1e-10)
+                if isinstance(rr.get(f"{pfx}_hf_eps"), (int, float)):
+                    r_hf_c = min(1.0, float(rr[f"{pfx}_hf_eps"]))
+                    check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_hf_eps", tr.get(f"{pfx}_hf_eps"), r_hf_c, 1e-10)
+                    check_val("cat4_anova", tc["id"], f"rm2b_{pfx}_hf_p", tr.get(f"{pfx}_hf_p"), rr.get(f"{pfx}_hf_p"), 1e-10)
         elif k == "twoway_type3":
             py_t3 = py_twoway_type3(tc["y"], tc["A"], tc["B"])
             for fld in ["ss_A", "df_A", "f_A", "p_A", "ss_B", "df_B", "f_B", "p_B", "ss_AB", "df_AB", "f_AB", "p_AB", "ss_err", "df_err"]:
@@ -3718,6 +4450,8 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 check_val("cat4_posthoc", tc["id"], f"holm_sidak_{j}", tr["holm_sidak"][j], pa["holm_sidak"][j], 1e-10)
                 check_val("cat4_posthoc", tc["id"], f"bh_{j}", tr["bh"][j], pa["bh"][j], 1e-10)
                 check_val("cat4_posthoc", tc["id"], f"bky_{j}", tr["bky_q"][j], pa["bky_stage2"][j], 1e-10)
+                if HAS_STATSMODELS and "sm_bky_reject" in pa:
+                    check_bool("cat4_posthoc", tc["id"], f"bky_rej_{j}", tr["bky_reject"][j], pa["sm_bky_reject"][j])
 
     # ---------------- Cat 5: REML Mixed-Effects & Nested Models (< 1e-6)
     ts5_map = {x["id"]: x for x in ts_out["cat5"]}
@@ -3766,6 +4500,15 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 check_val("cat5_reml_nested", tc["id"], "rm2_f_A", tr.get("f_A"), py_wald_f(beta_v, cov_b, LA), 1e-6)
                 check_val("cat5_reml_nested", tc["id"], "rm2_f_B", tr.get("f_B"), py_wald_f(beta_v, cov_b, LB), 1e-6)
                 check_val("cat5_reml_nested", tc["id"], "rm2_f_AB", tr.get("f_AB"), py_wald_f(beta_v, cov_b, LAB), 1e-6)
+            if isinstance(rr.get("var_subj"), (int, float)):
+                check_val("cat5_reml_nested", tc["id"], "rm2_r_var_subj", tr.get("var_subj"), rr["var_subj"], 1e-4)
+                check_val("cat5_reml_nested", tc["id"], "rm2_r_var_res", tr.get("var_res"), rr["var_res"], 1e-4)
+        elif k == "reml_rm2_both":
+            if isinstance(rr.get("var_subj"), (int, float)):
+                check_val("cat5_reml_3vc", tc["id"], "rm2b_var_subj", tr.get("var_subj"), rr["var_subj"], 5e-3)
+                check_val("cat5_reml_3vc", tc["id"], "rm2b_var_subj_A", tr.get("var_subj_A"), rr["var_subj_A"], 5e-3)
+                check_val("cat5_reml_3vc", tc["id"], "rm2b_var_subj_B", tr.get("var_subj_B"), rr["var_subj_B"], 5e-3)
+                check_val("cat5_reml_3vc", tc["id"], "rm2b_var_res", tr.get("var_res"), rr["var_res"], 5e-3)
         elif k == "reml_rm1":
             levels = list(dict.fromkeys(tc["cond"]))
             X = np.zeros((len(y), len(levels)), dtype=np.float64)
@@ -3777,6 +4520,14 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             check_val("cat5_reml_nested", tc["id"], "rm1_loglik", tr.get("loglik"), py_reml["loglik"], 1e-6)
             for j, (em_ts, em_py) in enumerate(zip(tr.get("emmeans", []), py_reml["beta"])):
                 check_val("cat5_reml_nested", tc["id"], f"rm1_emmean_{j}", em_ts, em_py, 1e-6)
+            if not py_reml["singular"]:
+                K_c = len(levels)
+                L_c = np.zeros((K_c - 1, K_c), dtype=np.float64)
+                for j_c in range(K_c - 1):
+                    L_c[j_c, 0] = -1.0
+                    L_c[j_c, j_c + 1] = 1.0
+                satt_df = py_reml_satterthwaite_df(X, np.asarray(tc["subj"]), py_reml["var_u"], py_reml["var_e"], L_c)
+                check_val("cat5_reml_nested", tc["id"], "rm1_satt_df", tr.get("df_den"), satt_df, 1e-4)
             if isinstance(rr.get("lme_f"), (int, float)) and not py_reml["singular"]:
                 check_val("cat5_reml_nested", tc["id"], "rm1_f", tr.get("f"), rr["lme_f"], 1e-5)
         else:  # nested
@@ -3791,6 +4542,14 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             check_val("cat5_reml_nested", tc["id"], "nested_icc", tr.get("icc"), icc_py, 1e-6)
             for j, (em_ts, em_py) in enumerate(zip(tr.get("emmeans", []), py_reml["beta"])):
                 check_val("cat5_reml_nested", tc["id"], f"nested_emmean_{j}", em_ts, em_py, 1e-6)
+            if not py_reml["singular"]:
+                K_g = len(levels)
+                L_g = np.zeros((K_g - 1, K_g), dtype=np.float64)
+                for j_g in range(K_g - 1):
+                    L_g[j_g, 0] = -1.0
+                    L_g[j_g, j_g + 1] = 1.0
+                satt_df_n = py_reml_satterthwaite_df(X, np.asarray(tc["bio"]), py_reml["var_u"], py_reml["var_e"], L_g)
+                check_val("cat5_reml_nested", tc["id"], "nested_satt_df", tr.get("df_den"), satt_df_n, 1e-4)
             if isinstance(rr.get("lme_f"), (int, float)) and not py_reml["singular"]:
                 ts_f = to_float(tr.get("stat"))
                 if tr.get("stat_name") == "t" and ts_f is not None:
@@ -3824,6 +4583,11 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 check_val("cat6_cont_roc_surv_mv", tc["id"], "rr", tr.get("rr"), py_c["rr"], 1e-10)
                 check_val("cat6_cont_roc_surv_mv", tc["id"], "rr_lo", tr["rr_ci"][0], py_c["rr_ci"][0], 1e-10)
                 check_val("cat6_cont_roc_surv_mv", tc["id"], "rr_hi", tr["rr_ci"][1], py_c["rr_ci"][1], 1e-10)
+            if isinstance(tr.get("wilson_sens"), list):
+                wp, wlo, whi = py_wilson_ci(a, a + c, 0.05)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "wilson_p", tr["wilson_sens"][0], wp, 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "wilson_lo", tr["wilson_sens"][1], wlo, 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "wilson_hi", tr["wilson_sens"][2], whi, 1e-10)
         elif k == "contingency_rxc":
             check_val("cat6_cont_roc_surv_mv", tc["id"], "rxc_chi2", tr.get("chi2"), rr.get("chi2"), 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "rxc_chi2_p", tr.get("chi2_p"), rr.get("chi2_p"), 1e-10)
@@ -3844,6 +4608,18 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             check_val("cat6_cont_roc_surv_mv", tc["id"], "youden_j1", tr.get("youden_j1"), dl["youden_j1"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "delong_paired_z", tr.get("delong_paired_z"), dl["delong_paired_z"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "delong_paired_p", tr.get("delong_paired_p"), dl["delong_paired_p"], 1e-10)
+            if isinstance(rr.get("delong_paired_p"), (int, float)):
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "r_proc_auc1", tr.get("auc1"), rr.get("auc1"), 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "r_proc_se1", tr.get("delong_se1"), rr.get("delong_se1"), 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "r_proc_paired_p", tr.get("delong_paired_p"), rr.get("delong_paired_p"), 1e-10)
+            if "labels2" in tc and "scores2_unp" in tc:
+                dlu = py_delong_unpaired(np.asarray(tc["labels"]), np.asarray(tc["scores1"]), np.asarray(tc["labels2"]), np.asarray(tc["scores2_unp"]))
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "delong_unp_z", tr.get("delong_unpaired_z"), dlu["z"], 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "delong_unp_p", tr.get("delong_unpaired_p"), dlu["p"], 1e-10)
+                if isinstance(rr.get("delong_unpaired_z"), (int, float)):
+                    # Note: R pROC::roc.test(..., paired=FALSE) computes the exact same DeLong statistic D = Z,
+                    # then evaluates a finite-sample t(df) heuristic p-value; SigCurve uses standard normal Z (DeLong 1988).
+                    check_val("cat6_cont_roc_surv_mv", tc["id"], "r_proc_unp_z", tr.get("delong_unpaired_z"), rr.get("delong_unpaired_z"), 1e-10)
         elif k == "survival":
             sv = py_survival_km_and_tests(np.asarray(tc["time"]), np.asarray(tc["event"]), tc["group"])
             # Align KM points by time (TS may include t=0 initial point)
@@ -3857,8 +4633,30 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                     if math.isfinite(sv["km_lower"][j]):
                         check_val("cat6_cont_roc_surv_mv", tc["id"], f"km_lo_{j}", tr["km_lower"][idx_ts], sv["km_lower"][j], 1e-10)
                         check_val("cat6_cont_roc_surv_mv", tc["id"], f"km_hi_{j}", tr["km_upper"][idx_ts], sv["km_upper"][j], 1e-10)
+            # Brookmeyer-Crowley median survival & 95% CI vs Python oracle AND R survival::survfit
+            if sv["km_median"] is not None:
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "km_median", tr.get("km_median"), sv["km_median"], 1e-10)
+                if isinstance(rr.get("km_median"), (int, float)):
+                    check_val("cat6_cont_roc_surv_mv", tc["id"], "r_km_median", tr.get("km_median"), rr["km_median"], 1e-10)
+            if sv["km_med_lcl"] is not None:
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "km_med_lcl", tr.get("km_med_lcl"), sv["km_med_lcl"], 1e-10)
+                if isinstance(rr.get("km_med_lcl"), (int, float)):
+                    check_val("cat6_cont_roc_surv_mv", tc["id"], "r_km_med_lcl", tr.get("km_med_lcl"), rr["km_med_lcl"], 1e-10)
+            if sv["km_med_ucl"] is not None:
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "km_med_ucl", tr.get("km_med_ucl"), sv["km_med_ucl"], 1e-10)
+                if isinstance(rr.get("km_med_ucl"), (int, float)):
+                    check_val("cat6_cont_roc_surv_mv", tc["id"], "r_km_med_ucl", tr.get("km_med_ucl"), rr["km_med_ucl"], 1e-10)
+            # Asymptotic (plain) CI cross-check vs R survival::survfit(conf.type="plain")
+            if isinstance(rr.get("km_plain_lower"), list):
+                for j, ut in enumerate(rr.get("km_time", [])):
+                    idx_ts = ts_by_t.get(round(float(ut), 8))
+                    if idx_ts is not None and isinstance(rr["km_plain_lower"][j], (int, float)) and tr["km_surv"][idx_ts] > 0:
+                        check_val("cat6_cont_roc_surv_mv", tc["id"], f"km_plain_lo_{j}", tr["km_plain_lower"][idx_ts], rr["km_plain_lower"][j], 1e-10)
+                        check_val("cat6_cont_roc_surv_mv", tc["id"], f"km_plain_hi_{j}", tr["km_plain_upper"][idx_ts], rr["km_plain_upper"][j], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "logrank_chi2", tr.get("logrank_chi2"), sv["logrank_chi2"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "logrank_p", tr.get("logrank_p"), sv["logrank_p"], 1e-10)
+            if isinstance(rr.get("logrank_chi2"), (int, float)):
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "r_logrank_chi2", tr.get("logrank_chi2"), rr["logrank_chi2"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "gbw_chi2", tr.get("gbw_chi2"), sv["gbw_chi2"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "gbw_p", tr.get("gbw_p"), sv["gbw_p"], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "trend_chi2", tr.get("trend_chi2"), sv["logrank_trend_chi2"], 1e-10)
@@ -3868,15 +4666,22 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
                 check_val("cat6_cont_roc_surv_mv", tc["id"], "hr_mh_hi", tr["hr_mh_ci"][1], sv["hr_mh_ci"][1], 1e-10)
             if "hr_logrank" in sv and tr.get("hr_lr") is not None:
                 check_val("cat6_cont_roc_surv_mv", tc["id"], "hr_lr", tr["hr_lr"], sv["hr_logrank"], 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "hr_lr_lo", tr["hr_lr_ci"][0], sv["hr_logrank_ci"][0], 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "hr_lr_hi", tr["hr_lr_ci"][1], sv["hr_logrank_ci"][1], 1e-10)
         elif k == "correlation":
             x, y = np.asarray(tc["x"]), np.asarray(tc["y"])
             pr = stats.pearsonr(x, y)
             sr = stats.spearmanr(x, y)
-            kr = stats.kendalltau(x, y)
+            kr = stats.kendalltau(x, y, method="asymptotic")
             check_val("cat6_cont_roc_surv_mv", tc["id"], "pearson_r", tr.get("pearson_r"), float(pr.statistic), 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "pearson_p", tr.get("pearson_p"), float(pr.pvalue), 1e-10)
+            if isinstance(rr.get("pearson_ci"), list) and isinstance(tr.get("pearson_ci"), list):
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "pearson_ci_lo", tr["pearson_ci"][0], rr["pearson_ci"][0], 1e-10)
+                check_val("cat6_cont_roc_surv_mv", tc["id"], "pearson_ci_hi", tr["pearson_ci"][1], rr["pearson_ci"][1], 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "spearman_rho", tr.get("spearman_rho"), float(sr.statistic), 1e-10)
+            check_val("cat6_cont_roc_surv_mv", tc["id"], "spearman_p", tr.get("spearman_p"), float(sr.pvalue), 1e-10)
             check_val("cat6_cont_roc_surv_mv", tc["id"], "kendall_tau", tr.get("kendall_tau"), float(kr.statistic), 1e-10)
+            check_val("cat6_cont_roc_surv_mv", tc["id"], "kendall_p", tr.get("kendall_p"), float(kr.pvalue), 1e-10)
         elif k == "pca":
             for j, (e_ts, e_r) in enumerate(zip(tr.get("eigenvalues", []), rr.get("eigenvalues", []))):
                 check_val("cat6_cont_roc_surv_mv", tc["id"], f"pca_eig_{j}", e_ts, e_r, 1e-10)
@@ -3894,25 +4699,87 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
         k = tc["kind"]
         if k == "nlreg_4pl":
             fn = lambda b, x: b[0] + (b[1] - b[0]) / (1.0 + 10.0 ** ((b[2] - x) * b[3]))
-            fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"], tc.get("profile_idx"))
+            xv, yv = np.asarray(tc["x"], dtype=np.float64), np.asarray(tc["y"], dtype=np.float64)
+            prof_idxs = tc.get("profile_idxs") or []
+            fit = py_nlreg_fit_and_profile_ci(fn, xv, yv, tc["init"], prof_idxs if prof_idxs else None)
             check_val("cat7_nlreg", tc["id"], "4pl_rss", tr.get("rss"), fit["rss"], 1e-6)
             for j, (pt_ts, pt_py) in enumerate(zip(tr.get("params", []), fit["params"])):
                 check_val("cat7_nlreg", tc["id"], f"4pl_p{j}", pt_ts, pt_py, 1e-6)
-            if "profile_ci" in fit and isinstance(tr.get("profile_ci"), list):
-                if fit["profile_ci"][0] is not None:
-                    check_val("cat7_profile_ci", tc["id"], "4pl_pci_lo", tr["profile_ci"][0], fit["profile_ci"][0], 1e-6)
-                if fit["profile_ci"][1] is not None:
-                    check_val("cat7_profile_ci", tc["id"], "4pl_pci_hi", tr["profile_ci"][1], fit["profile_ci"][1], 1e-6)
+            if "profile_cis" in fit and isinstance(tr.get("profile_cis"), dict):
+                b_hat = np.asarray(fit["params"], dtype=np.float64)
+                ss_target = float(fit["ss_target"])
+                check_val("cat7_profile_ci", tc["id"], "4pl_ss_target", tr.get("ss_target"), ss_target, 1e-8)
+                for j_idx, py_ci in fit["profile_cis"].items():
+                    ts_entry = tr["profile_cis"].get(str(j_idx))
+                    if not isinstance(ts_entry, dict):
+                        continue
+                    if py_ci[0] is not None and ts_entry.get("lo") is not None:
+                        check_val("cat7_profile_ci", tc["id"], f"4pl_p{j_idx}_pci_lo", ts_entry["lo"], py_ci[0], 1e-5)
+                        # Exact F-threshold contour verification!
+                        ss_lo = py_profile_ss_at_bound(fn, xv, yv, b_hat, j_idx, float(ts_entry["lo"]))
+                        check_val("cat7_profile_ci", tc["id"], f"4pl_p{j_idx}_fthresh_lo", ss_lo, ss_target, 1e-5)
+                    if py_ci[1] is not None and ts_entry.get("hi") is not None:
+                        check_val("cat7_profile_ci", tc["id"], f"4pl_p{j_idx}_pci_hi", ts_entry["hi"], py_ci[1], 1e-5)
+                        ss_hi = py_profile_ss_at_bound(fn, xv, yv, b_hat, j_idx, float(ts_entry["hi"]))
+                        check_val("cat7_profile_ci", tc["id"], f"4pl_p{j_idx}_fthresh_hi", ss_hi, ss_target, 1e-5)
+            # Unknowns interpolation round-trip accuracy
+            if isinstance(tr.get("interp_y"), list) and isinstance(tr.get("interp_x"), list):
+                b_hat = np.asarray(fit["params"], dtype=np.float64)
+                for iu, (ux, pt_y) in enumerate(zip(tc["unk_x"], tr["interp_y"])):
+                    check_val("cat7_nlreg", tc["id"], f"interp_y_{iu}", pt_y["v"], float(fn(b_hat, np.array([ux]))[0]), 1e-6)
+                for iu, (uy, pt_x) in enumerate(zip(tc["unk_y"], tr["interp_x"])):
+                    xh = to_float(pt_x["v"])
+                    if xh is not None and math.isfinite(xh):
+                        check_val("cat7_nlreg", tc["id"], f"interp_x_rt_{iu}", float(fn(b_hat, np.array([xh]))[0]), uy, 1e-6)
         elif k == "nlreg_5pl":
-            fn = lambda b, x: b[0] + (b[1] - b[0]) / ((1.0 + 10.0 ** ((b[2] - x) * b[3])) ** b[4])
-            fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"])
-            # Note: TS multi-start may find equal or even slightly better RSS than local LM!
+            xv, yv = np.asarray(tc["x"], dtype=np.float64), np.asarray(tc["y"], dtype=np.float64)
+            fit = py_nlreg_fit_and_profile_ci(py_5pl_logec50, xv, yv, tc["init"])
             ts_rss = to_float(tr.get("rss"))
             ref_rss = min(fit["rss"], float(rr["rss"])) if isinstance(rr.get("rss"), (int, float)) else fit["rss"]
             if ts_rss is not None and ts_rss > ref_rss:
                 check_val("cat7_nlreg", tc["id"], "5pl_rss", ts_rss, ref_rss, 1e-6)
             else:
                 checks["cat7_nlreg"] += 1
+            # Verify true LogEC50 identity: f(LogEC50) === (Bottom + Top)/2 & LogXb relation!
+            if isinstance(tr.get("params"), list) and len(tr["params"]) == 5:
+                bp_ts = np.asarray([float(v) for v in tr["params"]], dtype=np.float64)
+                y_at_ec50 = float(py_5pl_logec50(bp_ts, np.array([bp_ts[2]]))[0])
+                mid_y = 0.5 * (bp_ts[0] + bp_ts[1])
+                check_val("cat7_nlreg", tc["id"], "5pl_logec50_midpoint", y_at_ec50, mid_y, 1e-12)
+                exp_logxb = bp_ts[2] + math.log10(math.expm1(math.log(2.0) / bp_ts[4])) / bp_ts[3]
+                check_val("cat7_nlreg", tc["id"], "5pl_derived_logxb", tr.get("derived_logxb"), exp_logxb, 1e-12)
+                if ts_rss is not None and abs(ts_rss - fit["rss"]) <= 1e-5 * max(1.0, fit["rss"]):
+                    check_val("cat7_nlreg", tc["id"], "5pl_logec50_vs_py", bp_ts[2], fit["params"][2], 1e-4)
+        elif k == "nlreg_weighted_4pl":
+            fn = lambda b, x: b[0] + (b[1] - b[0]) / (1.0 + 10.0 ** ((b[2] - x) * b[3]))
+            xv, yv, sdv = np.asarray(tc["x"], dtype=np.float64), np.asarray(tc["y"], dtype=np.float64), np.asarray(tc["sd"], dtype=np.float64)
+            fit_y2 = py_nlreg_fit_and_profile_ci(fn, xv, yv, tc["init"], weights=1.0 / (yv * yv))
+            fit_sd2 = py_nlreg_fit_and_profile_ci(fn, xv, yv, tc["init"], weights=1.0 / (sdv * sdv))
+            check_val("cat7_nlreg", tc["id"], "w4pl_y2_rss", tr.get("y2_rss"), fit_y2["rss"], 1e-6)
+            check_val("cat7_nlreg", tc["id"], "w4pl_y2_ec50", tr["y2_params"][2], fit_y2["params"][2], 1e-5)
+            check_val("cat7_nlreg", tc["id"], "w4pl_sd2_rss", tr.get("sd2_rss"), fit_sd2["rss"], 1e-6)
+            check_val("cat7_nlreg", tc["id"], "w4pl_sd2_ec50", tr["sd2_params"][2], fit_sd2["params"][2], 1e-5)
+        elif k == "nlreg_rout_4pl":
+            detected = set(tr.get("outlier_indices", []))
+            expected_outs = set(tc["outliers"])
+            check_bool("cat7_rout_recovery", tc["id"], "rout_4pl_detected", expected_outs.issubset(detected), True)
+            check_val("cat7_rout_recovery", tc["id"], "rout_4pl_logec50_recovery", tr.get("logec50"), tc["true_logec50"], 0.25)
+        elif k == "nlreg_compare":
+            mc = py_model_compare(float(tr["ss3"]), int(tr["df3"]), int(tr["k3"]), float(tr["ss4"]), int(tr["df4"]), int(tr["k4"]), int(tr["n"]))
+            check_val("cat7_nlreg", tc["id"], "cmp_f_stat", tr.get("f_stat"), mc["f_stat"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "cmp_f_p", tr.get("f_p"), mc["p_val"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "cmp_aicc_null", tr.get("aicc_null"), mc["aicc_null"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "cmp_aicc_alt", tr.get("aicc_alt"), mc["aicc_alt"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "cmp_prob_alt", tr.get("prob_alt"), mc["prob_alt"], 1e-10)
+        elif k == "linear_ancova":
+            lr0 = stats.linregress(tc["datasets"][0]["x"], tc["datasets"][0]["y"])
+            check_val("cat7_nlreg", tc["id"], "lin_slope0", tr.get("slope0"), float(lr0.slope), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "lin_slope0_se", tr.get("slope0_se"), float(lr0.stderr), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "ancova_slope_f", tr.get("slope_f"), rr.get("slope_f"), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "ancova_slope_p", tr.get("slope_p"), rr.get("slope_p"), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "ancova_int_f", tr.get("intercept_f"), rr.get("intercept_f"), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "ancova_int_p", tr.get("intercept_p"), rr.get("intercept_p"), 1e-10)
+            check_val("cat7_nlreg", tc["id"], "ancova_pooled_slope", tr.get("pooled_slope"), rr.get("pooled_slope"), 1e-10)
         elif k == "nlreg_mm":
             fn = lambda b, x: b[0] * x / (b[1] + x)
             fit = py_nlreg_fit_and_profile_ci(fn, np.asarray(tc["x"]), np.asarray(tc["y"]), tc["init"])
@@ -3935,8 +4802,22 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             pb = py_passing_bablok(np.asarray(tc["x"]), np.asarray(tc["y"]))
             check_val("cat7_nlreg", tc["id"], "deming_slope", tr.get("deming_slope"), dm["slope"], 1e-10)
             check_val("cat7_nlreg", tc["id"], "deming_intercept", tr.get("deming_intercept"), dm["intercept"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_slope_se", tr.get("deming_slope_se"), dm["slope_se"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_int_se", tr.get("deming_int_se"), dm["intercept_se"], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_slope_ci_lo", tr["deming_slope_ci"][0], dm["slope_ci"][0], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_slope_ci_hi", tr["deming_slope_ci"][1], dm["slope_ci"][1], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_int_ci_lo", tr["deming_int_ci"][0], dm["intercept_ci"][0], 1e-10)
+            check_val("cat7_nlreg", tc["id"], "deming_int_ci_hi", tr["deming_int_ci"][1], dm["intercept_ci"][1], 1e-10)
             check_val("cat7_nlreg", tc["id"], "pb_slope", tr.get("pb_slope"), pb["slope"], 1e-10)
             check_val("cat7_nlreg", tc["id"], "pb_intercept", tr.get("pb_intercept"), pb["intercept"], 1e-10)
+            if pb["slope_ci"][0] is not None:
+                check_val("cat7_nlreg", tc["id"], "pb_slope_ci_lo", tr["pb_slope_ci"][0], pb["slope_ci"][0], 1e-10)
+            if pb["slope_ci"][1] is not None:
+                check_val("cat7_nlreg", tc["id"], "pb_slope_ci_hi", tr["pb_slope_ci"][1], pb["slope_ci"][1], 1e-10)
+            if pb["intercept_ci"][0] is not None:
+                check_val("cat7_nlreg", tc["id"], "pb_int_ci_lo", tr["pb_int_ci"][0], pb["intercept_ci"][0], 1e-10)
+            if pb["intercept_ci"][1] is not None:
+                check_val("cat7_nlreg", tc["id"], "pb_int_ci_hi", tr["pb_int_ci"][1], pb["intercept_ci"][1], 1e-10)
 
     # NIST StRD certified 128-bit benchmarks (< 1e-6)
     ts_nist_map = {x["id"]: x for x in ts_out.get("cat7_nist", [])}
@@ -3979,6 +4860,38 @@ def run_diff_fuzz(seed: int, total_cases: int, verbose: bool) -> int:
             d_nz = np.array([bv - av for av, bv in zip(tc["a"], tc["b"]) if bv != av], dtype=np.float64)
             wx = stats.wilcoxon(d_nz, method="approx", correction=True)
             check_val("cat8_adversarial", tc["id"], "wilcox_p", tr.get("p"), float(wx.pvalue), 1e-10)
+        elif k == "pratt_zeros_ties_wilcoxon":
+            d_all = np.asarray(tc["b"], dtype=np.float64) - np.asarray(tc["a"], dtype=np.float64)
+            wx_p = stats.wilcoxon(d_all, zero_method="pratt", method="approx", correction=True)
+            wx_w = stats.wilcoxon(d_all, zero_method="wilcox", method="approx", correction=True)
+            check_val("cat8_adversarial", tc["id"], "pratt_p", tr.get("pratt_p"), float(wx_p.pvalue), 1e-10)
+            check_val("cat8_adversarial", tc["id"], "wilc_p", tr.get("wilc_p"), float(wx_w.pvalue), 1e-10)
+            check_bool("cat8_adversarial", tc["id"], "pratt_ne_wilc", abs(float(tr["pratt_p"]) - float(tr["wilc_p"])) > 1e-4, True)
+        elif k == "heavy_ties_dunn":
+            grps = [np.asarray(g, dtype=np.float64) for g in tc["groups"]]
+            ph_d = py_posthoc_all(grps)["dunn"]
+            d_map = {(c["a"], c["b"]): c for c in tr.get("dunn", [])}
+            for pd_item in ph_d:
+                c = d_map.get((f"G{pd_item['i']}", f"G{pd_item['j']}"))
+                if c:
+                    check_val("cat8_adversarial", tc["id"], f"heavy_dunn_z_{pd_item['i']}_{pd_item['j']}", c["z"], pd_item["z"], 1e-10)
+                    check_val("cat8_adversarial", tc["id"], f"heavy_dunn_p_{pd_item['i']}_{pd_item['j']}", c["p"], pd_item["p_bonf"], 1e-10)
+        elif k == "steep_asymmetric_profile_ci":
+            fn = lambda b, x: b[0] + (b[1] - b[0]) / (1.0 + 10.0 ** ((b[2] - x) * b[3]))
+            xv, yv = np.asarray(tc["x"], dtype=np.float64), np.asarray(tc["y"], dtype=np.float64)
+            b_hat = np.asarray([float(v) for v in tr["params"]], dtype=np.float64)
+            ss_target = float(tr["ss_target"])
+            for j_idx, key_ci in ((2, "ec50_ci"), (3, "hill_ci")):
+                lo_v, hi_v = to_float(tr[key_ci][0]), to_float(tr[key_ci][1])
+                if lo_v is not None:
+                    check_val("cat8_adversarial", tc["id"], f"{key_ci}_fthresh_lo", py_profile_ss_at_bound(fn, xv, yv, b_hat, j_idx, lo_v), ss_target, 1e-5)
+                if hi_v is not None:
+                    check_val("cat8_adversarial", tc["id"], f"{key_ci}_fthresh_hi", py_profile_ss_at_bound(fn, xv, yv, b_hat, j_idx, hi_v), ss_target, 1e-5)
+            # Confirm HillSlope profile CI differs from symmetric Wald CI on steep curve
+            h_lo, h_hi = to_float(tr["hill_ci"][0]), to_float(tr["hill_ci"][1])
+            w_lo, w_hi = to_float(tr["hill_wald"][0]), to_float(tr["hill_wald"][1])
+            if h_lo is not None and h_hi is not None and w_lo is not None and w_hi is not None:
+                check_bool("cat8_adversarial", tc["id"], "hill_profile_ne_wald", max(abs(h_lo - w_lo), abs(h_hi - w_hi)) > 1e-2, True)
         elif k == "flat_plateau_4pl":
             check_bool("cat8_adversarial", tc["id"], "has_unbounded", tr.get("has_unbounded"), True)
         elif k == "gross_outliers_rout":
