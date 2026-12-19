@@ -184,7 +184,7 @@ function buildValidationCertificatePayload(
 function parityBadgeInfo(status: ParityStatus): { label: string; className: string } {
   switch (status) {
     case 'exact':
-      return { label: 'Exact R / Prism', className: 'sc-badge sc-badge-pill sc-badge-success' };
+      return { label: 'R / SciPy Verified', className: 'sc-badge sc-badge-pill sc-badge-success' };
     case 'documented_variant':
       return { label: 'Documented Variant', className: 'sc-badge sc-badge-pill sc-badge-accent' };
     case 'sigcurve_enhanced':
@@ -589,7 +589,7 @@ export function VerifyMathModal({ close }: { close: () => void }) {
               {(
                 [
                   ['all', `All (${registry.length})`],
-                  ['exact', 'Exact Match'],
+                  ['exact', 'R / SciPy Verified'],
                   ['documented_variant', 'Documented Variant'],
                   ['sigcurve_enhanced', 'Enhanced'],
                 ] as const
@@ -611,6 +611,26 @@ export function VerifyMathModal({ close }: { close: () => void }) {
               Showing <strong style={{ color: 'var(--ink)' }}>{filteredRegistry.length}</strong> of {registry.length}{' '}
               verified methods · Click any row to inspect formula, R 4.4 / Python calls &amp; divergence notes
             </span>
+          </div>
+
+          <div
+            data-testid="verify-registry-scope-note"
+            style={{
+              fontSize: 11.5,
+              color: 'var(--mute)',
+              lineHeight: 1.45,
+              padding: '7px 10px',
+              borderRadius: 6,
+              border: '1px solid var(--edge)',
+              background: 'var(--surface-2, var(--bg))',
+            }}
+          >
+            <strong style={{ color: 'var(--ink)' }}>Clean-room verification scope: </strong>
+            R 4.4, Python (SciPy/statsmodels/lifelines), and NIST StRD parity are continuously machine-verified in CI.
+            Prism 10 notes compare against GraphPad&rsquo;s publicly documented guides and peer-reviewed papers&mdash;SigCurve
+            does not reverse-engineer or execute proprietary Prism binaries, so unpublished Prism solver heuristics
+            (REML, ROUT, LM/profile-CI edge cases, small-sample exact tie cutoffs, missing-cell 2-way ANOVA) may differ
+            slightly.
           </div>
 
           <div
@@ -685,7 +705,7 @@ export function VerifyMathModal({ close }: { close: () => void }) {
                                   </div>
                                 </div>
                                 <div className="sc-provenance-note">
-                                  <strong style={{ color: 'var(--ink)' }}>Prism 10 Parity: </strong>
+                                  <strong style={{ color: 'var(--ink)' }}>Prism 10 Parity (Published Spec): </strong>
                                   {entry.prismParityNote}
                                 </div>
                                 {entry.knownDivergences.length > 0 && (

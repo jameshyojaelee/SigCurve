@@ -1317,7 +1317,7 @@ function buildHeroKpis(
 function parityPillStatusLabel(status: ParityStatus): string {
   switch (status) {
     case 'exact':
-      return 'Exact R/Prism match';
+      return 'R/SciPy verified';
     case 'documented_variant':
       return 'Documented variant';
     case 'sigcurve_enhanced':
@@ -1328,7 +1328,7 @@ function parityPillStatusLabel(status: ParityStatus): string {
 function parityBadgeMeta(status: ParityStatus): { label: string; className: string } {
   switch (status) {
     case 'exact':
-      return { label: 'Exact R / Prism Match', className: 'sc-badge sc-badge-pill sc-badge-success' };
+      return { label: 'R / SciPy Verified', className: 'sc-badge sc-badge-pill sc-badge-success' };
     case 'documented_variant':
       return { label: 'Documented Variant', className: 'sc-badge sc-badge-pill sc-badge-accent' };
     case 'sigcurve_enhanced':
@@ -1433,8 +1433,19 @@ function AnalysisProvenancePanel({
         </div>
 
         <div className="sc-provenance-note">
-          <strong style={{ color: 'var(--ink)' }}>GraphPad Prism 10 Parity: </strong>
+          <strong style={{ color: 'var(--ink)' }}>GraphPad Prism 10 Parity (Published Spec): </strong>
           {signature.prismParityNote}
+        </div>
+
+        <div
+          className="sc-provenance-scope"
+          data-testid="analysis-provenance-scope"
+          style={{ fontSize: 11, color: 'var(--mute)', lineHeight: 1.45 }}
+        >
+          <strong style={{ color: 'var(--text)' }}>Verification scope: </strong>
+          Machine-verified against R 4.4, Python (SciPy/statsmodels/lifelines), and NIST StRD. Prism comparisons reflect
+          GraphPad&rsquo;s published guides&mdash;SigCurve does not reverse-engineer or execute proprietary Prism
+          binaries, so iterative or heuristic edge cases may differ slightly.
         </div>
 
         {signature.knownDivergences.length > 0 && (

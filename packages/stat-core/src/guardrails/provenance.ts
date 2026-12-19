@@ -232,7 +232,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       '# No SciPy built-in; self-contained Lorentzian IRLS + RSDR = percentile(|r|, 68.26895)*N/(N-K) + top-30% BH FDR',
     prismParityStatus: 'documented_variant',
     prismParityNote:
-      'Curve ROUT (nlreg/optimizer.ts) matches Motulsky & Brown (2006) / GraphPad Prism 10 Weibull/Type-6 P_68.27 RSDR closely. 1D column ROUT (stats/outliers.ts) uses R Type-7 linear interpolation for P_68.27 and MAD/0.67449 fixed Lorentzian scale (matching NumPy percentile), which can differ slightly in RSDR on tiny n.',
+      'Curve ROUT (nlreg/optimizer.ts) implements Motulsky & Brown (2006) Weibull/Type-6 P_68.27 RSDR per published literature. 1D column ROUT (stats/outliers.ts) uses R Type-7 linear interpolation for P_68.27 and MAD/0.67449 fixed Lorentzian scale. Note: Prism’s closed-source internal ROUT seeding, convergence, and tie edge cases are unpublished, so borderline outlier calls can differ slightly vs. Prism—export R/Python to cross-check.',
     knownDivergences: [
       'Neither base R nor SciPy ships ROUT; naive z-score or IQR fences do not control FDR across multiple simultaneous outliers.',
       'ROUT restricts the Benjamini-Hochberg step-up scan to the largest 30% of |residuals| (Motulsky & Brown 2006) to avoid masking.',
@@ -555,7 +555,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       'sm.stats.anova_lm(ols("y ~ C(row, Sum) * C(col, Sum)", data=df).fit(), typ = 3)',
     prismParityStatus: 'exact',
     prismParityNote:
-      'Exact match to GraphPad Prism 10 and R car::Anova(..., type = 3) for unbalanced ordinary 2-way ANOVA, mixed split-plot RM, and doubly RM (including Lecoutre 1991 Huynh-Feldt ε).',
+      'Machine-verified exact match to R car::Anova(..., type = 3) for unbalanced full-rank 2-way ANOVA, mixed split-plot RM, and doubly RM (including Lecoutre 1991 Huynh-Feldt ε), matching GraphPad Prism 10’s published Type III / Lecoutre specifications. On missing-cell / rank-deficient designs, SigCurve reports estimable additive-reduced Type II main effects with explicit aliasing warnings (Prism’s unpublished missing-cell heuristics may differ).',
     knownDivergences: [
       'R base anova(lm(y ~ A * B)) computes sequential Type I SS, which depends on factor order and diverges sharply from Prism/SigCurve Type III SS on unbalanced designs.',
       'In statsmodels, calling anova_lm(model, typ=3) with default treatment coding (instead of C(..., Sum)) gives WRONG main-effect Type III SS!',
@@ -578,7 +578,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       'statsmodels.formula.api.mixedlm("y ~ C(factor, Sum)", df, groups=df["subject"]).fit(reml = True) # Wald chi2 only; no Satterthwaite df',
     prismParityStatus: 'documented_variant',
     prismParityNote:
-      'Matches R lme4::lmer(..., REML=TRUE) + lmerTest Satterthwaite variance components, REML log-likelihood, marginal means, and F-statistics to < 1e-5. Differs from GraphPad Prism 10 default mixed-effects when Prism applies Geisser-Greenhouse df scaling instead of compound-symmetry Satterthwaite df; matches Prism when sphericity/compound symmetry is selected.',
+      'Machine-verified against R lme4::lmer(..., REML=TRUE) + lmerTest/Fai-Cornelius Satterthwaite variance components, REML log-likelihood, marginal means, and F-statistics (including 3-VC doubly RM Satterthwaite df). Differs from GraphPad Prism 10 default mixed-effects when Prism applies Geisser-Greenhouse df scaling instead of compound-symmetry Satterthwaite df (opt-in via dfMethod="geisser_greenhouse"); note Prism’s proprietary REML solver tolerances and boundary rules are unpublished, so small edge-case differences vs. Prism are possible.',
     knownDivergences: [
       'statsmodels MixedLM reports asymptotic Wald z/chi² tests without Satterthwaite denominator df, overstating significance on small biological sample sizes.',
       'GraphPad Prism 10 mixed-effects defaults to applying Geisser-Greenhouse correction unless compound symmetry is assumed; SigCurve uses compound-symmetry REML with Fai-Cornelius Satterthwaite df (matching lme4/lmerTest) for 1-way & mixed 2-way RM, and subject-level bounded df for doubly RM.',
@@ -601,7 +601,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       'statsmodels.formula.api.mixedlm("y ~ C(group)", df, groups=df["bio_rep"]).fit(reml = True) # lacks Satterthwaite df',
     prismParityStatus: 'exact',
     prismParityNote:
-      'Exact match to R lme4/lmerTest Satterthwaite and GraphPad Prism 10 Nested t-test / Nested 1-way ANOVA (REML variance components & biological-level df; note on singular σ²_bio = 0 boundaries SigCurve retains the random effect and reports residual df N - k).',
+      'Machine-verified exact match to R lme4/lmerTest Satterthwaite REML variance components and biological-level df, matching GraphPad Prism 10’s published Nested t-test / Nested 1-way ANOVA specification (on singular σ²_bio = 0 boundaries SigCurve retains the random effect and flags singularBoundary; Prism’s closed-source boundary heuristics are unpublished).',
     knownDivergences: [
       'Treating technical replicates as independent in an ordinary t-test/ANOVA (pseudoreplication) severely inflates Type I error by using N_tech - k df instead of biological-level Satterthwaite df.',
       'statsmodels MixedLM matches REML variance components but lacks Satterthwaite df for small numbers of biological replicates.',
@@ -971,7 +971,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       'scipy.optimize.curve_fit(f_4pl_or_5pl_logec50, x, y, sigma = y_if_1_over_Y2, absolute_sigma = False) # use shifted LogXb formula for 5PL!',
     prismParityStatus: 'documented_variant',
     prismParityNote:
-      'Exact match to GraphPad Prism 10 for unweighted OLS 4PL, true-LogEC50 5PL, global shared-parameter fits, and Lorentzian robust regression. For 1/Y² weighting, SigCurve computes fixed observation weights 1/max(|Y_i|, y_floor)² from observed Y_i (matching Prism’s classic "1/Y²" option and scipy.curve_fit(sigma=y), NOT iterative predicted-value 1/Ŷ² weighting).',
+      'Machine-verified against NIST StRD (27/27 nonlinear datasets), R stats::nls, and SciPy for unweighted OLS 4PL, true-LogEC50 5PL, global shared-parameter fits, and Lorentzian robust regression. For 1/Y² weighting, SigCurve uses fixed observation weights 1/max(|Y_i|, y_floor)² (matching scipy.curve_fit(sigma=y), NOT iterative predicted-value 1/Ŷ² weighting). Note: Prism’s closed-source LM initial-guess seeding, stopping criteria, and "Ambiguous" cutoffs are unpublished, so poorly conditioned or partial curves may trigger different heuristic flags vs. Prism.',
     knownDivergences: [
       '5PL LogEC50 vs LogXb trap: naive 5PL equations and R drc::LL.5() fit the inflection point X_b (where f(X_b) != (Bottom+Top)/2 when S != 1); SigCurve and Prism parameterize directly in LogEC50 via LogXb = LogEC50 + log10(2^(1/S)-1)/H so f(LogEC50) = (Bottom+Top)/2 identically.',
       '1/Y² weighting: SigCurve uses fixed observed-Y weights 1/max(|Y_i|, y_floor)² (matching Prism classic 1/Y² and curve_fit sigma=y), NOT iteratively reweighted 1/Ŷ².',
@@ -993,7 +993,7 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
       '# NOT in scipy.optimize.curve_fit (which gives symmetric Wald CI ± t*sqrt(diag(pcov))); use constrained least_squares + brentq on SS_min*(1 + f.ppf(0.95, 1, df)/df)',
     prismParityStatus: 'exact',
     prismParityNote:
-      'Exact match to GraphPad Prism 10 default "Asymmetrical (profile-likelihood)" CIs and R confint(nls_fit) on single-series fits (note: global multi-curve shared fits currently report asymptotic Wald CIs in evaluator.ts).',
+      'Machine-verified against R confint(nls_fit) and independent Python constrained F-contour root finding on single-series fits, matching GraphPad Prism 10’s published "Asymmetrical (profile-likelihood)" F-threshold specification (global multi-curve shared fits report asymptotic Wald CIs). Note: Prism’s internal bracketing and "???" unbounded cutoff heuristics are unpublished, so weakly identified ridges may classify slightly differently vs. Prism.',
     knownDivergences: [
       'FAMOUS PYTHON TRAP: scipy.optimize.curve_fit() pcov yields symmetric Wald intervals θ̂ ± t·SE that severely understate upper/lower uncertainty or cross physical boundaries on partial or steep sigmoid curves.',
       'Unbounded plateaus (missing Top/Bottom asymptote) are explicitly reported as lower_unbounded / upper_unbounded / unbounded and flag ambiguous = true rather than printing fake finite Wald intervals.',

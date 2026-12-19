@@ -2913,7 +2913,9 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
       await expect(detail).toContainText('Formula Summary');
       await expect(detail).toContainText('R 4.4 Equivalent');
       await expect(detail).toContainText('Python Equivalent');
-      await expect(detail).toContainText('GraphPad Prism 10 Parity:');
+      await expect(detail).toContainText('GraphPad Prism 10 Parity (Published Spec):');
+      await expect(detail).toContainText(/Verification scope:/i);
+      await expect(detail).toContainText(/does not reverse-engineer or execute proprietary Prism binaries/i);
       await expect(detail).toContainText(/Motulsky|Bates|profile-likelihood|Wald/i);
 
       // Zero horizontal overflow across studio, analysis container, and provenance panel
@@ -2947,7 +2949,8 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
       await expect(detail).toBeVisible();
       await expect(detail).toContainText(/Baptista|Fisher/i);
       await expect(detail).toContainText(/Cornfield|fisher\.test/i);
-      await expect(detail).toContainText('GraphPad Prism 10 Parity:');
+      await expect(detail).toContainText('GraphPad Prism 10 Parity (Published Spec):');
+      await expect(detail).toContainText(/Verification scope:/i);
     });
   }
 
@@ -2995,9 +2998,10 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
     const bpDetail = modal.getByTestId('registry-detail-baptista_pike_or');
     await expect(bpDetail).toBeVisible();
     await expect(bpDetail).toContainText('Formula Summary');
+    await expect(modal.getByTestId('verify-registry-scope-note')).toContainText(/Clean-room verification scope:/i);
     await expect(bpDetail).toContainText('R 4.4 Equivalent');
     await expect(bpDetail).toContainText('Python Equivalent');
-    await expect(bpDetail).toContainText('Prism 10 Parity:');
+    await expect(bpDetail).toContainText('Prism 10 Parity (Published Spec):');
 
     await searchInput.fill('DeLong');
     expect(await allRows.count()).toBeGreaterThanOrEqual(1);

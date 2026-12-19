@@ -39,13 +39,33 @@
 
 ---
 
+## Verification Scope & Clean-Room Boundary
+
+> **What is machine-verified vs. published-spec comparison:**
+> - **Live machine-verified in CI:** Every `SigCurve vs. R 4.4`, `SigCurve vs. Python`, and `NIST StRD` claim in this document is continuously executed against live R 4.4.1, Python (`scipy` / `statsmodels` / `lifelines`), and NIST StRD certified datasets (**37,734** differential fuzz checks + **26,262** audited real public-dataset checks + **398** Vitest tests).
+> - **Published-spec comparison (GraphPad Prism 10):** SigCurve is a clean-room open-source implementation of peer-reviewed statistical literature. It does **not** reverse-engineer or execute proprietary Prism binaries. Prism 10 comparisons reflect GraphPad's publicly documented Statistics & Curve Fitting Guides and cited papers.
+
+### Five Iterative / Heuristic Areas Where Prism's Internal Code Is Unpublished
+
+For standard closed-form textbook tests (Student/Welch $t$, 1-way ANOVA, Tukey, Kaplan-Meier, Fisher's exact, Pearson $r$, etc.), the math is uniquely defined. For the five iterative or heuristic families below, GraphPad does not publish Prism's internal solver code, so minor edge-case differences versus Prism are possible even when SigCurve matches R, SciPy, and NIST:
+
+| Family | What SigCurve Verifies Live | Unpublished Prism Internal Heuristic |
+| :--- | :--- | :--- |
+| **Mixed-Effects REML & Nested REML** | R `lme4::lmer` + `lmerTest` / Fai–Cornelius Satterthwaite df | Prism's internal REML optimizer tolerances, boundary-variance ($\hat{\sigma}^2 = 0$) handling, and GG vs. compound-symmetry df switching |
+| **ROUT Outlier Detection** | Motulsky & Brown (2006) published Lorentzian + RSDR + top-30% BH math | Prism's internal initial seeding, Lorentzian stopping rules, and tiny-$n$ / tie edge cases |
+| **Nonlinear LM Optimizer & Profile CIs** | All 27 NIST StRD nonlinear benchmarks, R `nls`/`confint`, SciPy `least_squares` | Prism's internal auto-start heuristics, LM damping, and `"Ambiguous"` / `"???"` unboundedness cutoffs on partial curves |
+| **Small-Sample Nonparametric Ties** | R `wilcox.test` / `kruskal.test` / `friedman.test` & SciPy | Prism's exact tied-permutation switchover cutoffs on tiny samples |
+| **Missing-Cell 2-Way ANOVA** | R `car::Anova` Type II / III estimability & explicit aliasing warnings | Prism's internal missing-cell estimability fallback heuristics |
+
+---
+
 ## Parity Status Legend
 
-Every entry in `ALGORITHM_REGISTRY` and the tables below uses one of three transparent GraphPad Prism 10 parity classifications:
+Every entry in `ALGORITHM_REGISTRY` and the tables below uses one of three transparent parity classifications (displayed in-app under **Formula & Parity** and **Verify Math → Algorithm Registry**):
 
-- **`Exact match`** (`prismParityStatus: "exact"`): Identical mathematical estimator, degrees of freedom, and tail convention as GraphPad Prism 10 (any sign or display-format convention differences are noted explicitly).
-- **`Documented variant`** (`prismParityStatus: "documented_variant"`): Intentional, documented algorithmic difference from Prism 10's default (for example, R Type-7 quartiles, fixed observed $1/Y^2$ weights, drop-zero Wilcoxon default with opt-in Pratt mode, compound-symmetry REML Satterthwaite df, or global shared-fit Wald CIs).
-- **`SigCurve enhanced`** (`prismParityStatus: "sigcurve_enhanced"`): Matches Prism's core estimate while upgrading default uncertainty/testing to the modern peer-reviewed gold standard (for example, exact Sun–Xu DeLong ROC SE & 2-curve DeLong testing, with classic Hanley–McNeil still selectable).
+- **`R / SciPy Verified`** (`prismParityStatus: "exact"`): Machine-verified against R 4.4 / Python / NIST and matches GraphPad Prism 10's published estimator, degrees of freedom, and tail convention (any display-format or unpublished-heuristic caveats are noted explicitly).
+- **`Documented Variant`** (`prismParityStatus: "documented_variant"`): Intentional, documented algorithmic difference from Prism 10's default (for example, R Type-7 quartiles, fixed observed $1/Y^2$ weights, drop-zero Wilcoxon default with opt-in Pratt mode, compound-symmetry REML Satterthwaite df, or global shared-fit Wald CIs).
+- **`SigCurve Enhanced`** (`prismParityStatus: "sigcurve_enhanced"`): Matches the core estimate while upgrading default uncertainty/testing to the modern peer-reviewed gold standard (for example, exact Sun–Xu DeLong ROC SE & 2-curve DeLong testing, with classic Hanley–McNeil still selectable).
 
 ---
 
