@@ -245,6 +245,8 @@ function normalizePrismTableKind(raw?: string): TableKind {
 
 function mapPrism10DataFormat(dataFormat?: string): SubcolumnFormat {
   const f = (dataFormat ?? '').toLowerCase().trim();
+  // Prism displays CV but stores the spread as SD in the native dataset.
+  if (f === 'y_cv' || f === 'y_cv_n') return 'mean_sd_n';
   if (f === 'y_sd_n' || f === 'y_sd' || f === 'sdn' || f === 'sd' || f === 'mean_sd_n') {
     return 'mean_sd_n';
   }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { evaluateAnalysisNode } from '@sigcurve/stat-core';
 import { strToU8, zipSync } from 'fflate';
 import {
   createEmptyWorkspace,
@@ -13,6 +14,33 @@ import { readPrismArchive, writePrismArchive } from '../src/codecs/prism.js';
 import { readPzfx, writePzfx } from '../src/codecs/pzfx.js';
 
 describe('Public-Stress Regression Tests: Prism 10, PZFX & CSV Codecs (INTEROP-01,05,06,18,19,20)', () => {
+  it.each([
+    { dataFormat: 'y_cv', storage: 'y_sd', csv: '0,20,4\n1,40,6', columns: [[20, 40], [4, 6]] },
+    {
+      dataFormat: 'y_cv_n',
+      storage: 'y_sd_n',
+      csv: '0,20,4,3\n1,40,6,5',
+      columns: [[20, 40], [4, 6], [3, 5]],
+    },
+  ])('uses only means as observations for Prism 10 $dataFormat summaries', ({ dataFormat, storage, csv, columns }) => {
+    const archive = zipSync({
+      'document.json': strToU8(JSON.stringify({ sheets: { data: ['sheet'] } })),
+      'data/sheets/sheet/sheet.json': strToU8(JSON.stringify({
+        table: { uid: 'table', format: 'xy', dataFormat, dataSets: ['series'] },
+      })),
+      'data/sets/series.json': strToU8(JSON.stringify({ format: storage })),
+      'data/tables/table/data.csv': strToU8(csv),
+    });
+    const [table] = readPrismArchive(archive).workspace.tables;
+    expect(table).toMatchObject({ kind: 'xy', series: [{ subcolumns: columns }] });
+    const result = evaluateAnalysisNode(
+      { id: 'desc', name: 'Summary', sourceId: table.id, enabled: true, spec: { kind: 'descriptive' } },
+      table,
+    );
+    expect(result).toMatchObject({ groups: [{ n: 2, mean: 30 }] });
+    expect(table).toMatchObject({ subcolumnFormat: 'mean_sd_n' });
+  });
+
   // -------------------------------------------------------------------------
   // INTEROP-01: Native GraphPad Prism 10 .prism archive schema
   // -------------------------------------------------------------------------
