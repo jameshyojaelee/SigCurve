@@ -115,7 +115,12 @@ import {
   resolveSafeWorkspacePath,
   writeFileAtomicSafe,
 } from './security.js';
-import type { WsBridgeBroadcaster, WsBridgeEventType } from './ws-bridge.js';
+import {
+  formatMcpClientDisplayName,
+  type AgentPresencePayload,
+  type WsBridgeBroadcaster,
+  type WsBridgeEventType,
+} from './ws-bridge.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SERVER_NAME = 'sigcurve-mcp';
@@ -1487,6 +1492,12 @@ export class SigCurveMcpEngine {
   private workspace: SigCurveWorkspace;
   private readonly wsBridge?: WsBridgeBroadcaster;
   private readonly notionFetch?: typeof fetch;
+  private connectedClient: {
+    clientId: string;
+    clientName: string;
+    displayName: string;
+    clientVersion?: string;
+  } | null = null;
 
   constructor(options: McpServerOptions = {}) {
     this.workspaceRoot = resolveCanonicalPath(options.workspaceRoot ?? process.cwd());
@@ -1526,6 +1537,31 @@ export class SigCurveMcpEngine {
     });
   }
 
+  getConnectedClient(): {
+    clientId: string;
+    clientName: string;
+    displayName: string;
+    clientVersion?: string;
+  } | null {
+    return this.connectedClient ? { ...this.connectedClient } : null;
+  }
+
+  disconnectClient(): void {
+    if (!this.connectedClient) return;
+    const prev = this.connectedClient;
+    this.connectedClient = null;
+    const timestamp = new Date().toISOString();
+    const payload: AgentPresencePayload = {
+      clientId: prev.clientId,
+      clientName: prev.clientName,
+      displayName: prev.displayName,
+      ...(prev.clientVersion ? { clientVersion: prev.clientVersion } : {}),
+      state: 'disconnected',
+      timestamp,
+    };
+    this.emitBridge('agent_presence', payload);
+  }
+
   private emitAgentActivity(
     tool: SigCurveToolName,
     summary: string,
@@ -1539,6 +1575,12 @@ export class SigCurveMcpEngine {
         tool,
         summary,
         timestamp,
+        ...(this.connectedClient
+          ? {
+              clientName: this.connectedClient.clientName,
+              clientDisplayName: this.connectedClient.displayName,
+            }
+          : {}),
         ...(extra.tableId ? { tableId: extra.tableId } : {}),
         ...(extra.plotId ? { plotId: extra.plotId } : {}),
       },
@@ -1613,7 +1655,37 @@ export class SigCurveMcpEngine {
     try {
       let result: unknown;
       switch (req.method) {
-        case 'initialize':
+        case 'initialize': {
+          const rawClientInfo =
+            req.params && typeof req.params.clientInfo === 'object' && req.params.clientInfo !== null
+              ? (req.params.clientInfo as Record<string, unknown>)
+              : null;
+          const rawName =
+            rawClientInfo && typeof rawClientInfo.name === 'string' && rawClientInfo.name.trim()
+              ? rawClientInfo.name.trim().slice(0, 80)
+              : 'mcp-client';
+          const rawVersion =
+            rawClientInfo && typeof rawClientInfo.version === 'string' && rawClientInfo.version.trim()
+              ? rawClientInfo.version.trim().slice(0, 40)
+              : undefined;
+          const displayName = formatMcpClientDisplayName(rawName);
+          const clientId = `${rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 40)}-${process.pid}`;
+          this.connectedClient = {
+            clientId,
+            clientName: rawName,
+            displayName,
+            ...(rawVersion ? { clientVersion: rawVersion } : {}),
+          };
+          const timestamp = new Date().toISOString();
+          const presence: AgentPresencePayload = {
+            clientId,
+            clientName: rawName,
+            displayName,
+            ...(rawVersion ? { clientVersion: rawVersion } : {}),
+            state: 'connected',
+            timestamp,
+          };
+          this.emitBridge('agent_presence', presence);
           result = {
             protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: {
@@ -1627,6 +1699,7 @@ export class SigCurveMcpEngine {
             },
           };
           break;
+        }
 
         case 'notifications/initialized':
           return null;
@@ -4423,6 +4496,7 @@ export function startStdioMcpServer(
 
   rl.on('close', () => {
     void queue.finally(async () => {
+      engine.disconnectClient();
       await options.onClose?.();
     });
   });

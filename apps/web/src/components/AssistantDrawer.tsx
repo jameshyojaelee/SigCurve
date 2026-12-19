@@ -19,7 +19,14 @@ import {
   buildAiSubscriptionContextPack,
   safeParseAiPatchResponse,
 } from '@sigcurve/stat-data';
-import { invokeDesktop, type NotionProxyResponse } from '../store/desktopBridge';
+import {
+  detectLocalAiClis,
+  invokeDesktop,
+  runLocalCliPrompt,
+  type LocalAiCliId,
+  type LocalAiCliInfo,
+  type NotionProxyResponse,
+} from '../store/desktopBridge';
 import { useStudio, type ApplyAiPatchOutcome } from '../store/workspaceStore';
 import { setPendingElnTarget, type ElnTabId } from './modals/NotionModal';
 import { copyToClipboard, fmtP, Icon } from './UI';
@@ -237,8 +244,10 @@ export function AssistantDrawer({
   const [patchText, setPatchText] = useState('');
   const [patchOutcome, setPatchOutcome] = useState<ApplyAiPatchOutcome | null>(null);
   const [localLlmOpen, setLocalLlmOpen] = useState(false);
-  const [llmMode, setLlmMode] = useState<'ollama' | 'byok'>('ollama');
+  const [llmMode, setLlmMode] = useState<'ollama' | 'cli' | 'byok'>('ollama');
   const [ollamaModel, setOllamaModel] = useState('llama3.2');
+  const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
+  const [selectedCli, setSelectedCli] = useState<LocalAiCliId>('claude');
   const [byokProvider, setByokProvider] = useState<ByokProvider>('anthropic');
   const [byokModel, setByokModel] = useState(BYOK_DEFAULT_MODELS.anthropic);
   const [byokApiKey, setByokApiKey] = useState('');
@@ -278,6 +287,25 @@ export function AssistantDrawer({
     const raf = window.requestAnimationFrame(() => setEntered(true));
     return () => window.cancelAnimationFrame(raf);
   }, [open, initialTab]);
+
+  // Detect locally installed AI CLIs on Desktop when Use My AI tab opens
+  useEffect(() => {
+    if (!open || tab !== 'sub-ai' || !s.isDesktop) return;
+    let active = true;
+    void detectLocalAiClis()
+      .then((list) => {
+        if (!active) return;
+        setLocalClis(list);
+        const firstAvail = list.find((c) => c.available);
+        if (firstAvail) {
+          setSelectedCli(firstAvail.id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, tab, s.isDesktop]);
 
   // Close drawer on Escape
   useEffect(() => {
@@ -406,6 +434,72 @@ export function AssistantDrawer({
   const handleRunLocalOrByok = async () => {
     setLlmStatus(null);
     setLlmReplyPreview(null);
+
+    if (llmMode === 'cli') {
+      if (!s.isDesktop) {
+        setLlmStatus({
+          tone: 'warn',
+          text: 'Direct Local CLI chat (Claude Code / Codex / Gemini CLI) requires SigCurve Desktop.',
+        });
+        return;
+      }
+      if (s.strictOffline) {
+        setLlmStatus({
+          tone: 'warn',
+          text: 'Strict Offline Mode blocks cloud-backed local CLIs. Use Local Ollama or disable Strict Offline Mode.',
+        });
+        return;
+      }
+      const pack =
+        subContextPack ??
+        buildAiSubscriptionContextPack(wsWithSnapshot, {
+          plotId: targetPlot?.id,
+          tableId: targetTable?.id,
+          targetAssistant: selectedCli,
+          userGoal: subGoal.trim() || undefined,
+        });
+      const reqId = llmRequestIdRef.current + 1;
+      llmRequestIdRef.current = reqId;
+      setLlmBusy(true);
+      try {
+        const res = await runLocalCliPrompt(selectedCli, pack.prompt);
+        if (llmRequestIdRef.current !== reqId) return;
+        if (!res.ok) {
+          setLlmStatus({
+            tone: 'warn',
+            text: (res.stderr || res.stdout || `${selectedCli} CLI exited with code ${res.exitCode ?? 'unknown'}`).slice(0, 220),
+          });
+          return;
+        }
+        const replyText = res.stdout.trim();
+        setLlmReplyPreview(replyText);
+        const check = safeParseAiPatchResponse(replyText);
+        if (check.ok) {
+          setPatchText(replyText);
+          setPatchOutcome(null);
+          setLlmStatus({
+            tone: 'success',
+            text: `${selectedCli} CLI returned a valid patch (${check.patch.actions.length} op) — review & click Apply below.`,
+          });
+        } else {
+          setLlmStatus({
+            tone: 'warn',
+            text: `${selectedCli} CLI replied without a sigcurve-patch-v1 block (${check.error}). Inspect the reply below.`,
+          });
+        }
+      } catch (err) {
+        if (llmRequestIdRef.current !== reqId) return;
+        setLlmStatus({
+          tone: 'warn',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (llmRequestIdRef.current === reqId) {
+          setLlmBusy(false);
+        }
+      }
+      return;
+    }
 
     if (llmMode === 'byok' && s.strictOffline) {
       setLlmStatus({
@@ -1728,13 +1822,59 @@ export function AssistantDrawer({
           )}
 
           {/* =================================================================
-              TAB 3: USE MY AI (Subscription Context Pack + Paste Patch + Local Ollama / BYOK)
+              TAB 3: USE MY AI (Connection Clarity + Direct In-App Chat + Copy/Paste)
              ================================================================= */}
           {tab === 'sub-ai' && (
             <div
               style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               data-testid="assistant-panel-sub-ai"
             >
+              {/* Connection & Workflow Clarity Banner */}
+              <div
+                className="sc-card"
+                data-testid="assistant-ai-connection-banner"
+                style={{ padding: 11, display: 'flex', flexDirection: 'column', gap: 6 }}
+              >
+                <div className="sc-spread" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <span
+                    className={`sc-badge ${s.activeAgentLabel ? 'sc-badge-success' : ''}`}
+                    data-testid="assistant-connected-ai-badge"
+                  >
+                    <span
+                      className={`sc-status-dot ${s.activeAgentLabel ? 'online' : ''}`}
+                    />
+                    {s.activeAgentLabel
+                      ? `Connected: ${s.activeAgentLabel} (MCP)`
+                      : 'No external AI connected yet'}
+                  </span>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-ghost sc-btn-sm"
+                    style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                    onClick={() => setTab('activity')}
+                  >
+                    MCP Status
+                  </button>
+                </div>
+                <p style={{ margin: 0, fontSize: 11.5, lineHeight: '16px', color: 'var(--mute)' }}>
+                  {s.activeAgentLabel ? (
+                    <>
+                      <strong style={{ color: 'var(--ink)' }}>Where to type:</strong> chat inside{' '}
+                      <strong style={{ color: 'var(--ink)' }}>{s.activeAgentLabel}</strong>—changes
+                      stream into SigCurve live (<code className="sc-mono">⌘Z</code> undoes). Or run
+                      an AI directly inside SigCurve below.
+                    </>
+                  ) : (
+                    <>
+                      <strong style={{ color: 'var(--ink)' }}>Two ways to use AI:</strong> (1) Run
+                      directly inside SigCurve via <strong style={{ color: 'var(--ink)' }}>Ollama / Local CLI / BYOK</strong>{' '}
+                      below, or (2) chat in <strong style={{ color: 'var(--ink)' }}>Claude Desktop / Cursor</strong>{' '}
+                      (MCP) or web chat—changes sync or paste right back here.
+                    </>
+                  )}
+                </p>
+              </div>
+
               {/* Card 1: 1-Click Copy Context for Claude / ChatGPT / Gemini */}
               <div
                 className="sc-card"
@@ -1904,14 +2044,14 @@ export function AssistantDrawer({
                 >
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                     <span style={{ fontSize: 12, fontWeight: 600 }}>
-                      Local Ollama (127.0.0.1:11434) / BYOK
+                      Chat Inside SigCurve (Ollama / Local CLI / BYOK)
                     </span>
                     <div className="sc-row" style={{ gap: 5, flexWrap: 'wrap' }}>
                       <span className="sc-badge sc-badge-success" style={{ fontSize: 10 }}>
-                        Local-only
+                        Stay in app
                       </span>
                       <span className="sc-badge sc-badge-warn" style={{ fontSize: 10 }}>
-                        Opt-in · Blocked when Offline
+                        Cloud CLI / BYOK blocked when Offline
                       </span>
                     </div>
                   </div>
@@ -1947,6 +2087,20 @@ export function AssistantDrawer({
                       <button
                         type="button"
                         role="tab"
+                        aria-selected={llmMode === 'cli'}
+                        data-testid="assistant-llm-mode-cli"
+                        title="Run your installed Claude Code, Codex, or Gemini CLI directly from SigCurve Desktop"
+                        className={`sc-subtab ${llmMode === 'cli' ? 'active' : ''}`}
+                        onClick={() => {
+                          setLlmMode('cli');
+                          setLlmStatus(null);
+                        }}
+                      >
+                        Local CLI
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
                         aria-selected={llmMode === 'byok'}
                         data-testid="assistant-llm-mode-byok"
                         title="Use your own cloud API key (memory-only, blocked when Strict Offline)"
@@ -1960,7 +2114,58 @@ export function AssistantDrawer({
                       </button>
                     </div>
 
-                    {llmMode === 'ollama' ? (
+                    {llmMode === 'cli' ? (
+                      <>
+                        <div className="sc-spread" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <span className="sc-badge sc-badge-accent">Desktop · Your CLI Login</span>
+                          <span style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                            {s.strictOffline ? 'Offline active (blocked)' : 'No window switching'}
+                          </span>
+                        </div>
+                        <div className="sc-row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                          {(['claude', 'codex', 'gemini'] as const).map((cliId) => {
+                            const info = localClis.find((c) => c.id === cliId);
+                            const label =
+                              cliId === 'claude' ? 'Claude CLI' : cliId === 'codex' ? 'Codex CLI' : 'Gemini CLI';
+                            return (
+                              <button
+                                key={cliId}
+                                type="button"
+                                className={`sc-chip ${selectedCli === cliId ? 'active' : ''}`}
+                                onClick={() => setSelectedCli(cliId)}
+                              >
+                                {label}
+                                {info?.available ? ' ✓' : ''}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <input
+                          type="text"
+                          className="sc-input"
+                          aria-label="Prompt for local AI CLI"
+                          placeholder="Ask inside SigCurve (e.g. fit 4PL & style for Nature 1-col)…"
+                          value={subGoal}
+                          onChange={(e) => setSubGoal(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="sc-btn sc-btn-primary sc-btn-sm"
+                          data-testid="assistant-cli-run-btn"
+                          disabled={llmBusy || !s.isDesktop || s.strictOffline}
+                          onClick={() => void handleRunLocalOrByok()}
+                          style={{ width: '100%' }}
+                        >
+                          {!s.isDesktop
+                            ? 'Available in SigCurve Desktop'
+                            : s.strictOffline
+                              ? 'Blocked (Strict Offline)'
+                              : llmBusy
+                                ? `Running ${selectedCli} CLI…`
+                                : `Ask ${selectedCli === 'claude' ? 'Claude' : selectedCli === 'codex' ? 'Codex' : 'Gemini'} CLI Inside SigCurve`}
+                        </button>
+                      </>
+                    ) : llmMode === 'ollama' ? (
                       <>
                         <div className="sc-spread" style={{ gap: 6 }}>
                           <span className="sc-badge sc-badge-success">Local-only · Loopback</span>
@@ -2139,15 +2344,18 @@ export function AssistantDrawer({
                 <div className="sc-spread" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <span
                     className={`sc-badge ${
-                      s.wsStatus === 'connected' ? 'sc-badge-success' : ''
+                      s.activeAgentLabel ? 'sc-badge-success' : ''
                     }`}
+                    data-testid="activity-mcp-status-badge"
                   >
                     <span
-                      className={`sc-status-dot ${s.wsStatus === 'connected' ? 'online' : ''}`}
+                      className={`sc-status-dot ${s.activeAgentLabel ? 'online' : ''}`}
                     />
-                    {s.wsStatus === 'connected'
-                      ? 'Connected · :47841'
-                      : 'Local Bridge · :47841'}
+                    {s.activeAgentLabel
+                      ? `Connected: ${s.activeAgentLabel} (MCP)`
+                      : s.wsStatus === 'connected'
+                        ? 'Bridge Ready (:47841) · Waiting for AI'
+                        : 'Local Bridge Offline (:47841)'}
                   </span>
 
                   <div className="sc-row" style={{ gap: 6 }}>
@@ -2178,9 +2386,32 @@ export function AssistantDrawer({
                   </div>
                 </div>
 
-                <span style={{ fontSize: 11, color: 'var(--mute)' }}>
-                  Every external MCP tool call arriving on <code className="sc-mono">:47841</code> is
-                  logged below and fully reversible with <code className="sc-mono">⌘Z</code>.
+                <span style={{ fontSize: 11.5, color: 'var(--mute)', lineHeight: '16px' }}>
+                  {s.activeAgentLabel ? (
+                    <>
+                      Switch to <strong style={{ color: 'var(--ink)' }}>{s.activeAgentLabel}</strong>{' '}
+                      to type prompts—every MCP tool call streams live into SigCurve (
+                      <code className="sc-mono">⌘Z</code> to undo).
+                    </>
+                  ) : (
+                    <>
+                      With MCP, you chat inside{' '}
+                      <strong style={{ color: 'var(--ink)' }}>Claude Desktop, Cursor, or Claude Code</strong>{' '}
+                      and SigCurve updates beside it. Want to type inside SigCurve instead? Open the{' '}
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-ghost sc-btn-sm"
+                        style={{ display: 'inline-flex', height: 18, padding: '0 4px', fontSize: 11 }}
+                        onClick={() => {
+                          setTab('sub-ai');
+                          setLocalLlmOpen(true);
+                        }}
+                      >
+                        Use My AI
+                      </button>{' '}
+                      tab.
+                    </>
+                  )}
                 </span>
               </div>
 
@@ -2188,7 +2419,7 @@ export function AssistantDrawer({
                 <div
                   className="sc-card"
                   style={{
-                    padding: '22px 14px',
+                    padding: '18px 14px',
                     textAlign: 'center',
                     display: 'flex',
                     flexDirection: 'column',
@@ -2199,11 +2430,35 @@ export function AssistantDrawer({
                 >
                   <Icon name="activity" size={18} />
                   <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-                    No live agent calls yet
+                    {s.activeAgentLabel
+                      ? `${s.activeAgentLabel} is connected — try a prompt there`
+                      : 'No live MCP tool calls yet'}
                   </div>
-                  <div style={{ fontSize: 11.5, maxWidth: 280 }}>
-                    Connect Claude, Codex, or Cursor via Agent Hub to stream live statistical analyses
-                    and figure updates here.
+                  <div style={{ fontSize: 11.5, maxWidth: 290, lineHeight: '16px' }}>
+                    {s.activeAgentLabel
+                      ? `Copy a starter prompt below and paste it into ${s.activeAgentLabel}:`
+                      : 'Connect Claude Desktop, Cursor, or Codex in Agent Hub, then type prompts in that app (or use Ollama / Local CLI in Use My AI).'}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5, width: '100%' }}>
+                    {[
+                      `Analyze "${s.workspace.name}" in SigCurve, run Reviewer #2 audit, and format for Nature 1-col`,
+                      `Fit a 4PL IC50 curve with profile-likelihood 95% CIs and inspect the rendered PNG`,
+                    ].map((sample, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="sc-btn sc-btn-sm"
+                        style={{ justifyContent: 'space-between', textAlign: 'left', height: 'auto', padding: '6px 8px', whiteSpace: 'normal' }}
+                        onClick={() => {
+                          void copyToClipboard(sample);
+                          flashCopied(`mcp-prompt-${idx}`);
+                          s.notify('Copied starter prompt — paste into Claude Desktop / Cursor');
+                        }}
+                      >
+                        <span style={{ fontSize: 11, color: 'var(--text)' }}>{sample}</span>
+                        <Icon name={copiedKey === `mcp-prompt-${idx}` ? 'check' : 'copy'} size={12} />
+                      </button>
+                    ))}
                   </div>
                   <button
                     type="button"

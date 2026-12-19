@@ -21,10 +21,37 @@ export interface WsSyncLogEntry {
   summary: string;
 }
 
+export interface ConnectedMcpAgent {
+  clientId: string;
+  clientName: string;
+  displayName: string;
+  clientVersion?: string;
+  lastSeenAt: string;
+}
+
+export interface AgentPresenceEvent {
+  clientId: string;
+  clientName: string;
+  displayName: string;
+  clientVersion?: string;
+  state: 'connected' | 'disconnected';
+  timestamp: string;
+}
+
+export interface AgentActivityEvent {
+  tool: string;
+  summary: string;
+  timestamp: string;
+  clientName?: string;
+  clientDisplayName?: string;
+}
+
 export interface WsSyncCallbacks {
   onStatusChange: (state: WsSyncState) => void;
   onWorkspaceReceived: (workspace: SigCurveWorkspace, source: string) => void;
   onSuiteHandoff?: (payload: SuiteHandoffPayload) => void;
+  onAgentPresence?: (event: AgentPresenceEvent) => void;
+  onAgentActivity?: (event: AgentActivityEvent) => void;
   onSelectNode?: (target: { section?: string; id?: string }) => void;
   onLog?: (entry: WsSyncLogEntry) => void;
 }
@@ -135,6 +162,74 @@ export class SigCurveWsSyncClient {
 
     if (type === 'ping') {
       this.send({ type: 'pong', timestamp: new Date().toISOString() });
+      return;
+    }
+
+    // Handle MCP AI client presence handshake / disconnect events
+    if (type === 'agent_presence') {
+      const payload =
+        parsed.payload && typeof parsed.payload === 'object'
+          ? (parsed.payload as Record<string, unknown>)
+          : parsed;
+      const clientId = typeof payload.clientId === 'string' ? payload.clientId.trim() : '';
+      const clientName = typeof payload.clientName === 'string' ? payload.clientName.trim() : 'mcp-client';
+      const displayName =
+        typeof payload.displayName === 'string' && payload.displayName.trim()
+          ? payload.displayName.trim()
+          : clientName;
+      const clientVersion =
+        typeof payload.clientVersion === 'string' && payload.clientVersion.trim()
+          ? payload.clientVersion.trim()
+          : undefined;
+      const state = payload.state === 'disconnected' ? 'disconnected' : 'connected';
+      const timestamp =
+        typeof payload.timestamp === 'string' ? payload.timestamp : new Date().toISOString();
+      if (clientId || displayName) {
+        const resolvedId = clientId || displayName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+        this.log(
+          'in',
+          'agent_presence',
+          state === 'connected'
+            ? `${displayName}${clientVersion ? ` v${clientVersion}` : ''} connected via MCP`
+            : `${displayName} disconnected`,
+        );
+        this.callbacks.onAgentPresence?.({
+          clientId: resolvedId,
+          clientName,
+          displayName,
+          ...(clientVersion ? { clientVersion } : {}),
+          state,
+          timestamp,
+        });
+      }
+      return;
+    }
+
+    // Handle live MCP tool execution activity events
+    if (type === 'agent_activity') {
+      const payload =
+        parsed.payload && typeof parsed.payload === 'object'
+          ? (parsed.payload as Record<string, unknown>)
+          : parsed;
+      const tool = typeof payload.tool === 'string' ? payload.tool : 'mcp_tool';
+      const summary = typeof payload.summary === 'string' ? payload.summary : `Ran ${tool}`;
+      const timestamp =
+        typeof payload.timestamp === 'string' ? payload.timestamp : new Date().toISOString();
+      const clientName = typeof payload.clientName === 'string' ? payload.clientName : undefined;
+      const clientDisplayName =
+        typeof payload.clientDisplayName === 'string' ? payload.clientDisplayName : undefined;
+      this.log(
+        'in',
+        'agent_activity',
+        clientDisplayName ? `[${clientDisplayName}] ${summary}` : summary,
+      );
+      this.callbacks.onAgentActivity?.({
+        tool,
+        summary,
+        timestamp,
+        ...(clientName ? { clientName } : {}),
+        ...(clientDisplayName ? { clientDisplayName } : {}),
+      });
       return;
     }
 

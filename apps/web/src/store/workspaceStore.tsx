@@ -88,6 +88,7 @@ import {
 import {
   DEFAULT_WS_BRIDGE_URL,
   SigCurveWsSyncClient,
+  type ConnectedMcpAgent,
   type WsSyncLogEntry,
   type WsSyncState,
 } from './wsSync';
@@ -1440,6 +1441,8 @@ export interface StudioContextValue {
   openUpdateUrl: (url: string) => Promise<void>;
   wsStatus: WsSyncState;
   wsLogs: readonly WsSyncLogEntry[];
+  connectedAgents: readonly ConnectedMcpAgent[];
+  activeAgentLabel: string | null;
   reconnectWs: () => void;
   syncWorkspaceToWs: () => boolean;
   handoffMeta: WorkspaceHandoffMeta | null;
@@ -1752,6 +1755,7 @@ export function StudioProvider({
   const startupUpdateCheckedRef = useRef(false);
   const [wsStatus, setWsStatus] = useState<WsSyncState>('disconnected');
   const [wsLogs, setWsLogs] = useState<WsSyncLogEntry[]>([]);
+  const [connectedAgents, setConnectedAgents] = useState<ConnectedMcpAgent[]>([]);
   const wsClientRef = useRef<SigCurveWsSyncClient | null>(null);
   const lastUndoCoalesceRef = useRef<{ key: string; at: number } | null>(null);
   const workspaceRef = useRef(workspace);
@@ -2078,7 +2082,66 @@ export function StudioProvider({
     const client = new SigCurveWsSyncClient(
       DEFAULT_WS_BRIDGE_URL,
       {
-        onStatusChange: (st) => setWsStatus(st),
+        onStatusChange: (st) => {
+          setWsStatus(st);
+          if (st === 'disconnected') {
+            setConnectedAgents([]);
+          }
+        },
+        onAgentPresence: (ev) => {
+          setConnectedAgents((prev) => {
+            if (ev.state === 'disconnected') {
+              return prev.filter((a) => a.clientId !== ev.clientId);
+            }
+            const nextEntry: ConnectedMcpAgent = {
+              clientId: ev.clientId,
+              clientName: ev.clientName,
+              displayName: ev.displayName,
+              ...(ev.clientVersion ? { clientVersion: ev.clientVersion } : {}),
+              lastSeenAt: ev.timestamp,
+            };
+            const idx = prev.findIndex((a) => a.clientId === ev.clientId);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = nextEntry;
+              return copy;
+            }
+            return [...prev, nextEntry];
+          });
+          if (ev.state === 'connected') {
+            notify(`Connected to ${ev.displayName} via MCP`);
+          }
+        },
+        onAgentActivity: (ev) => {
+          pushAgentFeed(
+            ev.tool,
+            ev.clientDisplayName ? `[${ev.clientDisplayName}] ${ev.summary}` : ev.summary,
+            ev.timestamp,
+          );
+          if (ev.clientDisplayName) {
+            const inferredId = (ev.clientName ?? ev.clientDisplayName)
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, '-');
+            setConnectedAgents((prev) => {
+              if (prev.some((a) => a.displayName === ev.clientDisplayName || a.clientId === inferredId)) {
+                return prev.map((a) =>
+                  a.displayName === ev.clientDisplayName || a.clientId === inferredId
+                    ? { ...a, lastSeenAt: ev.timestamp }
+                    : a,
+                );
+              }
+              return [
+                ...prev,
+                {
+                  clientId: inferredId,
+                  clientName: ev.clientName ?? inferredId,
+                  displayName: ev.clientDisplayName!,
+                  lastSeenAt: ev.timestamp,
+                },
+              ];
+            });
+          }
+        },
         onWorkspaceReceived: (incoming, source) => {
           lastUndoCoalesceRef.current = null;
           setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspaceRef.current]);
@@ -2113,6 +2176,8 @@ export function StudioProvider({
             entry.eventType !== 'workspace_sync' &&
             entry.eventType !== 'workspace' &&
             entry.eventType !== 'suite_handoff' &&
+            entry.eventType !== 'agent_activity' &&
+            entry.eventType !== 'agent_presence' &&
             entry.eventType !== 'select' &&
             entry.eventType !== 'select_node'
           ) {
@@ -3803,6 +3868,13 @@ export function StudioProvider({
       openUpdateUrl,
       wsStatus,
       wsLogs,
+      connectedAgents,
+      activeAgentLabel:
+        connectedAgents.length === 0
+          ? null
+          : connectedAgents.length === 1
+            ? connectedAgents[0]!.displayName
+            : `${connectedAgents[0]!.displayName} +${connectedAgents.length - 1}`,
       reconnectWs,
       syncWorkspaceToWs,
       handoffMeta,
@@ -3913,6 +3985,7 @@ export function StudioProvider({
       openUpdateUrl,
       wsStatus,
       wsLogs,
+      connectedAgents,
       reconnectWs,
       syncWorkspaceToWs,
       handoffMeta,

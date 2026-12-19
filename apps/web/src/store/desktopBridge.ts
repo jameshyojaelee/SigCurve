@@ -323,3 +323,38 @@ export function createDesktopNotionFetch(): typeof fetch {
     });
   }) as typeof fetch;
 }
+
+export type LocalAiCliId = 'claude' | 'codex' | 'gemini';
+
+export interface LocalAiCliInfo {
+  id: LocalAiCliId;
+  label: string;
+  available: boolean;
+  path?: string | null;
+}
+
+export interface LocalCliPromptResult {
+  ok: boolean;
+  cliId: LocalAiCliId;
+  stdout: string;
+  stderr: string;
+  exitCode?: number | null;
+}
+
+export async function detectLocalAiClis(): Promise<LocalAiCliInfo[]> {
+  if (!isDesktopRuntime()) return [];
+  return invokeDesktop<LocalAiCliInfo[]>('detect_local_ai_clis');
+}
+
+export async function runLocalCliPrompt(
+  cliId: LocalAiCliId,
+  prompt: string,
+): Promise<LocalCliPromptResult> {
+  if (!isDesktopRuntime()) {
+    throw new Error('Local AI CLI runner is only available in SigCurve Desktop.');
+  }
+  return invokeDesktop<LocalCliPromptResult>('run_local_cli_prompt', {
+    cliId,
+    prompt,
+  });
+}

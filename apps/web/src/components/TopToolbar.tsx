@@ -359,14 +359,20 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           data-testid="toolbar-assistant-btn"
           aria-label="AI Science Assistant & Reviewer #2 (⇧⌘A)"
           aria-pressed={s.assistantOpen}
-          title={`AI Science Assistant & Reviewer #2 (⇧⌘A) · Integrity ${s.integrityAudit.score}/100 (Grade ${s.integrityAudit.grade})`}
+          title={
+            s.activeAgentLabel
+              ? `Connected to ${s.activeAgentLabel} (MCP) — type prompts in ${s.activeAgentLabel} to drive SigCurve live · Integrity ${s.integrityAudit.score}/100`
+              : `AI Science Assistant & Reviewer #2 (⇧⌘A) · Integrity ${s.integrityAudit.score}/100 (Grade ${s.integrityAudit.grade})`
+          }
           onClick={() => {
             setOpenMenu(null);
             s.toggleAssistant();
           }}
         >
           <Icon name="sparkle" size={13} />
-          <span className="sc-toolbar-label-secondary">Assistant</span>
+          <span className="sc-toolbar-label-secondary">
+            {s.activeAgentLabel ? s.activeAgentLabel : 'Assistant'}
+          </span>
           {s.integrityAudit.issues.length > 0 && (
             <span
               className={`sc-assistant-score-badge ${
@@ -382,7 +388,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
               {s.integrityAudit.score}
             </span>
           )}
-          {(s.agentPulseActive || s.wsStatus === 'connected') && (
+          {(s.agentPulseActive || s.connectedAgents.length > 0) && (
             <span
               className={`sc-agent-dot ${s.agentPulseActive ? 'pulsing' : ''}`}
               data-testid="assistant-agent-pulse"
