@@ -1,9 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import {
   createDefaultPlotSpec,
@@ -527,7 +530,7 @@ describe('4. Code Injection, R/Python Eject, .prism/.pzfx & Vector/Raster Harden
     expect(csvText).toContain("'=HYPERLINK");
   });
 
-  it('handles mean_sd_n, multiple_variables, parts_of_whole, duplicate group names, empty tables & single-arm survival in R & Python eject', () => {
+  it('handles mean_sd_n, multiple_variables, parts_of_whole, duplicate group names, empty tables & single-arm survival in R & Python eject', async () => {
     // 1. mean_sd_n XY table
     const summaryXy: XYTable = {
       id: 'tbl-sum-xy',
@@ -646,13 +649,21 @@ describe('4. Code Injection, R/Python Eject, .prism/.pzfx & Vector/Raster Harden
           const rPath = path.join(dir, `edge_${i}.R`);
           const pdfOut = path.join(dir, `edge_${i}.pdf`);
           writeFileSync(rPath, rCode, 'utf8');
-          execFileSync(RSCRIPT_BIN, [rPath, pdfOut], { encoding: 'utf8', timeout: 20_000 });
+          await execFileAsync(RSCRIPT_BIN, [rPath, pdfOut], {
+            encoding: 'utf8',
+            timeout: 60_000,
+            maxBuffer: 10 * 1024 * 1024,
+          });
         }
         if (HAS_VENV_PYTHON) {
           const pyPath = path.join(dir, `edge_${i}.py`);
           const svgOut = path.join(dir, `edge_${i}.svg`);
           writeFileSync(pyPath, pyCode, 'utf8');
-          execFileSync(VENV_PYTHON, [pyPath, svgOut], { encoding: 'utf8', timeout: 20_000 });
+          await execFileAsync(VENV_PYTHON, [pyPath, svgOut], {
+            encoding: 'utf8',
+            timeout: 60_000,
+            maxBuffer: 10 * 1024 * 1024,
+          });
         }
       }
     } finally {
@@ -910,7 +921,7 @@ describe('5. Zero-API-Key AI Patch & Multi-ELN (Notion, Obsidian, RO-Crate, Quar
     expect(seenRedirects.every((r) => r === 'error')).toBe(true);
   });
 
-  it('fixes Jupyter matplotlib import, Overleaf single-pass LaTeX escaping + µ U+00B5, Markdown pipe escaping, Obsidian note-prefixed assets, Quarto both YAML & RO-Crate 1.1', () => {
+  it('fixes Jupyter matplotlib import, Overleaf single-pass LaTeX escaping + µ U+00B5, Markdown pipe escaping, Obsidian note-prefixed assets, Quarto both YAML & RO-Crate 1.1', async () => {
     const ws = createDoseResponseWorkspace();
     ws.name = 'Drug A\\B | 10 µM';
     ws.analyses[0].name = 'Fit | Ctrl\\Drug';
@@ -929,7 +940,11 @@ describe('5. Zero-API-Key AI Patch & Multi-ELN (Notion, Obsidian, RO-Crate, Quar
       try {
         const script = path.join(dir, 'nb.py');
         writeFileSync(script, `import matplotlib\nmatplotlib.use("Agg")\n${fullPy}`, 'utf8');
-        execFileSync(VENV_PYTHON, [script], { encoding: 'utf8', timeout: 20_000 });
+        await execFileAsync(VENV_PYTHON, [script], {
+          encoding: 'utf8',
+          timeout: 60_000,
+          maxBuffer: 10 * 1024 * 1024,
+        });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

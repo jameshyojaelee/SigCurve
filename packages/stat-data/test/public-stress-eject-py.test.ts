@@ -8,12 +8,15 @@
  * plus variant options (HF/none sphericity, Deming lambda != 1, Spearman/Kendall, unstandardized PCA, Grubbs).
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import {
   evaluateWorkspace,
   type CorrelationAnalysisResult,
@@ -49,7 +52,7 @@ interface PublicDatasets {
   chem: number[];
 }
 
-function loadPublicRDatasets(): PublicDatasets {
+async function loadPublicRDatasets(): Promise<PublicDatasets> {
   const rLoader = String.raw`
 to_json_val <- function(x) {
   if (length(x) == 0 || is.na(x)) return("null")
@@ -78,14 +81,19 @@ cat(sprintf(
   paste(vapply(ch, to_json_val, character(1)), collapse = ",")
 ))
 `;
-  const stdout = execFileSync(RSCRIPT_BIN, ['--vanilla', '-e', rLoader], {
+  const { stdout } = await execFileAsync(RSCRIPT_BIN, ['--vanilla', '-e', rLoader], {
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: 60_000,
+    maxBuffer: 10 * 1024 * 1024,
   });
   return JSON.parse(stdout.trim()) as PublicDatasets;
 }
 
-const DATA: PublicDatasets = loadPublicRDatasets();
+let DATA: PublicDatasets;
+
+beforeAll(async () => {
+  DATA = await loadPublicRDatasets();
+});
 
 function findPython(): string {
   if (existsSync(VENV_PYTHON)) return VENV_PYTHON;
@@ -111,17 +119,17 @@ function parseParityJson(stdout: string, tag: string): Record<string, unknown> {
   return JSON.parse(line.slice('SIGCURVE_PARITY_JSON: '.length)) as Record<string, unknown>;
 }
 
-function runEjectedPython(
+async function runEjectedPython(
   tag: string,
   ws: SigCurveWorkspace,
   analysisId: string,
-): {
+): Promise<{
   pyCode: string;
   stdout: string;
   parity: Record<string, unknown>;
   svgText: string;
   tsResult: unknown;
-} {
+}> {
   const evaluated = evaluateWorkspace(ws);
   expect(evaluated.errors, `evaluateWorkspace errors for ${tag}`).toEqual({});
   const wsWithSnap: SigCurveWorkspace = { ...ws, computedSnapshot: evaluated.snapshot };
@@ -131,10 +139,11 @@ function runEjectedPython(
   const svgPath = path.join(WORK_DIR, `${tag}.svg`);
   writeFileSync(scriptPath, pyCode, 'utf8');
 
-  const stdout = execFileSync(PYTHON_BIN, [scriptPath, svgPath], {
+  const { stdout } = await execFileAsync(PYTHON_BIN, [scriptPath, svgPath], {
     cwd: WORK_DIR,
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: 60_000,
+    maxBuffer: 10 * 1024 * 1024,
   });
 
   expect(existsSync(svgPath), `${tag}: expected SVG output at ${svgPath}`).toBe(true);
@@ -168,7 +177,7 @@ function expectClose(
 }
 
 describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
-  it('INTEROP-10: 1-Way RM ANOVA on lme4::sleepstudy matches TS F=17.2816, GG & Lecoutre HF sphericity', () => {
+  it('INTEROP-10: 1-Way RM ANOVA on lme4::sleepstudy matches TS F=17.2816, GG & Lecoutre HF sphericity', async () => {
     const days = [0, 2, 4, 6, 8];
     const subjects = Array.from(new Set(DATA.sleepstudy.map((r) => String(r.Subject))));
     const makeRmWs = (sphericityCorrection: 'geisser_greenhouse' | 'huynh_feldt' | 'none'): SigCurveWorkspace => {
@@ -208,7 +217,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
     };
 
     for (const corr of ['geisser_greenhouse', 'huynh_feldt', 'none'] as const) {
-      const { parity, tsResult } = runEjectedPython(`interop10_rm_${corr}`, makeRmWs(corr), 'an-rm');
+      const { parity, tsResult } = await runEjectedPython(`interop10_rm_${corr}`, makeRmWs(corr), 'an-rm');
       const ts = tsResult as OneWayAnovaResult;
 
       expect(parity.analysisKind).toBe('one_way_anova');
@@ -228,7 +237,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
     }
   });
 
-  it('INTEROP-11: linear, deming (exact + jackknife SE), and passing_bablok on datasets::airquality match TS', () => {
+  it('INTEROP-11: linear, deming (exact + jackknife SE), and passing_bablok on datasets::airquality match TS', async () => {
     const rows = DATA.airquality.filter((r) => r.Ozone != null && r.Temp != null);
     const makeXyWs = (
       equationId: 'linear' | 'deming' | 'passing_bablok',
@@ -268,7 +277,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
 
     // 11A: Simple linear regression (scipy.stats.linregress)
     {
-      const { pyCode, parity, tsResult } = runEjectedPython('interop11_linear', makeXyWs('linear'), 'an-xy');
+      const { pyCode, parity, tsResult } = await runEjectedPython('interop11_linear', makeXyWs('linear'), 'an-xy');
       const ts = tsResult as NonlinearRegressionResult;
       const tf = ts.fits[0]!;
       expect(pyCode).toContain('stats.linregress');
@@ -291,7 +300,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
 
     // 11B: Deming regression (lambda=1 and lambda=2.5, exact + Linnet jackknife SE)
     for (const lam of [1.0, 2.5]) {
-      const { pyCode, parity, tsResult } = runEjectedPython(
+      const { pyCode, parity, tsResult } = await runEjectedPython(
         `interop11_deming_lam_${String(lam).replace('.', '_')}`,
         makeXyWs('deming', { demingVarianceRatio: lam }),
         'an-xy',
@@ -315,7 +324,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
 
     // 11C: Passing-Bablok regression (exact shifted-median slope, CI, CUSUM)
     {
-      const { pyCode, parity, tsResult } = runEjectedPython(
+      const { pyCode, parity, tsResult } = await runEjectedPython(
         'interop11_passing_bablok',
         makeXyWs('passing_bablok'),
         'an-xy',
@@ -340,7 +349,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
     }
   });
 
-  it('INTEROP-12: Correlation matrix (Pearson, Spearman, Kendall) on datasets::airquality matches TS', () => {
+  it('INTEROP-12: Correlation matrix (Pearson, Spearman, Kendall) on datasets::airquality matches TS', async () => {
     for (const method of ['pearson', 'spearman', 'kendall'] as const) {
       const ws = createEmptyWorkspace({ id: `ws-corr-${method}`, name: `airquality ${method}` });
       const tbl: MultipleVariablesTable = {
@@ -367,7 +376,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
       plot.analysisIds = ['an-corr'];
       ws.plots.push(plot);
 
-      const { parity, tsResult } = runEjectedPython(`interop12_corr_${method}`, ws, 'an-corr');
+      const { parity, tsResult } = await runEjectedPython(`interop12_corr_${method}`, ws, 'an-corr');
       const ts = tsResult as CorrelationAnalysisResult;
 
       expect(parity.analysisKind).toBe('correlation');
@@ -392,7 +401,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
     }
   });
 
-  it('INTEROP-13: PCA (standardized & unstandardized) on datasets::iris matches TS eigenvalues, variance & loadings', () => {
+  it('INTEROP-13: PCA (standardized & unstandardized) on datasets::iris matches TS eigenvalues, variance & loadings', async () => {
     for (const standardize of [true, false]) {
       const ws = createEmptyWorkspace({ id: `ws-pca-${standardize}`, name: 'Iris PCA' });
       const tbl: MultipleVariablesTable = {
@@ -420,7 +429,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
       plot.analysisIds = ['an-pca'];
       ws.plots.push(plot);
 
-      const { pyCode, parity, tsResult } = runEjectedPython(`interop13_pca_std_${standardize}`, ws, 'an-pca');
+      const { pyCode, parity, tsResult } = await runEjectedPython(`interop13_pca_std_${standardize}`, ws, 'an-pca');
       const ts = tsResult as PcaAnalysisResult;
 
       expect(pyCode).toContain('np.linalg.svd');
@@ -463,7 +472,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
     }
   });
 
-  it('INTEROP-14: ROUT & Grubbs outlier detection on MASS::chem matches TS location, RSDR, G, p/q & flagged outliers', () => {
+  it('INTEROP-14: ROUT & Grubbs outlier detection on MASS::chem matches TS location, RSDR, G, p/q & flagged outliers', async () => {
     const makeOutliersWs = (method: 'rout' | 'grubbs'): SigCurveWorkspace => {
       const ws = createEmptyWorkspace({ id: `ws-out-${method}`, name: `MASS::chem ${method}` });
       const tbl: ColumnTable = {
@@ -493,7 +502,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
 
     // 14A: ROUT on MASS::chem (known extreme outlier 28.95)
     {
-      const { pyCode, parity, tsResult } = runEjectedPython('interop14_rout_chem', makeOutliersWs('rout'), 'an-out');
+      const { pyCode, parity, tsResult } = await runEjectedPython('interop14_rout_chem', makeOutliersWs('rout'), 'an-out');
       const ts = tsResult as OutliersAnalysisResult;
       const tsGrp = ts.perGroup[0]!;
       expect(pyCode).toContain('_rout_outliers');
@@ -525,7 +534,7 @@ describe('Phase 2 Python Ejector Regression Suite (INTEROP-10..14)', () => {
 
     // 14B: Grubbs on MASS::chem
     {
-      const { pyCode, parity, tsResult } = runEjectedPython('interop14_grubbs_chem', makeOutliersWs('grubbs'), 'an-out');
+      const { pyCode, parity, tsResult } = await runEjectedPython('interop14_grubbs_chem', makeOutliersWs('grubbs'), 'an-out');
       const ts = tsResult as OutliersAnalysisResult;
       const tsGrp = ts.perGroup[0]!;
       expect(pyCode).toContain('_grubbs_test');

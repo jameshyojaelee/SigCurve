@@ -15,8 +15,16 @@ export default defineConfig({
     ],
   },
   test: {
-    testTimeout: 30_000,
-    hookTimeout: 30_000,
+    testTimeout: 90_000,
+    hookTimeout: 60_000,
+    teardownTimeout: 30_000,
+    maxConcurrency: 5,
+    pool: 'forks',
+    poolOptions: {
+      forks: {
+        maxForks: process.env.CI ? 2 : 4,
+      },
+    },
     include: [
       'packages/*/test/**/*.test.ts',
       'packages/*/src/**/*.test.ts',

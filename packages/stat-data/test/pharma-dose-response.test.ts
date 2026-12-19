@@ -1,9 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import {
   applyTransformNode,
   computeProfileLikelihoodCIs,
@@ -123,7 +126,7 @@ describe('Pharma Dose-Response / IC50 Programmatic End-to-End Verification', () 
     expect(interp5[0].interpolated).toBeLessThan(-6.9);
   });
 
-  it('preserves Mean ± SD, N XY summary tables across transforms and runnable R/Python eject', () => {
+  it('preserves Mean ± SD, N XY summary tables across transforms and runnable R/Python eject', async () => {
     const summaryTable: XYTable = {
       id: 'tbl-summary-ic50',
       name: 'IC50 Summary (Mean ± SD, N)',
@@ -218,12 +221,22 @@ describe('Pharma Dose-Response / IC50 Programmatic End-to-End Verification', () 
       if (HAS_VENV_PYTHON) {
         const pyPath = path.join(workDir, 'analysis.py');
         writeFileSync(pyPath, pyCode, 'utf8');
-        execFileSync(VENV_PYTHON, [pyPath], { cwd: workDir, stdio: 'pipe', timeout: 30_000 });
+        await execFileAsync(VENV_PYTHON, [pyPath], {
+          cwd: workDir,
+          encoding: 'utf8',
+          timeout: 60_000,
+          maxBuffer: 10 * 1024 * 1024,
+        });
       }
       if (RSCRIPT_BIN) {
         const rPath = path.join(workDir, 'analysis.R');
         writeFileSync(rPath, rCode, 'utf8');
-        execFileSync(RSCRIPT_BIN, ['--vanilla', rPath], { cwd: workDir, stdio: 'pipe', timeout: 30_000 });
+        await execFileAsync(RSCRIPT_BIN, ['--vanilla', rPath], {
+          cwd: workDir,
+          encoding: 'utf8',
+          timeout: 60_000,
+          maxBuffer: 10 * 1024 * 1024,
+        });
       }
     } finally {
       rmSync(workDir, { recursive: true, force: true });

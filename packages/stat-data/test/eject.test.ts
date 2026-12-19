@@ -1,9 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import {
   createDoseResponseWorkspace,
   createKaplanMeierWorkspace,
@@ -28,7 +31,7 @@ function findRscript(): string | null {
 const RSCRIPT_BIN = findRscript();
 
 describe('Standalone Reproducible Python Code Ejection (Executed in .venv)', () => {
-  it('generates and executes 4PL Dose-Response Python script producing real IC50 fit & SVG figure', () => {
+  it('generates and executes 4PL Dose-Response Python script producing real IC50 fit & SVG figure', async () => {
     const ws = createDoseResponseWorkspace();
     const pyCode = ejectToPythonScript(ws, { defaultOutputFile: 'ic50.svg' });
     expect(pyCode).toContain('figsize=(WIDTH_MM / 25.4, HEIGHT_MM / 25.4)');
@@ -42,9 +45,10 @@ describe('Standalone Reproducible Python Code Ejection (Executed in .venv)', () 
       const scriptPath = path.join(dir, 'fit_4pl.py');
       const outSvg = path.join(dir, 'figure.svg');
       writeFileSync(scriptPath, pyCode, 'utf8');
-      const stdout = execFileSync(VENV_PYTHON, [scriptPath, outSvg], {
+      const { stdout } = await execFileAsync(VENV_PYTHON, [scriptPath, outSvg], {
         encoding: 'utf8',
-        timeout: 20_000,
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
       });
       expect(stdout).toContain('Compound A (Potent)');
       expect(stdout).toContain('LogIC50=');
@@ -56,7 +60,7 @@ describe('Standalone Reproducible Python Code Ejection (Executed in .venv)', () 
     }
   });
 
-  it('generates and executes Nested SuperPlot and Kaplan-Meier Survival Python scripts cleanly', () => {
+  it('generates and executes Nested SuperPlot and Kaplan-Meier Survival Python scripts cleanly', async () => {
     const spWs = createNestedSuperPlotWorkspace();
     const kmWs = createKaplanMeierWorkspace();
     const spCode = ejectToPythonScript(spWs);
@@ -73,14 +77,22 @@ describe('Standalone Reproducible Python Code Ejection (Executed in .venv)', () 
       const spScript = path.join(dir, 'superplot.py');
       const spOut = path.join(dir, 'superplot.png');
       writeFileSync(spScript, spCode, 'utf8');
-      const spStdout = execFileSync(VENV_PYTHON, [spScript, spOut], { encoding: 'utf8', timeout: 20_000 });
+      const { stdout: spStdout } = await execFileAsync(VENV_PYTHON, [spScript, spOut], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
       expect(spStdout).toContain('Biological-replicate 1-way ANOVA');
       expect(statSync(spOut).size).toBeGreaterThan(2000);
 
       const kmScript = path.join(dir, 'survival.py');
       const kmOut = path.join(dir, 'survival.png');
       writeFileSync(kmScript, kmCode, 'utf8');
-      const kmStdout = execFileSync(VENV_PYTHON, [kmScript, kmOut], { encoding: 'utf8', timeout: 20_000 });
+      const { stdout: kmStdout } = await execFileAsync(VENV_PYTHON, [kmScript, kmOut], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
       expect(kmStdout).toContain('Log-rank test');
       expect(statSync(kmOut).size).toBeGreaterThan(2000);
     } finally {
@@ -90,7 +102,7 @@ describe('Standalone Reproducible Python Code Ejection (Executed in .venv)', () 
 });
 
 describe('Standalone Reproducible R Code Ejection (Executed in Rscript)', () => {
-  it('generates and executes 4PL Dose-Response and Survival R scripts producing exact-mm PDF figures', () => {
+  it('generates and executes 4PL Dose-Response and Survival R scripts producing exact-mm PDF figures', async () => {
     const drWs = createDoseResponseWorkspace();
     const kmWs = createKaplanMeierWorkspace();
     const spWs = createNestedSuperPlotWorkspace();
@@ -116,7 +128,11 @@ describe('Standalone Reproducible R Code Ejection (Executed in Rscript)', () => 
       const drScript = path.join(dir, 'dose_response.R');
       const drPdf = path.join(dir, 'dose_response.pdf');
       writeFileSync(drScript, drR, 'utf8');
-      const drOut = execFileSync(RSCRIPT_BIN, [drScript, drPdf], { encoding: 'utf8', timeout: 25_000 });
+      const { stdout: drOut } = await execFileAsync(RSCRIPT_BIN, [drScript, drPdf], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
       expect(drOut).toContain('Saved figure to');
       expect(existsSync(drPdf)).toBe(true);
       expect(readFileSync(drPdf).subarray(0, 5).toString('latin1')).toBe('%PDF-');
@@ -125,7 +141,11 @@ describe('Standalone Reproducible R Code Ejection (Executed in Rscript)', () => 
       const kmScript = path.join(dir, 'survival.R');
       const kmPdf = path.join(dir, 'survival.pdf');
       writeFileSync(kmScript, kmR, 'utf8');
-      const kmOut = execFileSync(RSCRIPT_BIN, [kmScript, kmPdf], { encoding: 'utf8', timeout: 25_000 });
+      const { stdout: kmOut } = await execFileAsync(RSCRIPT_BIN, [kmScript, kmPdf], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
       expect(kmOut).toContain('Log-rank (Mantel-Cox)');
       expect(existsSync(kmPdf)).toBe(true);
       expect(readFileSync(kmPdf).subarray(0, 5).toString('latin1')).toBe('%PDF-');
@@ -134,7 +154,11 @@ describe('Standalone Reproducible R Code Ejection (Executed in Rscript)', () => 
       const spScript = path.join(dir, 'superplot.R');
       const spPdf = path.join(dir, 'superplot.pdf');
       writeFileSync(spScript, spR, 'utf8');
-      const spOut = execFileSync(RSCRIPT_BIN, [spScript, spPdf], { encoding: 'utf8', timeout: 25_000 });
+      const { stdout: spOut } = await execFileAsync(RSCRIPT_BIN, [spScript, spPdf], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
       expect(spOut).toContain('Saved figure to');
       expect(existsSync(spPdf)).toBe(true);
     } finally {

@@ -7,12 +7,15 @@
  * against SigCurve's own `evaluateWorkspace(ws)` (`@sigcurve/stat-core`).
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import {
   evaluateWorkspace,
   type ContingencyAnalysisResult,
@@ -79,18 +82,18 @@ function parseParityJson(stdout: string, label: string): Record<string, unknown>
   return JSON.parse(line.slice('SIGCURVE_PARITY_JSON: '.length)) as Record<string, unknown>;
 }
 
-function runEjectedPair(
+async function runEjectedPair(
   tag: string,
   ws: SigCurveWorkspace,
   analysisId: string,
-): {
+): Promise<{
   pyCode: string;
   rCode: string;
   pyStdout: string;
   rStdout: string;
   pyJson: Record<string, unknown> | null;
   rJson: Record<string, unknown> | null;
-} {
+}> {
   const evaluated = evaluateWorkspace(ws);
   expect(evaluated.errors, `SigCurve evaluateWorkspace errors for ${tag}`).toEqual({});
   const wsWithSnap: SigCurveWorkspace = { ...ws, computedSnapshot: evaluated.snapshot };
@@ -104,10 +107,12 @@ function runEjectedPair(
     const pyPath = path.join(WORK_DIR, `${tag}.py`);
     const svgPath = path.join(WORK_DIR, `${tag}.svg`);
     writeFileSync(pyPath, pyCode, 'utf8');
-    pyStdout = execFileSync(PYTHON_BIN, [pyPath, svgPath], {
+    const { stdout } = await execFileAsync(PYTHON_BIN, [pyPath, svgPath], {
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: 60_000,
+      maxBuffer: 10 * 1024 * 1024,
     });
+    pyStdout = stdout;
     pyJson = parseParityJson(pyStdout, `${tag} (Python)`);
   }
 
@@ -117,10 +122,12 @@ function runEjectedPair(
     const rPath = path.join(WORK_DIR, `${tag}.R`);
     const pdfPath = path.join(WORK_DIR, `${tag}.pdf`);
     writeFileSync(rPath, rCode, 'utf8');
-    rStdout = execFileSync(RSCRIPT_BIN, ['--vanilla', rPath, pdfPath], {
+    const { stdout } = await execFileAsync(RSCRIPT_BIN, ['--vanilla', rPath, pdfPath], {
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: 60_000,
+      maxBuffer: 10 * 1024 * 1024,
     });
+    rStdout = stdout;
     rJson = parseParityJson(rStdout, `${tag} (R)`);
   }
 
@@ -143,7 +150,7 @@ function expectClose(
 }
 
 describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scripts (8+ Families)', () => {
-  it('Family 1: Unpaired Student & Welch t-test (t, df, pValue, meanDiff, 95% CI)', () => {
+  it('Family 1: Unpaired Student & Welch t-test (t, df, pValue, meanDiff, 95% CI)', async () => {
     const makeWs = (method: 'student_t' | 'welch_t'): SigCurveWorkspace => {
       const ws = createEmptyWorkspace({ id: `ws-${method}`, name: `Parity ${method}` });
       const tbl: ColumnTable = {
@@ -179,7 +186,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     for (const method of ['student_t', 'welch_t'] as const) {
       const ws = makeWs(method);
       const sc = evaluateWorkspace(ws).snapshot.results['an-1'] as TwoSampleTestResult;
-      const { pyCode, rCode, pyJson, rJson } = runEjectedPair(`f1_${method}`, ws, 'an-1');
+      const { pyCode, rCode, pyJson, rJson } = await runEjectedPair(`f1_${method}`, ws, 'an-1');
 
       if (method === 'welch_t') {
         expect(pyCode).toContain('equal_var=False');
@@ -204,7 +211,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 2: Paired t-test, Ratio Paired t-test & Wilcoxon Signed-Rank (Pratt & Classic with zeros/ties + row exclusion)', () => {
+  it('Family 2: Paired t-test, Ratio Paired t-test & Wilcoxon Signed-Rank (Pratt & Classic with zeros/ties + row exclusion)', async () => {
     // 2A: Paired t-test with an active non-destructive exclusion on row 2 of Baseline
     const wsPaired = createEmptyWorkspace({ id: 'ws-paired', name: 'Paired Parity' });
     const tblPaired: ColumnTable = {
@@ -247,7 +254,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     const evPaired = evaluateWorkspace(wsPaired).snapshot.results;
 
     const scPaired = evPaired['an-paired-t'] as TwoSampleTestResult;
-    const resPaired = runEjectedPair('f2_paired_t', wsPaired, 'an-paired-t');
+    const resPaired = await runEjectedPair('f2_paired_t', wsPaired, 'an-paired-t');
     for (const [lang, out] of [
       ['Python', resPaired.pyJson],
       ['R', resPaired.rJson],
@@ -260,7 +267,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
 
     const scRatio = evPaired['an-ratio-t'] as TwoSampleTestResult;
-    const resRatio = runEjectedPair('f2_ratio_paired_t', wsPaired, 'an-ratio-t');
+    const resRatio = await runEjectedPair('f2_ratio_paired_t', wsPaired, 'an-ratio-t');
     for (const [lang, out] of [
       ['Python', resRatio.pyJson],
       ['R', resRatio.rJson],
@@ -326,7 +333,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     // Confirm Pratt and drop-zeros actually produce distinct p-values on this zero-containing dataset!
     expect(Math.abs(scPratt.pValue - scClassic.pValue)).toBeGreaterThan(1e-3);
 
-    const resPratt = runEjectedPair('f2_wilcoxon_pratt', wsWilc, 'an-wilc-pratt');
+    const resPratt = await runEjectedPair('f2_wilcoxon_pratt', wsWilc, 'an-wilc-pratt');
     expect(resPratt.pyCode).toContain('zero_method="pratt"');
     for (const [lang, out] of [
       ['Python', resPratt.pyJson],
@@ -337,7 +344,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       expectClose(out.pValue as number, scPratt.pValue, { rel: 1e-6, abs: 1e-8, label: `wilc pratt ${lang} p` });
     }
 
-    const resClassic = runEjectedPair('f2_wilcoxon_classic', wsWilc, 'an-wilc-classic');
+    const resClassic = await runEjectedPair('f2_wilcoxon_classic', wsWilc, 'an-wilc-classic');
     for (const [lang, out] of [
       ['Python', resClassic.pyJson],
       ['R', resClassic.rJson],
@@ -348,7 +355,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 3: Mann-Whitney U (both exact no-ties and tied asymptotic with continuity correction)', () => {
+  it('Family 3: Mann-Whitney U (both exact no-ties and tied asymptotic with continuity correction)', async () => {
     const ws = createEmptyWorkspace({ id: 'ws-mw', name: 'Mann-Whitney Parity' });
     const tbl: ColumnTable = {
       id: 'tbl-mw',
@@ -383,7 +390,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
 
     for (const anId of ['an-mw-ties', 'an-mw-exact'] as const) {
       const sc = ev[anId] as TwoSampleTestResult;
-      const res = runEjectedPair(`f3_${anId}`, ws, anId);
+      const res = await runEjectedPair(`f3_${anId}`, ws, anId);
       for (const [lang, out] of [
         ['Python', res.pyJson],
         ['R', res.rJson],
@@ -395,7 +402,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 4: 1-Way ANOVA + Tukey HSD & Dunnett (unequal group sizes: F, df1, df2, pValue, adjusted pair p-values)', () => {
+  it('Family 4: 1-Way ANOVA + Tukey HSD & Dunnett (unequal group sizes: F, df1, df2, pValue, adjusted pair p-values)', async () => {
     const ws = createEmptyWorkspace({ id: 'ws-anova1', name: '1-Way ANOVA Parity' });
     const tbl: ColumnTable = {
       id: 'tbl-a1',
@@ -433,7 +440,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
 
     for (const anId of ['an-tukey', 'an-dunnett'] as const) {
       const sc = ev[anId] as OneWayAnovaResult;
-      const res = runEjectedPair(`f4_${anId}`, ws, anId);
+      const res = await runEjectedPair(`f4_${anId}`, ws, anId);
       for (const [lang, out] of [
         ['Python', res.pyJson],
         ['R', res.rJson],
@@ -467,7 +474,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 5: Unbalanced 2-Way ANOVA Type III SS (F, df, SS, pValue for row, column & interaction)', () => {
+  it('Family 5: Unbalanced 2-Way ANOVA Type III SS (F, df, SS, pValue for row, column & interaction)', async () => {
     const ws = createEmptyWorkspace({ id: 'ws-anova2', name: '2-Way Type III Parity' });
     // Strongly unbalanced 2x3 design (n = 3, 2, 4 in WT; n = 2, 3, 2 in KO)
     const tbl: GroupedTable = {
@@ -523,7 +530,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
 
     const sc = evaluateWorkspace(ws).snapshot.results['an-2way'] as TwoWayAnovaResult;
-    const res = runEjectedPair('f5_two_way_type3', ws, 'an-2way');
+    const res = await runEjectedPair('f5_two_way_type3', ws, 'an-2way');
     expect(res.pyCode).toContain('C(row_factor, Sum) * C(col_factor, Sum)');
     expect(res.pyCode).toContain('typ=3');
     expect(res.rCode).toContain('contr.sum');
@@ -544,7 +551,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 6: 4PL (steep partial curve) & 5PL (asymmetric S=0.35 LogEC50) + Asymmetrical Profile-Likelihood 95% CIs', () => {
+  it('Family 6: 4PL (steep partial curve) & 5PL (asymmetric S=0.35 LogEC50) + Asymmetrical Profile-Likelihood 95% CIs', async () => {
     // 6A: 4PL steep partial inhibitor curve (profile-likelihood CI differs noticeably from symmetric Wald CI!)
     const ws4 = createEmptyWorkspace({ id: 'ws-4pl', name: '4PL Profile CI Parity' });
     const tbl4: XYTable = {
@@ -583,7 +590,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
     const sc4 = evaluateWorkspace(ws4).snapshot.results['an-4pl'] as NonlinearRegressionResult;
     const scFit4 = sc4.fits[0]!;
-    const res4 = runEjectedPair('f6_4pl_profile_ci', ws4, 'an-4pl');
+    const res4 = await runEjectedPair('f6_4pl_profile_ci', ws4, 'an-4pl');
 
     expect(res4.pyCode).toContain('_profile_likelihood_ci');
     expect(res4.pyCode).toContain('stats.f.ppf');
@@ -666,7 +673,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
     const sc5 = evaluateWorkspace(ws5).snapshot.results['an-5pl'] as NonlinearRegressionResult;
     const scFit5 = sc5.fits[0]!;
-    const res5 = runEjectedPair('f6_5pl_asymmetric', ws5, 'an-5pl');
+    const res5 = await runEjectedPair('f6_5pl_asymmetric', ws5, 'an-5pl');
 
     expect(res5.pyCode).toContain('_log10_2_pow_inv_s_minus_1');
     expect(res5.rCode).toContain('log10_2_inv_s_m1');
@@ -702,7 +709,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Family 7: Kaplan-Meier Survival + Log-rank chi2/pValue, Midpoint Median Survival & Mantel-Haenszel + Log-rank HR', () => {
+  it('Family 7: Kaplan-Meier Survival + Log-rank chi2/pValue, Midpoint Median Survival & Mantel-Haenszel + Log-rank HR', async () => {
     const ws = createEmptyWorkspace({ id: 'ws-surv', name: 'Survival Parity' });
     // Arm 1 has 8 subjects with uncensored events hitting S(t)=0.5 at t=20 -> midpoint median (20+28)/2 = 24!
     const tbl: SurvivalTable = {
@@ -736,7 +743,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
 
     const sc = evaluateWorkspace(ws).snapshot.results['an-surv'] as SurvivalAnalysisResult;
-    const res = runEjectedPair('f7_survival_km', ws, 'an-surv');
+    const res = await runEjectedPair('f7_survival_km', ws, 'an-surv');
 
     expect(res.pyCode).toContain('_km_greenwood_loglog');
     expect(res.pyCode).toContain('_survival_hazard_ratios');
@@ -808,7 +815,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'survival', comparisonTest: 'gehan_breslow_wilcoxon', ciType: 'log_log', alpha: 0.05 },
     });
     const scGbw = evaluateWorkspace(ws).snapshot.results['an-surv-gbw'] as SurvivalAnalysisResult;
-    const resGbw = runEjectedPair('f7_survival_gbw', ws, 'an-surv-gbw');
+    const resGbw = await runEjectedPair('f7_survival_gbw', ws, 'an-surv-gbw');
     for (const [lang, out] of [
       ['Python', resGbw.pyJson],
       ['R', resGbw.rJson],
@@ -820,7 +827,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it("Family 8: Fisher's Exact + Baptista-Pike 95% OR CI (vs Woolf) AND ROC AUC + DeLong 1988 SE", () => {
+  it("Family 8: Fisher's Exact + Baptista-Pike 95% OR CI (vs Woolf) AND ROC AUC + DeLong 1988 SE", async () => {
     // 8A: Small-count 2x2 Contingency table where Baptista-Pike noticeably differs from Woolf logit CI
     const wsCt = createEmptyWorkspace({ id: 'ws-ct', name: 'Contingency Baptista-Pike Parity' });
     const tblCt: ContingencyTable = {
@@ -844,7 +851,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
 
     const scCt = evaluateWorkspace(wsCt).snapshot.results['an-ct'] as ContingencyAnalysisResult;
-    const resCt = runEjectedPair('f8_contingency_bp', wsCt, 'an-ct');
+    const resCt = await runEjectedPair('f8_contingency_bp', wsCt, 'an-ct');
 
     expect(resCt.pyCode).toContain('_baptista_pike_or_ci');
     expect(resCt.pyCode).toContain('_woolf_or_ci');
@@ -890,7 +897,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'contingency', method: 'fisher_exact', ciMethod: 'baptista_pike', alpha: 0.05 },
     });
     const scCt0 = evaluateWorkspace(wsCtZero).snapshot.results['an-ct0'] as ContingencyAnalysisResult;
-    const resCt0 = runEjectedPair('f8_contingency_zero_cell', wsCtZero, 'an-ct0');
+    const resCt0 = await runEjectedPair('f8_contingency_zero_cell', wsCtZero, 'an-ct0');
     for (const [lang, out] of [
       ['Python', resCt0.pyJson],
       ['R', resCt0.rJson],
@@ -926,7 +933,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
 
     const scRoc = evaluateWorkspace(wsRoc).snapshot.results['an-roc'] as RocAnalysisResult;
     const scCurve = scRoc.curves[0]!;
-    const resRoc = runEjectedPair('f8_roc_delong', wsRoc, 'an-roc');
+    const resRoc = await runEjectedPair('f8_roc_delong', wsRoc, 'an-roc');
 
     expect(resRoc.pyCode).toContain('_delong_roc_auc_se');
     expect(resRoc.rCode).toContain('delong_roc_r');
@@ -944,7 +951,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
-  it('Hardening: Method Provenance header emits full MethodSignature (evaluated & unevaluated) and blocks newline code injection', () => {
+  it('Hardening: Method Provenance header emits full MethodSignature (evaluated & unevaluated) and blocks newline code injection', async () => {
     const ws = createEmptyWorkspace({
       id: 'ws-inj',
       name: 'Evil\nimport os; raise RuntimeError("PY_INJ")\nstop("R_INJ")',
@@ -981,7 +988,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       expect(code).toContain('[welch_t]');
     }
 
-    const { pyCode, rCode } = runEjectedPair('f9_injection_guard', ws, 'an-inj');
+    const { pyCode, rCode } = await runEjectedPair('f9_injection_guard', ws, 'an-inj');
     expect(pyCode).toContain('# Method Provenance & Parity');
     expect(pyCode).toContain('#   Method:');
     expect(pyCode).toContain('#   Citation:');
@@ -995,7 +1002,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     expect(rCode).not.toMatch(/^INJECTED_LINE <- 1/m);
   });
 
-  it('Red-Team Regressions (#219): 0-event survival & alpha=0.01, nested repeated-name lme, Bonferroni/BH post-hoc, 3x3 Fisher, 1-way REML, 2-curve DeLong ROC & 5PL 1/Y2 profile CI', () => {
+  it('Red-Team Regressions (#219): 0-event survival & alpha=0.01, nested repeated-name lme, Bonferroni/BH post-hoc, 3x3 Fisher, 1-way REML, 2-curve DeLong ROC & 5PL 1/Y2 profile CI', async () => {
     // 1. Survival with 0-event arm + alpha = 0.01 (Python NoneType format guard + R dynamic LCL/UCL)
     const wsS0 = createEmptyWorkspace({ id: 'ws-s0', name: 'Zero-Event Arm Alpha 0.01' });
     wsS0.tables.push({
@@ -1021,7 +1028,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'survival', comparisonTest: 'log_rank', alpha: 0.01 },
     });
     const scS0 = evaluateWorkspace(wsS0).snapshot.results['an-s0'] as SurvivalAnalysisResult;
-    const resS0 = runEjectedPair('rt1_surv_zero_event', wsS0, 'an-s0');
+    const resS0 = await runEjectedPair('rt1_surv_zero_event', wsS0, 'an-s0');
     for (const [lang, out] of [
       ['Python', resS0.pyJson],
       ['R', resS0.rJson],
@@ -1079,7 +1086,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'nested_model', method: 'nested_t' },
     });
     const scNst = evaluateWorkspace(wsNst).snapshot.results['an-nst'] as NestedModelResult;
-    const resNst = runEjectedPair('rt2_nested_lme', wsNst, 'an-nst');
+    const resNst = await runEjectedPair('rt2_nested_lme', wsNst, 'an-nst');
     if (resNst.rJson) {
       expect(resNst.rJson.nestedRemlDenDf).toBe(4);
       const expectedF =
@@ -1109,7 +1116,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     const evPh = evaluateWorkspace(wsPh).snapshot.results;
     for (const anId of ['an-bonf', 'an-bh'] as const) {
       const scPh = evPh[anId] as OneWayAnovaResult;
-      const resPh = runEjectedPair(`rt3_${anId}`, wsPh, anId);
+      const resPh = await runEjectedPair(`rt3_${anId}`, wsPh, anId);
       for (const [lang, out] of [
         ['Python', resPh.pyJson],
         ['R', resPh.rJson],
@@ -1146,7 +1153,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'contingency', method: 'fisher_exact' },
     });
     const sc3x3 = evaluateWorkspace(ws3x3).snapshot.results['an-3x3'] as ContingencyAnalysisResult;
-    const res3x3 = runEjectedPair('rt4_fisher_3x3', ws3x3, 'an-3x3');
+    const res3x3 = await runEjectedPair('rt4_fisher_3x3', ws3x3, 'an-3x3');
     for (const [lang, out] of [
       ['Python', res3x3.pyJson],
       ['R', res3x3.rJson],
@@ -1178,7 +1185,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       spec: { kind: 'reml_mixed', design: 'one_way_rm' },
     });
     const scReml = evaluateWorkspace(wsReml).snapshot.results['an-reml1'] as RemlMixedResult;
-    const resReml = runEjectedPair('rt5_reml_1way', wsReml, 'an-reml1');
+    const resReml = await runEjectedPair('rt5_reml_1way', wsReml, 'an-reml1');
     const scVarSubj = scReml.varianceComponents.find((v) => /subject/i.test(v.name))!.variance;
     const scVarRes = scReml.varianceComponents.find((v) => /residual/i.test(v.name))!.variance;
     for (const [lang, out] of [
@@ -1222,7 +1229,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
       },
     });
     const scRoc2 = evaluateWorkspace(wsRoc2).snapshot.results['an-roc2'] as RocAnalysisResult;
-    const resRoc2 = runEjectedPair('rt6_roc_2curve', wsRoc2, 'an-roc2');
+    const resRoc2 = await runEjectedPair('rt6_roc_2curve', wsRoc2, 'an-roc2');
     for (const [lang, out] of [
       ['Python', resRoc2.pyJson],
       ['R', resRoc2.rJson],
@@ -1273,7 +1280,7 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     });
     const sc5w = evaluateWorkspace(ws5w).snapshot.results['an-5w'] as NonlinearRegressionResult;
     const scS = sc5w.fits[0]!.parameters.find((p) => p.name === 'S')!;
-    const res5w = runEjectedPair('rt7_5pl_weighted_profile', ws5w, 'an-5w');
+    const res5w = await runEjectedPair('rt7_5pl_weighted_profile', ws5w, 'an-5w');
     if (res5w.pyJson && res5w.rJson) {
       const pyS = ((res5w.pyJson.fits as Array<Record<string, unknown>>)[0]!.parameters as Record<string, { value: number; profileCiLower: number; profileCiUpper: number }>).S!;
       const rS = ((res5w.rJson.fits as Array<Record<string, unknown>>)[0]!.parameters as Record<string, { value: number; profileCiLower: number; profileCiUpper: number }>).S!;

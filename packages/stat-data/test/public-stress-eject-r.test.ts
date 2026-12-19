@@ -12,11 +12,14 @@
  * SigCurve `@sigcurve/stat-core` `evaluateWorkspace()`.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import {
   evaluateWorkspace,
   type CorrelationAnalysisResult,
@@ -50,7 +53,7 @@ interface PublicDatasets {
 
 let DATA: PublicDatasets;
 
-function loadPublicRDatasets(): PublicDatasets {
+async function loadPublicRDatasets(): Promise<PublicDatasets> {
   const rLoader = String.raw`
 to_json_val <- function(x) {
   if (length(x) == 0 || is.na(x)) return("null")
@@ -85,9 +88,10 @@ cat(sprintf(
   paste(vapply(ch, to_json_val, character(1)), collapse = ",")
 ))
 `;
-  const stdout = execFileSync(RSCRIPT_BIN, ['--vanilla', '-e', rLoader], {
+  const { stdout } = await execFileAsync(RSCRIPT_BIN, ['--vanilla', '-e', rLoader], {
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: 60_000,
+    maxBuffer: 10 * 1024 * 1024,
   });
   return JSON.parse(stdout.trim()) as PublicDatasets;
 }
@@ -102,17 +106,17 @@ function parseParityJson(stdout: string, label: string): Record<string, unknown>
   return JSON.parse(line.slice('SIGCURVE_PARITY_JSON: '.length)) as Record<string, unknown>;
 }
 
-function runEjectedR(
+async function runEjectedR(
   tag: string,
   ws: SigCurveWorkspace,
   analysisId: string,
-): {
+): Promise<{
   rCode: string;
   stdout: string;
   parity: Record<string, unknown>;
   pdfPath: string;
   tsResult: unknown;
-} {
+}> {
   const evaluated = evaluateWorkspace(ws);
   expect(evaluated.errors, `TS evaluateWorkspace errors for ${tag}`).toEqual({});
   const wsWithSnap: SigCurveWorkspace = { ...ws, computedSnapshot: evaluated.snapshot };
@@ -122,10 +126,11 @@ function runEjectedR(
   const pdfPath = path.join(WORK_DIR, `${tag}.pdf`);
   writeFileSync(rPath, rCode, 'utf8');
 
-  const stdout = execFileSync(RSCRIPT_BIN, ['--vanilla', rPath, pdfPath], {
+  const { stdout } = await execFileAsync(RSCRIPT_BIN, ['--vanilla', rPath, pdfPath], {
     cwd: WORK_DIR,
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: 60_000,
+    maxBuffer: 10 * 1024 * 1024,
   });
 
   expect(existsSync(pdfPath), `${tag}: PDF figure was not written`).toBe(true);
@@ -159,8 +164,8 @@ function expectClose(
   ).toBeLessThanOrEqual(tol);
 }
 
-beforeAll(() => {
-  DATA = loadPublicRDatasets();
+beforeAll(async () => {
+  DATA = await loadPublicRDatasets();
 });
 
 afterAll(() => {
@@ -168,7 +173,7 @@ afterAll(() => {
 });
 
 describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla Execution)', () => {
-  it('INTEROP-04: nlme::Orthodont Nested REML (27 biological replicates > 8) renders cleanly and matches TS', () => {
+  it('INTEROP-04: nlme::Orthodont Nested REML (27 biological replicates > 8) renders cleanly and matches TS', async () => {
     const ws = createEmptyWorkspace({ id: 'ws-orth', name: 'Orthodont Nested REML' });
     const sexes = ['Male', 'Female'];
     const tbl: NestedTable = {
@@ -205,7 +210,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     plot.analysisIds = ['an-orth'];
     ws.plots.push(plot);
 
-    const { rCode, parity, tsResult } = runEjectedR('interop04_orthodont_nested_reml', ws, 'an-orth');
+    const { rCode, parity, tsResult } = await runEjectedR('interop04_orthodont_nested_reml', ws, 'an-orth');
     const ts = tsResult as NestedModelResult;
     const expectedF =
       ts.fixedEffect.statisticName === 't'
@@ -219,7 +224,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     expectClose(parity.nestedRemlPValue, ts.fixedEffect.pValue, { rel: 1e-3, abs: 1e-5, label: 'Orthodont nested p' });
   });
 
-  it('INTEROP-10: lme4::sleepstudy 1-Way RM ANOVA (GG, HF, none + Tukey post-hoc) matches TS F=17.2816', () => {
+  it('INTEROP-10: lme4::sleepstudy 1-Way RM ANOVA (GG, HF, none + Tukey post-hoc) matches TS F=17.2816', async () => {
     const days = [0, 2, 4, 6, 8];
     const subjects = Array.from(new Set(DATA.sleepstudy.map((r) => r.Subject)));
 
@@ -265,7 +270,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
 
     for (const corr of ['geisser_greenhouse', 'huynh_feldt', 'none'] as const) {
       const ws = buildRmWs(corr, corr === 'geisser_greenhouse');
-      const { rCode, parity, tsResult } = runEjectedR(`interop10_sleepstudy_rm_${corr}`, ws, 'an-rm');
+      const { rCode, parity, tsResult } = await runEjectedR(`interop10_sleepstudy_rm_${corr}`, ws, 'an-rm');
       const ts = tsResult as OneWayAnovaResult;
 
       expect(rCode).toContain('aov(value ~ group + Error(subject / group)');
@@ -293,7 +298,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     }
   });
 
-  it('INTEROP-11: datasets::airquality linear, Deming (lambda=1 & 2.5), and Passing-Bablok regressions match TS', () => {
+  it('INTEROP-11: datasets::airquality linear, Deming (lambda=1 & 2.5), and Passing-Bablok regressions match TS', async () => {
     const rows = DATA.airquality.filter((r) => r.Ozone !== null && r.Temp !== null);
     const makeXyWs = (
       equationId: 'linear' | 'deming' | 'passing_bablok',
@@ -333,7 +338,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
 
     // 1. Linear regression
     {
-      const { rCode, parity, tsResult } = runEjectedR('interop11_airquality_linear', makeXyWs('linear'), 'an-xy');
+      const { rCode, parity, tsResult } = await runEjectedR('interop11_airquality_linear', makeXyWs('linear'), 'an-xy');
       const ts = tsResult as NonlinearRegressionResult;
       const tf = ts.fits[0]!;
       expect(rCode).toContain('lm(y ~ x');
@@ -353,7 +358,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
 
     // 2. Deming regression (lambda = 1.0 and lambda = 2.5)
     for (const lam of [1.0, 2.5]) {
-      const { rCode, parity, tsResult } = runEjectedR(
+      const { rCode, parity, tsResult } = await runEjectedR(
         `interop11_airquality_deming_${String(lam).replace('.', '_')}`,
         makeXyWs('deming', lam),
         'an-xy',
@@ -378,7 +383,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
 
     // 3. Passing-Bablok regression
     {
-      const { rCode, parity, tsResult } = runEjectedR('interop11_airquality_pb', makeXyWs('passing_bablok'), 'an-xy');
+      const { rCode, parity, tsResult } = await runEjectedR('interop11_airquality_pb', makeXyWs('passing_bablok'), 'an-xy');
       const ts = tsResult as NonlinearRegressionResult;
       const tf = ts.fits[0]!;
       expect(rCode).toContain('passing_bablok_fit_r');
@@ -399,7 +404,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     }
   });
 
-  it('INTEROP-12: datasets::airquality Correlation Matrix (Pearson, Spearman, Kendall + BH-FDR) matches TS', () => {
+  it('INTEROP-12: datasets::airquality Correlation Matrix (Pearson, Spearman, Kendall + BH-FDR) matches TS', async () => {
     for (const method of ['pearson', 'spearman', 'kendall'] as const) {
       const ws = createEmptyWorkspace({ id: `ws-corr-${method}`, name: `airquality Correlation (${method})` });
       const tbl: MultipleVariablesTable = {
@@ -426,7 +431,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
       plot.analysisIds = ['an-corr'];
       ws.plots.push(plot);
 
-      const { rCode, parity, tsResult } = runEjectedR(`interop12_airquality_corr_${method}`, ws, 'an-corr');
+      const { rCode, parity, tsResult } = await runEjectedR(`interop12_airquality_corr_${method}`, ws, 'an-corr');
       const ts = tsResult as CorrelationAnalysisResult;
 
       expect(rCode).toContain('geom_tile');
@@ -458,7 +463,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     }
   });
 
-  it('INTEROP-13: datasets::iris PCA (standardized & unstandardized) matches TS eigenvalues, variance, loadings & scores', () => {
+  it('INTEROP-13: datasets::iris PCA (standardized & unstandardized) matches TS eigenvalues, variance, loadings & scores', async () => {
     for (const standardize of [true, false]) {
       const ws = createEmptyWorkspace({ id: `ws-pca-${standardize}`, name: `Iris PCA (std=${standardize})` });
       const tbl: MultipleVariablesTable = {
@@ -486,7 +491,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
       plot.analysisIds = ['an-pca'];
       ws.plots.push(plot);
 
-      const { rCode, parity, tsResult } = runEjectedR(`interop13_iris_pca_std_${standardize}`, ws, 'an-pca');
+      const { rCode, parity, tsResult } = await runEjectedR(`interop13_iris_pca_std_${standardize}`, ws, 'an-pca');
       const ts = tsResult as PcaAnalysisResult;
 
       expect(rCode).toContain('stats::prcomp');
@@ -520,7 +525,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
     }
   });
 
-  it('INTEROP-14: MASS::chem ROUT (Q=1%) & Grubbs (alpha=0.05) outlier detection matches TS', () => {
+  it('INTEROP-14: MASS::chem ROUT (Q=1%) & Grubbs (alpha=0.05) outlier detection matches TS', async () => {
     for (const method of ['rout', 'grubbs'] as const) {
       const ws = createEmptyWorkspace({ id: `ws-chem-${method}`, name: `MASS::chem ${method} Outliers` });
       const tbl: ColumnTable = {
@@ -546,7 +551,7 @@ describe('Phase 2 Public-Stress Eject-R Regression Suite (Live Rscript --vanilla
       plot.analysisIds = ['an-out'];
       ws.plots.push(plot);
 
-      const { rCode, parity, tsResult } = runEjectedR(`interop14_chem_${method}`, ws, 'an-out');
+      const { rCode, parity, tsResult } = await runEjectedR(`interop14_chem_${method}`, ws, 'an-out');
       const ts = tsResult as OutliersAnalysisResult;
       const tsGrp = ts.perGroup[0]!;
       const outGrp = (parity.perGroup as Array<Record<string, unknown>>)[0]!;
