@@ -277,9 +277,20 @@ export function parseCsvGrid(text: string, options: CsvParseOptions = {}): Parse
     }
   }
 
-  const headers = hasHeader
-    ? normalized[0].map((h, i) => h || `Column ${i + 1}`)
-    : normalized[0].map((_, i) => `Column ${i + 1}`);
+  // Compute max column count across all rows so narrow banner/metadata leading
+  // rows (e.g., a 1-cell section title followed by 18-col rows) do not truncate headers.
+  let maxCols = 0;
+  for (const r of normalized) {
+    if (r.length > maxCols) maxCols = r.length;
+  }
+
+  const headers = Array.from({ length: maxCols }, (_, i) => {
+    if (hasHeader) {
+      const h = normalized[0][i];
+      return h || `Column ${i + 1}`;
+    }
+    return `Column ${i + 1}`;
+  });
   const dataRows = hasHeader ? normalized.slice(1) : normalized;
   const decimalSeparator =
     options.decimalSeparator ?? detectDecimalSeparator(dataRows, delimiter);

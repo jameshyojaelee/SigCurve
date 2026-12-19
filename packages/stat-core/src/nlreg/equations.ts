@@ -13,6 +13,7 @@
  */
 
 import {
+  CustomExpressionError,
   compileAstEvaluator,
   extractParameterNames,
   parseExpression,
@@ -855,33 +856,71 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       { name: 'Dip', description: 'Peak or trough value between phases' },
       { name: 'LogEC50_1', description: 'Log10 EC50 of first limb' },
       { name: 'LogEC50_2', description: 'Log10 EC50 of second limb' },
-      { name: 'nH1', description: 'Slope of first limb' },
-      { name: 'nH2', description: 'Slope of second limb' },
+      { name: 'nH1', description: 'Slope of first limb (<= 0 for Plateau1 -> Dip)', defaultMax: 0 },
+      { name: 'nH2', description: 'Slope of second limb (<= 0 for Dip -> Plateau2)', defaultMax: 0 },
     ],
     evaluate: (x, p) => {
+      // Enforce non-crossing limbs (LogEC50_1 <= LogEC50_2) so Dip stays strictly between
+      // Plateau1 and Plateau2 instead of diverging to +Infinity via limb inversion.
+      if (p[4]! < p[3]!) return Number.NaN;
       const dip = p[2]!;
       const limb1 = (p[0]! - dip) * invOnePlusPow10((p[3]! - x) * p[5]!);
       const limb2 = (p[1]! - dip) * invOnePlusPow10((x - p[4]!) * p[6]!);
       return dip + limb1 + limb2;
     },
+    jacobian: (x, p, out) => {
+      const dip = p[2]!;
+      const s1 = invOnePlusPow10((p[3]! - x) * p[5]!);
+      const s2 = invOnePlusPow10((x - p[4]!) * p[6]!);
+      const ds1 = -s1 * (1 - s1) * Math.LN10;
+      const ds2 = -s2 * (1 - s2) * Math.LN10;
+      out[0] = s1;
+      out[1] = s2;
+      out[2] = 1 - s1 - s2;
+      out[3] = (p[0]! - dip) * ds1 * p[5]!;
+      out[4] = (p[1]! - dip) * ds2 * -p[6]!;
+      out[5] = (p[0]! - dip) * ds1 * (p[3]! - x);
+      out[6] = (p[1]! - dip) * ds2 * (x - p[4]!);
+    },
     initialGuess: (x, y, ov) => {
       const s = summarizeXY(x, y);
       const isPeak = s.peakY > Math.max(s.yLowX, s.yHighX);
       const dip = isPeak ? s.yMax : s.yMin;
+      let extX = s.peakX;
+      if (!isPeak) {
+        let minY = Infinity;
+        for (let i = 0; i < s.xs.length; i++) {
+          if (s.ys[i]! < minY) {
+            minY = s.ys[i]!;
+            extX = s.xs[i]!;
+          }
+        }
+      }
+      const ec1 = extX > s.xMin + 0.05 * s.xSpan ? 0.5 * (s.xMin + extX) : s.xQ25;
+      const ec2 = extX < s.xMax - 0.05 * s.xSpan ? 0.5 * (extX + s.xMax) : s.xQ75;
       return applyOverrides(
         EQUATION_CATALOG.dose_response_bell_shaped!.parameters,
-        [s.yLowX, s.yHighX, dip, s.xQ25, s.xQ75, -1, -1],
+        [s.yLowX, s.yHighX, dip, ec1, ec2, -1, -1],
         ov,
       );
     },
     multiStartSeeds: (x, y, base) => {
       const s = summarizeXY(x, y);
+      const n1 = Math.min(-0.2, -Math.abs(base[5]! || 1));
+      const n2 = Math.min(-0.2, -Math.abs(base[6]! || 1));
+      const ec1 = Math.min(base[3]!, base[4]!);
+      const ec2 = Math.max(base[3]!, base[4]!);
       return [
-        base.slice(),
-        [base[0]!, base[1]!, base[2]!, s.xMin + 0.3 * s.xSpan, s.xMin + 0.7 * s.xSpan, 1, 1],
-        [base[0]!, base[1]!, base[2]!, s.xMin + 0.3 * s.xSpan, s.xMin + 0.7 * s.xSpan, -1, -1],
+        [base[0]!, base[1]!, base[2]!, ec1, ec2, n1, n2],
+        [base[0]!, base[1]!, base[2]!, s.xMin + 0.25 * s.xSpan, s.xMin + 0.75 * s.xSpan, -1, -1],
+        [base[0]!, base[1]!, base[2]!, ec1, ec2, -2, -2],
+        [base[0]!, base[1]!, base[2]!, s.xMin + 0.2 * s.xSpan, s.xMin + 0.65 * s.xSpan, -1.5, -1.5],
       ];
     },
+    derivedParameters: (p) => ({
+      EC50_1: Math.pow(10, p.LogEC50_1!),
+      EC50_2: Math.pow(10, p.LogEC50_2!),
+    }),
   },
   {
     id: 'gaddum_schild_ec50_shift',
@@ -1186,6 +1225,85 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       Vmax: p.Et! * p.kcat!,
       CatalyticEfficiency: p.kcat! / p.Km!,
     }),
+  },
+  {
+    id: 'morrison_tight_binding',
+    name: 'Morrison tight-binding inhibition',
+    category: 'enzyme_kinetics',
+    formula:
+      'KiApp = Ki * (1 + S / Km); Y = V0 * (1 - ((Et + X + KiApp) - sqrt((Et + X + KiApp)^2 - 4 * Et * X)) / (2 * Et))',
+    parameters: [
+      { name: 'V0', description: 'Uninhibited enzyme velocity (at X = 0)', defaultMin: 0 },
+      {
+        name: 'Et',
+        description: 'Total active enzyme concentration (fixed)',
+        defaultMin: 1e-15,
+        defaultFixedValue: 1,
+        isConstantByDefault: true,
+        positive: true,
+      },
+      { name: 'Ki', description: 'Inhibitor dissociation constant (Ki or Ki* when S = 0)', defaultMin: 1e-15, positive: true },
+      {
+        name: 'S',
+        description: 'Substrate concentration (fixed; 0 fits apparent Ki*)',
+        defaultMin: 0,
+        defaultFixedValue: 0,
+        isConstantByDefault: true,
+      },
+      {
+        name: 'Km',
+        description: 'Substrate Michaelis constant (fixed)',
+        defaultMin: 1e-15,
+        defaultFixedValue: 1,
+        isConstantByDefault: true,
+        positive: true,
+      },
+    ],
+    evaluate: (x, p) => {
+      const v0 = p[0]!;
+      const et = p[1]!;
+      const ki = p[2]!;
+      const sub = p[3]!;
+      const km = p[4]!;
+      if (!(et > 0) || !(ki > 0) || !(km > 0) || sub < 0 || x < 0) return Number.NaN;
+      if (x === 0) return v0;
+      const kiApp = ki * (1 + sub / km);
+      const b = et + x + kiApp;
+      // Cancellation-free discriminant: (et - x)^2 + kiApp * (2*(et + x) + kiApp) >= 0
+      const disc = (et - x) * (et - x) + kiApp * (2 * (et + x) + kiApp);
+      const fracBound = (2 * x) / (b + Math.sqrt(Math.max(0, disc)));
+      return v0 * (1 - fracBound);
+    },
+    initialGuess: (x, y, ov) => {
+      const s = summarizeXY(x, y);
+      const v0 = Math.max(s.yLowX, s.yMax, 1e-6);
+      const et = ov?.Et ?? 1;
+      const sub = ov?.S ?? 0;
+      const km = ov?.Km ?? 1;
+      const factor = 1 + sub / Math.max(km, 1e-15);
+      const { xCross } = interpolateXAtY(s, 0.5 * v0);
+      const kiApp = Math.max(xCross - 0.5 * et, 0.1 * Math.max(xCross, 1e-12), 1e-12);
+      const ki = Math.max(kiApp / factor, 1e-12);
+      return applyOverrides(
+        EQUATION_CATALOG.morrison_tight_binding!.parameters,
+        [v0, et, ki, sub, km],
+        ov,
+      );
+    },
+    multiStartSeeds: (_x, _y, base) => [
+      [base[0]!, base[1]!, base[2]! * 0.1, base[3]!, base[4]!],
+      [base[0]!, base[1]!, base[2]! * 0.5, base[3]!, base[4]!],
+      base.slice(),
+      [base[0]!, base[1]!, base[2]! * 3.0, base[3]!, base[4]!],
+      [base[0]!, base[1]!, base[2]! * 10.0, base[3]!, base[4]!],
+    ],
+    derivedParameters: (p) => {
+      const kiApp = p.Ki! * (1 + p.S! / p.Km!);
+      return {
+        KiApp: kiApp,
+        IC50: 0.5 * p.Et! + kiApp,
+      };
+    },
   },
 
   // ==================== 3. RECEPTOR BINDING ====================
@@ -1534,27 +1652,113 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       { name: 'Plateau', description: 'Asymptotic Y value at infinite X' },
       { name: 'K', description: 'Rate constant (1/X)', defaultMin: 1e-15, positive: true },
     ],
-    evaluate: (x, p) => p[0]! + (p[1]! - p[0]!) * (1 - safeExp(-p[2]! * x)),
+    evaluate: (x, p) => {
+      const kx = p[2]! * x;
+      // Avoid catastrophic cancellation in Y0 + (Plateau - Y0) * (1 - exp(-kx)) when kx >> 1
+      if (kx > 0.5) {
+        return p[1]! + (p[0]! - p[1]!) * safeExp(-kx);
+      }
+      const oneMinusE = kx >= -700 ? -Math.expm1(-kx) : 1 - safeExp(-kx);
+      return p[0]! + (p[1]! - p[0]!) * oneMinusE;
+    },
     jacobian: (x, p, out) => {
-      const e = safeExp(-p[2]! * x);
+      const kx = p[2]! * x;
+      const e = safeExp(-kx);
       out[0] = e;
-      out[1] = 1 - e;
+      out[1] = kx >= -700 && kx <= 0.5 ? -Math.expm1(-kx) : 1 - e;
       out[2] = (p[1]! - p[0]!) * x * e;
     },
     initialGuess: (x, y, ov) => {
       const s = summarizeXY(x, y);
-      const k = Math.max(estimateDecayK(s, s.yLowX, s.yHighX), 1e-8);
+      const k0 = Math.max(estimateDecayK(s, s.yLowX, s.yHighX), 1e-8);
+      // Variable projection (Golub-Pereyra) over shifted u_i = exp(-K * (x_i - xMin)):
+      // for any K > 0, Y = Plateau + A * u_i is exact 2-parameter linear OLS, making the
+      // initial guess invariant to arbitrary X offsets (e.g. X + 100) before back-projecting Y0.
+      const evalProfileK = (kCand: number): { ss: number; plateau: number; amp: number } => {
+        const u = new Array<number>(s.xs.length);
+        for (let i = 0; i < s.xs.length; i++) {
+          u[i] = safeExp(-kCand * (s.xs[i]! - s.xMin));
+        }
+        const ols = estimateLinearOLS(u, s.ys);
+        let ss = 0;
+        for (let i = 0; i < s.xs.length; i++) {
+          const r = s.ys[i]! - (ols.intercept + ols.slope * u[i]!);
+          ss += r * r;
+        }
+        return { ss, plateau: ols.intercept, amp: ols.slope };
+      };
+
+      let bestK = k0;
+      let bestProf = evalProfileK(k0);
+      if (s.xs.length >= 3) {
+        const mults = [0.05, 0.15, 0.35, 0.7, 1.0, 1.4, 2.5, 5.0, 10.0];
+        for (const m of mults) {
+          const kc = Math.max(k0 * m, 1e-12);
+          const prof = evalProfileK(kc);
+          if (Number.isFinite(prof.ss) && prof.ss < bestProf.ss) {
+            bestProf = prof;
+            bestK = kc;
+          }
+        }
+        // Golden-section polish in log(K) around the grid winner
+        let lo = Math.log(bestK) - Math.LN2;
+        let hi = Math.log(bestK) + Math.LN2;
+        const phi = 0.6180339887498949;
+        let c = hi - phi * (hi - lo);
+        let d = lo + phi * (hi - lo);
+        let fc = evalProfileK(Math.exp(c));
+        let fd = evalProfileK(Math.exp(d));
+        for (let iter = 0; iter < 14; iter++) {
+          if (fc.ss < fd.ss) {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - phi * (hi - lo);
+            fc = evalProfileK(Math.exp(c));
+          } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + phi * (hi - lo);
+            fd = evalProfileK(Math.exp(d));
+          }
+        }
+        const polishK = Math.exp(0.5 * (lo + hi));
+        const polishProf = evalProfileK(polishK);
+        if (Number.isFinite(polishProf.ss) && polishProf.ss < bestProf.ss) {
+          bestProf = polishProf;
+          bestK = polishK;
+        }
+      }
+
+      const plateau = Number.isFinite(bestProf.plateau) ? bestProf.plateau : s.yHighX;
+      const amp = Number.isFinite(bestProf.amp) ? bestProf.amp : s.yLowX - plateau;
+      const backExp = safeExp(Math.max(-600, Math.min(600, bestK * s.xMin)));
+      const y0 = plateau + amp * backExp;
       return applyOverrides(
         EQUATION_CATALOG.one_phase_association!.parameters,
-        [s.yLowX, s.yHighX, k],
+        [y0, plateau, bestK],
         ov,
       );
     },
-    multiStartSeeds: (_x, _y, base) => [
-      [base[0]!, base[1]!, base[2]! * 0.2],
-      [base[0]!, base[1]!, base[2]!],
-      [base[0]!, base[1]!, base[2]! * 4.0],
-    ],
+    multiStartSeeds: (x, y, base) => {
+      const s = summarizeXY(x, y);
+      const plateau = base[1]!;
+      const yAtMin =
+        base[2]! * s.xMin > 0.5
+          ? plateau + (base[0]! - plateau) * safeExp(-base[2]! * s.xMin)
+          : base[0]! + (plateau - base[0]!) * (1 - safeExp(-base[2]! * s.xMin));
+      const anchorY = Number.isFinite(yAtMin) ? yAtMin : s.yLowX;
+      const makeSeed = (mult: number): number[] => {
+        const kSeed = Math.max(base[2]! * mult, 1e-12);
+        const y0Seed =
+          Math.abs(s.xMin) > 1e-9
+            ? plateau + (anchorY - plateau) * safeExp(Math.max(-600, Math.min(600, kSeed * s.xMin)))
+            : base[0]!;
+        return [y0Seed, plateau, kSeed];
+      };
+      return [makeSeed(0.2), base.slice(), makeSeed(4.0)];
+    },
     derivedParameters: (p) => ({
       Span: p.Plateau! - p.Y0!,
       HalfTime: Math.LN2 / p.K!,
@@ -1710,36 +1914,116 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
     formula: 'Y = YM * Y0 / ((YM - Y0) * exp(-k * X) + Y0)',
     parameters: [
       { name: 'YM', description: 'Maximum population (carrying capacity)', defaultMin: 1e-12, positive: true },
-      { name: 'Y0', description: 'Starting population at X = 0', defaultMin: 1e-15, positive: true },
+      { name: 'Y0', description: 'Starting population at X = 0', defaultMin: 1e-250, positive: true },
       { name: 'k', description: 'Growth rate constant', defaultMin: 1e-15, positive: true },
     ],
     evaluate: (x, p) => {
       const ym = p[0]!;
       const y0 = p[1]!;
       const k = p[2]!;
+      if (y0 > 0 && ym > y0) {
+        return ym * sigmoid(k * x - Math.log((ym - y0) / y0));
+      }
+      if (y0 === ym) return ym;
       return (ym * y0) / ((ym - y0) * safeExp(-k * x) + y0);
+    },
+    jacobian: (x, p, out) => {
+      const ym = p[0]!;
+      const y0 = p[1]!;
+      const k = p[2]!;
+      if (y0 > 0 && ym > y0) {
+        const t = k * x - Math.log((ym - y0) / y0);
+        const prob = sigmoid(t);
+        const q = sigmoid(-t);
+        const ymMinusY0 = ym - y0;
+        out[0] = prob * (prob - (q * y0) / ymMinusY0);
+        out[1] = (ym * ym * prob * q) / (y0 * ymMinusY0);
+        out[2] = ym * prob * q * x;
+        return;
+      }
+      const e = safeExp(-k * x);
+      const d = (ym - y0) * e + y0;
+      const d2 = d * d;
+      out[0] = (y0 * y0 * (1 - e)) / d2;
+      out[1] = (ym * ym * e) / d2;
+      out[2] = (ym * y0 * (ym - y0) * x * e) / d2;
     },
     initialGuess: (x, y, ov) => {
       const s = summarizeXY(x, y);
-      const ym = Math.max(s.yMax * 1.05, 1e-3);
-      const y0 = Math.max(Math.min(s.yLowX, ym * 0.5), ym * 0.01);
-      const { xCross, localSlope } = interpolateXAtY(s, 0.5 * ym);
-      const rawK = (4 * localSlope) / ym;
-      const k =
-        rawK > 1e-6 && Number.isFinite(rawK)
-          ? rawK
-          : Math.log(Math.max((ym - y0) / y0, 2)) / Math.max(xCross - s.xMin, 0.25 * s.xSpan);
+      const estimateForYM = (ymCand: number): [number, number, number] => {
+        const xsFit: number[] = [];
+        const logits: number[] = [];
+        for (let i = 0; i < s.xs.length; i++) {
+          const yi = s.ys[i]!;
+          if (yi > 0 && yi < 0.999 * ymCand) {
+            xsFit.push(s.xs[i]!);
+            logits.push(Math.log(yi / (ymCand - yi)));
+          }
+        }
+        if (xsFit.length >= 2) {
+          const ols = estimateLinearOLS(xsFit, logits);
+          if (ols.slope > 1e-8 && Number.isFinite(ols.intercept)) {
+            const y0Est = Math.max(1e-250, Math.min(ymCand * 0.999, ymCand * sigmoid(ols.intercept)));
+            return [ymCand, y0Est, ols.slope];
+          }
+        }
+        const { xCross, localSlope } = interpolateXAtY(s, 0.5 * ymCand);
+        const rawK = (4 * localSlope) / ymCand;
+        const kEst =
+          rawK > 1e-6 && Number.isFinite(rawK)
+            ? rawK
+            : Math.max(2 / Math.max(s.xSpan, 1e-6), 1e-5);
+        const y0Est = Math.max(1e-250, Math.min(ymCand * 0.999, ymCand * sigmoid(-kEst * xCross)));
+        return [ymCand, y0Est, kEst];
+      };
+      const ym = Math.max(s.yMax * 1.15, 1e-3);
       return applyOverrides(
         EQUATION_CATALOG.logistic_growth!.parameters,
-        [ym, y0, Math.max(k, 1e-5)],
+        estimateForYM(ym),
         ov,
       );
     },
-    multiStartSeeds: (_x, _y, base) => [
-      [base[0]!, base[1]!, base[2]! * 0.3],
-      base.slice(),
-      [base[0]! * 1.1, base[1]! * 0.5, base[2]! * 2.5],
-    ],
+    multiStartSeeds: (x, y, base) => {
+      const s = summarizeXY(x, y);
+      const buildSeed = (ymCand: number): number[] => {
+        const xsFit: number[] = [];
+        const logits: number[] = [];
+        for (let i = 0; i < s.xs.length; i++) {
+          const yi = s.ys[i]!;
+          if (yi > 0 && yi < 0.999 * ymCand) {
+            xsFit.push(s.xs[i]!);
+            logits.push(Math.log(yi / (ymCand - yi)));
+          }
+        }
+        if (xsFit.length >= 2) {
+          const ols = estimateLinearOLS(xsFit, logits);
+          if (ols.slope > 1e-8 && Number.isFinite(ols.intercept)) {
+            const y0Est = Math.max(1e-250, Math.min(ymCand * 0.999, ymCand * sigmoid(ols.intercept)));
+            return [ymCand, y0Est, ols.slope];
+          }
+        }
+        const { xCross } = interpolateXAtY(s, 0.5 * ymCand);
+        const kEst = Math.max(base[2]!, 1e-5);
+        const y0Est = Math.max(1e-250, Math.min(ymCand * 0.999, ymCand * sigmoid(-kEst * xCross)));
+        return [ymCand, y0Est, kEst];
+      };
+      return [
+        base.slice(),
+        buildSeed(Math.max(s.yMax * 1.05, 1e-3)),
+        buildSeed(Math.max(s.yMax * 1.6, 1e-3)),
+        buildSeed(Math.max(s.yMax * 3.0, 1e-3)),
+      ];
+    },
+    derivedParameters: (p) => {
+      const ym = p.YM!;
+      const y0 = p.Y0!;
+      const k = p.k!;
+      return {
+        doublingTime: k > 0 ? Math.LN2 / k : Number.NaN,
+        inflectionX: ym > y0 && y0 > 0 && k > 0 ? Math.log((ym - y0) / y0) / k : Number.NaN,
+        maxGrowthRate: ym > 0 && k > 0 ? (k * ym) / 4 : Number.NaN,
+      };
+    },
   },
   {
     id: 'gompertz_growth',
@@ -1748,7 +2032,7 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
     formula: 'Y = YM * (Y0 / YM)^exp(-k * X)',
     parameters: [
       { name: 'YM', description: 'Maximum asymptotic population', defaultMin: 1e-12, positive: true },
-      { name: 'Y0', description: 'Starting population at X = 0', defaultMin: 1e-15, positive: true },
+      { name: 'Y0', description: 'Starting population at X = 0', defaultMin: 1e-250, positive: true },
       { name: 'k', description: 'Growth rate constant', defaultMin: 1e-15, positive: true },
     ],
     evaluate: (x, p) => {
@@ -1758,22 +2042,239 @@ const EQUATIONS_LIST: readonly EquationDefinition[] = [
       if (!(ym > 0) || !(y0 > 0)) return Number.NaN;
       return ym * safeExp(Math.log(y0 / ym) * safeExp(-k * x));
     },
+    jacobian: (x, p, out) => {
+      const ym = p[0]!;
+      const y0 = p[1]!;
+      const k = p[2]!;
+      if (!(ym > 0) || !(y0 > 0)) {
+        out[0] = Number.NaN;
+        out[1] = Number.NaN;
+        out[2] = Number.NaN;
+        return;
+      }
+      const kx = k * x;
+      const e = safeExp(-kx);
+      const logRatio = Math.log(y0 / ym);
+      const expTerm = safeExp(logRatio * e);
+      const yVal = ym * expTerm;
+      const oneMinusE = kx >= -700 && kx <= 0.5 ? -Math.expm1(-kx) : 1 - e;
+      out[0] = expTerm * oneMinusE;
+      out[1] = (yVal * e) / y0;
+      out[2] = -yVal * logRatio * x * e;
+    },
     initialGuess: (x, y, ov) => {
       const s = summarizeXY(x, y);
-      const ym = Math.max(s.yMax * 1.05, 1e-3);
-      const y0 = Math.max(Math.min(s.yLowX, ym * 0.5), ym * 0.01);
-      const k = 2 / Math.max(s.xSpan, 1e-6);
+      const y0Min = 1e-250;
+      const estimateForYM = (ymCand: number): [number, number, number] => {
+        const xsFit: number[] = [];
+        const ws: number[] = [];
+        for (let i = 0; i < s.xs.length; i++) {
+          const yi = s.ys[i]!;
+          if (yi > 0 && yi < 0.999 * ymCand) {
+            const inner = Math.log(ymCand / yi);
+            if (inner > 0) {
+              xsFit.push(s.xs[i]!);
+              ws.push(Math.log(inner));
+            }
+          }
+        }
+        const bMax = Math.log(ymCand / y0Min);
+        if (xsFit.length >= 2) {
+          const ols = estimateLinearOLS(xsFit, ws);
+          const kRaw = -ols.slope;
+          if (kRaw > 1e-8 && Number.isFinite(ols.intercept)) {
+            if (ols.intercept <= Math.log(bMax)) {
+              const b = Math.exp(ols.intercept);
+              const y0Est = Math.max(y0Min, Math.min(ymCand * 0.999, ymCand * safeExp(-b)));
+              return [ymCand, y0Est, kRaw];
+            }
+            // Offset-X regime where exact Y0(0) underflows Float64: anchor Y0 near y0Min
+            // and solve k so the curve passes directly through the data centroid.
+            let xMean = 0;
+            let wMean = 0;
+            for (let i = 0; i < xsFit.length; i++) {
+              xMean += xsFit[i]!;
+              wMean += ws[i]!;
+            }
+            xMean /= xsFit.length;
+            wMean /= ws.length;
+            const kAdj =
+              xMean > 1e-9
+                ? Math.max(1e-8, (Math.log(bMax) - wMean) / xMean)
+                : kRaw;
+            return [ymCand, y0Min * 10, kAdj];
+          }
+        }
+        const kFallback = 2 / Math.max(s.xSpan, 1e-6);
+        const y0Fallback = Math.max(Math.min(s.yLowX, ymCand * 0.5), ymCand * 0.01);
+        return [ymCand, y0Fallback, kFallback];
+      };
+      const ym = Math.max(s.yMax * 1.25, 1e-3);
       return applyOverrides(
         EQUATION_CATALOG.gompertz_growth!.parameters,
-        [ym, y0, k],
+        estimateForYM(ym),
         ov,
       );
     },
-    multiStartSeeds: (_x, _y, base) => [
-      [base[0]!, base[1]!, base[2]! * 0.3],
-      base.slice(),
-      [base[0]! * 1.1, base[1]! * 0.5, base[2]! * 3.0],
+    multiStartSeeds: (x, y, base) => {
+      const s = summarizeXY(x, y);
+      const y0Min = 1e-250;
+      const buildSeed = (ymCand: number): number[] => {
+        const xsFit: number[] = [];
+        const ws: number[] = [];
+        for (let i = 0; i < s.xs.length; i++) {
+          const yi = s.ys[i]!;
+          if (yi > 0 && yi < 0.999 * ymCand) {
+            const inner = Math.log(ymCand / yi);
+            if (inner > 0) {
+              xsFit.push(s.xs[i]!);
+              ws.push(Math.log(inner));
+            }
+          }
+        }
+        const bMax = Math.log(ymCand / y0Min);
+        if (xsFit.length >= 2) {
+          const ols = estimateLinearOLS(xsFit, ws);
+          const kRaw = -ols.slope;
+          if (kRaw > 1e-8 && Number.isFinite(ols.intercept)) {
+            if (ols.intercept <= Math.log(bMax)) {
+              const b = Math.exp(ols.intercept);
+              const y0Est = Math.max(y0Min, Math.min(ymCand * 0.999, ymCand * safeExp(-b)));
+              return [ymCand, y0Est, kRaw];
+            }
+            let xMean = 0;
+            let wMean = 0;
+            for (let i = 0; i < xsFit.length; i++) {
+              xMean += xsFit[i]!;
+              wMean += ws[i]!;
+            }
+            xMean /= xsFit.length;
+            wMean /= ws.length;
+            const kAdj =
+              xMean > 1e-9
+                ? Math.max(1e-8, (Math.log(bMax) - wMean) / xMean)
+                : kRaw;
+            return [ymCand, y0Min * 10, kAdj];
+          }
+        }
+        return [ymCand, base[1]!, base[2]!];
+      };
+      return [
+        base.slice(),
+        buildSeed(Math.max(s.yMax * 1.08, 1e-3)),
+        buildSeed(Math.max(s.yMax * 2.5, 1e-3)),
+        buildSeed(Math.max(s.yMax * 10.0, 1e-3)),
+        buildSeed(Math.max(s.yMax * 100.0, 1e-3)),
+      ];
+    },
+    derivedParameters: (p) => {
+      const ym = p.YM!;
+      const y0 = p.Y0!;
+      const k = p.k!;
+      return {
+        doublingTime: k > 0 ? Math.LN2 / k : Number.NaN,
+        inflectionX: ym > y0 && y0 > 0 && k > 0 ? Math.log(Math.log(ym / y0)) / k : Number.NaN,
+        maxGrowthRate: ym > 0 && k > 0 ? (k * ym) / Math.E : Number.NaN,
+      };
+    },
+  },
+  {
+    id: 'richards_growth',
+    name: 'Richards generalized logistic growth',
+    category: 'exponential_growth',
+    formula: 'Y = YM / (1 + exp(-k * (X - Xmid)))^(1 / nu)',
+    parameters: [
+      { name: 'YM', description: 'Maximum population (carrying capacity)', defaultMin: 1e-12, positive: true },
+      { name: 'Xmid', description: 'Location parameter (equals inflection X when nu = 1)' },
+      { name: 'k', description: 'Growth rate constant', defaultMin: 1e-15, positive: true },
+      { name: 'nu', description: 'Asymmetry shape parameter (1 = logistic, -> 0+ = Gompertz)', defaultMin: 1e-4, positive: true },
     ],
+    evaluate: (x, p) => {
+      const ym = p[0]!;
+      const xmid = p[1]!;
+      const k = p[2]!;
+      const nu = p[3]!;
+      if (!(ym > 0) || !(nu > 0)) return Number.NaN;
+      const t = -k * (x - xmid);
+      return ym * safeExp(-log1pExp(t) / nu);
+    },
+    jacobian: (x, p, out) => {
+      const ym = p[0]!;
+      const xmid = p[1]!;
+      const k = p[2]!;
+      const nu = p[3]!;
+      if (!(ym > 0) || !(nu > 0)) {
+        out[0] = Number.NaN;
+        out[1] = Number.NaN;
+        out[2] = Number.NaN;
+        out[3] = Number.NaN;
+        return;
+      }
+      const t = -k * (x - xmid);
+      const l1p = log1pExp(t);
+      const expTerm = safeExp(-l1p / nu);
+      const yVal = ym * expTerm;
+      const prob = sigmoid(t);
+      out[0] = expTerm;
+      out[1] = -(yVal * k * prob) / nu;
+      out[2] = (yVal * (x - xmid) * prob) / nu;
+      out[3] = (yVal * l1p) / (nu * nu);
+    },
+    initialGuess: (x, y, ov) => {
+      const s = summarizeXY(x, y);
+      const ym = Math.max(s.yMax * 1.08, 1e-3);
+      const xsFit: number[] = [];
+      const logits: number[] = [];
+      for (let i = 0; i < s.xs.length; i++) {
+        const yi = s.ys[i]!;
+        if (yi > 0 && yi < 0.999 * ym) {
+          xsFit.push(s.xs[i]!);
+          logits.push(Math.log(yi / (ym - yi)));
+        }
+      }
+      let k = Math.max(2 / Math.max(s.xSpan, 1e-6), 1e-5);
+      let xmid = s.xMedian;
+      if (xsFit.length >= 2) {
+        const ols = estimateLinearOLS(xsFit, logits);
+        if (ols.slope > 1e-8 && Number.isFinite(ols.intercept)) {
+          k = ols.slope;
+          xmid = -ols.intercept / ols.slope;
+        }
+      } else {
+        const { xCross, localSlope } = interpolateXAtY(s, 0.5 * ym);
+        xmid = xCross;
+        const rawK = (4 * localSlope) / ym;
+        if (rawK > 1e-6 && Number.isFinite(rawK)) k = rawK;
+      }
+      return applyOverrides(
+        EQUATION_CATALOG.richards_growth!.parameters,
+        [ym, xmid, k, 1.0],
+        ov,
+      );
+    },
+    multiStartSeeds: (x, y, base) => {
+      const s = summarizeXY(x, y);
+      const seeds: number[][] = [base.slice()];
+      for (const ymMult of [1.05, 1.3]) {
+        const ym = Math.max(s.yMax * ymMult, 1e-3);
+        for (const nu of [0.35, 1.0, 2.5]) {
+          seeds.push([ym, base[1]!, base[2]!, nu]);
+        }
+      }
+      return seeds;
+    },
+    derivedParameters: (p) => {
+      const ym = p.YM!;
+      const xmid = p.Xmid!;
+      const k = p.k!;
+      const nu = p.nu!;
+      const valid = ym > 0 && k > 0 && nu > 0;
+      return {
+        doublingTime: k > 0 ? Math.LN2 / k : Number.NaN,
+        inflectionX: valid ? xmid - Math.log(nu) / k : Number.NaN,
+        maxGrowthRate: valid ? (k * ym) / Math.pow(1 + nu, 1 + 1 / nu) : Number.NaN,
+      };
+    },
   },
 
   // ==================== 5. PEAKS ====================
@@ -1983,6 +2484,7 @@ export const EQUATION_ALIASES: Readonly<Record<string, string>> = Object.freeze(
   mm: 'michaelis_menten',
   hill: 'allosteric_sigmoidal',
   kcat: 'kcat_enzyme',
+  morrison: 'morrison_tight_binding',
   one_site_specific: 'binding_one_site_specific',
   one_site_total: 'binding_one_site_total',
   two_site_specific: 'binding_two_site_specific',
@@ -1995,6 +2497,7 @@ export const EQUATION_ALIASES: Readonly<Record<string, string>> = Object.freeze(
   exp_growth: 'exponential_growth',
   logistic: 'logistic_growth',
   gompertz: 'gompertz_growth',
+  richards: 'richards_growth',
   gaussian: 'gaussian_peak',
   lorentzian: 'lorentzian_peak',
   linear: 'simple_linear',
@@ -2062,6 +2565,17 @@ export function createCustomEquation(spec: CustomEquationSpec): EquationDefiniti
   }
   indep = indep ?? 'x';
   const indepVars = indep === 'x' || indep === 'X' ? ['x', 'X'] : [indep];
+  const hasIndep = indepVars.some((v) => parsed.identifiers.includes(v));
+  const explicitParams = new Set(spec.parameterOrder ?? []);
+  const indexedPredictors = parsed.identifiers.filter(
+    (id) => /^[xX]\d+$/.test(id) && !indepVars.includes(id) && !explicitParams.has(id),
+  );
+  if (!hasIndep && indexedPredictors.length > 0) {
+    throw new CustomExpressionError(
+      `Unsupported multi-predictor variable(s) (${indexedPredictors.join(', ')}): custom equations support a single independent variable "${indep}", which was not found in the expression`,
+      0,
+    );
+  }
   const discovered = extractParameterNames(parsed, indepVars);
   const paramNames =
     spec.parameterOrder && spec.parameterOrder.length > 0

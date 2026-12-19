@@ -367,7 +367,22 @@ export function qr(a: Matrix): QrResult {
   const m = a.rows;
   const n = a.cols;
   const k = Math.min(m, n);
-  const Rfull = new Float64Array(a.data);
+  let maxAbs = 0;
+  for (let i = 0; i < a.data.length; i++) {
+    const av = Math.abs(a.data[i]!);
+    if (av > maxAbs) maxAbs = av;
+  }
+  if (maxAbs === 0) {
+    const Q = matZeros(m, k);
+    for (let i = 0; i < k; i++) Q.data[i * k + i] = 1;
+    return { Q, R: matZeros(k, n) };
+  }
+  const scaleFactor = Number.isFinite(maxAbs) ? maxAbs : 1;
+  const invScale = 1 / scaleFactor;
+  const Rfull = new Float64Array(a.data.length);
+  for (let i = 0; i < a.data.length; i++) {
+    Rfull[i] = a.data[i]! * invScale;
+  }
   const taus = new Float64Array(k);
   const vs: Float64Array[] = new Array(k);
 
@@ -418,11 +433,11 @@ export function qr(a: Matrix): QrResult {
     }
   }
 
-  // Extract thin R (k x n)
+  // Extract thin R (k x n) and restore original scale
   const R = matZeros(k, n);
   for (let i = 0; i < k; i++) {
     for (let j = i; j < n; j++) {
-      R.data[i * n + j] = Rfull[i * n + j]!;
+      R.data[i * n + j] = Rfull[i * n + j]! * scaleFactor;
     }
   }
 
@@ -465,13 +480,28 @@ export function qrPivoted(a: Matrix, tol?: number): QrPivotedResult {
   const m = a.rows;
   const n = a.cols;
   const k = Math.min(m, n);
-  const Rfull = new Float64Array(a.data);
+  let maxAbs = 0;
+  for (let i = 0; i < a.data.length; i++) {
+    const av = Math.abs(a.data[i]!);
+    if (av > maxAbs) maxAbs = av;
+  }
   const pivot = new Int32Array(n);
+  for (let j = 0; j < n; j++) pivot[j] = j;
+  if (maxAbs === 0) {
+    const Q = matZeros(m, k);
+    for (let i = 0; i < k; i++) Q.data[i * k + i] = 1;
+    return { Q, R: matZeros(k, n), pivot, rank: 0 };
+  }
+  const scaleFactor = Number.isFinite(maxAbs) ? maxAbs : 1;
+  const invScale = 1 / scaleFactor;
+  const Rfull = new Float64Array(a.data.length);
+  for (let i = 0; i < a.data.length; i++) {
+    Rfull[i] = a.data[i]! * invScale;
+  }
   const colNormSq = new Float64Array(n);
   const origNormSq = new Float64Array(n);
 
   for (let j = 0; j < n; j++) {
-    pivot[j] = j;
     let s = 0;
     for (let i = 0; i < m; i++) {
       const val = Rfull[i * n + j]!;
@@ -578,7 +608,7 @@ export function qrPivoted(a: Matrix, tol?: number): QrPivotedResult {
   const R = matZeros(k, n);
   for (let i = 0; i < k; i++) {
     for (let j = i; j < n; j++) {
-      R.data[i * n + j] = Rfull[i * n + j]!;
+      R.data[i * n + j] = Rfull[i * n + j]! * scaleFactor;
     }
   }
 
@@ -819,8 +849,23 @@ export interface SvdResult {
 function oneSidedJacobiSvdSquare(a: Matrix, maxSweeps = 80): SvdResult {
   const m = a.rows;
   const n = a.cols; // m >= n
-  const W = matClone(a);
+  let maxAbs = 0;
+  for (let i = 0; i < a.data.length; i++) {
+    const av = Math.abs(a.data[i]!);
+    if (av > maxAbs) maxAbs = av;
+  }
+  if (maxAbs === 0) {
+    const U = matZeros(m, n);
+    for (let i = 0; i < n; i++) U.data[i * n + i] = 1;
+    return { U, S: new Float64Array(n), V: matIdentity(n), rank: 0 };
+  }
+  const scaleFactor = Number.isFinite(maxAbs) ? maxAbs : 1;
+  const invScale = 1 / scaleFactor;
+  const W = matZeros(m, n);
   const wd = W.data;
+  for (let i = 0; i < a.data.length; i++) {
+    wd[i] = a.data[i]! * invScale;
+  }
   const V = matIdentity(n);
   const vd = V.data;
 
@@ -894,7 +939,7 @@ function oneSidedJacobiSvdSquare(a: Matrix, maxSweeps = 80): SvdResult {
   for (let col = 0; col < n; col++) {
     const src = order[col]!;
     const sv = sigmas[src]!;
-    S[col] = sv;
+    S[col] = sv * scaleFactor;
     if (sv > tol) rank++;
     for (let i = 0; i < n; i++) {
       Vsorted.data[i * n + col] = vd[i * n + src]!;
@@ -985,9 +1030,25 @@ export function pseudoInverse(a: Matrix, tol?: number): Matrix {
 // General Square Linear System Solver (LU with Partial Pivoting) & Inverse
 // ============================================================================
 
+function matrixInfNorm(a: Matrix): number {
+  const m = a.rows;
+  const n = a.cols;
+  let normInf = 0;
+  for (let i = 0; i < m; i++) {
+    let rowSum = 0;
+    const rowOff = i * n;
+    for (let j = 0; j < n; j++) {
+      rowSum += Math.abs(a.data[rowOff + j]!);
+    }
+    if (rowSum > normInf) normInf = rowSum;
+  }
+  return normInf;
+}
+
 /**
  * Solves square linear system A x = b using LU decomposition with partial pivoting.
- * Falls back to SVD pseudoinverse if A is numerically singular.
+ * Uses relative pivot tolerance scaled by matrix infinity norm; falls back to SVD
+ * pseudoinverse if A is numerically singular or rank-deficient.
  */
 export function solveLinearSystem(a: Matrix, b: ArrayLike<number>): Float64Array {
   if (a.rows !== a.cols || a.rows !== b.length) {
@@ -995,6 +1056,10 @@ export function solveLinearSystem(a: Matrix, b: ArrayLike<number>): Float64Array
   }
   const n = a.rows;
   if (n === 0) return new Float64Array(0);
+
+  const normInf = matrixInfNorm(a);
+  if (normInf === 0) return new Float64Array(n);
+  const pivotTol = n * EPS * normInf;
 
   const LU = new Float64Array(a.data);
   const rhs = new Float64Array(n);
@@ -1010,8 +1075,8 @@ export function solveLinearSystem(a: Matrix, b: ArrayLike<number>): Float64Array
         pivotRow = i;
       }
     }
-    if (maxVal <= 1e-15) {
-      // Singular or near-singular fallback via SVD
+    if (!Number.isFinite(maxVal) || maxVal <= pivotTol) {
+      // Singular or rank-deficient fallback via SVD
       return matVecMul(pseudoInverse(a), b);
     }
     if (pivotRow !== k) {
@@ -1052,13 +1117,71 @@ export function invertMatrix(a: Matrix): Matrix {
     throw new Error('invertMatrix requires a square matrix');
   }
   const n = a.rows;
+  if (n === 0) return matZeros(0, 0);
+
+  const normInf = matrixInfNorm(a);
+  if (normInf === 0) return matZeros(n, n);
+  const pivotTol = n * EPS * normInf;
+
+  const LU = new Float64Array(a.data);
+  const perm = new Int32Array(n);
+  for (let i = 0; i < n; i++) perm[i] = i;
+
+  for (let k = 0; k < n; k++) {
+    let pivotRow = k;
+    let maxVal = Math.abs(LU[k * n + k]!);
+    for (let i = k + 1; i < n; i++) {
+      const v = Math.abs(LU[i * n + k]!);
+      if (v > maxVal) {
+        maxVal = v;
+        pivotRow = i;
+      }
+    }
+    if (!Number.isFinite(maxVal) || maxVal <= pivotTol) {
+      return pseudoInverse(a);
+    }
+    if (pivotRow !== k) {
+      for (let j = 0; j < n; j++) {
+        const tmp = LU[k * n + j]!;
+        LU[k * n + j] = LU[pivotRow * n + j]!;
+        LU[pivotRow * n + j] = tmp;
+      }
+      const tmpP = perm[k]!;
+      perm[k] = perm[pivotRow]!;
+      perm[pivotRow] = tmpP;
+    }
+
+    const diag = LU[k * n + k]!;
+    for (let i = k + 1; i < n; i++) {
+      const factor = LU[i * n + k]! / diag;
+      LU[i * n + k] = factor;
+      for (let j = k + 1; j < n; j++) {
+        LU[i * n + j] = LU[i * n + j]! - factor * LU[k * n + j]!;
+      }
+    }
+  }
+
   const inv = matZeros(n, n);
-  const e = new Float64Array(n);
-  for (let j = 0; j < n; j++) {
-    e[j] = 1;
-    const col = solveLinearSystem(a, e);
-    e[j] = 0;
-    for (let i = 0; i < n; i++) inv.data[i * n + j] = col[i]!;
+  const y = new Float64Array(n);
+  const x = new Float64Array(n);
+  for (let col = 0; col < n; col++) {
+    for (let i = 0; i < n; i++) {
+      let sum = perm[i] === col ? 1 : 0;
+      for (let j = 0; j < i; j++) {
+        sum -= LU[i * n + j]! * y[j]!;
+      }
+      y[i] = sum;
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      let sum = y[i]!;
+      for (let j = i + 1; j < n; j++) {
+        sum -= LU[i * n + j]! * x[j]!;
+      }
+      x[i] = sum / LU[i * n + i]!;
+    }
+    for (let i = 0; i < n; i++) {
+      inv.data[i * n + col] = x[i]!;
+    }
   }
   return inv;
 }

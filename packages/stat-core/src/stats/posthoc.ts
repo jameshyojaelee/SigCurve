@@ -206,8 +206,12 @@ export function adjustBenjaminiKriegerYekutieli(
   const m0Hat = m - r1;
 
   if (m0Hat === 0) {
+    // Per BKY (2006) Definition 6 and statsmodels fdr_tsbky: when r1 === m (all hypotheses
+    // rejected in Stage 1 at q' = q/(1+q)), stop after Stage 1 and return q = min(1, bh * (1 + q)).
+    const factor = 1 + q;
     for (const idx of order) {
-      qValues[idx] = 0;
+      const qi = Math.min(1, Math.max(0, bh[idx]! * factor));
+      qValues[idx] = qi;
       discoveries[idx] = true;
     }
   } else {
@@ -347,6 +351,36 @@ function pairSeFromContext(
   return Math.sqrt(msError * (1 / stats[i]!.n + 1 / stats[j]!.n));
 }
 
+function filterPopulatedStats(
+  stats: readonly GroupStatsInput[],
+  ctx?: PostHocOverrideContext,
+): { stats: GroupStatsInput[]; context: PostHocOverrideContext | undefined } {
+  const keptIndices: number[] = [];
+  const kept: GroupStatsInput[] = [];
+  for (let i = 0; i < stats.length; i++) {
+    const s = stats[i]!;
+    if (s.n > 0 && Number.isFinite(s.mean)) {
+      keptIndices.push(i);
+      kept.push(s);
+    }
+  }
+  if (kept.length === stats.length) {
+    return { stats: kept, context: ctx };
+  }
+  if (!ctx) return { stats: kept, context: undefined };
+  const nextCtx: PostHocOverrideContext = { ...ctx };
+  if (ctx.covMatrix) {
+    nextCtx.covMatrix = keptIndices.map((r) =>
+      keptIndices.map((c) => ctx.covMatrix![r]![c]!),
+    );
+  }
+  if (ctx.pairDf) {
+    const origPairDf = ctx.pairDf;
+    nextCtx.pairDf = (a, b) => origPairDf(keptIndices[a]!, keptIndices[b]!);
+  }
+  return { stats: kept, context: nextCtx };
+}
+
 /**
  * Tukey-Kramer HSD post-hoc test using exact Studentized range distribution Q_{k, df}.
  * Matches R's stats::TukeyHSD() to < 1e-9.
@@ -356,22 +390,23 @@ export function tukeyHsd(
   options: { alpha?: number; context?: PostHocOverrideContext } = {},
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
-  const stats: readonly GroupStatsInput[] =
+  const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
       : (groups as readonly GroupStatsInput[]);
+  const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
   const k = stats.length;
-  const { msError, dfError } = pooledErrorFromStats(stats, options.context);
+  const { msError, dfError } = pooledErrorFromStats(stats, effContext);
   const pairs = resolvePairs(stats, 'all_pairs');
-  const slicePrefix = options.context?.sliceLabel ? `${options.context.sliceLabel}:` : '';
+  const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
   const comparisons: PostHocComparison[] = pairs.map(([i, j]) => {
     const gA = stats[i]!;
     const gB = stats[j]!;
     const diff = gA.mean - gB.mean;
-    const seDiff = pairSeFromContext(stats, i, j, msError, options.context);
-    const dfPair = options.context?.pairDf ? options.context.pairDf(i, j) : dfError;
+    const seDiff = pairSeFromContext(stats, i, j, msError, effContext);
+    const dfPair = effContext?.pairDf ? effContext.pairDf(i, j) : dfError;
     const seTukey = seDiff / SQRT_2; // sqrt((MSw / 2) * (1/nA + 1/nB))
     const validPair =
       Number.isFinite(dfPair) &&
@@ -396,7 +431,7 @@ export function tukeyHsd(
       groupAName: gA.name,
       groupBId: gB.id,
       groupBName: gB.name,
-      sliceLabel: options.context?.sliceLabel,
+      sliceLabel: effContext?.sliceLabel,
       meanDiff: diff,
       se: seDiff,
       statistic: q,
@@ -428,14 +463,15 @@ export function dunnettTest(
   options: { alpha?: number; context?: PostHocOverrideContext } = {},
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
-  const stats: readonly GroupStatsInput[] =
+  const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
       : (groups as readonly GroupStatsInput[]);
+  const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
-  const { msError, dfError } = pooledErrorFromStats(stats, options.context);
+  const { msError, dfError } = pooledErrorFromStats(stats, effContext);
   const pairs = resolvePairs(stats, 'vs_control', controlGroupId);
-  const slicePrefix = options.context?.sliceLabel ? `${options.context.sliceLabel}:` : '';
+  const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
   const m = pairs.length;
   const lambdas = new Float64Array(m);
@@ -450,7 +486,7 @@ export function dunnettTest(
   }
 
   const dCritShared =
-    m >= 1 && dfError > 0 && !options.context?.pairDf
+    m >= 1 && dfError > 0 && !effContext?.pairDf
       ? dunnettQuantile(1 - alpha, lambdas, dfError, true)
       : NaN;
 
@@ -458,9 +494,9 @@ export function dunnettTest(
     const gTrt = stats[i]!;
     const gCtrl = stats[ctrlIdx]!;
     const diff = gTrt.mean - gCtrl.mean;
-    const se = pairSeFromContext(stats, i, ctrlIdx, msError, options.context);
-    const dfPair = options.context?.pairDf
-      ? options.context.pairDf(i, ctrlIdx)
+    const se = pairSeFromContext(stats, i, ctrlIdx, msError, effContext);
+    const dfPair = effContext?.pairDf
+      ? effContext.pairDf(i, ctrlIdx)
       : dfError;
     const validPair =
       Number.isFinite(dfPair) &&
@@ -478,7 +514,7 @@ export function dunnettTest(
     const rawP = validPair ? tTwoSidedP(t, dfPair) : NaN;
     const adjP = validPair ? dunnettSf(Math.abs(t), lambdas, dfPair, true) : NaN;
     const dCrit = validPair
-      ? options.context?.pairDf
+      ? effContext?.pairDf
         ? dunnettQuantile(1 - alpha, lambdas, dfPair, true)
         : dCritShared
       : NaN;
@@ -490,7 +526,7 @@ export function dunnettTest(
       groupAName: gTrt.name,
       groupBId: gCtrl.id,
       groupBName: gCtrl.name,
-      sliceLabel: options.context?.sliceLabel,
+      sliceLabel: effContext?.sliceLabel,
       meanDiff: diff,
       se,
       statistic: t,
@@ -522,14 +558,15 @@ export function gamesHowell(
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
   const family = options.family ?? 'all_pairs';
-  const stats: readonly GroupStatsInput[] =
+  const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
       : (groups as readonly GroupStatsInput[]);
+  const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
   const k = stats.length;
   const pairs = resolvePairs(stats, family, options.controlGroupId, options.selectedPairs);
-  const slicePrefix = options.context?.sliceLabel ? `${options.context.sliceLabel}:` : '';
+  const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
   const comparisons: PostHocComparison[] = pairs.map(([i, j]) => {
     const gA = stats[i]!;
@@ -601,14 +638,15 @@ export function dunnettT3(
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
   const family = options.family ?? 'all_pairs';
-  const stats: readonly GroupStatsInput[] =
+  const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
       : (groups as readonly GroupStatsInput[]);
+  const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
   const pairs = resolvePairs(stats, family, options.controlGroupId, options.selectedPairs);
   const m = pairs.length;
-  const slicePrefix = options.context?.sliceLabel ? `${options.context.sliceLabel}:` : '';
+  const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
   const comparisons: PostHocComparison[] = pairs.map(([i, j]) => {
     const gA = stats[i]!;
@@ -689,7 +727,15 @@ export function dunnTest(
   const family = options.family ?? 'all_pairs';
   const adjustment = options.adjustment ?? 'bonferroni';
 
-  const { stats, cleanArrays } = summarizeGroupInputs(groups);
+  const { stats: rawStats, cleanArrays: rawCleanArrays } = summarizeGroupInputs(groups);
+  const stats: GroupStatsInput[] = [];
+  const cleanArrays: Float64Array[] = [];
+  for (let i = 0; i < rawStats.length; i++) {
+    if (rawCleanArrays[i]!.length > 0) {
+      stats.push(rawStats[i]!);
+      cleanArrays.push(rawCleanArrays[i]!);
+    }
+  }
   const k = stats.length;
   let N = 0;
   for (const a of cleanArrays) N += a.length;
@@ -854,7 +900,7 @@ export function dunnFriedmanTest(
  * Pooled-t pairwise comparisons with Bonferroni, Sidak, Holm-Sidak, BH-FDR, or BKY-FDR adjustment.
  */
 function pairwiseTPostHoc(
-  stats: readonly GroupStatsInput[],
+  rawStats: readonly GroupStatsInput[],
   method: 'bonferroni' | 'sidak' | 'holm_sidak' | 'bh_fdr' | 'bky_fdr',
   options: {
     alpha: number;
@@ -865,7 +911,8 @@ function pairwiseTPostHoc(
     context?: PostHocOverrideContext;
   },
 ): PostHocResult {
-  const { msError, dfError } = pooledErrorFromStats(stats, options.context);
+  const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
+  const { msError, dfError } = pooledErrorFromStats(stats, effContext);
   const pairs = resolvePairs(
     stats,
     options.family,
@@ -875,7 +922,7 @@ function pairwiseTPostHoc(
   const m = pairs.length;
   const alpha = options.alpha;
   const fdrQ = options.fdrQ ?? alpha;
-  const slicePrefix = options.context?.sliceLabel ? `${options.context.sliceLabel}:` : '';
+  const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
   const rawPs: number[] = [];
   const meta: Array<{
@@ -889,8 +936,8 @@ function pairwiseTPostHoc(
 
   for (const [i, j] of pairs) {
     const diff = stats[i]!.mean - stats[j]!.mean;
-    const se = pairSeFromContext(stats, i, j, msError, options.context);
-    const dfPair = options.context?.pairDf ? options.context.pairDf(i, j) : dfError;
+    const se = pairSeFromContext(stats, i, j, msError, effContext);
+    const dfPair = effContext?.pairDf ? effContext.pairDf(i, j) : dfError;
     const validPair =
       Number.isFinite(dfPair) &&
       dfPair > 0 &&

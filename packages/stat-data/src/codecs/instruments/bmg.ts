@@ -26,6 +26,7 @@ import {
   parseRfc4180,
   type DecimalSeparator,
 } from '../csv.js';
+import { readXlsxWorkbook, type XlsxCellValue } from '../xlsx.js';
 import {
   decodeInstrumentText,
   groupSampleLabels,
@@ -37,7 +38,9 @@ import {
 } from './types.js';
 
 const BMG_VENDOR_RE =
-  /\b(bmg\s*labtech|clariostar|pherastar|fluostar|spectrostar|nephelo(?:star)?)\b/i;
+  /\b(bmg\s*labtech|bmg(?:[\s\\/_-]+)smart\s*control|clariostar|pherastar|fluostar|spectrostar|nephelo(?:star)?)\b/i;
+const BMG_NON_SIGNAL_MATRIX_RE =
+  /^(?:\d+\.\s*)?(?:standard\s+concentrations?|dilutions?)\b/i;
 const BMG_OVERFLOW_RE = /^(over|ovrflw|overflow|sat(?:urated)?|\*{3,}|>max|n\/?a|nan)$/i;
 const WELL_ROW_RE = /^[A-P]$/;
 
@@ -115,23 +118,35 @@ function isPlateHeaderRow(cells: readonly string[]): string[] | null {
   return cols;
 }
 
-function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
-  if (isZipBytes(input)) return null;
-  const text = decodeInstrumentText(input);
-  if (!text.trim()) return null;
+function xlsxCellToTrimmedStr(v: XlsxCellValue | undefined): string {
+  if (v === null || v === undefined) return '';
+  return String(v).trim();
+}
+
+function extractBmgFromGrid(
+  gridRows: readonly string[][],
+  decimalSep: DecimalSeparator,
+): BmgParsedData | null {
+  // Build compact head text from the first ~50 rows for vendor/MARS header sniffing
+  const headLines: string[] = [];
+  for (let r = 0; r < Math.min(gridRows.length, 60); r++) {
+    const joined = gridRows[r].filter(Boolean).join('\t');
+    if (joined) headLines.push(joined);
+  }
+  const head = headLines.join('\n').slice(0, 3500);
+  if (!head.trim()) return null;
 
   // Exclude competing instrument formats cleanly
   if (
-    /^\s*\[Results\]/m.test(text) ||
-    /^\s*##BLOCKS=/m.test(text) ||
-    /^\s*Read\s+\d+\s*:/im.test(text) ||
-    /^\s*<>\s*[\t,;]\s*1\b/m.test(text) ||
-    (/\bOCR\b/i.test(text) && /\bECAR\b/i.test(text))
+    /^\s*\[Results\]/m.test(head) ||
+    /^\s*##BLOCKS=/m.test(head) ||
+    /^\s*Read\s+\d+\s*:/im.test(head) ||
+    /^\s*<>\s*[\t,;]\s*1\b/m.test(head) ||
+    (/\bOCR\b/i.test(head) && /\bECAR\b/i.test(head))
   ) {
     return null;
   }
 
-  const head = text.slice(0, 2500);
   const hasVendorCue = BMG_VENDOR_RE.test(head);
   let marsHeaderHits = 0;
   if (/^\s*User\s*[:\t,]/im.test(head)) marsHeaderHits++;
@@ -139,36 +154,28 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
   if (/^\s*Test\s+ID\s*[:\t,]/im.test(head)) marsHeaderHits++;
   if (/^\s*Chromatic\s*[:\t,]/im.test(head)) marsHeaderHits++;
   if (/^\s*ID1\s*[:\t,]/im.test(head)) marsHeaderHits++;
-  if (/^\s*Raw\s+Data\b/im.test(head)) marsHeaderHits++;
+  if (/\bRaw\s+Data\b/im.test(head)) marsHeaderHits++;
 
   if (!hasVendorCue && marsHeaderHits < 2) {
     return null;
   }
 
-  const delim = detectCsvDelimiter(text);
-  const rawLines = text.split(/\r\n|\r|\n/);
-  const sampleGrid = rawLines
-    .slice(0, 80)
-    .filter((l) => l.trim() !== '')
-    .map((l) => (parseRfc4180(l, delim)[0] ?? []).map((c) => c.trim()));
-  const decimalSep: DecimalSeparator = detectDecimalSeparator(sampleGrid, delim);
   const metadata: Record<string, string> = {};
   let contentMatrix: BmgMatrixBlock | undefined;
-  const dataMatrices: BmgMatrixBlock[] = [];
+  const allCandidateMatrices: BmgMatrixBlock[] = [];
   let wellTable: { channels: string[]; rows: BmgWellRow[] } | undefined;
 
   let currentSectionTitle = '';
   let i = 0;
-  while (i < rawLines.length) {
-    const line = rawLines[i].trim();
-    if (!line) {
+  while (i < gridRows.length) {
+    const cells = gridRows[i];
+    const nonEmptyCells = cells.filter((c) => c !== '');
+    if (nonEmptyCells.length === 0) {
       i++;
       continue;
     }
 
-    const cells = (parseRfc4180(rawLines[i], delim)[0] ?? []).map((c) => c.trim());
-
-    // 1. Check for Well Table header (`Well`, `Content`, `Raw Data (...)`)
+    // 1a. Check for Vertical Well Table header (`Well`, `Content`, `Raw Data (...)`)
     const wellIdx = cells.findIndex((c) => /^well(?:\s*id|\s*pos(?:ition)?)?$/i.test(c));
     const rawDataIndices = cells
       .map((c, idx) => ({ c, idx }))
@@ -179,8 +186,8 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
       const channels = rawDataIndices.map((x) => x.c);
       const parsedRows: BmgWellRow[] = [];
       i++;
-      while (i < rawLines.length && rawLines[i].trim() !== '') {
-        const rCells = (parseRfc4180(rawLines[i], delim)[0] ?? []).map((c) => c.trim());
+      while (i < gridRows.length && gridRows[i].some((c) => c !== '')) {
+        const rCells = gridRows[i];
         const well = rCells[wellIdx] ?? '';
         if (!/^[A-P]\d{1,2}$/i.test(well)) break;
         const content = contentIdx >= 0 ? (rCells[contentIdx] ?? '').trim() || well : well;
@@ -199,14 +206,55 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
       continue;
     }
 
+    // 1b. Check for Transposed Horizontal Well Table (BMG SMART Control `Table End point`:
+    // Row `Well | A01 | A02 | ...`, followed by `Content | ...` and `Raw Data (...) | ...`)
+    if (wellIdx === 0 && cells.slice(1).filter((c) => /^[A-P]\d{1,2}$/i.test(c)).length >= 2) {
+      const wellCols: Array<{ colIdx: number; well: string }> = [];
+      for (let c = 1; c < cells.length; c++) {
+        if (/^[A-P]\d{1,2}$/i.test(cells[c])) {
+          wellCols.push({ colIdx: c, well: cells[c].toUpperCase() });
+        }
+      }
+      i++;
+      let contentRow: string[] | undefined;
+      const channelRows: Array<{ name: string; cells: string[] }> = [];
+      while (i < gridRows.length && gridRows[i].some((c) => c !== '')) {
+        const rCells = gridRows[i];
+        const label = (rCells[0] ?? '').trim();
+        if (/^(content|group|sample(?:\s*name)?)$/i.test(label)) {
+          contentRow = rCells;
+        } else if (/raw\s*data|blank\s*corrected|absorbance|fluorescence|luminescence|\d{3}\s*nm/i.test(label)) {
+          channelRows.push({ name: label, cells: rCells });
+        }
+        i++;
+      }
+      if (channelRows.length > 0 && wellCols.length > 0) {
+        const channels = channelRows.map((ch) => ch.name);
+        const parsedRows: BmgWellRow[] = wellCols.map(({ colIdx, well }) => {
+          const content = contentRow ? (contentRow[colIdx] ?? '').trim() || well : well;
+          const channelValues = channelRows.map((ch) => {
+            const raw = (ch.cells[colIdx] ?? '').trim();
+            const overflow = raw !== '' && BMG_OVERFLOW_RE.test(raw);
+            const value = overflow ? null : parseLocaleNumber(raw, decimalSep);
+            return { raw, value, overflow };
+          });
+          return { well, content, channelValues };
+        });
+        if (!wellTable) {
+          wellTable = { channels, rows: parsedRows };
+        }
+      }
+      continue;
+    }
+
     // 2. Check for Plate Matrix header (`,1,2,3...`)
     const colLabels = isPlateHeaderRow(cells);
     if (colLabels) {
       i++;
       const rowLabels: string[] = [];
       const rawCells: string[][] = [];
-      while (i < rawLines.length && rawLines[i].trim() !== '') {
-        const rCells = (parseRfc4180(rawLines[i], delim)[0] ?? []).map((c) => c.trim());
+      while (i < gridRows.length && gridRows[i].some((c) => c !== '')) {
+        const rCells = gridRows[i];
         const rLabel = (rCells[0] ?? '').toUpperCase();
         if (!WELL_ROW_RE.test(rLabel)) break;
         rowLabels.push(rLabel);
@@ -215,7 +263,7 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
       }
 
       if (rowLabels.length > 0) {
-        // Distinguish a Content map block (non-numeric labels) from numeric Raw Data matrix
+        // Distinguish a Content / Layout map block (non-numeric labels) from numeric Raw Data matrix
         let numericTokens = 0;
         let nonEmptyTokens = 0;
         for (const r of rawCells) {
@@ -228,11 +276,11 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
           }
         }
         const isContentBlock =
-          /^content|well\s*layout|plate\s*map/i.test(currentSectionTitle) ||
+          /^(?:\d+\.\s*)?(?:content|layout|well\s*layout|plate\s*map)\b/i.test(currentSectionTitle) ||
           (nonEmptyTokens > 0 && numericTokens / nonEmptyTokens < 0.35);
 
         const block: BmgMatrixBlock = {
-          title: currentSectionTitle || `Read ${dataMatrices.length + 1}`,
+          title: currentSectionTitle || `Read ${allCandidateMatrices.length + 1}`,
           colLabels,
           rowLabels,
           rawCells,
@@ -240,27 +288,36 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
         if (isContentBlock && !contentMatrix) {
           contentMatrix = block;
         } else {
-          dataMatrices.push(block);
+          allCandidateMatrices.push(block);
         }
         currentSectionTitle = '';
       }
       continue;
     }
 
-    // 3. Metadata `Key: Value` or section label line
-    const kvColon = /^([^:,;\t]+):\s*(.*)$/.exec(line);
-    if (kvColon) {
-      const k = kvColon[1].trim();
-      const v = kvColon[2].trim();
-      if (v) metadata[k] = v;
-      else currentSectionTitle = k;
-    } else if (cells.length === 1 || (cells.length >= 2 && cells.slice(1).every((c) => c === ''))) {
-      currentSectionTitle = cells[0];
+    // 3. Metadata `Key: Value` or section label line (handles `[null, "1. Layout"]` in XLSX too)
+    const firstNonEmpty = nonEmptyCells[0];
+    if (nonEmptyCells.length === 1) {
+      const kvColon = /^([^:,;\t]+):\s*(.*)$/.exec(firstNonEmpty);
+      if (kvColon) {
+        const k = kvColon[1].trim();
+        const v = kvColon[2].trim();
+        if (v) metadata[k] = v;
+        else currentSectionTitle = k;
+      } else {
+        currentSectionTitle = firstNonEmpty;
+      }
     } else if (cells.length >= 2 && cells[0] && cells[1]) {
       metadata[cells[0].replace(/:$/, '')] = cells[1];
     }
     i++;
   }
+
+  // Prefer actual optical signal matrices over Standard Concentrations / Dilutions metadata matrices
+  const signalMatrices = allCandidateMatrices.filter(
+    (m) => !BMG_NON_SIGNAL_MATRIX_RE.test(m.title.trim()),
+  );
+  const dataMatrices = signalMatrices.length > 0 ? signalMatrices : allCandidateMatrices;
 
   if (dataMatrices.length === 0 && !wellTable) {
     return null;
@@ -270,6 +327,7 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
     metadata.Chromatic ||
     metadata.Wavelength ||
     (dataMatrices[0]?.title.match(/\(([^)]+)\)/)?.[1] ?? '') ||
+    (wellTable?.channels[0]?.match(/\(([^)]+)\)/)?.[1] ?? '') ||
     'Signal';
 
   return {
@@ -284,8 +342,68 @@ function extractBmgData(input: string | Uint8Array): BmgParsedData | null {
   };
 }
 
+function extractBmgData(
+  input: string | Uint8Array,
+  options: { maxRows?: number } = {},
+): BmgParsedData | null {
+  if (isZipBytes(input)) {
+    try {
+      const wb = readXlsxWorkbook(input as Uint8Array, {
+        skipSheets: [/^raw$/i, /^amplification\s+data$/i, /^multicomponent\s+data$/i],
+        ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+      });
+      if (wb.sheets.length === 0) return null;
+
+      // Prioritize microplate / plate matrix sheets before well table sheets
+      const orderedSheets = [...wb.sheets].sort((a, b) => {
+        const score = (name: string) =>
+          /microplate|plate|raw\s*data/i.test(name) ? 2 : /table|end\s*point|mars/i.test(name) ? 1 : 0;
+        return score(b.name) - score(a.name);
+      });
+
+      for (const sheet of orderedSheets) {
+        const strRows = sheet.rows.map((row) => row.map(xlsxCellToTrimmedStr));
+        const parsed = extractBmgFromGrid(strRows, '.');
+        if (parsed) return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  const text = decodeInstrumentText(input);
+  if (!text.trim()) return null;
+
+  const delim = detectCsvDelimiter(text);
+  const rawLines = text.split(/\r\n|\r|\n/);
+  const gridRows = rawLines.map((l) =>
+    l.trim() === '' ? [] : (parseRfc4180(l, delim)[0] ?? []).map((c) => c.trim()),
+  );
+  const sampleGrid = gridRows.filter((r) => r.some((c) => c !== '')).slice(0, 80);
+  const decimalSep: DecimalSeparator = detectDecimalSeparator(sampleGrid, delim);
+  return extractBmgFromGrid(gridRows, decimalSep);
+}
+
+function formatBmgReadoutLabel(title: string, chromatic: string, idx: number): string {
+  let clean = title.trim().replace(/^\d+\.\s*/, '');
+  if (!clean) return `Read ${idx + 1}`;
+  if (/^blank\s+corrected\b/i.test(clean)) {
+    clean = clean.replace(/\s+based\s+on\s+raw\s+data\b.*$/i, '').trim();
+    if (/^blank\s+corrected$/i.test(clean)) return 'Blank Corrected';
+  }
+  if (chromatic && chromatic !== 'Signal') {
+    const escaped = chromatic.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = clean.replace(new RegExp(`\\s*\\(${escaped}\\)\\s*$`, 'i'), '').trim();
+    if (stripped.length >= 4 && clean.length > 22) {
+      clean = stripped;
+    }
+  }
+  return clean;
+}
+
 export function detectBmg(input: string | Uint8Array, filename?: string): InstrumentDetection {
-  const parsed = extractBmgData(input);
+  const parsed = extractBmgData(input, { maxRows: 120 });
   if (!parsed) {
     return { matched: false, confidence: 0, summary: '' };
   }
@@ -389,7 +507,7 @@ export function parseBmgExport(
       rowFactorName: 'Readout',
       columnFactorName: 'Condition',
       yTitle: parsed.chromatic === 'Signal' ? 'Signal' : `Signal (${parsed.chromatic})`,
-      rowLabels: wt.channels,
+      rowLabels: wt.channels.map((ch, idx) => formatBmgReadoutLabel(ch, parsed.chromatic, idx)),
       subcolumnFormat: 'replicates',
       subcolumnCount: maxRep,
       groups,
@@ -404,7 +522,9 @@ export function parseBmgExport(
     // Plate Matrix mode: if a Content matrix maps wells to named conditions, group by Content;
     // otherwise treat plate rows as replicate subcolumns across plate columns (and each matrix block as a row readout).
     const firstMatrix = parsed.dataMatrices[0];
-    const rowLabels = parsed.dataMatrices.map((m, idx) => m.title || `Read ${idx + 1}`);
+    const rowLabels = parsed.dataMatrices.map((m, idx) =>
+      formatBmgReadoutLabel(m.title, parsed.chromatic, idx),
+    );
 
     if (parsed.contentMatrix) {
       const contentMat = parsed.contentMatrix;
@@ -636,7 +756,7 @@ export const bmgAdapter: InstrumentAdapter = {
   displayName: 'BMG CLARIOstar / PHERAstar',
   vendorHint: 'BMG LABTECH CLARIOstar / PHERAstar / FLUOstar',
   category: 'plate_reader',
-  extensions: ['.csv', '.txt', '.tsv'],
+  extensions: ['.csv', '.txt', '.tsv', '.xlsx'],
   sampleFilename: 'bmg_clariostar_elisa_450nm.csv',
   sampleContent: SAMPLE_BMG_CSV,
   detect: detectBmg,

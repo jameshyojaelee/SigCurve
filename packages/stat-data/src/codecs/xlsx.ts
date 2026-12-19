@@ -19,11 +19,14 @@ import {
   type XYTable,
 } from '@sigcurve/stat-core/schema';
 import {
+  assertXmlSafe,
+  decodeXmlEntities,
   escapeXml,
   findChild,
   findChildren,
   getAllText,
   parseXml,
+  parseXmlAttrs,
   type XmlElement,
 } from './xml.js';
 
@@ -36,6 +39,16 @@ export interface XlsxSheet {
 
 export interface XlsxWorkbook {
   sheets: XlsxSheet[];
+}
+
+export interface ReadXlsxOptions {
+  maxUncompressedBytes?: number;
+  /** Optional predicate selecting which sheets to parse (receives sheet name and 0-based index). */
+  sheetFilter?: (name: string, index: number) => boolean;
+  /** Optional list of sheet names (exact case-insensitive string or RegExp) to skip parsing. */
+  skipSheets?: ReadonlyArray<string | RegExp>;
+  /** Optional maximum number of rows (1-based Excel row count) to parse per sheet. */
+  maxRows?: number;
 }
 
 const MAX_XLSX_BYTES = 100 * 1024 * 1024;
@@ -177,26 +190,12 @@ function extractSharedStringText(si: XmlElement): string {
   return getAllText(si);
 }
 
-/**
- * Read a multi-sheet OOXML `.xlsx` `Uint8Array` into raw `XlsxWorkbook` sheets.
- * Preserves all strings verbatim without date mangling.
- */
-export function readXlsxWorkbook(
-  bytes: Uint8Array,
-  options: { maxUncompressedBytes?: number } = {},
-): XlsxWorkbook {
-  const entries = safeUnzipXlsx(bytes, options.maxUncompressedBytes);
+const MAX_WORKSHEET_XML_DEPTH = 128;
 
-  // 1. Parse optional sharedStrings.xml
-  const sharedStrings: string[] = [];
-  if (entries['xl/sharedStrings.xml']) {
-    const sstRoot = parseXml(strFromU8(entries['xl/sharedStrings.xml']));
-    for (const si of findChildren(sstRoot, 'si')) {
-      sharedStrings.push(extractSharedStringText(si));
-    }
-  }
-
-  // 2. Parse workbook relationships (rId -> worksheet target path)
+function resolveWorkbookSheetDefs(
+  entries: Record<string, Uint8Array>,
+): Array<{ name: string; path: string }> {
+  // Parse workbook relationships (rId -> worksheet target path)
   const relMap = new Map<string, string>();
   if (entries['xl/_rels/workbook.xml.rels']) {
     const relRoot = parseXml(strFromU8(entries['xl/_rels/workbook.xml.rels']));
@@ -207,7 +206,7 @@ export function readXlsxWorkbook(
     }
   }
 
-  // 3. Parse workbook.xml for sheet names & order
+  // Parse workbook.xml for sheet names & order
   const sheetDefs: Array<{ name: string; path: string }> = [];
   if (entries['xl/workbook.xml']) {
     const wbRoot = parseXml(strFromU8(entries['xl/workbook.xml']));
@@ -229,92 +228,372 @@ export function readXlsxWorkbook(
       .sort();
     wsPaths.forEach((path, i) => sheetDefs.push({ name: `Sheet${i + 1}`, path }));
   }
+  return sheetDefs;
+}
 
+function shouldSkipSheet(
+  name: string,
+  index: number,
+  options: ReadXlsxOptions,
+): boolean {
+  if (options.sheetFilter && !options.sheetFilter(name, index)) {
+    return true;
+  }
+  if (options.skipSheets && options.skipSheets.length > 0) {
+    const lower = name.trim().toLowerCase();
+    for (const rule of options.skipSheets) {
+      if (typeof rule === 'string') {
+        if (lower === rule.trim().toLowerCase()) return true;
+      } else if (rule.test(name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Fast, streaming, XXE-safe OOXML `<sheetData>` cell extractor.
+ * Avoids allocating full DOM `XmlElement` trees for hundreds of thousands of
+ * worksheet cells (e.g., high-frequency Agilent Seahorse Raw sensor sheets)
+ * while preserving strict XXE/DOCTYPE blocking, nesting-depth caps, and
+ * sparse-cell materialization bounds protection.
+ */
+function parseWorksheetSheetData(
+  wsXml: string,
+  sharedStrings: readonly string[],
+  sheetName: string,
+  maxRows?: number,
+): XlsxCellValue[][] {
+  assertXmlSafe(wsXml);
+
+  const src = wsXml.charCodeAt(0) === 0xfeff ? wsXml.slice(1) : wsXml;
+  const len = src.length;
+  let pos = 0;
+  let depth = 0;
+
+  const rowMap = new Map<number, Map<number, XlsxCellValue>>();
+  let maxRow = -1;
+  let maxCol = -1;
+
+  let inSheetData = false;
+  let sheetDataDepth = -1;
+  let inRow = false;
+  let rowDepth = -1;
+  let currentRowIdx = -1;
+  let implicitRow = 0;
+  let implicitCol = 0;
+
+  let inCell = false;
+  let cellDepth = -1;
+  let cellRow = 0;
+  let cellCol = 0;
+  let cellType = 'n';
+  let cellValueBuf = '';
+  let hasValueTag = false;
+  let inInlineStr = false;
+  let inlineStrDepth = -1;
+  let inRPh = false;
+  let rPhDepth = -1;
+  let capturingText = false;
+  let captureDepth = -1;
+
+  const recordCell = (r: number, c: number, value: XlsxCellValue): void => {
+    if (r < 0 || c < 0) return;
+    if (r > maxRow) maxRow = r;
+    if (c > maxCol) maxCol = c;
+    const projectedCells = (maxRow + 1) * (maxCol + 1);
+    if (projectedCells > MAX_XLSX_MATERIALIZED_CELLS) {
+      throw new Error(
+        `XLSX security error: worksheet "${sheetName}" bounds (${maxRow + 1}x${maxCol + 1} = ${projectedCells} cells) exceed safe materialization limit (${MAX_XLSX_MATERIALIZED_CELLS})`,
+      );
+    }
+    let colMap = rowMap.get(r);
+    if (!colMap) {
+      colMap = new Map();
+      rowMap.set(r, colMap);
+    }
+    colMap.set(c, value);
+  };
+
+  const resolveCellValue = (): XlsxCellValue => {
+    if (cellType === 's') {
+      const idx = hasValueTag ? Number.parseInt(cellValueBuf.trim(), 10) : Number.NaN;
+      return Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length
+        ? sharedStrings[idx]
+        : '';
+    }
+    if (cellType === 'inlineStr') {
+      return cellValueBuf;
+    }
+    if (cellType === 'str' || cellType === 'e') {
+      return hasValueTag ? cellValueBuf : '';
+    }
+    if (cellType === 'b') {
+      return hasValueTag ? cellValueBuf.trim() === '1' : false;
+    }
+    const raw = hasValueTag ? cellValueBuf.trim() : '';
+    if (raw === '') return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : raw;
+  };
+
+  while (pos < len) {
+    const lt = src.indexOf('<', pos);
+    if (lt === -1) break;
+
+    if (capturingText && lt > pos) {
+      const rawChunk = src.slice(pos, lt);
+      cellValueBuf += rawChunk.includes('&') ? decodeXmlEntities(rawChunk) : rawChunk;
+    }
+
+    // Comment <!-- ... -->
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      if (end === -1) throw new Error('Malformed XML: unterminated comment');
+      pos = end + 3;
+      continue;
+    }
+
+    // CDATA <![CDATA[ ... ]]>
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      if (end === -1) throw new Error('Malformed XML: unterminated CDATA');
+      if (capturingText) {
+        cellValueBuf += src.slice(lt + 9, end);
+      }
+      pos = end + 3;
+      continue;
+    }
+
+    // Processing instruction <? ... ?>
+    if (src.startsWith('<?', lt)) {
+      const end = src.indexOf('?>', lt + 2);
+      if (end === -1) throw new Error('Malformed XML: unterminated processing instruction');
+      pos = end + 2;
+      continue;
+    }
+
+    // Find closing `>` respecting quotes
+    let gt = lt + 1;
+    let inQuote: '"' | "'" | null = null;
+    while (gt < len) {
+      const ch = src[gt];
+      if (inQuote) {
+        if (ch === inQuote) inQuote = null;
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      gt++;
+    }
+    if (gt >= len) {
+      throw new Error('Malformed XML: unterminated tag');
+    }
+
+    const inner = src.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (!inner) continue;
+
+    // Closing tag </tag>
+    if (inner.charCodeAt(0) === 47) {
+      if (capturingText && depth === captureDepth) {
+        capturingText = false;
+        captureDepth = -1;
+      }
+      if (inRPh && depth === rPhDepth) {
+        inRPh = false;
+        rPhDepth = -1;
+      }
+      if (inInlineStr && depth === inlineStrDepth) {
+        inInlineStr = false;
+        inlineStrDepth = -1;
+      }
+      if (inCell && depth === cellDepth) {
+        recordCell(cellRow, cellCol, resolveCellValue());
+        inCell = false;
+        cellDepth = -1;
+      }
+      if (inRow && depth === rowDepth) {
+        inRow = false;
+        rowDepth = -1;
+      }
+      if (inSheetData && depth === sheetDataDepth) {
+        inSheetData = false;
+        sheetDataDepth = -1;
+        break;
+      }
+      if (depth > 0) depth--;
+      continue;
+    }
+
+    const selfClosing = inner.charCodeAt(inner.length - 1) === 47;
+    const body = selfClosing ? inner.slice(0, -1).trim() : inner;
+    let spaceIdx = -1;
+    for (let k = 0; k < body.length; k++) {
+      if (body.charCodeAt(k) <= 32) {
+        spaceIdx = k;
+        break;
+      }
+    }
+    const rawTag = spaceIdx === -1 ? body : body.slice(0, spaceIdx);
+    const colonIdx = rawTag.indexOf(':');
+    const localTag = colonIdx >= 0 ? rawTag.slice(colonIdx + 1) : rawTag;
+    const attrStr = spaceIdx === -1 ? '' : body.slice(spaceIdx + 1);
+
+    const elemDepth = depth + 1;
+    if (!selfClosing) {
+      if (elemDepth > MAX_WORKSHEET_XML_DEPTH) {
+        throw new Error(`XML security error: exceeded maximum nesting depth (${MAX_WORKSHEET_XML_DEPTH})`);
+      }
+      depth = elemDepth;
+    }
+
+    if (!inSheetData) {
+      if (localTag === 'sheetData' && !selfClosing) {
+        inSheetData = true;
+        sheetDataDepth = elemDepth;
+      }
+      continue;
+    }
+
+    if (!inRow) {
+      if (localTag === 'row') {
+        const attrs = attrStr ? parseXmlAttrs(attrStr) : {};
+        const rowIdx = attrs.r ? Number.parseInt(attrs.r, 10) - 1 : implicitRow;
+        implicitRow = rowIdx + 1;
+        if (maxRows !== undefined && rowIdx >= maxRows) {
+          break;
+        }
+        currentRowIdx = rowIdx;
+        implicitCol = 0;
+        if (!selfClosing && rowIdx >= 0) {
+          inRow = true;
+          rowDepth = elemDepth;
+        }
+      }
+      continue;
+    }
+
+    if (!inCell) {
+      if (localTag === 'c') {
+        const attrs = attrStr ? parseXmlAttrs(attrStr) : {};
+        const parsedRef = attrs.r ? parseCellReference(attrs.r) : null;
+        cellRow = parsedRef ? parsedRef.row : currentRowIdx;
+        cellCol = parsedRef ? parsedRef.col : implicitCol;
+        implicitCol = cellCol + 1;
+        cellType = attrs.t ?? 'n';
+        cellValueBuf = '';
+        hasValueTag = false;
+        inInlineStr = false;
+        inlineStrDepth = -1;
+        inRPh = false;
+        rPhDepth = -1;
+        capturingText = false;
+        captureDepth = -1;
+
+        if (maxRows !== undefined && cellRow >= maxRows) {
+          if (!selfClosing) {
+            // Still consume until matching </c> without recording
+            inCell = false;
+          }
+          continue;
+        }
+
+        if (selfClosing) {
+          recordCell(cellRow, cellCol, resolveCellValue());
+        } else {
+          inCell = true;
+          cellDepth = elemDepth;
+        }
+      }
+      continue;
+    }
+
+    // Inside <c ...> ... </c>
+    if (localTag === 'v' && !inInlineStr) {
+      hasValueTag = true;
+      if (!selfClosing) {
+        capturingText = true;
+        captureDepth = elemDepth;
+      }
+    } else if (localTag === 'is' && cellType === 'inlineStr' && !selfClosing) {
+      inInlineStr = true;
+      inlineStrDepth = elemDepth;
+    } else if (localTag === 'rPh' && inInlineStr && !selfClosing) {
+      inRPh = true;
+      rPhDepth = elemDepth;
+    } else if (localTag === 't' && inInlineStr && !inRPh && !selfClosing) {
+      capturingText = true;
+      captureDepth = elemDepth;
+    }
+  }
+
+  const rows: XlsxCellValue[][] = [];
+  for (let r = 0; r <= maxRow; r++) {
+    const colMap = rowMap.get(r);
+    const rowArr = new Array<XlsxCellValue>(maxCol + 1).fill(null);
+    if (colMap) {
+      for (const [c, v] of colMap.entries()) {
+        rowArr[c] = v;
+      }
+    }
+    rows.push(rowArr);
+  }
+  return rows;
+}
+
+/**
+ * Quickly read only the sheet names of an `.xlsx` workbook without parsing any worksheet XML.
+ */
+export function readXlsxSheetNames(
+  bytes: Uint8Array,
+  options: { maxUncompressedBytes?: number } = {},
+): string[] {
+  const entries = safeUnzipXlsx(bytes, options.maxUncompressedBytes);
+  return resolveWorkbookSheetDefs(entries).map((d) => d.name);
+}
+
+/**
+ * Read a multi-sheet OOXML `.xlsx` `Uint8Array` into raw `XlsxWorkbook` sheets.
+ * Preserves all strings verbatim without date mangling.
+ * Supports selective sheet reading (`sheetFilter`, `skipSheets`) and `maxRows` for fast detection.
+ */
+export function readXlsxWorkbook(
+  bytes: Uint8Array,
+  options: ReadXlsxOptions = {},
+): XlsxWorkbook {
+  const entries = safeUnzipXlsx(bytes, options.maxUncompressedBytes);
+
+  // 1. Resolve sheet names & paths first so we can skip parsing sharedStrings if 0 sheets match
+  const sheetDefs = resolveWorkbookSheetDefs(entries);
+  const selectedDefs = sheetDefs.filter((def, idx) => !shouldSkipSheet(def.name, idx, options));
+
+  if (selectedDefs.length === 0) {
+    return { sheets: [] };
+  }
+
+  // 2. Parse optional sharedStrings.xml
+  const sharedStrings: string[] = [];
+  if (entries['xl/sharedStrings.xml']) {
+    const sstRoot = parseXml(strFromU8(entries['xl/sharedStrings.xml']));
+    for (const si of findChildren(sstRoot, 'si')) {
+      sharedStrings.push(extractSharedStringText(si));
+    }
+  }
+
+  // 3. Stream-parse each selected worksheet `<sheetData>` cleanly without building huge DOM trees
   const sheets: XlsxSheet[] = [];
-  for (const def of sheetDefs) {
+  for (const def of selectedDefs) {
     const rawSheet = entries[def.path];
     if (!rawSheet) continue;
-    const wsRoot = parseXml(strFromU8(rawSheet));
-    const sheetData = findChild(wsRoot, 'sheetData');
-    const rowMap = new Map<number, Map<number, XlsxCellValue>>();
-    let maxRow = -1;
-    let maxCol = -1;
-
-    if (sheetData) {
-      let implicitRow = 0;
-      for (const rowEl of findChildren(sheetData, 'row')) {
-        const rowIdx = rowEl.attrs.r ? Number.parseInt(rowEl.attrs.r, 10) - 1 : implicitRow;
-        implicitRow = rowIdx + 1;
-        if (rowIdx < 0) continue;
-
-        let implicitCol = 0;
-        for (const cEl of findChildren(rowEl, 'c')) {
-          const parsedRef = cEl.attrs.r ? parseCellReference(cEl.attrs.r) : null;
-          const r = parsedRef ? parsedRef.row : rowIdx;
-          const c = parsedRef ? parsedRef.col : implicitCol;
-          implicitCol = c + 1;
-
-          const cellType = cEl.attrs.t ?? 'n';
-          let value: XlsxCellValue = null;
-
-          if (cellType === 's') {
-            const vEl = findChild(cEl, 'v');
-            const idx = vEl ? Number.parseInt(getAllText(vEl).trim(), 10) : Number.NaN;
-            value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length
-              ? sharedStrings[idx]
-              : '';
-          } else if (cellType === 'inlineStr') {
-            const isEl = findChild(cEl, 'is');
-            value = isEl ? extractSharedStringText(isEl) : '';
-          } else if (cellType === 'str' || cellType === 'e') {
-            const vEl = findChild(cEl, 'v');
-            value = vEl ? getAllText(vEl) : '';
-          } else if (cellType === 'b') {
-            const vEl = findChild(cEl, 'v');
-            value = vEl ? getAllText(vEl).trim() === '1' : false;
-          } else {
-            const vEl = findChild(cEl, 'v');
-            const raw = vEl ? getAllText(vEl).trim() : '';
-            if (raw === '') {
-              value = null;
-            } else {
-              const num = Number(raw);
-              value = Number.isFinite(num) ? num : raw;
-            }
-          }
-
-          let colMap = rowMap.get(r);
-          if (!colMap) {
-            colMap = new Map();
-            rowMap.set(r, colMap);
-          }
-          colMap.set(c, value);
-          if (r > maxRow) maxRow = r;
-          if (c > maxCol) maxCol = c;
-        }
-      }
-    }
-
-    if (maxRow >= 0 && maxCol >= 0) {
-      const cellCount = (maxRow + 1) * (maxCol + 1);
-      if (cellCount > MAX_XLSX_MATERIALIZED_CELLS) {
-        throw new Error(
-          `XLSX security error: worksheet "${def.name}" bounds (${maxRow + 1}x${maxCol + 1} = ${cellCount} cells) exceed safe materialization limit (${MAX_XLSX_MATERIALIZED_CELLS})`,
-        );
-      }
-    }
-
-    const rows: XlsxCellValue[][] = [];
-    for (let r = 0; r <= maxRow; r++) {
-      const colMap = rowMap.get(r);
-      const rowArr = new Array<XlsxCellValue>(maxCol + 1).fill(null);
-      if (colMap) {
-        for (const [c, v] of colMap.entries()) {
-          rowArr[c] = v;
-        }
-      }
-      rows.push(rowArr);
-    }
+    const rows = parseWorksheetSheetData(
+      strFromU8(rawSheet),
+      sharedStrings,
+      def.name,
+      options.maxRows,
+    );
     sheets.push({ name: def.name, rows });
   }
 

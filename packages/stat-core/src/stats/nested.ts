@@ -45,6 +45,11 @@ export interface NestedModelOptions {
   postHoc?: PostHocSpec;
 }
 
+export interface NestedModelDetailedResult extends NestedModelResult {
+  /** Structured warnings when groups are empty or the design matrix is singular. */
+  warnings?: string[];
+}
+
 /**
  * Fits the 2-level hierarchical REML model for Nested t-test (2 groups) or
  * Nested 1-Way ANOVA (k >= 2 groups).
@@ -53,7 +58,7 @@ export function fitNestedModel(
   groups: readonly NestedGroupInput[],
   method: 'nested_t' | 'nested_one_way_anova',
   options: NestedModelOptions = {},
-): NestedModelResult {
+): NestedModelDetailedResult {
   const alpha = options.alpha ?? 0.05;
   const K = groups.length;
 
@@ -110,33 +115,54 @@ export function fitNestedModel(
   }
 
   const N = yList.length;
-  if (K < 2 || N <= K) {
-    return {
-      kind: 'nested_model',
-      method,
-      alpha,
-      converged: false,
-      singularBoundary: false,
-      betweenBioVariance: NaN,
-      withinTechVariance: NaN,
-      icc: NaN,
-      fixedEffect: {
-        statistic: NaN,
-        statisticName: method === 'nested_t' ? 't' : 'F',
-        dfNum: K - 1,
-        dfDen: NaN,
-        pValue: NaN,
-        significant: false,
-        stars: 'ns',
-      },
-      groupSummaries: bioSummariesPerGroup.map((b) => ({
-        ...b,
-        grandMean: NaN,
-        se: NaN,
-        ciLower: NaN,
-        ciUpper: NaN,
-      })),
-    };
+  const emptyGroups = bioSummariesPerGroup.filter(
+    (b) => b.nBioReplicates === 0 || b.nTechTotal === 0,
+  );
+  const hasEmptyGroup = emptyGroups.length > 0;
+
+  const makeNonConvergedResult = (
+    singularBoundary: boolean,
+    warnings: string[],
+  ): NestedModelDetailedResult => ({
+    kind: 'nested_model',
+    method,
+    alpha,
+    converged: false,
+    singularBoundary,
+    betweenBioVariance: NaN,
+    withinTechVariance: NaN,
+    icc: NaN,
+    fixedEffect: {
+      statistic: NaN,
+      statisticName: method === 'nested_t' ? 't' : 'F',
+      dfNum: Math.max(0, K - 1),
+      dfDen: NaN,
+      pValue: NaN,
+      significant: false,
+      stars: 'ns',
+    },
+    groupSummaries: bioSummariesPerGroup.map((b) => ({
+      ...b,
+      grandMean: NaN,
+      se: NaN,
+      ciLower: NaN,
+      ciUpper: NaN,
+    })),
+    warnings,
+  });
+
+  if (K < 2 || N <= K || hasEmptyGroup) {
+    const warnings: string[] = [];
+    if (hasEmptyGroup) {
+      warnings.push(
+        `Cannot fit nested REML model: ${emptyGroups.length} group(s) have no observations (${emptyGroups.map((g) => g.groupName).join(', ')}).`,
+      );
+    } else if (K < 2) {
+      warnings.push('Nested REML model requires at least 2 groups.');
+    } else {
+      warnings.push(`Insufficient observations (N=${N}) to estimate ${K} groups.`);
+    }
+    return makeNonConvergedResult(hasEmptyGroup, warnings);
   }
 
   // Cell-means design matrix X (N x K)
@@ -147,6 +173,11 @@ export function fitNestedModel(
   }
 
   const fit = fitRemlRandomIntercept(y, X, bioKeyList);
+  if (!fit.converged) {
+    return makeNonConvergedResult(true, [
+      'Nested REML model failed to converge (singular or rank-deficient design matrix).',
+    ]);
+  }
   const betweenBioVariance = fit.varU;
   const withinTechVariance = fit.varE;
   const totalVar = betweenBioVariance + withinTechVariance;

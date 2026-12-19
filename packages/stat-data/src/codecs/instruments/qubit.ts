@@ -23,7 +23,9 @@ import {
   detectDecimalSeparator,
   parseLocaleNumber,
   parseRfc4180,
+  type DecimalSeparator,
 } from '../csv.js';
+import { readXlsxWorkbook, type XlsxCellValue } from '../xlsx.js';
 import {
   decodeInstrumentText,
   groupSampleLabels,
@@ -142,25 +144,76 @@ function findQubitHeader(rows: readonly string[][]): QubitHeaderMatch | null {
   return null;
 }
 
-export function detectQubit(
+function xlsxCellToStr(v: XlsxCellValue | undefined): string {
+  if (v === null || v === undefined) return '';
+  return String(v);
+}
+
+interface QubitExtractedTable {
+  rows: string[][];
+  hdr: QubitHeaderMatch;
+  sourceKind: 'xlsx' | 'csv';
+  delim: ',' | '\t' | ';';
+  sheetName?: string;
+}
+
+function extractQubitTable(
   input: string | Uint8Array,
-  filename?: string,
-): InstrumentDetection {
+  maxRows?: number,
+): QubitExtractedTable | null {
   if (isZipBytes(input)) {
-    return { matched: false, confidence: 0, summary: 'Binary archive (not Qubit CSV).' };
+    try {
+      const wb = readXlsxWorkbook(input as Uint8Array, {
+        skipSheets: [/^raw$/i, /^amplification\s+data$/i, /^multicomponent\s+data$/i],
+        ...(maxRows !== undefined ? { maxRows } : {}),
+      });
+      for (const sheet of wb.sheets) {
+        const strRows = sheet.rows.map((row) => row.map(xlsxCellToStr));
+        const hdr = findQubitHeader(strRows);
+        if (hdr) {
+          return {
+            rows: strRows,
+            hdr,
+            sourceKind: 'xlsx',
+            delim: '\t',
+            sheetName: sheet.name,
+          };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
+
   const text = decodeInstrumentText(input);
   if (!text.trim() || /^\s*</.test(text)) {
-    return { matched: false, confidence: 0, summary: 'Not a Qubit CSV export.' };
+    return null;
   }
 
   const delim = detectCsvDelimiter(text);
   const rows = parseRfc4180(text, delim);
   const hdr = findQubitHeader(rows);
-  if (!hdr) {
+  if (!hdr) return null;
+
+  return {
+    rows,
+    hdr,
+    sourceKind: 'csv',
+    delim,
+  };
+}
+
+export function detectQubit(
+  input: string | Uint8Array,
+  filename?: string,
+): InstrumentDetection {
+  const extracted = extractQubitTable(input, 45);
+  if (!extracted) {
     return { matched: false, confidence: 0, summary: 'No Qubit concentration headers detected.' };
   }
 
+  const { rows, hdr, sourceKind } = extracted;
   let confidence = 0.85;
   if (hdr.hasOrigConc && (hdr.hasTubeConc || hdr.hasAssayName || hdr.hasStdRfu)) {
     confidence = 0.97;
@@ -180,7 +233,7 @@ export function detectQubit(
   return {
     matched: true,
     confidence,
-    summary: `Qubit Fluorometer CSV (${dataRowCount} measurement rows)`,
+    summary: `Qubit Fluorometer ${sourceKind.toUpperCase()} (${dataRowCount} measurement rows)`,
   };
 }
 
@@ -197,19 +250,18 @@ export function parseQubit(
   filename?: string,
 ): InstrumentImportResult {
   const now = new Date().toISOString();
-  const text = decodeInstrumentText(input);
-  const delim = detectCsvDelimiter(text);
-  const allRows = parseRfc4180(text, delim);
-  const hdr = findQubitHeader(allRows);
-  if (!hdr) {
+  const extracted = extractQubitTable(input);
+  if (!extracted) {
     throw new Error('Could not locate Qubit header row (expected Original Sample Conc. / Qubit Tube Conc. / Assay Name).');
   }
 
+  const { rows: allRows, hdr, sourceKind, delim } = extracted;
   const headers = hdr.headers;
   const dataRows = allRows
     .slice(hdr.rowIndex + 1)
     .filter((row) => row.some((c) => c.trim().length > 0));
-  const decSep = detectDecimalSeparator(dataRows, delim);
+  const decSep: DecimalSeparator =
+    sourceKind === 'xlsx' ? '.' : detectDecimalSeparator(dataRows, delim);
 
   const sampleCol = findColumnIndex(headers, [
     /^sample\s*name$/i,
@@ -219,14 +271,28 @@ export function parseQubit(
     /^name$/i,
   ]);
   const origConcCol = findColumnIndex(headers, [/original\s+sample\s+conc\.?(?:\s*\(|$)/i, /original\s+sample\s+conc/i]);
-  const origUnitCol = findColumnIndex(headers, [/original\s+sample\s+conc\.?\s*units?/i, /^units?$/i]);
   const tubeConcCol = findColumnIndex(headers, [
     /qubit\s*®?\s*tube\s+conc\.?(?:\s*\(|$)/i,
     /tube\s+conc/i,
     /assay\s+conc\.?(?:\s*\(|$)/i,
     /assay\s+conc/i,
   ]);
-  const tubeUnitCol = findColumnIndex(headers, [/tube\s+conc\.?\s*units?/i]);
+  // Qubit 4 XLSX exports repeat a generic "Units" header immediately after each concentration column
+  // (e.g. `Qubit® tube conc. | Units | Original sample conc. | Units`); prefer the adjacent unit column!
+  const explicitOrigUnitCol = findColumnIndex(headers, [/original\s+sample\s+conc\.?\s*units?/i]);
+  const origUnitCol =
+    explicitOrigUnitCol >= 0
+      ? explicitOrigUnitCol
+      : origConcCol >= 0 && /^units?$/i.test((headers[origConcCol + 1] ?? '').trim())
+        ? origConcCol + 1
+        : findColumnIndex(headers, [/^units?$/i]);
+  const explicitTubeUnitCol = findColumnIndex(headers, [/tube\s+conc\.?\s*units?/i]);
+  const tubeUnitCol =
+    explicitTubeUnitCol >= 0
+      ? explicitTubeUnitCol
+      : tubeConcCol >= 0 && /^units?$/i.test((headers[tubeConcCol + 1] ?? '').trim())
+        ? tubeConcCol + 1
+        : -1;
   const assayCol = findColumnIndex(headers, [/^assay(\s+name)?$/i]);
   const infoCol = findColumnIndex(headers, [/extended\s*info/i, /flag|status|note|comment|alert/i]);
 
@@ -541,7 +607,7 @@ export const qubitAdapter: InstrumentAdapter = {
   displayName: 'Qubit CSV',
   vendorHint: 'Qubit 4 / Qubit Flex Fluorometer',
   category: 'nucleic_acid_qc',
-  extensions: ['.csv', '.tsv', '.txt'],
+  extensions: ['.csv', '.tsv', '.txt', '.xlsx'],
   sampleFilename: 'qubit-dsdna-hs-qc.csv',
   sampleContent: SAMPLE_QUBIT_CSV,
   detect: detectQubit,

@@ -125,8 +125,17 @@ export function computeDeLongComponents(
   }
 
   const auc = sumV10 / m;
-  const s10 = m > 1 ? welfordMeanM2(v10).m2 / (m - 1) : 0;
-  const s01 = n > 1 ? welfordMeanM2(v01).m2 / (n - 1) : 0;
+  if (m < 2 || n < 2) {
+    return {
+      auc,
+      v10,
+      v01,
+      variance: NaN,
+      se: NaN,
+    };
+  }
+  const s10 = welfordMeanM2(v10).m2 / (m - 1);
+  const s01 = welfordMeanM2(v01).m2 / (n - 1);
   const variance = Math.max(0, s10 / m + s01 / n);
 
   return {
@@ -140,15 +149,19 @@ export function computeDeLongComponents(
 
 /**
  * Hanley & McNeil (1982) standard error of ROC AUC.
+ * Reflects AUC < 0.5 to (1 - AUC) before applying the negative-exponential Q1/Q2
+ * approximations so nCase stays paired with Q1 and nControl with Q2 (preserving
+ * directional invariance SE(1 - AUC) === SE(AUC)).
  */
 export function hanleyMcNeilSE(auc: number, nControl: number, nCase: number): number {
   if (nControl <= 0 || nCase <= 0 || Number.isNaN(auc)) return NaN;
-  const q1 = auc / (2 - auc);
-  const q2 = (2 * auc * auc) / (1 + auc);
+  const a = auc < 0.5 ? 1 - auc : auc;
+  const q1 = a / (2 - a);
+  const q2 = (2 * a * a) / (1 + a);
   const v =
-    (auc * (1 - auc) +
-      (nCase - 1) * (q1 - auc * auc) +
-      (nControl - 1) * (q2 - auc * auc)) /
+    (a * (1 - a) +
+      (nCase - 1) * (q1 - a * a) +
+      (nControl - 1) * (q2 - a * a)) /
     (nCase * nControl);
   return Math.sqrt(Math.max(0, v));
 }
@@ -280,7 +293,15 @@ export function computeRocCurve(
     points.push(pt);
 
     const youdenJ = sensW.proportion + specW.proportion - 1;
-    if (youdenJ > bestJ && Number.isFinite(reportedThr)) {
+    // Include +-Infinity endpoints so strictly sub-chance markers achieve J = 0
+    // (matching R pROC) and all-tied curves stay in-grid, while preferring finite
+    // thresholds when tied at the same Youden's J.
+    const isBetter =
+      youdenJ > bestJ ||
+      (youdenJ === bestJ &&
+        !Number.isFinite(optimalCutoff.threshold) &&
+        Number.isFinite(reportedThr));
+    if (isBetter) {
       bestJ = youdenJ;
       optimalCutoff = {
         threshold: reportedThr,
@@ -289,21 +310,6 @@ export function computeRocCurve(
         youdenJ,
       };
     }
-  }
-
-  if (!Number.isFinite(optimalCutoff.youdenJ) && uniqAsc.length > 0) {
-    const thr = uniqAsc[0]!;
-    const reportedThr = flip ? -thr : thr;
-    const tp = countGe(sortedPos, thr);
-    const fp = countGe(sortedNeg, thr);
-    const sens = tp / nCase;
-    const spec = (nControl - fp) / nControl;
-    optimalCutoff = {
-      threshold: reportedThr,
-      sensitivity: sens,
-      specificity: spec,
-      youdenJ: sens + spec - 1,
-    };
   }
 
   return {
@@ -357,24 +363,23 @@ export function compareRocCurvesDeLongPaired(
   const dlA = computeDeLongComponents(negA, posA);
   const dlB = computeDeLongComponents(negB, posB);
 
-  let cov10 = 0;
-  if (m > 1) {
+  // Compute variance of (AUC_A - AUC_B) directly from paired placement differences
+  // d10 = v10_A - v10_B and d01 = v01_A - v01_B to avoid catastrophic cancellation
+  // in varA + varB - 2*covAB (guaranteeing exact seDiff === 0 on identical curves).
+  let varDiff = NaN;
+  if (m >= 2 && n >= 2) {
+    const d10 = new Float64Array(m);
     for (let i = 0; i < m; i++) {
-      cov10 += (dlA.v10[i]! - dlA.auc) * (dlB.v10[i]! - dlB.auc);
+      d10[i] = dlA.v10[i]! - dlB.v10[i]!;
     }
-    cov10 /= m - 1;
-  }
-
-  let cov01 = 0;
-  if (n > 1) {
+    const d01 = new Float64Array(n);
     for (let j = 0; j < n; j++) {
-      cov01 += (dlA.v01[j]! - dlA.auc) * (dlB.v01[j]! - dlB.auc);
+      d01[j] = dlA.v01[j]! - dlB.v01[j]!;
     }
-    cov01 /= n - 1;
+    const sDiff10 = welfordMeanM2(d10).m2 / (m - 1);
+    const sDiff01 = welfordMeanM2(d01).m2 / (n - 1);
+    varDiff = Math.max(0, sDiff10 / m + sDiff01 / n);
   }
-
-  const covAB = (m > 0 ? cov10 / m : 0) + (n > 0 ? cov01 / n : 0);
-  const varDiff = Math.max(0, dlA.variance + dlB.variance - 2 * covAB);
   const seDiff = Math.sqrt(varDiff);
   const aucDiff = dlA.auc - dlB.auc;
   if (!Number.isFinite(aucDiff) || !Number.isFinite(seDiff)) {

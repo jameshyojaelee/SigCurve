@@ -112,6 +112,17 @@ export function lnBeta(a: number, b: number): number {
       stirlingDelta(u + v)
     );
   }
+  if (v >= 10) {
+    // Avoid cancellation in lnGamma(v) - lnGamma(u + v) when v >> u
+    return (
+      lnGamma(u) +
+      u -
+      (v - 0.5) * Math.log1p(u / v) -
+      u * Math.log(u + v) +
+      stirlingDelta(v) -
+      stirlingDelta(u + v)
+    );
+  }
   return lnGamma(a) + lnGamma(b) - lnGamma(a + b);
 }
 
@@ -325,7 +336,7 @@ export function erfcx(x: number): number {
  * Evaluates the continued fraction part of I_x(a, b) via Modified Lentz's method.
  */
 function betacf(x: number, a: number, b: number): number {
-  const maxIter = 500;
+  const maxIter = Math.min(20000, Math.max(500, Math.ceil(10 * Math.sqrt(a + b) + 500)));
   const tol = 3e-16;
   const qab = a + b;
   const qap = a + 1;
@@ -448,8 +459,7 @@ export function inverseRegularizedIncompleteBeta(
     return 1 - inverseRegularizedIncompleteBeta(1 - p, b, a);
   }
 
-  // Initial guess (Press et al. / Majumder-Bhattacharjee)
-  const lnB = lnBeta(a, b);
+  // Initial guess (Press et al. / Majumder-Bhattacharjee / Gamma asymptotic)
   let x: number;
   if (a >= 1 && b >= 1) {
     // Abramowitz & Stegun 26.5.22 normal approximation
@@ -463,6 +473,16 @@ export function inverseRegularizedIncompleteBeta(
       (yp * Math.sqrt(h + al)) / h -
       (1 / (2 * b - 1) - 1 / (2 * a - 1)) * (al + 5 / 6 - 2 / (3 * h));
     x = a / (a + b * Math.exp(2 * w));
+  } else if (a >= 1 && b < 1) {
+    // Asymptotic Beta(a, b) -> a*(1 - X) ~ Gamma(b, 1): Q(b, (a + (b-1)/2)*(1-x)) = p
+    const u = inverseRegularizedIncompleteGammaQ(b, p);
+    const denom = a + 0.5 * (b - 1);
+    x = Number.isFinite(u) && denom > 0 ? Math.exp(-u / denom) : 0.5;
+  } else if (a < 1 && b >= 1) {
+    // Asymptotic Beta(a, b) -> b*X ~ Gamma(a, 1): P(a, (b + (a-1)/2)*x) = p
+    const u = inverseRegularizedIncompleteGammaP(a, p);
+    const denom = b + 0.5 * (a - 1);
+    x = Number.isFinite(u) && denom > 0 ? -Math.expm1(-u / denom) : 0.5;
   } else {
     const lna = Math.log(a / (a + b));
     const lnb = Math.log(b / (a + b));
@@ -483,41 +503,77 @@ export function inverseRegularizedIncompleteBeta(
   let hi = 1;
   const a1 = a - 1;
   const b1 = b - 1;
+  let prevWidth = 1;
+  let slowCount = 0;
 
-  for (let iter = 0; iter < 60; iter++) {
+  for (let iter = 0; iter < 100; iter++) {
     const fx = regularizedIncompleteBeta(x, a, b) - p;
     if (fx === 0) return x;
     if (fx < 0) lo = x;
     else hi = x;
 
-    if (hi - lo <= 1e-15 * Math.max(x, 1e-300)) {
+    const width = hi - lo;
+    if (width <= 2 * EPS * Math.max(x, 1e-300)) {
       return 0.5 * (lo + hi);
     }
 
-    // Derivative f'(x) = x^(a-1) * (1-x)^(b-1) / B(a,b)
-    const lnPdf =
-      a1 * Math.log(x) + b1 * (x < 0.5 ? Math.log1p(-x) : Math.log(1 - x)) - lnB;
+    // Derivative f'(x) = x^(a-1) * (1-x)^(b-1) / B(a,b), cancellation-free via lnBetaPowerTerm
+    const ln1mX = x < 0.5 ? Math.log1p(-x) : Math.log(1 - x);
+    const lnPdf = lnBetaPowerTerm(x, a, b) - Math.log(x) - ln1mX;
     const pdf = lnPdf < -700 ? 0 : Math.exp(lnPdf);
 
     let nextX: number;
+    let usedBisection = false;
     if (pdf > 1e-300 && Number.isFinite(pdf)) {
       const w = fx / pdf;
       const d2Ratio = a1 / x - b1 / (1 - x);
-      const denom = 1 - 0.5 * w * d2Ratio;
-      const dx = Math.abs(denom) > 0.1 ? w / denom : w;
+      const hTerm = 0.5 * w * d2Ratio;
+      // Only use Halley's correction strictly inside its local basin (|hTerm| < 0.5);
+      // otherwise use Newton step so large |w| triggers bracket bisection instead of crawling.
+      const useHalley = Math.abs(hTerm) < 0.5;
+      const dx = useHalley ? w / (1 - hTerm) : w;
       nextX = x - dx;
-      if (!(nextX > lo && nextX < hi)) {
-        nextX = 0.5 * (lo + hi);
+
+      // Check convergence BEFORE bracket fallback so a converged root is never discarded.
+      const stepTol = 2e-15 * Math.max(Math.abs(x), 1e-300);
+      if (
+        Math.abs(dx) <= stepTol &&
+        Math.abs(fx) <= 1e-13 * Math.max(p, 1e-300)
+      ) {
+        return nextX >= lo && nextX <= hi ? nextX : x;
       }
       if (
-        Math.abs(nextX - x) <= 1e-14 * Math.max(Math.abs(nextX), 1e-300) &&
-        Math.abs(fx) <= 1e-14 * p
+        nextX === x &&
+        useHalley &&
+        Math.abs(fx) <= 1e-11 * Math.max(p, 1e-300)
       ) {
-        return nextX;
+        return x;
+      }
+
+      if (!(nextX > lo && nextX < hi)) {
+        nextX = 0.5 * (lo + hi);
+        usedBisection = true;
       }
     } else {
       nextX = 0.5 * (lo + hi);
+      usedBisection = true;
     }
+
+    // Anti-stall guard: force bisection if bracket fails to contract
+    if (!usedBisection) {
+      if (width > 0.5 * prevWidth) {
+        slowCount++;
+        if (slowCount >= 3) {
+          nextX = 0.5 * (lo + hi);
+          slowCount = 0;
+        }
+      } else {
+        slowCount = 0;
+      }
+    } else {
+      slowCount = 0;
+    }
+    prevWidth = width;
     x = nextX;
   }
 
@@ -546,7 +602,7 @@ function lnGammaPowerTerm(a: number, x: number): number {
 }
 
 function gammaSeries(a: number, x: number): number {
-  const maxIter = 1000;
+  const maxIter = Math.min(20000, Math.max(1000, Math.ceil(12 * Math.sqrt(a) + 500)));
   const tol = 3e-16;
   let ap = a;
   let sum = 1 / a;
@@ -564,7 +620,7 @@ function gammaSeries(a: number, x: number): number {
 }
 
 function gammaCF(a: number, x: number): number {
-  const maxIter = 1000;
+  const maxIter = Math.min(20000, Math.max(1000, Math.ceil(12 * Math.sqrt(a) + 500)));
   const tol = 3e-16;
   let b = x + 1 - a;
   let c = 1 / FPMIN;
@@ -680,8 +736,10 @@ function inverseIncompleteGammaCore(
   let lo = 0;
   let hi = Infinity;
   const target = useUpper ? q : p;
+  let prevWidth = Infinity;
+  let slowCount = 0;
 
-  for (let iter = 0; iter < 60; iter++) {
+  for (let iter = 0; iter < 100; iter++) {
     // f(x) = P(a,x) - p = q - Q(a,x) (monotone increasing in x)
     const fx = useUpper
       ? q - regularizedIncompleteGammaQ(a, x)
@@ -691,7 +749,8 @@ function inverseIncompleteGammaCore(
     if (fx < 0) lo = x;
     else hi = x;
 
-    if (Number.isFinite(hi) && hi - lo <= 1e-15 * Math.max(x, 1e-300)) {
+    const width = Number.isFinite(hi) ? hi - lo : Infinity;
+    if (Number.isFinite(hi) && width <= 2 * EPS * Math.max(x, 1e-300)) {
       return 0.5 * (lo + hi);
     }
 
@@ -700,25 +759,39 @@ function inverseIncompleteGammaCore(
     const pdf = lnPdf < -700 ? 0 : Math.exp(lnPdf);
 
     let nextX: number;
+    let usedBisection = false;
     if (pdf > 1e-300 && Number.isFinite(pdf)) {
       const w = fx / pdf;
       const d2Ratio = a1 / x - 1;
-      const denom = 1 - 0.5 * w * d2Ratio;
-      const dx = Math.abs(denom) > 0.1 ? w / denom : w;
+      const hTerm = 0.5 * w * d2Ratio;
+      const useHalley = Math.abs(hTerm) < 0.5;
+      const dx = useHalley ? w / (1 - hTerm) : w;
       nextX = x - dx;
+
+      // Check convergence BEFORE bracket fallback so a converged root is never doubled/discarded.
+      const stepTol = 2e-15 * Math.max(Math.abs(x), 1e-300);
+      if (
+        Math.abs(dx) <= stepTol &&
+        Math.abs(fx) <= 1e-13 * Math.max(target, 1e-300)
+      ) {
+        return nextX >= lo && nextX <= hi ? nextX : x;
+      }
+      if (
+        nextX === x &&
+        useHalley &&
+        Math.abs(fx) <= 1e-11 * Math.max(target, 1e-300)
+      ) {
+        return x;
+      }
 
       if (!(nextX > lo && nextX < hi)) {
         if (Number.isFinite(hi)) {
           nextX = 0.5 * (lo + hi);
+          usedBisection = true;
         } else {
-          nextX = fx < 0 ? x * 2 : 0.5 * (lo + x);
+          nextX = fx < 0 ? Math.max(x * 2, a + 2 * Math.sqrt(a)) : 0.5 * (lo + x);
+          usedBisection = true;
         }
-      }
-      if (
-        Math.abs(nextX - x) <= 1e-14 * Math.max(nextX, 1e-300) &&
-        Math.abs(fx) <= 1e-14 * Math.max(target, 1e-300)
-      ) {
-        return nextX;
       }
     } else {
       if (Number.isFinite(hi)) {
@@ -726,7 +799,23 @@ function inverseIncompleteGammaCore(
       } else {
         nextX = fx < 0 ? Math.max(x * 2, a + 2 * Math.sqrt(a)) : 0.5 * (lo + x);
       }
+      usedBisection = true;
     }
+
+    if (!usedBisection && Number.isFinite(hi)) {
+      if (width > 0.5 * prevWidth) {
+        slowCount++;
+        if (slowCount >= 3) {
+          nextX = 0.5 * (lo + hi);
+          slowCount = 0;
+        }
+      } else {
+        slowCount = 0;
+      }
+    } else {
+      slowCount = 0;
+    }
+    prevWidth = width;
     x = nextX;
   }
 
@@ -754,7 +843,7 @@ export function kahanSum(values: ArrayLike<number>): number {
   return sum + c;
 }
 
-/** Numerically stable Welford one-pass mean and sum of squared deviations M2. */
+/** Shift-invariant compensated mean and sum of squared deviations M2. */
 export function welfordMeanM2(values: ArrayLike<number>): {
   n: number;
   mean: number;
@@ -762,16 +851,54 @@ export function welfordMeanM2(values: ArrayLike<number>): {
 } {
   const n = values.length;
   if (n === 0) return { n: 0, mean: NaN, m2: NaN };
-  let mean = 0;
-  let m2 = 0;
-  for (let i = 0; i < n; i++) {
-    const x = values[i]!;
-    const delta = x - mean;
-    mean += delta / (i + 1);
-    const delta2 = x - mean;
-    m2 += delta * delta2;
+  if (n === 1) return { n: 1, mean: values[0]!, m2: 0 };
+
+  // Median-of-three anchor ensures shift-invariance and order-invariance on high-offset data
+  const a0 = values[0]!;
+  const am = values[n >> 1]!;
+  const a1 = values[n - 1]!;
+  let anchor: number;
+  if ((a0 <= am && am <= a1) || (a1 <= am && am <= a0)) {
+    anchor = am;
+  } else if ((am <= a0 && a0 <= a1) || (a1 <= a0 && a0 <= am)) {
+    anchor = a0;
+  } else {
+    anchor = a1;
   }
-  return { n, mean, m2 };
+
+  // Pass 1: Kahan-Neumaier compensated sum of shifted values
+  let sum = 0;
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    const d = values[i]! - anchor;
+    const t = sum + d;
+    if (Math.abs(sum) >= Math.abs(d)) {
+      c += sum - t + d;
+    } else {
+      c += d - t + sum;
+    }
+    sum = t;
+  }
+  const dMean = (sum + c) / n;
+
+  // Pass 2: Compensated sum of squared centered residuals with two-pass correction
+  let m2 = 0;
+  let m2c = 0;
+  let errSum = 0;
+  for (let i = 0; i < n; i++) {
+    const e = values[i]! - anchor - dMean;
+    errSum += e;
+    const e2 = e * e;
+    const t = m2 + e2;
+    if (Math.abs(m2) >= Math.abs(e2)) {
+      m2c += m2 - t + e2;
+    } else {
+      m2c += e2 - t + m2;
+    }
+    m2 = t;
+  }
+  const finalM2 = Math.max(0, m2 + m2c - (errSum * errSum) / n);
+  return { n, mean: anchor + dMean, m2: finalM2 };
 }
 
 /** Log-sum-exp over a Float64Array without overflow or underflow. */

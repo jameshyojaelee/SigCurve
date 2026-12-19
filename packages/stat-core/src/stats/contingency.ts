@@ -38,6 +38,7 @@ export interface ChiSquareResult {
   pValue: number;
   expectedCounts: number[][];
   yatesApplied: boolean;
+  warning?: string;
 }
 
 export interface CochranArmitageResult {
@@ -452,12 +453,39 @@ export function pearsonChiSquare(
     return { chi2: NaN, df, pValue: NaN, expectedCounts, yatesApplied: false };
   }
 
+  let hasZeroMargin = false;
+  for (let i = 0; i < R; i++) {
+    if (rowSums[i]! <= 0) {
+      hasZeroMargin = true;
+      break;
+    }
+  }
+  if (!hasZeroMargin) {
+    for (let j = 0; j < C; j++) {
+      if (colSums[j]! <= 0) {
+        hasZeroMargin = true;
+        break;
+      }
+    }
+  }
+
   const yatesApplied = Boolean(options.yatesCorrection && R === 2 && C === 2);
+  if (hasZeroMargin) {
+    return {
+      chi2: NaN,
+      df,
+      pValue: NaN,
+      expectedCounts,
+      yatesApplied,
+      warning:
+        'Pearson chi-square is undefined when any row or column total is zero (zero expected count); drop empty rows/columns or use Fisher exact test.',
+    };
+  }
+
   let chi2 = 0;
   for (let i = 0; i < R; i++) {
     for (let j = 0; j < C; j++) {
       const e = expectedCounts[i]![j]!;
-      if (e <= 0) continue;
       const diff = Math.abs(table[i]![j]! - e);
       const adj = yatesApplied ? Math.max(0, diff - 0.5) : diff;
       chi2 += (adj * adj) / e;
@@ -494,18 +522,34 @@ export function cochranArmitageTrend(
   }
 
   const K = xRow.length;
+  if (scores !== undefined) {
+    if (scores.length !== K) {
+      throw new Error(
+        `Cochran-Armitage trend test scores length (${scores.length}) must equal number of ordered groups (${K})`,
+      );
+    }
+    for (let j = 0; j < K; j++) {
+      if (!Number.isFinite(scores[j]!)) {
+        throw new Error('Cochran-Armitage trend test scores must all be finite numbers');
+      }
+    }
+  }
   const s = scores ? [...scores] : Array.from({ length: K }, (_, j) => j + 1);
 
   let N = 0;
   let X = 0;
   let sumNS = 0;
+  let minS = s[0]!;
+  let maxS = s[0]!;
   for (let j = 0; j < K; j++) {
     N += nCol[j]!;
     X += xRow[j]!;
     sumNS += nCol[j]! * s[j]!;
+    if (s[j]! < minS) minS = s[j]!;
+    if (s[j]! > maxS) maxS = s[j]!;
   }
 
-  if (N <= 0 || X === 0 || X === N) {
+  if (N <= 0 || X === 0 || X === N || maxS - minS <= 0) {
     return { chi2: 0, z: 0, df: 1, pValue: 1, scores: s };
   }
 
@@ -653,7 +697,8 @@ export function baptistaPikeOrCI(
 }
 
 /**
- * Woolf logit Odds Ratio CI (applies Haldane-Anscombe +0.5 adjustment when any cell is zero).
+ * Woolf logit Odds Ratio CI (applies Haldane-Anscombe +0.5 adjustment when any cell is zero,
+ * returning the consistent Haldane-Anscombe adjusted OR estimate inside its CI).
  */
 export function woolfOrCI(
   a: number,
@@ -668,9 +713,8 @@ export function woolfOrCI(
   const cc = hasZero ? c + 0.5 : c;
   const dd = hasZero ? d + 0.5 : d;
 
-  const estimate =
-    b === 0 || c === 0 ? (a === 0 || d === 0 ? NaN : Infinity) : (a * d) / (b * c);
-  const logOr = Math.log((aa * dd) / (bb * cc));
+  const estimate = (aa * dd) / (bb * cc);
+  const logOr = Math.log(estimate);
   const se = Math.sqrt(1 / aa + 1 / bb + 1 / cc + 1 / dd);
   const z = normalQuantile(1 - alpha / 2);
   return {
@@ -682,7 +726,8 @@ export function woolfOrCI(
 }
 
 /**
- * Relative Risk with Katz log CI (applies +0.5 adjustment if a == 0 or c == 0).
+ * Relative Risk with Katz log CI (applies consistent +0.5 adjustment when a == 0,
+ * c == 0, or b == d == 0 so boundary tables yield non-degenerate, self-consistent CIs).
  */
 export function relativeRiskCI(
   a: number,
@@ -696,17 +741,15 @@ export function relativeRiskCI(
   if (n1 <= 0 || n2 <= 0) {
     return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'katz' };
   }
-  const p1 = a / n1;
-  const p2 = c / n2;
-  const estimate = p2 > 0 ? p1 / p2 : p1 === 0 ? NaN : Infinity;
 
-  const adj = a === 0 || c === 0 ? 0.5 : 0;
+  const adj = a === 0 || c === 0 || (b === 0 && d === 0) ? 0.5 : 0;
   const a1 = a + adj;
   const c1 = c + adj;
   const n1a = n1 + 2 * adj;
   const n2a = n2 + 2 * adj;
-  const logRr = Math.log((a1 / n1a) / (c1 / n2a));
-  const se = Math.sqrt(1 / a1 - 1 / n1a + 1 / c1 - 1 / n2a);
+  const estimate = (a1 / n1a) / (c1 / n2a);
+  const logRr = Math.log(estimate);
+  const se = Math.sqrt(Math.max(0, 1 / a1 - 1 / n1a + 1 / c1 - 1 / n2a));
   const z = normalQuantile(1 - alpha / 2);
 
   return {
@@ -714,6 +757,42 @@ export function relativeRiskCI(
     ciLower: Math.exp(logRr - z * se),
     ciUpper: Math.exp(logRr + z * se),
     method: 'katz',
+  };
+}
+
+/**
+ * Attributable Risk (Risk Difference p1 - p2) with Newcombe-Wilson (1998, Method 10)
+ * hybrid score confidence interval. Stays strictly valid and non-degenerate at p1 = p2 = 0
+ * and p1 = p2 = 1 boundaries while matching Wilson proportion CIs.
+ */
+export function attributableRiskCI(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  alpha = 0.05,
+): IntervalEstimate {
+  const n1 = a + b;
+  const n2 = c + d;
+  if (n1 <= 0 || n2 <= 0) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'newcombe_wilson' };
+  }
+  const w1 = wilsonProportionCI(a, n1, alpha);
+  const w2 = wilsonProportionCI(c, n2, alpha);
+  const p1 = w1.estimate;
+  const p2 = w2.estimate;
+  const diff = p1 - p2;
+  const deltaLower = Math.sqrt(
+    (p1 - w1.ciLower) * (p1 - w1.ciLower) + (w2.ciUpper - p2) * (w2.ciUpper - p2),
+  );
+  const deltaUpper = Math.sqrt(
+    (w1.ciUpper - p1) * (w1.ciUpper - p1) + (p2 - w2.ciLower) * (p2 - w2.ciLower),
+  );
+  return {
+    estimate: diff,
+    ciLower: Math.max(-1, diff - deltaLower),
+    ciUpper: Math.min(1, diff + deltaUpper),
+    method: 'newcombe_wilson',
   };
 }
 
@@ -767,27 +846,11 @@ export function runContingencyAnalysis(
         : baptistaPikeOrCI(a, b, c, d, alpha);
     const relativeRisk = relativeRiskCI(a, b, c, d, alpha);
 
-    // Attributable risk (risk difference p1 - p2) Wald CI
-    const n1 = a + b;
-    const n2 = c + d;
-    const p1 = n1 > 0 ? a / n1 : NaN;
-    const p2 = n2 > 0 ? c / n2 : NaN;
-    const ar = p1 - p2;
-    const seAr =
-      n1 > 0 && n2 > 0
-        ? Math.sqrt((p1 * (1 - p1)) / n1 + (p2 * (1 - p2)) / n2)
-        : NaN;
-    const z = normalQuantile(1 - alpha / 2);
-
+    // Attributable risk (risk difference p1 - p2) Newcombe-Wilson hybrid score CI
     effectSizes = {
       oddsRatio,
       relativeRisk,
-      attributableRisk: {
-        estimate: ar,
-        ciLower: Math.max(-1, ar - z * seAr),
-        ciUpper: Math.min(1, ar + z * seAr),
-        method: 'wald',
-      },
+      attributableRisk: attributableRiskCI(a, b, c, d, alpha),
       sensitivity: wilsonProportionCI(a, a + c, alpha),
       specificity: wilsonProportionCI(d, b + d, alpha),
     };
@@ -804,7 +867,7 @@ export function runContingencyAnalysis(
     df,
     pValue,
     exact,
-    significant: pValue < alpha,
+    significant: Number.isFinite(pValue) && pValue < alpha,
     stars: formatSignificanceStars(pValue),
     expectedCounts: chiBase.expectedCounts,
     effectSizes,

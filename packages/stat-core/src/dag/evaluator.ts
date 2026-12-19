@@ -1484,6 +1484,7 @@ function evaluateSurvivalSpec(table: DataTable, spec: SurvivalAnalysisSpec): Ana
     ciType: spec.ciType,
     alpha: spec.alpha,
     riskTableTimes: spec.riskTableTimes,
+    trendScores: spec.trendScores,
   });
 }
 

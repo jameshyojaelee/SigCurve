@@ -73,6 +73,7 @@ interface ProfileEvalOutcome {
   readonly ss: number;
   readonly nuisance: Float64Array;
   readonly ok: boolean;
+  readonly converged: boolean;
 }
 
 /**
@@ -86,7 +87,8 @@ function brentProfileRoot(
   faInit: number,
   fbInit: number,
   relTol: number,
-  maxIter = 60,
+  maxIter = 64,
+  tolScale?: number,
 ): number {
   let a = aInit;
   let b = bInit;
@@ -103,6 +105,10 @@ function brentProfileRoot(
   let e = d;
 
   const spanScale = Math.abs(bInit - aInit);
+  const absTolScale =
+    tolScale !== undefined && Number.isFinite(tolScale) && tolScale > 0
+      ? Math.min(spanScale, tolScale)
+      : spanScale;
   for (let iter = 0; iter < maxIter; iter++) {
     if (fb * fc > 0) {
       c = a;
@@ -119,7 +125,10 @@ function brentProfileRoot(
       fc = fa;
     }
 
-    const absTol = relTol * Math.max(Math.abs(b), spanScale, 1e-300);
+    // Scale convergence tolerance to the bracket/SE width rather than |b| so ultra-tight
+    // fits (SE/|est| < 1e-8) do not prematurely terminate at b = est; floating-point ULP
+    // precision at |b| is already protected by 2 * Number.EPSILON * Math.abs(b).
+    const absTol = relTol * Math.max(absTolScale, 1e-300);
     const tol1 = 2 * Number.EPSILON * Math.abs(b) + 0.5 * absTol;
     const xm = 0.5 * (c - b);
     if (Math.abs(xm) <= tol1 || fb === 0) {
@@ -307,8 +316,10 @@ export function computeProfileLikelihoodCIs(
       continue;
     }
 
-    // Case 3: Exact noiseless zero-residual fit
-    if (ssMin <= 1e-30) {
+    // Case 3: Exact noiseless zero-residual fit (scale-invariant against fit.ssTotal)
+    const ssZeroFloor =
+      Number.isFinite(fit.ssTotal) && fit.ssTotal > 0 ? 1e-30 * fit.ssTotal : 1e-30;
+    if (ssMin <= ssZeroFloor) {
       const entry: ProfileLikelihoodParameterCI = {
         name: spec.name,
         estimate: est,
@@ -345,14 +356,26 @@ export function computeProfileLikelihoodCIs(
 
     const workFull = new Float64Array(fullBest);
 
+    const se = estInfo?.se ?? Infinity;
+    const seValid = Number.isFinite(se) && se > 0;
+    const scaleEst =
+      Math.abs(est) > 0 || seValid
+        ? Math.max(Math.abs(est), seValid ? se : 0, 1e-30)
+        : 1;
+    // Scale nuisance LM tolerance with SE/scaleEst for ultra-tight fits (e.g. NIST Lanczos1)
+    const nuisanceTol = seValid
+      ? Math.max(1e-14, Math.min(1e-11, 1e-3 * (se / scaleEst)))
+      : 1e-11;
+
     const evalProfile = (
       val: number,
       warmStart: Float64Array,
-      maxIter = 120,
+      maxIter = 160,
       altWarmStart?: Float64Array,
+      extraWarmStart?: Float64Array,
     ): ProfileEvalOutcome => {
       if (!Number.isFinite(val)) {
-        return { ss: Infinity, nuisance: warmStart, ok: false };
+        return { ss: Infinity, nuisance: warmStart, ok: false, converged: false };
       }
       workFull.set(fullBest);
       workFull[targetIdx] = val;
@@ -362,12 +385,12 @@ export function computeProfileLikelihoodCIs(
         for (let i = 0; i < n; i++) {
           const pred = eq.evaluate(xs[i]!, workFull);
           if (!Number.isFinite(pred)) {
-            return { ss: Infinity, nuisance: warmStart, ok: false };
+            return { ss: Infinity, nuisance: warmStart, ok: false, converged: false };
           }
           const r = ys[i]! - pred;
           ss += weights[i]! * r * r;
         }
-        return { ss, nuisance: warmStart, ok: Number.isFinite(ss) };
+        return { ss, nuisance: warmStart, ok: Number.isFinite(ss), converged: true };
       }
 
       const evalResiduals = (nuisP: Float64Array, outRes: Float64Array): boolean => {
@@ -413,31 +436,82 @@ export function computeProfileLikelihoodCIs(
         ...(evalJacobian ? { evalJacobian } : {}),
       });
 
-      let sol = runLevenbergMarquardt(makeProblem(warmStart), weights, maxIter, 1e-11);
+      let sol = runLevenbergMarquardt(makeProblem(warmStart), weights, maxIter, nuisanceTol);
 
-      // Guard against poisoned warm-starts getting trapped in a higher local basin:
+      // Guard against poisoned warm-starts or unconverged nuisance LM on diverging ridges:
       // whenever primary solve is non-finite, did not converge, or approaches/exceeds ssTarget,
-      // also solve from `altWarmStart` (if distinct) and `bestNuisance`, keeping the strictly lowest SSR.
+      // continue from its endpoint with a larger budget and also try alternate seeds, keeping
+      // the strictly lowest finite SSR.
       const needsFallbackCheck =
         !Number.isFinite(sol.ssWeighted) ||
         !sol.converged ||
         sol.ssWeighted >= ssTarget * 0.9;
 
       if (needsFallbackCheck) {
-        if (altWarmStart && altWarmStart !== warmStart) {
-          const altSol = runLevenbergMarquardt(makeProblem(altWarmStart), weights, maxIter, 1e-11);
+        const retryBudget = Math.max(maxIter * 3, 500);
+        if (!sol.converged && Number.isFinite(sol.ssWeighted)) {
+          const contSol = runLevenbergMarquardt(
+            makeProblem(sol.freeParams),
+            weights,
+            retryBudget,
+            nuisanceTol,
+          );
+          if (
+            Number.isFinite(contSol.ssWeighted) &&
+            (contSol.ssWeighted < sol.ssWeighted ||
+              (contSol.ssWeighted <= sol.ssWeighted && contSol.converged && !sol.converged))
+          ) {
+            sol = contSol;
+          }
+        }
+        if (extraWarmStart && extraWarmStart !== warmStart) {
+          const extraSol = runLevenbergMarquardt(
+            makeProblem(extraWarmStart),
+            weights,
+            retryBudget,
+            nuisanceTol,
+          );
+          if (
+            Number.isFinite(extraSol.ssWeighted) &&
+            (!Number.isFinite(sol.ssWeighted) ||
+              extraSol.ssWeighted < sol.ssWeighted ||
+              (extraSol.ssWeighted <= sol.ssWeighted && extraSol.converged && !sol.converged))
+          ) {
+            sol = extraSol;
+          }
+        }
+        if (altWarmStart && altWarmStart !== warmStart && altWarmStart !== extraWarmStart) {
+          const altSol = runLevenbergMarquardt(
+            makeProblem(altWarmStart),
+            weights,
+            retryBudget,
+            nuisanceTol,
+          );
           if (
             Number.isFinite(altSol.ssWeighted) &&
-            (!Number.isFinite(sol.ssWeighted) || altSol.ssWeighted < sol.ssWeighted)
+            (!Number.isFinite(sol.ssWeighted) ||
+              altSol.ssWeighted < sol.ssWeighted ||
+              (altSol.ssWeighted <= sol.ssWeighted && altSol.converged && !sol.converged))
           ) {
             sol = altSol;
           }
         }
-        if (warmStart !== bestNuisance && altWarmStart !== bestNuisance) {
-          const baseSol = runLevenbergMarquardt(makeProblem(bestNuisance), weights, maxIter, 1e-11);
+        if (
+          warmStart !== bestNuisance &&
+          altWarmStart !== bestNuisance &&
+          extraWarmStart !== bestNuisance
+        ) {
+          const baseSol = runLevenbergMarquardt(
+            makeProblem(bestNuisance),
+            weights,
+            maxIter,
+            nuisanceTol,
+          );
           if (
             Number.isFinite(baseSol.ssWeighted) &&
-            (!Number.isFinite(sol.ssWeighted) || baseSol.ssWeighted < sol.ssWeighted)
+            (!Number.isFinite(sol.ssWeighted) ||
+              baseSol.ssWeighted < sol.ssWeighted ||
+              (baseSol.ssWeighted <= sol.ssWeighted && baseSol.converged && !sol.converged))
           ) {
             sol = baseSol;
           }
@@ -445,28 +519,98 @@ export function computeProfileLikelihoodCIs(
       }
 
       if (!Number.isFinite(sol.ssWeighted)) {
-        return { ss: Infinity, nuisance: warmStart, ok: false };
+        return { ss: Infinity, nuisance: warmStart, ok: false, converged: false };
       }
-      return { ss: sol.ssWeighted, nuisance: sol.freeParams, ok: true };
+      return {
+        ss: sol.ssWeighted,
+        nuisance: sol.freeParams,
+        ok: true,
+        converged: sol.converged,
+      };
     };
 
     const collectedLeft: ProfileCurvePoint[] = [];
     const collectedRight: ProfileCurvePoint[] = [];
 
-    const se = estInfo?.se ?? Infinity;
-    const seValid = Number.isFinite(se) && se > 0;
-    const scaleEst =
-      Math.abs(est) > 0 || seValid
-        ? Math.max(Math.abs(est), seValid ? se : 0, 1e-30)
-        : 1;
+    // Scale initial step from SE (guarded only by Float64 ULP floor, never 1e-6 * |est|)
+    // so ultra-tight fits (SE/|est| < 1e-8) bracket cleanly, while capping absurd collinear
+    // Wald SEs (e.g. SE = 1e6 on partial curves) so stepping stays inside the Float64 regime.
+    const estAnchor = Math.max(Math.abs(est), 1);
+    const maxInitStep = seValid && se > 10 * estAnchor ? 0.5 * estAnchor : 5 * scaleEst;
     const initStep = seValid
-      ? Math.min(Math.max(0.35 * se, 1e-6 * scaleEst), 5 * scaleEst)
-      : 0.2 * scaleEst;
+      ? Math.min(
+          Math.max(0.35 * se, 16 * Number.EPSILON * Math.abs(est), 1e-300),
+          maxInitStep,
+        )
+      : 0.2 * estAnchor;
     const maxExcursion = Math.min(
       1e12 * Math.max(1, scaleEst),
       Math.max(maxStepMultiplier * scaleEst, seValid ? 500 * se : 1e5 * scaleEst),
     );
-    const deltaSS = Math.max(ssTarget - ssMin, 1e-30);
+    const deltaSS = Math.max(ssTarget - ssMin, 1e-300);
+
+    const maxNuisanceGrowth = (nuis: Float64Array): number => {
+      let maxG = 0;
+      for (let k = 0; k < nNuisance; k++) {
+        const ref = Math.max(Math.abs(bestNuisance[k]!), 1);
+        const g = Math.abs(nuis[k]! - bestNuisance[k]!) / ref;
+        if (g > maxG) maxG = g;
+      }
+      return maxG;
+    };
+
+    const extrapolateNuisance = (
+      v2: number,
+      u2: Float64Array,
+      v1: number,
+      u1: Float64Array,
+      vTarget: number,
+      dir: -1 | 1,
+      hardBound: number,
+      hasFiniteBound: boolean,
+    ): Float64Array => {
+      const out = new Float64Array(nNuisance);
+      const dv = v1 - v2;
+      if (!Number.isFinite(dv) || Math.abs(dv) <= 1e-300) {
+        out.set(u1);
+        return out;
+      }
+      const rem2 = hasFiniteBound ? dir * (hardBound - v2) : Infinity;
+      const rem1 = hasFiniteBound ? dir * (hardBound - v1) : Infinity;
+      const remT = hasFiniteBound ? dir * (hardBound - vTarget) : Infinity;
+      const usePowerLaw =
+        hasFiniteBound &&
+        rem2 > rem1 &&
+        rem1 > remT &&
+        remT > 0 &&
+        rem1 / rem2 < 0.8;
+      const tLin = (vTarget - v1) / dv;
+      const logStepRatio = usePowerLaw ? Math.log(remT / rem1) / Math.log(rem1 / rem2) : 0;
+
+      for (let k = 0; k < nNuisance; k++) {
+        const a = u2[k]!;
+        const b = u1[k]!;
+        let pred = b;
+        const sameSign = (a > 0 && b > 0) || (a < 0 && b < 0);
+        if (usePowerLaw && sameSign) {
+          const logRatio = Math.log(Math.abs(b) / Math.abs(a));
+          const exponent = Math.max(-40, Math.min(40, logStepRatio * logRatio));
+          pred = Math.sign(b) * Math.abs(b) * Math.exp(exponent);
+        } else if (
+          sameSign &&
+          (Math.abs(b) > 1.5 * Math.abs(a) || Math.abs(b) < 0.67 * Math.abs(a))
+        ) {
+          const logRatio = Math.log(Math.abs(b) / Math.abs(a));
+          const exponent = Math.max(-30, Math.min(30, tLin * logRatio));
+          pred = Math.sign(b) * Math.abs(b) * Math.exp(exponent);
+        } else {
+          pred = b + (b - a) * Math.max(-5, Math.min(5, tLin));
+        }
+        if (!Number.isFinite(pred)) pred = b;
+        out[k] = Math.min(nuisanceUB[k]!, Math.max(nuisanceLB[k]!, pred));
+      }
+      return out;
+    };
 
     const traceDirection = (dir: -1 | 1): number | null => {
       const hardBound = dir < 0 ? lowerAll[targetIdx]! : upperAll[targetIdx]!;
@@ -482,22 +626,56 @@ export function computeProfileLikelihoodCIs(
       let prevV = est;
       let prevSS = ssMin;
       let prevNuisance: Float64Array = new Float64Array(bestNuisance);
+      let prev2V = est;
+      let prev2Nuisance: Float64Array | null = null;
       let step = initStep;
+      let prevStepDeltaSS = Infinity;
       let flatSteps = 0;
+      let hardApproachSteps = 0;
+      let cliffSubdivCount = 0;
+      const totalStepCap = maxExpansionSteps + (hasFiniteBound ? 20 : 0);
 
-      for (let iter = 0; iter < maxExpansionSteps; iter++) {
+      for (let iter = 0; iter < totalStepCap; iter++) {
         let trialV = prevV + dir * step;
         let hitHardBound = false;
 
-        if (hasFiniteBound && dir * (trialV - hardBound) >= 0) {
-          trialV = hardBound;
-          hitHardBound = true;
+        if (hasFiniteBound) {
+          const rem = dir * (hardBound - prevV);
+          if (rem <= 0) {
+            return null;
+          }
+          if (dir * (trialV - hardBound) >= 0 || step > 0.9 * rem) {
+            // Approach finite hard bounds geometrically (10x reduction per step) so diverging
+            // asymptotic ridges like Ki -> 0+ track O(1/Ki) nuisance parameters smoothly.
+            const hardStopTol = Math.max(1e-12 * boundScale, 1e-14);
+            if (rem > hardStopTol && hardApproachSteps < 18) {
+              trialV = prevV + dir * 0.9 * rem;
+              hardApproachSteps++;
+            } else {
+              trialV = hardBound;
+              hitHardBound = true;
+            }
+          }
         }
         if (Math.abs(trialV - est) > maxExcursion) {
           trialV = est + dir * maxExcursion;
         }
 
-        let outcome = evalProfile(trialV, prevNuisance, 120);
+        const predictedWarm =
+          prev2Nuisance !== null && nNuisance > 0
+            ? extrapolateNuisance(
+                prev2V,
+                prev2Nuisance,
+                prevV,
+                prevNuisance,
+                trialV,
+                dir,
+                hardBound,
+                hasFiniteBound,
+              )
+            : undefined;
+
+        let outcome = evalProfile(trialV, prevNuisance, 160, undefined, predictedWarm);
 
         // If stepped into non-finite region, backtrack geometrically toward prevV
         if (!outcome.ok) {
@@ -505,7 +683,20 @@ export function computeProfileLikelihoodCIs(
           let recovered = false;
           for (let bt = 0; bt < 14; bt++) {
             const candidateV = prevV + subStep;
-            const subOut = evalProfile(candidateV, prevNuisance, 120);
+            const subPred =
+              prev2Nuisance !== null && nNuisance > 0
+                ? extrapolateNuisance(
+                    prev2V,
+                    prev2Nuisance,
+                    prevV,
+                    prevNuisance,
+                    candidateV,
+                    dir,
+                    hardBound,
+                    hasFiniteBound,
+                  )
+                : undefined;
+            const subOut = evalProfile(candidateV, prevNuisance, 160, undefined, subPred);
             if (subOut.ok) {
               trialV = candidateV;
               outcome = subOut;
@@ -526,6 +717,61 @@ export function computeProfileLikelihoodCIs(
 
         const gTrial = outcome.ss - ssTarget;
         if (gTrial >= 0) {
+          // Verify whether this putative crossing is a genuine F-contour crossing or a
+          // numerical artifact (unconverged nuisance LM or Float64 cancellation cliff along
+          // an asymptotic ridge where SS had already plateaued well below ssTarget).
+          const prevNuisGrowth = maxNuisanceGrowth(prevNuisance);
+          const suspiciousCrossing =
+            !outcome.converged || flatSteps >= 2 || prevNuisGrowth > 1e4;
+
+          if (suspiciousCrossing) {
+            const midV = prevV + 0.25 * (trialV - prevV);
+            const midPred =
+              prev2Nuisance !== null && nNuisance > 0
+                ? extrapolateNuisance(
+                    prev2V,
+                    prev2Nuisance,
+                    prevV,
+                    prevNuisance,
+                    midV,
+                    dir,
+                    hardBound,
+                    hasFiniteBound,
+                  )
+                : undefined;
+            const midOut = evalProfile(midV, prevNuisance, 240, undefined, midPred);
+            if (midOut.ok && midOut.ss < ssTarget) {
+              const midGain = (midOut.ss - prevSS) / deltaSS;
+              const midNuisGrowth = maxNuisanceGrowth(midOut.nuisance);
+              const remGap = (ssTarget - midOut.ss) / deltaSS;
+              if (Math.abs(midGain) < 1e-4 && remGap > 0.01 && midNuisGrowth > 1e3) {
+                // Confirmed flat asymptotic plateau below ssTarget right before a numerical cliff
+                return null;
+              }
+              cliffSubdivCount++;
+              if (cliffSubdivCount >= 6 && remGap > 0.01 && midNuisGrowth > 1e3) {
+                return null;
+              }
+              prev2V = prevV;
+              prev2Nuisance = prevNuisance;
+              prevV = midV;
+              prevSS = midOut.ss;
+              prevNuisance = midOut.nuisance;
+              step = Math.max(Math.abs(midV - prev2V), initStep * 0.25);
+              continue;
+            }
+            // If even the closer point failed to converge while already on a flat diverging ridge,
+            // classify as unbounded rather than returning a solver-cliff coordinate.
+            if (
+              !outcome.converged &&
+              (!midOut.ok || !midOut.converged) &&
+              (flatSteps >= 2 || prevNuisGrowth > 1e5) &&
+              (ssTarget - prevSS) / deltaSS > 0.01
+            ) {
+              return null;
+            }
+          }
+
           // Bracket found: [prevV, trialV] where g(prevV) < 0 <= g(trialV).
           // Dynamically track the tightest inner/outer nuisance vectors and refuse linear
           // interpolation across extreme outer nuisance excursions (e.g. hard-bound spikes).
@@ -535,6 +781,7 @@ export function computeProfileLikelihoodCIs(
           let innerNuis: Float64Array = new Float64Array(prevNuisance);
           let outerV = rightV;
           let outerNuis: Float64Array = new Float64Array(outcome.nuisance);
+          let outerConverged = outcome.converged;
           const warmScratch = new Float64Array(nNuisance);
 
           const isNuisanceWellBehaved = (a: Float64Array, b: Float64Array): boolean => {
@@ -560,7 +807,7 @@ export function computeProfileLikelihoodCIs(
               } else {
                 warmScratch.set(innerNuis);
               }
-              const res = evalProfile(v, warmScratch, 150, innerNuis);
+              const res = evalProfile(v, warmScratch, 200, innerNuis);
               if (!res.ok) return Number.NaN;
               const gVal = res.ss - ssTarget;
               if (gVal < 0 && Math.abs(v - outerV) < Math.abs(innerV - outerV)) {
@@ -569,6 +816,7 @@ export function computeProfileLikelihoodCIs(
               } else if (gVal >= 0 && Math.abs(v - innerV) < Math.abs(outerV - innerV)) {
                 outerV = v;
                 outerNuis = new Float64Array(res.nuisance);
+                outerConverged = res.converged;
               }
               return gVal;
             },
@@ -577,8 +825,15 @@ export function computeProfileLikelihoodCIs(
             prevSS - ssTarget,
             gTrial,
             relTol,
-            50,
+            64,
+            seValid ? se : undefined,
           );
+
+          // Final guard: if Brent collapsed onto an unconverged solver-failure cliff along
+          // a diverging nuisance ridge, classify as unbounded.
+          if (!outerConverged && maxNuisanceGrowth(innerNuis) > 1e6) {
+            return null;
+          }
           return Number.isFinite(root) ? root : 0.5 * (leftV + rightV);
         }
 
@@ -593,17 +848,77 @@ export function computeProfileLikelihoodCIs(
           return null;
         }
 
-        // Detect flat plateau (asymptotically unconstrained direction, e.g. missing sigmoid plateau)
-        const ssGain = (outcome.ss - prevSS) / deltaSS;
-        if (excursion > 20 * scaleEst && ssGain < 1e-6) {
+        // Detect flat asymptotic plateau (shift-invariant: works regardless of |est|, e.g. LogIC50 = -5.2)
+        const stepDeltaSS = outcome.ss - prevSS;
+        const ssGain = stepDeltaSS / deltaSS;
+        const remGap = (ssTarget - outcome.ss) / deltaSS;
+        const nuisGrowth = maxNuisanceGrowth(outcome.nuisance);
+        const nearHardBound =
+          hasFiniteBound &&
+          dir * (hardBound - trialV) < 1e-3 * Math.max(Math.abs(hardBound - est), 1e-30);
+
+        // Strong exponential/geometric asymptotic deceleration with diverging nuisance parameters:
+        // verify with a local forward probe before the next expanding step hits Float64 cancellation.
+        if (
+          iter >= 2 &&
+          remGap > 0.01 &&
+          nuisGrowth > 1e2 &&
+          stepDeltaSS >= -1e-6 * deltaSS &&
+          ssGain < 1e-3 &&
+          prevStepDeltaSS > 0 &&
+          stepDeltaSS < 0.25 * prevStepDeltaSS
+        ) {
+          const probeDelta = 0.35 * (trialV - prevV);
+          const probeV = hasFiniteBound
+            ? dir < 0
+              ? Math.max(hardBound, trialV + probeDelta)
+              : Math.min(hardBound, trialV + probeDelta)
+            : trialV + probeDelta;
+          const probePred =
+            nNuisance > 0
+              ? extrapolateNuisance(
+                  prevV,
+                  prevNuisance,
+                  trialV,
+                  outcome.nuisance,
+                  probeV,
+                  dir,
+                  hardBound,
+                  hasFiniteBound,
+                )
+              : undefined;
+          const probeOut = evalProfile(probeV, outcome.nuisance, 200, undefined, probePred);
+          if (probeOut.ok && probeOut.ss < ssTarget) {
+            const probeGain = (probeOut.ss - outcome.ss) / deltaSS;
+            if (probeGain < 1e-5 && (ssTarget - probeOut.ss) / deltaSS > 0.01) {
+              return null;
+            }
+          }
+        }
+
+        const isFlatDiverging =
+          nuisGrowth > 1e2 &&
+          remGap > 0.01 &&
+          ssGain < 1e-5 &&
+          Math.abs(ssGain) < 1e-4;
+        const isFlatGeneral =
+          ((iter >= 5 && excursion > 10 * initStep) || nearHardBound) &&
+          remGap > 0.01 &&
+          ssGain < 1e-6 &&
+          Math.abs(ssGain) < 1e-5;
+
+        if (isFlatDiverging || isFlatGeneral) {
           flatSteps++;
-          if (flatSteps >= 4) {
+          if ((nuisGrowth > 1e2 && flatSteps >= 2) || flatSteps >= 4) {
             return null;
           }
         } else {
           flatSteps = 0;
         }
 
+        prevStepDeltaSS = stepDeltaSS;
+        prev2V = prevV;
+        prev2Nuisance = prevNuisance;
         prevV = trialV;
         prevSS = outcome.ss;
         prevNuisance = outcome.nuisance;
@@ -632,7 +947,10 @@ export function computeProfileLikelihoodCIs(
     }
 
     const asymmetryRatio =
-      lower !== null && upper !== null && est - lower > 1e-15 * scaleEst
+      lower !== null &&
+      upper !== null &&
+      est - lower > 16 * Number.EPSILON * Math.abs(est) &&
+      est - lower > 0
         ? (upper - est) / (est - lower)
         : null;
 

@@ -549,43 +549,44 @@ export function fQuantile(p: number, df1: number, df2: number): number {
 // ============================================================================
 
 /**
- * Solve min ||A x - b||_2 via in-place Householder QR where A is stored column-major
- * (`m x p`, `m >= p`) in `colMajorA` and RHS `b` has length `m`.
- * Returns `x` of length `p` (or zeros for zero-pivot columns).
+ * Factorize `colMajorA` (`m x p`, `m >= p`) via in-place Householder QR and return a
+ * reusable solver `solveRHS(rhsB)` for `min ||A x - b||_2` (returning zeros for zero-pivot columns).
  */
-function solveHouseholderQR(
+function factorizeHouseholderQR(
   colMajorA: Float64Array,
-  rhsB: Float64Array,
   m: number,
   p: number,
-): Float64Array {
+): (rhsB: Float64Array) => Float64Array {
   const rDiag = new Float64Array(p);
+  const invNormV2s = new Float64Array(p);
+
   for (let k = 0; k < p; k++) {
     const colOffset = k * m;
-    // Compute 2-norm of column k from row k..m-1 with scaling to avoid over/underflow
-    let maxAbs = 0;
+    let maxA = 0;
     for (let i = k; i < m; i++) {
-      const a = Math.abs(colMajorA[colOffset + i]!);
-      if (a > maxAbs) maxAbs = a;
+      const v = Math.abs(colMajorA[colOffset + i]!);
+      if (v > maxA) maxA = v;
     }
-    if (maxAbs === 0) {
+    if (maxA === 0) {
       rDiag[k] = 0;
       continue;
     }
+
     let sumSq = 0;
     for (let i = k; i < m; i++) {
-      const v = colMajorA[colOffset + i]! / maxAbs;
-      sumSq += v * v;
+      const scaled = colMajorA[colOffset + i]! / maxA;
+      sumSq += scaled * scaled;
     }
-    let norm = maxAbs * Math.sqrt(sumSq);
+    const norm0 = maxA * Math.sqrt(sumSq);
     const akk = colMajorA[colOffset + k]!;
-    if (akk > 0) norm = -norm;
+    const norm = akk > 0 ? -norm0 : norm0;
     rDiag[k] = norm;
+
     const v0 = akk - norm;
     const invNormV2 = 1 / (-norm * v0);
     colMajorA[colOffset + k] = v0;
+    invNormV2s[k] = invNormV2;
 
-    // Apply Householder reflector to remaining columns j = k+1..p-1
     for (let j = k + 1; j < p; j++) {
       const jOff = j * m;
       let dot = 0;
@@ -597,29 +598,34 @@ function solveHouseholderQR(
         colMajorA[jOff + i] = colMajorA[jOff + i]! - scale * colMajorA[colOffset + i]!;
       }
     }
-
-    // Apply Householder reflector to rhsB
-    let dotB = 0;
-    for (let i = k; i < m; i++) {
-      dotB += colMajorA[colOffset + i]! * rhsB[i]!;
-    }
-    const scaleB = dotB * invNormV2;
-    for (let i = k; i < m; i++) {
-      rhsB[i] = rhsB[i]! - scaleB * colMajorA[colOffset + i]!;
-    }
   }
 
-  // Back-substitution on upper triangular R
-  const x = new Float64Array(p);
-  for (let k = p - 1; k >= 0; k--) {
-    let sum = rhsB[k]!;
-    for (let j = k + 1; j < p; j++) {
-      sum -= colMajorA[j * m + k]! * x[j]!;
+  return (rhsIn: Float64Array): Float64Array => {
+    const rhsB = new Float64Array(rhsIn);
+    for (let k = 0; k < p; k++) {
+      if (rDiag[k] === 0) continue;
+      const colOffset = k * m;
+      let dotB = 0;
+      for (let i = k; i < m; i++) {
+        dotB += colMajorA[colOffset + i]! * rhsB[i]!;
+      }
+      const scaleB = dotB * invNormV2s[k]!;
+      for (let i = k; i < m; i++) {
+        rhsB[i] = rhsB[i]! - scaleB * colMajorA[colOffset + i]!;
+      }
     }
-    const diag = rDiag[k]!;
-    x[k] = Math.abs(diag) > 1e-300 ? sum / diag : 0;
-  }
-  return x;
+
+    const x = new Float64Array(p);
+    for (let k = p - 1; k >= 0; k--) {
+      let sum = rhsB[k]!;
+      for (let j = k + 1; j < p; j++) {
+        sum -= colMajorA[j * m + k]! * x[j]!;
+      }
+      const diag = rDiag[k]!;
+      x[k] = Math.abs(diag) > 1e-300 ? sum / diag : 0;
+    }
+    return x;
+  };
 }
 
 interface UnscaledCovarianceResult {
@@ -631,11 +637,16 @@ interface UnscaledCovarianceResult {
 /**
  * Compute (J^T W J)^{-1}, numerical rank, and condition number via column-scaled
  * pivoted Householder QR directly on the weighted Jacobian (never squaring condition number).
+ * Inspects raw column norms ||W^{1/2} J[:,j]||_2 BEFORE column normalization so vanishing
+ * derivatives reduce effective rank and flag ill-conditioning instead of being masked.
  */
 function computeInvJtWJ(
   weightedJacobianColMajor: Float64Array,
   n: number,
   p: number,
+  freeParams?: Float64Array,
+  yScale = 1,
+  wNorm = 0,
 ): UnscaledCovarianceResult {
   if (p === 0) {
     return { invJtWJ: [], rank: 0, conditionNumber: 1 };
@@ -645,6 +656,7 @@ function computeInvJtWJ(
   const colScales = new Float64Array(p);
   const perm = new Int32Array(p);
 
+  let maxColScale = 0;
   for (let j = 0; j < p; j++) {
     perm[j] = j;
     const off = j * n;
@@ -653,7 +665,7 @@ function computeInvJtWJ(
       const a = Math.abs(A[off + i]!);
       if (a > maxA) maxA = a;
     }
-    if (maxA === 0) {
+    if (maxA === 0 || !Number.isFinite(maxA)) {
       colScales[j] = 0;
       continue;
     }
@@ -663,9 +675,50 @@ function computeInvJtWJ(
       s2 += v * v;
     }
     const norm = maxA * Math.sqrt(s2);
-    colScales[j] = norm;
-    for (let i = 0; i < n; i++) {
-      A[off + i] = A[off + i]! / norm;
+    colScales[j] = Number.isFinite(norm) ? norm : 0;
+    if (colScales[j]! > maxColScale) maxColScale = colScales[j]!;
+  }
+
+  // Inspect raw column norms before normalization to detect vanishing-derivative columns
+  // while preserving legitimate unit-scaled parameters (e.g. EC50 = 1e-12 M or B2 = 1e-15).
+  const colTol = Math.max(n, p) * 2.220446049250313e-16;
+  const elas = new Float64Array(p);
+  let maxElas = 0;
+  if (freeParams && freeParams.length === p) {
+    for (let j = 0; j < p; j++) {
+      const e = colScales[j]! * Math.abs(freeParams[j]!);
+      elas[j] = e;
+      if (e > maxElas) maxElas = e;
+    }
+  }
+
+  const isNearZeroAdditive = (j: number): boolean =>
+    Boolean(
+      freeParams &&
+        wNorm > 0 &&
+        colScales[j]! >= 1e-6 * wNorm &&
+        colScales[j]! <= 10 * wNorm &&
+        Math.abs(freeParams[j]!) <= 1e-6 * yScale,
+    );
+
+  for (let j = 0; j < p; j++) {
+    const off = j * n;
+    const norm = colScales[j]!;
+    let vanishing = norm <= 0 || !Number.isFinite(norm);
+    if (!vanishing && maxColScale > 0 && norm <= colTol * maxColScale) {
+      if (!freeParams || maxElas <= 0) {
+        vanishing = true;
+      } else if (elas[j]! <= colTol * maxElas && !isNearZeroAdditive(j)) {
+        vanishing = true;
+      }
+    }
+    if (vanishing) {
+      colScales[j] = 0;
+      for (let i = 0; i < n; i++) A[off + i] = 0;
+    } else {
+      for (let i = 0; i < n; i++) {
+        A[off + i] = A[off + i]! / norm;
+      }
     }
   }
 
@@ -738,8 +791,27 @@ function computeInvJtWJ(
       if (absD < rMinPositive) rMinPositive = absD;
     }
   }
-  const conditionNumber =
+  let conditionNumber =
     rank < p || rMinPositive === 0 ? Infinity : rMax / rMinPositive;
+
+  // Reflect extreme raw/elasticity scale collapse (e.g. near-vanishing derivatives
+  // above machine epsilon) in the reported condition number.
+  if (Number.isFinite(conditionNumber) && freeParams && maxElas > 0 && maxColScale > 0) {
+    let worstScaleSpread = 1;
+    for (let j = 0; j < p; j++) {
+      if (colScales[j]! < 1e-8 * maxColScale && !isNearZeroAdditive(j)) {
+        const pMag = Math.abs(freeParams[j]!) > 0 ? Math.abs(freeParams[j]!) : 1;
+        const eff = colScales[j]! * pMag;
+        if (eff > 0 && eff < 1e-8 * maxElas) {
+          const spread = maxElas / eff;
+          if (spread > worstScaleSpread) worstScaleSpread = spread;
+        }
+      }
+    }
+    if (worstScaleSpread > conditionNumber) {
+      conditionNumber = worstScaleSpread;
+    }
+  }
 
   // Invert upper triangular R (rank x rank)
   const rInv = new Float64Array(rank * rank); // row-major rank x rank
@@ -897,12 +969,13 @@ function computeWeightedSSR(
 
 /**
  * Core damped Levenberg-Marquardt solver with column-scaled stacked QR,
- * Nielsen step-size control, and active-set box constraints.
+ * geodesic acceleration (Transtrum & Sethna 2012), Nielsen step-size control,
+ * and active-set box constraints.
  */
 export function runLevenbergMarquardt(
   problem: RawLMProblem,
   weights: Float64Array,
-  maxIterations = 500,
+  maxIterations = 1000,
   tolerance = 1e-12,
 ): RawLMSolution {
   const { nObs, nFree, lowerBounds, upperBounds } = problem;
@@ -948,10 +1021,13 @@ export function runLevenbergMarquardt(
   const grad = new Float64Array(nFree);
   const trialParams = new Float64Array(nFree);
   const trialRes = new Float64Array(nObs);
+  const probeParams = new Float64Array(nFree);
+  const probeRes = new Float64Array(nObs);
 
   let lambda = 1e-3;
   let nu = 2;
   let needJacobian = true;
+  let geoRejectStreak = 0;
   let converged = false;
   let stopReason = 'Maximum iterations reached';
   let iter = 0;
@@ -1047,7 +1123,84 @@ export function runLevenbergMarquardt(
       augA[dstOff + nObs + a] = sqrtLambda;
     }
 
-    const deltaU = solveHouseholderQR(augA, augB, mAug, nAct);
+    const solveRHS = factorizeHouseholderQR(augA, mAug, nAct);
+    const deltaU = solveRHS(augB);
+
+    // Compute velocity step and check box bounds for geodesic acceleration
+    let normV2 = 0;
+    let maxRelV = 0;
+    let clampedVelocity = false;
+    const rawStepAct = new Float64Array(nAct);
+    for (let a = 0; a < nAct; a++) {
+      const j = activeMap[a]!;
+      const du = deltaU[a]!;
+      normV2 += du * du;
+      const vStep = du / colScales[j]!;
+      rawStepAct[a] = vStep;
+      const unclamped = params[j]! + vStep;
+      if (unclamped < lowerBounds[j]! || unclamped > upperBounds[j]!) {
+        clampedVelocity = true;
+      }
+      const rel = Math.abs(vStep) / Math.max(Math.abs(params[j]!), 1);
+      if (rel > maxRelV) maxRelV = rel;
+    }
+    const normV = Math.sqrt(normV2);
+
+    // Geodesic acceleration (Transtrum & Sethna 2012):
+    // Reuses the same QR factorization to compute the second-order directional curvature step
+    // and reject wild nonlinear overshoots (such as BoxBOD Start 1 jumping to exp(-115x)=0).
+    let rejectGeo = false;
+    if (!clampedVelocity && normV > 0 && Number.isFinite(normV)) {
+      const h = Math.max(1e-4, Math.min(0.1, 1e-2 / Math.max(maxRelV, 0.1)));
+      probeParams.set(params);
+      for (let a = 0; a < nAct; a++) {
+        const j = activeMap[a]!;
+        probeParams[j] = params[j]! + h * rawStepAct[a]!;
+      }
+      if (problem.evalResiduals(probeParams, probeRes)) {
+        const accB = new Float64Array(mAug);
+        for (let i = 0; i < nObs; i++) {
+          let jv = 0;
+          for (let a = 0; a < nAct; a++) {
+            const j = activeMap[a]!;
+            jv += jac[j * nObs + i]! * rawStepAct[a]!;
+          }
+          const fvv = (2 / h) * ((residuals[i]! - probeRes[i]!) / h - jv);
+          accB[i] = -sqrtW[i]! * fvv;
+        }
+        const accU = solveRHS(accB);
+        let normA2 = 0;
+        for (let a = 0; a < nAct; a++) {
+          normA2 += accU[a]! * accU[a]!;
+        }
+        const normA = Math.sqrt(normA2);
+        if (Number.isFinite(normA)) {
+          if (normA / normV > 0.75) {
+            // Always cap consecutive geodesic rejections so zero-initialized or kinked
+            // models fall back to an ordinary damped LM step rather than diverging lambda.
+            if (geoRejectStreak < 10 && lambda < 1e4) {
+              rejectGeo = true;
+            }
+          } else {
+            for (let a = 0; a < nAct; a++) {
+              const j = activeMap[a]!;
+              rawStepAct[a] = rawStepAct[a]! + 0.5 * (accU[a]! / colScales[j]!);
+            }
+          }
+        }
+      }
+    }
+
+    if (rejectGeo) {
+      geoRejectStreak++;
+      lambda *= nu;
+      nu = Math.min(nu * 2, 1e8);
+      if (lambda > 1e16) {
+        stopReason = 'Damping diverged on high-curvature trial region';
+        break;
+      }
+      continue;
+    }
 
     // Unscale step and project to box constraints
     trialParams.set(params);
@@ -1056,8 +1209,7 @@ export function runLevenbergMarquardt(
 
     for (let a = 0; a < nAct; a++) {
       const j = activeMap[a]!;
-      const du = deltaU[a]!;
-      const rawStep = du / colScales[j]!;
+      const rawStep = rawStepAct[a]!;
       const unclamped = params[j]! + rawStep;
       const clamped = Math.min(upperBounds[j]!, Math.max(lowerBounds[j]!, unclamped));
       const actualStep = clamped - params[j]!;
@@ -1098,6 +1250,7 @@ export function runLevenbergMarquardt(
       ssW = trialSSW;
       ssU = trialSSU;
       needJacobian = true;
+      geoRejectStreak = 0;
 
       // Nielsen smooth damping update
       const factor = 1 - Math.pow(2 * gainRatio - 1, 3);
@@ -1640,6 +1793,9 @@ function buildCovarianceStats(
   freeNames: readonly string[],
   ssWeighted: number,
   df: number,
+  freeParams?: Float64Array,
+  yScale = 1,
+  wNorm = 0,
 ): {
   covarianceMatrix: number[][];
   correlationMatrix: number[][];
@@ -1650,7 +1806,14 @@ function buildCovarianceStats(
   rank: number;
 } {
   const p = freeNames.length;
-  const { invJtWJ, rank, conditionNumber } = computeInvJtWJ(weightedJacColMajor, n, p);
+  const { invJtWJ, rank, conditionNumber } = computeInvJtWJ(
+    weightedJacColMajor,
+    n,
+    p,
+    freeParams,
+    yScale,
+    wNorm,
+  );
   const s2 = df > 0 ? ssWeighted / df : Infinity;
 
   const covarianceMatrix: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
@@ -1745,7 +1908,7 @@ export function fitNonlinear(
 
   const weighting = options.weighting ?? 'none';
   const robustLoss = options.robustLoss ?? (options.routQ !== undefined ? 'lorentzian' : 'none');
-  const maxIterations = options.maxIterations ?? 500;
+  const maxIterations = options.maxIterations ?? 1000;
   const tolerance = options.tolerance ?? 1e-12;
   const confidenceLevel = options.confidenceLevel ?? 0.95;
   const useDefaultBounds = options.useDefaultBounds ?? true;
@@ -1956,7 +2119,10 @@ export function fitNonlinear(
           robustLoss,
         );
         if (!bestSol || loss < bestRobustLoss) {
-          bestSol = polished.solution;
+          bestSol = {
+            ...polished.solution,
+            iterations: cand.solution.iterations + polished.solution.iterations,
+          };
           finalWeights = polished.finalWeights;
           robustScale = polished.robustScale;
           bestRobustLoss = loss;
@@ -2041,8 +2207,12 @@ export function fitNonlinear(
           ...(evalJacobian ? { evalJacobian } : {}),
         };
         const polished = runLevenbergMarquardt(polishProb, baseWeights, maxIterations, tolerance);
-        if (!bestSol || polished.ssWeighted < bestSol.ssWeighted) {
-          bestSol = polished;
+        const combined: RawLMSolution = {
+          ...polished,
+          iterations: cand.iterations + polished.iterations,
+        };
+        if (!bestSol || combined.ssWeighted < bestSol.ssWeighted) {
+          bestSol = combined;
         }
       }
       if (!bestSol) {
@@ -2067,6 +2237,33 @@ export function fitNonlinear(
     }
   }
 
+  // Helper to commit a symmetry-canonicalized free-parameter vector if it respects
+  // all box constraints and preserves (or improves) weighted SSR.
+  const tryCommitCanonical = (updates: ReadonlyArray<readonly [number, number]>): void => {
+    for (const [kIdx, newVal] of updates) {
+      if (newVal < lowerBounds[kIdx]! || newVal > upperBounds[kIdx]!) {
+        return;
+      }
+    }
+    const canonParams = new Float64Array(bestSol!.freeParams);
+    for (const [kIdx, newVal] of updates) {
+      canonParams[kIdx] = newVal;
+    }
+    const canonRes = new Float64Array(n);
+    if (evalResiduals(canonParams, canonRes)) {
+      const { ssW: cSSW, ssU: cSSU } = computeWeightedSSR(canonRes, finalWeights);
+      if (Number.isFinite(cSSW) && cSSW <= bestSol!.ssWeighted * (1 + 1e-12) + 1e-15) {
+        bestSol = {
+          ...bestSol!,
+          freeParams: canonParams,
+          residuals: canonRes,
+          ssWeighted: cSSW,
+          ssUnweighted: cSSU,
+        };
+      }
+    }
+  };
+
   // Canonicalize exact 4PL mirror symmetry:
   //   f(x; Bottom, Top, LogEC50, HillSlope) === f(x; Top, Bottom, LogEC50, -HillSlope)
   // When Bottom > Top and swapping (Bottom, Top) + negating HillSlope respects all constraints,
@@ -2085,35 +2282,114 @@ export function fitNonlinear(
       const tVal = bestSol.freeParams[kTop]!;
       const hVal = bestSol.freeParams[kHill]!;
       if (bVal > tVal) {
-        const swapB = tVal;
-        const swapT = bVal;
-        const swapH = -hVal;
-        const fitsBounds =
-          swapB >= lowerBounds[kBottom]! &&
-          swapB <= upperBounds[kBottom]! &&
-          swapT >= lowerBounds[kTop]! &&
-          swapT <= upperBounds[kTop]! &&
-          swapH >= lowerBounds[kHill]! &&
-          swapH <= upperBounds[kHill]!;
-        if (fitsBounds) {
-          const canonParams = new Float64Array(bestSol.freeParams);
-          canonParams[kBottom] = swapB;
-          canonParams[kTop] = swapT;
-          canonParams[kHill] = swapH;
-          const canonRes = new Float64Array(n);
-          if (evalResiduals(canonParams, canonRes)) {
-            const { ssW: cSSW, ssU: cSSU } = computeWeightedSSR(canonRes, finalWeights);
-            if (Number.isFinite(cSSW) && cSSW <= bestSol.ssWeighted * (1 + 1e-12) + 1e-15) {
-              bestSol = {
-                ...bestSol,
-                freeParams: canonParams,
-                residuals: canonRes,
-                ssWeighted: cSSW,
-                ssUnweighted: cSSU,
-              };
-            }
-          }
+        tryCommitCanonical([
+          [kBottom, tVal],
+          [kTop, bVal],
+          [kHill, -hVal],
+        ]);
+      }
+    }
+  }
+
+  // Canonicalize exact component-exchange symmetry for two-phase and two-site models:
+  //   - two_phase_decay: KFast >= KSlow (PercentFast <-> 100 - PercentFast)
+  //   - two_phase_association: KFast >= KSlow (SpanFast <-> SpanSlow)
+  //   - binding_two_site_specific: KdHi <= KdLo (BmaxHi <-> BmaxLo)
+  //   - binding_competitive_two_site_ki: LogKiHi <= LogKiLo (FractionHi <-> 1 - FractionHi)
+  //   - dose_response_biphasic: LogEC50_1 <= LogEC50_2 (Frac <-> 1 - Frac, nH1 <-> nH2)
+  if (eq.id === 'two_phase_decay' && nFree > 0) {
+    const kPct = freeToAll.indexOf(2);
+    const kFast = freeToAll.indexOf(3);
+    const kSlow = freeToAll.indexOf(4);
+    const pctAllowed = kPct >= 0 || (isFixed[2] === 1 && Math.abs(fixedValues[2]! - 50) <= 1e-12);
+    if (pctAllowed && kFast >= 0 && kSlow >= 0) {
+      const fastVal = bestSol.freeParams[kFast]!;
+      const slowVal = bestSol.freeParams[kSlow]!;
+      if (fastVal < slowVal) {
+        const updates: Array<readonly [number, number]> = [
+          [kFast, slowVal],
+          [kSlow, fastVal],
+        ];
+        if (kPct >= 0) updates.push([kPct, 100 - bestSol.freeParams[kPct]!]);
+        tryCommitCanonical(updates);
+      }
+    }
+  } else if (eq.id === 'two_phase_association' && nFree > 0) {
+    const kSpanFast = freeToAll.indexOf(1);
+    const kSpanSlow = freeToAll.indexOf(2);
+    const kFast = freeToAll.indexOf(3);
+    const kSlow = freeToAll.indexOf(4);
+    if (kSpanFast >= 0 && kSpanSlow >= 0 && kFast >= 0 && kSlow >= 0) {
+      const fastVal = bestSol.freeParams[kFast]!;
+      const slowVal = bestSol.freeParams[kSlow]!;
+      if (fastVal < slowVal) {
+        tryCommitCanonical([
+          [kSpanFast, bestSol.freeParams[kSpanSlow]!],
+          [kSpanSlow, bestSol.freeParams[kSpanFast]!],
+          [kFast, slowVal],
+          [kSlow, fastVal],
+        ]);
+      }
+    }
+  } else if (eq.id === 'binding_two_site_specific' && nFree > 0) {
+    const kBmaxHi = freeToAll.indexOf(0);
+    const kKdHi = freeToAll.indexOf(1);
+    const kBmaxLo = freeToAll.indexOf(2);
+    const kKdLo = freeToAll.indexOf(3);
+    if (kBmaxHi >= 0 && kKdHi >= 0 && kBmaxLo >= 0 && kKdLo >= 0) {
+      const kdHi = bestSol.freeParams[kKdHi]!;
+      const kdLo = bestSol.freeParams[kKdLo]!;
+      if (kdHi > kdLo) {
+        tryCommitCanonical([
+          [kBmaxHi, bestSol.freeParams[kBmaxLo]!],
+          [kBmaxLo, bestSol.freeParams[kBmaxHi]!],
+          [kKdHi, kdLo],
+          [kKdLo, kdHi],
+        ]);
+      }
+    }
+  } else if (eq.id === 'binding_competitive_two_site_ki' && nFree > 0) {
+    const kFrac = freeToAll.indexOf(2);
+    const kKiHi = freeToAll.indexOf(3);
+    const kKiLo = freeToAll.indexOf(4);
+    const fracAllowed =
+      kFrac >= 0 || (isFixed[2] === 1 && Math.abs(fixedValues[2]! - 0.5) <= 1e-12);
+    if (fracAllowed && kKiHi >= 0 && kKiLo >= 0) {
+      const hiVal = bestSol.freeParams[kKiHi]!;
+      const loVal = bestSol.freeParams[kKiLo]!;
+      if (hiVal > loVal) {
+        const updates: Array<readonly [number, number]> = [
+          [kKiHi, loVal],
+          [kKiLo, hiVal],
+        ];
+        if (kFrac >= 0) updates.push([kFrac, 1 - bestSol.freeParams[kFrac]!]);
+        tryCommitCanonical(updates);
+      }
+    }
+  } else if (eq.id === 'dose_response_biphasic' && nFree > 0) {
+    const kFrac = freeToAll.indexOf(2);
+    const kEc1 = freeToAll.indexOf(3);
+    const kEc2 = freeToAll.indexOf(4);
+    const kNh1 = freeToAll.indexOf(5);
+    const kNh2 = freeToAll.indexOf(6);
+    const fracAllowed =
+      kFrac >= 0 || (isFixed[2] === 1 && Math.abs(fixedValues[2]! - 0.5) <= 1e-12);
+    const nhAllowed =
+      (kNh1 >= 0 && kNh2 >= 0) ||
+      (isFixed[5] === 1 && isFixed[6] === 1 && Math.abs(fixedValues[5]! - fixedValues[6]!) <= 1e-12);
+    if (fracAllowed && nhAllowed && kEc1 >= 0 && kEc2 >= 0) {
+      const ec1 = bestSol.freeParams[kEc1]!;
+      const ec2 = bestSol.freeParams[kEc2]!;
+      if (ec1 > ec2) {
+        const updates: Array<readonly [number, number]> = [
+          [kEc1, ec2],
+          [kEc2, ec1],
+        ];
+        if (kFrac >= 0) updates.push([kFrac, 1 - bestSol.freeParams[kFrac]!]);
+        if (kNh1 >= 0 && kNh2 >= 0) {
+          updates.push([kNh1, bestSol.freeParams[kNh2]!], [kNh2, bestSol.freeParams[kNh1]!]);
         }
+        tryCommitCanonical(updates);
       }
     }
   }
@@ -2191,7 +2467,23 @@ export function fitNonlinear(
     }
   }
 
-  const covStats = buildCovarianceStats(jacAtOpt, n, freeNames, ssW, df);
+  const wNorm = Math.sqrt(Math.max(sumW, 0));
+  let maxAbsY = 0;
+  for (let i = 0; i < n; i++) {
+    const ay = Math.abs(ys[i]!);
+    if (ay > maxAbsY) maxAbsY = ay;
+  }
+  const yScale = Math.max(maxAbsY, wNorm > 0 ? Math.sqrt(ssTotal) / wNorm : 0, 1e-30);
+  const covStats = buildCovarianceStats(
+    jacAtOpt,
+    n,
+    freeNames,
+    ssW,
+    df,
+    bestSol.freeParams,
+    yScale,
+    wNorm,
+  );
   const tCrit = df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, df) : Infinity;
 
   const freeIndexLookup = new Map<number, number>();
@@ -2244,6 +2536,13 @@ export function fitNonlinear(
     covStats.maxCorrelation > 0.999 ||
     parameterList.some((p) => !p.fixed && !Number.isFinite(p.se));
 
+  let converged = bestSol.converged;
+  let stopReason = bestSol.stopReason;
+  if (converged && nFree > 0 && ssTotal > 0 && rSquared <= 1e-6 && covStats.rank < nFree) {
+    converged = false;
+    stopReason = 'Stalled on degenerate flat plateau (rank-deficient Jacobian, R^2 ≈ 0)';
+  }
+
   const { aic, aicc, bic } = computeInformationCriteria(ssW, n, nFree);
   const derivedParameters = eq.derivedParameters ? eq.derivedParameters(parametersRecord) : {};
   const runs = runsTest(xs, residualsArr);
@@ -2264,9 +2563,9 @@ export function fitNonlinear(
     equationId: eq.id,
     equationName: eq.name,
     formula: eq.formula,
-    converged: bestSol.converged,
+    converged,
     iterations: bestSol.iterations,
-    stopReason: bestSol.stopReason,
+    stopReason,
     parameters: parametersRecord,
     parameterList,
     derivedParameters,
@@ -2654,7 +2953,25 @@ export function fitGlobalNonlinear(
   }
 
   const df = Math.max(totalN - nFree, 0);
-  const covStats = buildCovarianceStats(jacAtOpt, totalN, globalNames, sol.ssWeighted, df);
+  let covSumW = 0;
+  let covMaxAbsY = 0;
+  for (let i = 0; i < totalN; i++) covSumW += Math.max(finalWeights[i]!, 0);
+  for (const ds of cleanDS) {
+    for (let i = 0; i < ds.ys.length; i++) {
+      const ay = Math.abs(ds.ys[i]!);
+      if (ay > covMaxAbsY) covMaxAbsY = ay;
+    }
+  }
+  const covStats = buildCovarianceStats(
+    jacAtOpt,
+    totalN,
+    globalNames,
+    sol.ssWeighted,
+    df,
+    sol.freeParams,
+    Math.max(covMaxAbsY, 1e-30),
+    Math.sqrt(covSumW),
+  );
   const tCrit = df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, df) : Infinity;
 
   const globalParameterList: ParameterEstimate[] = globalNames.map((name, k) => {
@@ -2991,6 +3308,80 @@ export function compareModelsAICc(
 // Unknowns Interpolation (`Y from X` and `X from Y` with Delta-Method CIs)
 // ============================================================================
 
+function computeLocalPredictionWeight(
+  x0: number,
+  yHat: number,
+  fit: NonlinearFitResult,
+): number {
+  const mode = fit.weighting;
+  if (mode === 'none') return 1;
+
+  // Match computeObservationWeights' data-scaled floor for Y-weighted modes
+  let yFloor = 1e-12;
+  if (mode === '1/Y' || mode === '1/Y^2' || mode === '1/Y2') {
+    let maxAbsY = 0;
+    for (let i = 0; i < fit.fittedY.length; i++) {
+      const ay = Math.abs(fit.fittedY[i]!);
+      if (Number.isFinite(ay) && ay > maxAbsY) maxAbsY = ay;
+    }
+    const zeroThresh = maxAbsY * 1e-12;
+    let minPosY = Infinity;
+    for (let i = 0; i < fit.fittedY.length; i++) {
+      const ay = Math.abs(fit.fittedY[i]!);
+      if (Number.isFinite(ay) && ay > zeroThresh && ay < minPosY) minPosY = ay;
+    }
+    if (Number.isFinite(minPosY) && minPosY > 0) yFloor = minPosY;
+  }
+
+  switch (mode) {
+    case '1/Y':
+      return 1 / Math.max(Math.abs(yHat), yFloor);
+    case '1/Y^2':
+    case '1/Y2': {
+      const ay = Math.max(Math.abs(yHat), yFloor);
+      return 1 / (ay * ay);
+    }
+    case '1/X':
+      return 1 / Math.max(Math.abs(x0), 1e-12);
+    case '1/X^2':
+    case '1/X2': {
+      const ax = Math.max(Math.abs(x0), 1e-12);
+      return 1 / (ax * ax);
+    }
+    case '1/SD^2':
+    case '1/SD2': {
+      // Interpolate local inverse-weight variance scale from fitted (fittedY, weights) pairs
+      const m = Math.min(fit.fittedY.length, fit.weights.length);
+      if (m === 0) return 1;
+      const pairs: Array<{ y: number; invW: number }> = [];
+      for (let i = 0; i < m; i++) {
+        const yi = fit.fittedY[i]!;
+        const wi = fit.weights[i]!;
+        if (Number.isFinite(yi) && Number.isFinite(wi) && wi > 0) {
+          pairs.push({ y: yi, invW: 1 / wi });
+        }
+      }
+      if (pairs.length === 0) return 1;
+      pairs.sort((a, b) => a.y - b.y);
+      if (yHat <= pairs[0]!.y) return 1 / pairs[0]!.invW;
+      if (yHat >= pairs[pairs.length - 1]!.y) return 1 / pairs[pairs.length - 1]!.invW;
+      for (let i = 0; i < pairs.length - 1; i++) {
+        const lo = pairs[i]!;
+        const hi = pairs[i + 1]!;
+        if (yHat >= lo.y && yHat <= hi.y) {
+          const span = hi.y - lo.y;
+          const t = span > 0 ? (yHat - lo.y) / span : 0.5;
+          const invW = lo.invW * (1 - t) + hi.invW * t;
+          return invW > 0 ? 1 / invW : 1;
+        }
+      }
+      return 1 / pairs[0]!.invW;
+    }
+    default:
+      return 1;
+  }
+}
+
 function computePointPredictionSE(
   x0: number,
   eq: EquationDefinition,
@@ -3003,10 +3394,18 @@ function computePointPredictionSE(
     fullP[j] = Object.hasOwn(fit.parameters, pName) ? fit.parameters[pName]! : Number.NaN;
   }
   const yHat = eq.evaluate(x0, fullP);
+  const localWeight = computeLocalPredictionWeight(x0, yHat, fit);
+  const invLocalWeight =
+    Number.isFinite(localWeight) && localWeight > 0 ? 1 / localWeight : 1;
+
   const freeNames = fit.freeParameterNames;
   const nFree = freeNames.length;
   if (nFree === 0 || fit.df <= 0) {
-    return { yHat, seMean: 0, sePred: Number.isFinite(fit.syx) ? fit.syx : 0 };
+    return {
+      yHat,
+      seMean: 0,
+      sePred: Number.isFinite(fit.syx) ? fit.syx * Math.sqrt(invLocalWeight) : 0,
+    };
   }
 
   const grad = new Float64Array(nFree);
@@ -3040,7 +3439,10 @@ function computePointPredictionSE(
   }
   const seMean = variance >= 0 && Number.isFinite(variance) ? Math.sqrt(variance) : Infinity;
   const syx2 = Number.isFinite(fit.syx) ? fit.syx * fit.syx : 0;
-  const sePred = Number.isFinite(variance) && variance >= 0 ? Math.sqrt(variance + syx2) : Infinity;
+  const sePred =
+    Number.isFinite(variance) && variance >= 0
+      ? Math.sqrt(variance + syx2 * invLocalWeight)
+      : Infinity;
   return { yHat, seMean, sePred };
 }
 
@@ -3317,8 +3719,8 @@ export function fitSimpleLinearRegression(
 
   const slope = sxx > 0 ? sxy / sxx : 0;
   const intercept = my - slope * mx;
-  const fittedY = xs.map((xi) => slope * xi + intercept);
-  const residuals = ys.map((yi, i) => yi - fittedY[i]!);
+  const fittedY = xs.map((xi) => my + slope * (xi - mx));
+  const residuals = ys.map((yi, i) => (yi - my) - slope * (xs[i]! - mx));
   let ssRes = 0;
   for (const r of residuals) ssRes += r * r;
 
@@ -3383,9 +3785,17 @@ export function compareLinearSlopesAncova(
   let sumSxy = 0;
   let sumSyy = 0;
 
-  // Also collect all points for grand single-line regression (common slope + common intercept)
+  // Also collect per-group centered data and all points for grand single-line regression
   const allX: number[] = [];
   const allY: number[] = [];
+  const cleanedGroups: Array<{
+    xs: number[];
+    ys: number[];
+    mx: number;
+    my: number;
+    sxx: number;
+    slope: number;
+  }> = [];
 
   for (let d = 0; d < k; d++) {
     const xArr = datasets[d]!.x;
@@ -3418,32 +3828,82 @@ export function compareLinearSlopesAncova(
     sumSxy += sxy;
     sumSyy += syy;
     ssUnconstrained += perDataset[d]!.ssRes;
+    cleanedGroups.push({
+      xs,
+      ys,
+      mx,
+      my,
+      sxx,
+      slope: perDataset[d]!.slope,
+    });
   }
 
   // Model 2 (pooled common slope, distinct intercepts):
+  // Compute residual SS stably via explicit centered residuals and orthogonal sum of squares
+  // to eliminate catastrophic cancellation near R^2 = 1.
   const pooledSlope = sumSxx > 0 ? sumSxy / sumSxx : 0;
-  const ssPooledSlope = Math.max(0, sumSyy - (sumSxy * sumSxy) / Math.max(sumSxx, 1e-300));
+  let ssPooledExplicit = 0;
+  let ssSlopeDiff = 0;
+  for (let d = 0; d < k; d++) {
+    const g = cleanedGroups[d]!;
+    for (let i = 0; i < g.xs.length; i++) {
+      const r = (g.ys[i]! - g.my) - pooledSlope * (g.xs[i]! - g.mx);
+      ssPooledExplicit += r * r;
+    }
+    const dSlope = g.slope - pooledSlope;
+    ssSlopeDiff += g.sxx * dSlope * dSlope;
+  }
+  const ssPooledSlope = Math.max(ssPooledExplicit, ssUnconstrained + ssSlopeDiff);
+
   const dfUnconstrained = totalN - 2 * k;
   const dfPooledSlope = totalN - (k + 1);
   const dfSlopeNum = k - 1;
 
-  const fSlope =
-    dfUnconstrained > 0 && ssUnconstrained > 0
-      ? ((ssPooledSlope - ssUnconstrained) / dfSlopeNum) / (ssUnconstrained / dfUnconstrained)
-      : 0;
-  const pSlope = dfUnconstrained > 0 ? fSurvival(fSlope, dfSlopeNum, dfUnconstrained) : Number.NaN;
-  const slopesDiffer = pSlope < alpha;
-
   // Model 1 (single common line for all datasets):
   const grandFit = fitSimpleLinearRegression(allX, allY);
-  const ssCommonLine = grandFit.ssRes;
+  const grandMx = allX.reduce((a, b) => a + b, 0) / allX.length;
+  const grandMy = allY.reduce((a, b) => a + b, 0) / allY.length;
+  const grandSlope = grandFit.slope;
+  let ssInterceptDiff = sumSxx * (pooledSlope - grandSlope) * (pooledSlope - grandSlope);
+  for (let d = 0; d < k; d++) {
+    const g = cleanedGroups[d]!;
+    const elevDiff = (g.my - grandMy) - grandSlope * (g.mx - grandMx);
+    ssInterceptDiff += g.xs.length * elevDiff * elevDiff;
+  }
+
+  const ssNoiseFloor = 1e-30 * Math.max(sumSyy, grandFit.ssTotal, 1e-300);
+
+  let fSlope: number;
+  if (dfUnconstrained <= 0) {
+    fSlope = Number.NaN;
+  } else if (ssUnconstrained <= ssNoiseFloor) {
+    fSlope = ssSlopeDiff > ssNoiseFloor ? Infinity : 0;
+  } else {
+    fSlope = (ssSlopeDiff / dfSlopeNum) / (ssUnconstrained / dfUnconstrained);
+  }
+  const pSlope =
+    dfUnconstrained > 0
+      ? fSlope === Infinity
+        ? 0
+        : fSurvival(fSlope, dfSlopeNum, dfUnconstrained)
+      : Number.NaN;
+  const slopesDiffer = pSlope < alpha;
+
   const dfInterceptNum = k - 1;
-  const fIntercept =
-    dfPooledSlope > 0 && ssPooledSlope > 0
-      ? ((ssCommonLine - ssPooledSlope) / dfInterceptNum) / (ssPooledSlope / dfPooledSlope)
-      : 0;
+  let fIntercept: number;
+  if (dfPooledSlope <= 0) {
+    fIntercept = Number.NaN;
+  } else if (ssPooledSlope <= ssNoiseFloor) {
+    fIntercept = ssInterceptDiff > ssNoiseFloor ? Infinity : 0;
+  } else {
+    fIntercept = (ssInterceptDiff / dfInterceptNum) / (ssPooledSlope / dfPooledSlope);
+  }
   const pIntercept =
-    dfPooledSlope > 0 ? fSurvival(fIntercept, dfInterceptNum, dfPooledSlope) : Number.NaN;
+    dfPooledSlope > 0
+      ? fIntercept === Infinity
+        ? 0
+        : fSurvival(fIntercept, dfInterceptNum, dfPooledSlope)
+      : Number.NaN;
 
   return {
     slopeTest: {

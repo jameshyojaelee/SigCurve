@@ -60,10 +60,19 @@ function slugId(prefix: string, raw: string, fallbackIdx: number): string {
 }
 
 function mapPzfxSubcolumnFormat(yFormat?: string): SubcolumnFormat {
-  const f = (yFormat ?? '').toLowerCase();
+  const f = (yFormat ?? '').toLowerCase().trim();
   if (f === 'sdn' || f === 'sd' || f === 'mean_sd_n') return 'mean_sd_n';
-  if (f === 'semn' || f === 'sem' || f === 'mean_sem_n') return 'mean_sem_n';
-  if (f === 'upperlower' || f === 'upper-lower-limits' || f === 'ci' || f === 'mean_ci_n') {
+  if (f === 'sen' || f === 'se' || f === 'semn' || f === 'sem' || f === 'mean_sem_n') {
+    return 'mean_sem_n';
+  }
+  if (
+    f === 'upperlower' ||
+    f === 'upper-lower-limits' ||
+    f === 'low-high' ||
+    f === 'lowhigh' ||
+    f === 'ci' ||
+    f === 'mean_ci_n'
+  ) {
     return 'mean_ci_n';
   }
   return 'replicates';
@@ -74,12 +83,47 @@ function toPzfxYFormat(format: SubcolumnFormat): string {
     case 'mean_sd_n':
       return 'SDN';
     case 'mean_sem_n':
-      return 'SEMN';
+      return 'SEN';
     case 'mean_ci_n':
       return 'upper-lower-limits';
     default:
       return 'replicates';
   }
+}
+
+const PZFX_STD_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const PZFX_US_THOUSANDS_RE = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+(?:[eE][+-]?\d+)?|,\d{3}(?:[eE][+-]?\d+)?)$/;
+const PZFX_EURO_THOUSANDS_RE = /^[+-]?\d{1,3}(?:\.\d{3})+,\d+(?:[eE][+-]?\d+)?$/;
+const PZFX_EURO_DECIMAL_RE = /^[+-]?(?:\d+,\d*|,\d+)(?:[eE][+-]?\d+)?$/;
+
+function parsePzfxNumber(raw: string): number | null {
+  const txt = raw.trim();
+  if (!txt) return null;
+  if (PZFX_STD_NUMBER_RE.test(txt)) {
+    const val = Number(txt);
+    return Number.isFinite(val) ? val : null;
+  }
+  // US thousands with explicit decimal point (e.g. 1,234.56) or multiple comma groups (e.g. 1,234,567)
+  if (PZFX_US_THOUSANDS_RE.test(txt)) {
+    const val = Number(txt.replaceAll(',', ''));
+    return Number.isFinite(val) ? val : null;
+  }
+  // European thousands dot + comma decimal (e.g. 1.234,56)
+  if (PZFX_EURO_THOUSANDS_RE.test(txt)) {
+    const val = Number(txt.replaceAll('.', '').replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  // European comma decimal (e.g. 3,5, 0,843, -0,45e-3)
+  if (PZFX_EURO_DECIMAL_RE.test(txt)) {
+    const val = Number(txt.replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  return parseLocaleNumber(txt, '.');
+}
+
+function isPzfxTableTag(tag: string): boolean {
+  const local = tag.includes(':') ? tag.slice(tag.lastIndexOf(':') + 1) : tag;
+  return local === 'Table' || local === 'HugeTable' || local === 'Table1024';
 }
 
 interface ParsedSubcolumn {
@@ -98,7 +142,7 @@ function parseSubcolumnElement(subEl: XmlElement): ParsedSubcolumn {
     const d = dNodes[r];
     const txt = getAllText(d).trim();
     rawTexts.push(txt);
-    const num = txt === '' ? null : parseLocaleNumber(txt, '.');
+    const num = txt === '' ? null : parsePzfxNumber(txt);
     values.push(num);
     if (d.attrs.Excluded === '1' || d.attrs.Excluded?.toLowerCase() === 'true') {
       excludedRows.push(r);
@@ -462,7 +506,7 @@ export function readPzfx(xmlText: string, options: { now?: string; workspaceName
   const createdByVersion = origVer?.attrs.CreatedByVersion;
   const prismXmlVersion = root.attrs.PrismXMLVersion;
 
-  const tableEls = findChildren(root, 'Table');
+  const tableEls = root.children.filter((c) => isPzfxTableTag(c.tag));
   const tables: DataTable[] = tableEls.map((el, idx) =>
     parseTableElement(el, idx, now, warnings, createdByProgram),
   );

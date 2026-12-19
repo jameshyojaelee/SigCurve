@@ -70,14 +70,77 @@ export function decodeXmlEntities(raw: string): string {
 const FORBIDDEN_DTD_RE = /<!\s*(DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b/i;
 
 /**
+ * Verify that an XML string contains no forbidden DTD/ENTITY declarations
+ * (XXE & Billion Laughs entity-expansion protection).
+ */
+export function assertXmlSafe(xml: string): void {
+  if (FORBIDDEN_DTD_RE.test(xml)) {
+    throw new Error('XML security error: DOCTYPE and ENTITY declarations are forbidden (XXE protection)');
+  }
+}
+
+/**
+ * Linear-time XML attribute parser (ReDoS-free).
+ */
+export function parseXmlAttrs(attrSrc: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const lenA = attrSrc.length;
+  let i = 0;
+  while (i < lenA) {
+    while (i < lenA && attrSrc.charCodeAt(i) <= 32) i++;
+    if (i >= lenA) break;
+    const c0 = attrSrc.charCodeAt(i);
+    const isNameStart =
+      (c0 >= 65 && c0 <= 90) ||
+      (c0 >= 97 && c0 <= 122) ||
+      c0 === 95;
+    if (!isNameStart) {
+      i++;
+      continue;
+    }
+    const startName = i;
+    i++;
+    while (i < lenA) {
+      const cc = attrSrc.charCodeAt(i);
+      if (
+        (cc >= 65 && cc <= 90) ||
+        (cc >= 97 && cc <= 122) ||
+        (cc >= 48 && cc <= 57) ||
+        cc === 95 || cc === 58 || cc === 46 || cc === 45
+      ) {
+        i++;
+      } else {
+        break;
+      }
+    }
+    const name = attrSrc.slice(startName, i);
+    while (i < lenA && attrSrc.charCodeAt(i) <= 32) i++;
+    if (i >= lenA || attrSrc[i] !== '=') {
+      continue;
+    }
+    i++; // skip '='
+    while (i < lenA && attrSrc.charCodeAt(i) <= 32) i++;
+    if (i >= lenA) break;
+    const quote = attrSrc[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      const valStart = i;
+      const valEnd = attrSrc.indexOf(quote, valStart);
+      if (valEnd === -1) break;
+      attrs[name] = decodeXmlEntities(attrSrc.slice(valStart, valEnd));
+      i = valEnd + 1;
+    }
+  }
+  return attrs;
+}
+
+/**
  * Parse an XML document into a clean DOM-free tree.
  * Rejects `<!DOCTYPE` and `<!ENTITY` to guarantee XXE & Billion Laughs safety,
  * and enforces strict node-count and nesting-depth caps.
  */
 export function parseXml(xml: string, options: { maxNodes?: number; maxDepth?: number } = {}): XmlElement {
-  if (FORBIDDEN_DTD_RE.test(xml)) {
-    throw new Error('XML security error: DOCTYPE and ENTITY declarations are forbidden (XXE protection)');
-  }
+  assertXmlSafe(xml);
   const maxNodes = options.maxNodes ?? 500_000;
   const maxDepth = options.maxDepth ?? 128;
   let nodeCount = 0;
@@ -90,57 +153,7 @@ export function parseXml(xml: string, options: { maxNodes?: number; maxDepth?: n
   const stack: XmlElement[] = [];
   let root: XmlElement | null = null;
 
-  const parseAttrs = (attrSrc: string): Record<string, string> => {
-    const attrs: Record<string, string> = {};
-    const lenA = attrSrc.length;
-    let i = 0;
-    while (i < lenA) {
-      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
-      if (i >= lenA) break;
-      const c0 = attrSrc.charCodeAt(i);
-      const isNameStart =
-        (c0 >= 65 && c0 <= 90) ||
-        (c0 >= 97 && c0 <= 122) ||
-        c0 === 95;
-      if (!isNameStart) {
-        i++;
-        continue;
-      }
-      const startName = i;
-      i++;
-      while (i < lenA) {
-        const cc = attrSrc.charCodeAt(i);
-        if (
-          (cc >= 65 && cc <= 90) ||
-          (cc >= 97 && cc <= 122) ||
-          (cc >= 48 && cc <= 57) ||
-          cc === 95 || cc === 58 || cc === 46 || cc === 45
-        ) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      const name = attrSrc.slice(startName, i);
-      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
-      if (i >= lenA || attrSrc[i] !== '=') {
-        continue;
-      }
-      i++; // skip '='
-      while (i < lenA && (attrSrc.charCodeAt(i) <= 32)) i++;
-      if (i >= lenA) break;
-      const quote = attrSrc[i];
-      if (quote === '"' || quote === "'") {
-        i++;
-        const valStart = i;
-        const valEnd = attrSrc.indexOf(quote, valStart);
-        if (valEnd === -1) break;
-        attrs[name] = decodeXmlEntities(attrSrc.slice(valStart, valEnd));
-        i = valEnd + 1;
-      }
-    }
-    return attrs;
-  };
+  const parseAttrs = parseXmlAttrs;
 
   const appendText = (el: XmlElement, chunk: string): void => {
     if (!chunk) return;

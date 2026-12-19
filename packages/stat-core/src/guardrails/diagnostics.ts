@@ -32,6 +32,13 @@ import {
   type SigCurveWorkspace,
   type TwoSampleTestResult,
 } from '../schema/index.js';
+import {
+  bartlettTest,
+  brownForsytheTest,
+  dagostinoPearson,
+  leveneTest,
+  shapiroWilk,
+} from '../stats/assumptions.js';
 
 export interface EvaluateGuardrailsInput {
   readonly workspace: SigCurveWorkspace;
@@ -72,8 +79,30 @@ function getGroupSampleSizes(table: DataTable): number[] {
 /**
  * Heuristic detector for suspected pseudoreplication in flat Column tables:
  * triggers when (a) metadata/notes signal pooled cells/technical replicates/plates,
- * OR (b) per-group n >= 30 with clear multi-batch/block clustering or high duplicate rate.
+ * OR (b) columns with n >= 30 exhibit genuine sequential block clustering (F > 6)
+ * not explained by simple monotonic sorting of an independent numeric table.
  */
+function isMonotonicallySortedContinuous(vals: readonly number[]): boolean {
+  if (vals.length < 12) return false;
+  let inc = 0;
+  let dec = 0;
+  const distinct = new Set<number>();
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i]!;
+    if (distinct.size < 16) distinct.add(v);
+    if (i > 0) {
+      const prev = vals[i - 1]!;
+      if (v > prev) inc++;
+      else if (v < prev) dec++;
+    }
+  }
+  const minDistinctForSorted = Math.min(12, Math.floor(vals.length / 3));
+  if (distinct.size < minDistinctForSorted) return false;
+  const strictChanges = inc + dec;
+  if (strictChanges === 0) return false;
+  return Math.max(inc, dec) / strictChanges >= 0.95;
+}
+
 function detectSuspectedPseudoreplication(table: ColumnTable): {
   suspected: boolean;
   reason: string;
@@ -95,7 +124,6 @@ function detectSuspectedPseudoreplication(table: ColumnTable): {
   const notesText = `${table.name} ${table.notes ?? ''}`.toLowerCase();
   const groupArrays = table.columns.map((c) => getEffectiveNumericValues(table, c.id, 0));
   const maxN = Math.max(0, ...groupArrays.map((a) => a.length));
-  const minN = Math.min(...groupArrays.map((a) => a.length));
 
   const hierarchicalKeywords =
     /\b(cells?|nuclei|fields?\s+of\s+view|fov|technical\s+replicates?|wells?\s+per|roi|rois|donors?|batches?|superplot)\b/;
@@ -106,56 +134,157 @@ function detectSuspectedPseudoreplication(table: ColumnTable): {
     };
   }
 
-  // Check for high-n (>= 30) flat columns where observations exhibit strong sequential block clustering
-  if (minN >= 30) {
-    let clusteredCols = 0;
-    for (const vals of groupArrays) {
-      // Split into 3 equal contiguous blocks and test if between-block variance >> within-block variance
-      const k = 3;
-      const chunkLen = Math.floor(vals.length / k);
-      if (chunkLen < 8) continue;
-      let grandSum = 0;
-      for (const v of vals) grandSum += v;
-      const grandMean = grandSum / vals.length;
+  // Evaluate sequential block clustering per column with n >= 30 (supports unbalanced tables
+  // where some groups have n < 30 without firing false positives on independent large-N tables).
+  let eligibleCols = 0;
+  let clusteredCols = 0;
+  let maxClusteredN = 0;
 
-      let ssBetween = 0;
-      let ssWithin = 0;
-      for (let b = 0; b < k; b++) {
-        const start = b * chunkLen;
-        const end = b === k - 1 ? vals.length : (b + 1) * chunkLen;
-        const nB = end - start;
-        let sumB = 0;
-        for (let i = start; i < end; i++) sumB += vals[i]!;
-        const meanB = sumB / nB;
-        ssBetween += nB * (meanB - grandMean) * (meanB - grandMean);
-        for (let i = start; i < end; i++) {
-          const d = vals[i]! - meanB;
-          ssWithin += d * d;
-        }
-      }
-      const msBetween = ssBetween / (k - 1);
-      const msWithin = ssWithin / Math.max(1, vals.length - k);
-      if (msWithin > 0 && msBetween / msWithin > 6.0) {
-        clusteredCols++;
+  for (const vals of groupArrays) {
+    if (vals.length < 30) continue;
+    eligibleCols++;
+    if (isMonotonicallySortedContinuous(vals)) continue;
+
+    // Split into 3 equal contiguous blocks and test if between-block variance >> within-block variance
+    const k = 3;
+    const chunkLen = Math.floor(vals.length / k);
+    if (chunkLen < 8) continue;
+    let grandSum = 0;
+    for (const v of vals) grandSum += v;
+    const grandMean = grandSum / vals.length;
+
+    let ssBetween = 0;
+    let ssWithin = 0;
+    for (let b = 0; b < k; b++) {
+      const start = b * chunkLen;
+      const end = b === k - 1 ? vals.length : (b + 1) * chunkLen;
+      const nB = end - start;
+      let sumB = 0;
+      for (let i = start; i < end; i++) sumB += vals[i]!;
+      const meanB = sumB / nB;
+      ssBetween += nB * (meanB - grandMean) * (meanB - grandMean);
+      for (let i = start; i < end; i++) {
+        const d = vals[i]! - meanB;
+        ssWithin += d * d;
       }
     }
-
-    if (clusteredCols >= Math.ceil(groupArrays.length / 2)) {
-      return {
-        suspected: true,
-        reason: `Flat Column groups (n >= ${minN}) exhibit strong block-level clustering (F > 6 across contiguous blocks), characteristic of pooled biological replicates or imaging fields.`,
-      };
-    }
-
-    if (maxN >= 60) {
-      return {
-        suspected: true,
-        reason: `Flat Column table contains n = ${maxN} observations per group; if these are single cells or technical sub-samples from fewer biological replicates, treating them as independent inflates false-positive rates.`,
-      };
+    const msBetween = ssBetween / (k - 1);
+    const msWithin = ssWithin / Math.max(1, vals.length - k);
+    if (msWithin > 0 && msBetween / msWithin > 6.0) {
+      clusteredCols++;
+      if (vals.length > maxClusteredN) maxClusteredN = vals.length;
     }
   }
 
+  if (eligibleCols > 0 && clusteredCols >= Math.ceil(eligibleCols / 2)) {
+    return {
+      suspected: true,
+      reason: `Flat Column groups (${clusteredCols}/${eligibleCols} groups with n >= 30, up to n = ${maxClusteredN}) exhibit strong block-level clustering (F > 6 across contiguous blocks), characteristic of pooled biological replicates or imaging fields.`,
+    };
+  }
+
   return { suspected: false, reason: '' };
+}
+
+function extractInlineGroupArrays(
+  table: DataTable,
+  columnIds?: readonly string[],
+): Array<{ groupId: string; groupName: string; values: number[] }> {
+  const filter = columnIds && columnIds.length > 0 ? new Set(columnIds) : null;
+  switch (table.kind) {
+    case 'column':
+      return table.columns
+        .filter((c) => !filter || filter.has(c.id))
+        .map((c) => ({
+          groupId: c.id,
+          groupName: c.name,
+          values: getEffectiveNumericValues(table, c.id, 0),
+        }));
+    case 'grouped':
+      return table.groups
+        .filter((g) => !filter || filter.has(g.id))
+        .map((g) => {
+          const vals: number[] = [];
+          const maxSub = table.subcolumnFormat === 'replicates' ? g.subcolumns.length : Math.min(1, g.subcolumns.length);
+          for (let sub = 0; sub < maxSub; sub++) {
+            vals.push(...getEffectiveNumericValues(table, g.id, sub));
+          }
+          return { groupId: g.id, groupName: g.name, values: vals };
+        });
+    case 'nested':
+      return table.groups
+        .filter((g) => !filter || filter.has(g.id))
+        .map((g) => {
+          const vals: number[] = [];
+          for (let r = 0; r < g.replicates.length; r++) {
+            vals.push(...getEffectiveNumericValues(table, g.id, r));
+          }
+          return { groupId: g.id, groupName: g.name, values: vals };
+        });
+    case 'multiple_variables':
+      return table.columns
+        .filter((c) => c.kind === 'numeric' && (!filter || filter.has(c.id)))
+        .map((c) => ({
+          groupId: c.id,
+          groupName: c.name,
+          values: getEffectiveNumericValues(table, c.id, 0),
+        }));
+    default:
+      return [];
+  }
+}
+
+function computeInlineAnovaAssumptions(
+  table: DataTable,
+  columnIds: readonly string[] | undefined,
+  alpha: number,
+): AssumptionsAnalysisResult | undefined {
+  const groups = extractInlineGroupArrays(table, columnIds);
+  if (groups.length < 2) return undefined;
+
+  const perGroup = groups.map((g) => {
+    const n = g.values.length;
+    const entry: AssumptionsAnalysisResult['perGroup'][number] = {
+      groupId: g.groupId,
+      groupName: g.groupName,
+      n,
+      qqPoints: [],
+    };
+    if (n >= 3 && n <= 5000) {
+      entry.shapiroWilk = shapiroWilk(g.values, alpha);
+    }
+    if (n >= 8) {
+      const dp = dagostinoPearson(g.values, alpha);
+      entry.dagostinoPearson = {
+        k2: dp.k2,
+        pValue: dp.pValue,
+        passed: dp.passed,
+      };
+    }
+    return entry;
+  });
+
+  const nonEmpty = groups.filter((g) => g.values.length >= 2).map((g) => g.values);
+  let homoscedasticity: AssumptionsAnalysisResult['homoscedasticity'];
+  if (nonEmpty.length >= 2) {
+    const allNormal = perGroup.every(
+      (g) =>
+        (!g.shapiroWilk || g.shapiroWilk.passed) &&
+        (!g.dagostinoPearson || g.dagostinoPearson.passed),
+    );
+    homoscedasticity = {
+      brownForsythe: brownForsytheTest(nonEmpty, alpha),
+      levene: leveneTest(nonEmpty, 'mean', alpha),
+      ...(allNormal ? { bartlett: bartlettTest(nonEmpty, alpha) } : {}),
+    };
+  }
+
+  return {
+    kind: 'assumptions',
+    alpha,
+    perGroup,
+    homoscedasticity,
+  };
 }
 
 function findAssumptionsForSource(
@@ -474,7 +603,15 @@ export function evaluateGuardrails(input: EvaluateGuardrailsInput): GuardrailDia
         });
       }
 
-      const linkedAssump = findAssumptionsForSource(node.sourceId, workspace.analyses, results);
+      const linkedAssump =
+        findAssumptionsForSource(node.sourceId, workspace.analyses, results) ??
+        ((rAov.method === 'ordinary' || rAov.method === 'rm_one_way') && resolvedTables[node.sourceId]
+          ? computeInlineAnovaAssumptions(
+              resolvedTables[node.sourceId]!,
+              node.spec.kind === 'one_way_anova' ? node.spec.columnIds : undefined,
+              rAov.alpha ?? (node.spec.kind === 'one_way_anova' ? node.spec.alpha : undefined) ?? 0.05,
+            )
+          : undefined);
       if (linkedAssump && (rAov.method === 'ordinary' || rAov.method === 'rm_one_way')) {
         const failedNorm = linkedAssump.perGroup.filter(
           (g) =>

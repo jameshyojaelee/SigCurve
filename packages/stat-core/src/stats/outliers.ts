@@ -8,6 +8,7 @@
  */
 
 import {
+  EPS,
   tQuantile,
   tSf,
   tTwoSidedP,
@@ -18,7 +19,6 @@ import type {
   OutliersGroupResult,
 } from '../schema/types.js';
 import {
-  cleanFinite,
   median,
   quantileSorted,
   sortedCopy,
@@ -62,13 +62,32 @@ export interface RoutResult {
 }
 
 /**
+ * Extracts finite values while preserving their original caller indices.
+ */
+function cleanFiniteWithIndices(
+  values: ArrayLike<number | null | undefined>,
+): { x: Float64Array; rawIndices: number[] } {
+  const rawIndices: number[] = [];
+  const vals: number[] = [];
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      rawIndices.push(i);
+      vals.push(v);
+    }
+  }
+  return { x: Float64Array.from(vals), rawIndices };
+}
+
+/**
  * Exact two-sided Grubbs' ESD test for a single most-extreme outlier.
+ * Returns `outlierIndex` in the caller's raw input coordinate space (preserving NaN/null gaps).
  */
 export function grubbsTest(
-  values: ArrayLike<number>,
+  values: ArrayLike<number | null | undefined>,
   alpha = 0.05,
 ): GrubbsResult {
-  const x = cleanFinite(values);
+  const { x, rawIndices } = cleanFiniteWithIndices(values);
   const n = x.length;
   if (n < 3) {
     return {
@@ -84,7 +103,12 @@ export function grubbsTest(
     };
   }
 
-  const { mean, m2 } = welfordMeanM2(x);
+  // Shift by anchor before computing deviations so high-offset datasets lose zero ULP precision
+  const anchor = x[n >> 1]!;
+  const shifted = new Float64Array(n);
+  for (let i = 0; i < n; i++) shifted[i] = x[i]! - anchor;
+  const { mean: sMean, m2 } = welfordMeanM2(shifted);
+  const mean = anchor + sMean;
   const sd = Math.sqrt(m2 / (n - 1));
   if (sd === 0) {
     return {
@@ -103,7 +127,7 @@ export function grubbsTest(
   let idx = 0;
   let maxDev = -1;
   for (let i = 0; i < n; i++) {
-    const dev = Math.abs(x[i]! - mean);
+    const dev = Math.abs(shifted[i]! - sMean);
     if (dev > maxDev) {
       maxDev = dev;
       idx = i;
@@ -128,7 +152,7 @@ export function grubbsTest(
     sd,
     g,
     gCrit,
-    outlierIndex: idx,
+    outlierIndex: rawIndices[idx]!,
     outlierValue: x[idx]!,
     pValue,
     isOutlier: g > gCrit,
@@ -137,48 +161,48 @@ export function grubbsTest(
 
 /**
  * Fits 1D Lorentzian robust location minimizing sum_i ln(1 + ((x_i - mu) / scale)^2)
- * starting from the sample median via exact IRLS + safeguarded damped Newton refinement.
+ * starting from `initialMu` in shifted coordinates via IRLS + safeguarded damped Newton.
+ * Returns the offset `mu - initialMu` to preserve full precision on high-offset data.
  */
-function fitLorentzianLocation(
-  x: Float64Array,
-  initialMu: number,
+function fitLorentzianOffset(
+  y: Float64Array,
   scale: number,
 ): number {
-  const n = x.length;
+  const n = y.length;
   const invScale = 1 / scale;
 
   const evalLoss = (mu: number): number => {
     let s = 0;
     for (let i = 0; i < n; i++) {
-      const r = (x[i]! - mu) * invScale;
+      const r = (y[i]! - mu) * invScale;
       s += Math.log1p(r * r);
     }
     return s;
   };
 
-  let mu = initialMu;
+  let mu = 0;
   let loss = evalLoss(mu);
 
   // Phase 1: IRLS majorization-minimization (guaranteed monotone decrease of Lorentzian loss)
   for (let iter = 0; iter < 60; iter++) {
     let wSum = 0;
-    let wxSum = 0;
+    let wDeltaSum = 0;
     for (let i = 0; i < n; i++) {
-      const xi = x[i]!;
-      const r = (xi - mu) * invScale;
+      const d = y[i]! - mu;
+      const r = d * invScale;
       const w = 1 / (1 + r * r);
       wSum += w;
-      wxSum += w * xi;
+      wDeltaSum += w * d;
     }
     if (wSum <= 0) break;
-    const nextMu = wxSum / wSum;
+    const delta = wDeltaSum / wSum;
+    const nextMu = mu + delta;
     const nextLoss = evalLoss(nextMu);
-    const diff = Math.abs(nextMu - mu);
     if (nextLoss <= loss) {
       mu = nextMu;
       loss = nextLoss;
     }
-    if (diff <= 1e-13 * Math.max(1, Math.abs(mu))) break;
+    if (Math.abs(delta) <= 1e-13 * Math.max(scale, Math.abs(mu), 1e-300)) break;
   }
 
   // Phase 2: Safeguarded Newton polish for quadratic convergence (< 1e-14 gradient)
@@ -186,7 +210,7 @@ function fitLorentzianLocation(
     let grad = 0;
     let hess = 0;
     for (let i = 0; i < n; i++) {
-      const r = (x[i]! - mu) * invScale;
+      const r = (y[i]! - mu) * invScale;
       const d = 1 + r * r;
       // d/dmu ln(1 + r^2) = -2*r / (scale * (1 + r^2))
       grad += (-2 * r * invScale) / d;
@@ -209,7 +233,7 @@ function fitLorentzianLocation(
       }
       step *= 0.5;
     }
-    if (!accepted || Math.abs(step) <= 1e-14 * Math.max(1, Math.abs(mu))) {
+    if (!accepted || Math.abs(step) <= 1e-14 * Math.max(scale, Math.abs(mu), 1e-300)) {
       break;
     }
   }
@@ -260,14 +284,27 @@ export function routFromResiduals(
   const rsdr = p68 * (n / df);
 
   const maxAbsRes = sortedAbs[n - 1] ?? 0;
-  let maxAbsData = maxAbsRes;
-  if (rawValues) {
-    for (let i = 0; i < n; i++) {
-      const av = Math.abs(rawValues[i]!);
-      if (av > maxAbsData) maxAbsData = av;
+  // Base scaleFloor on shifted data dispersion (span) and residual dispersion rather than
+  // raw location offset so high-offset datasets (e.g. 1e12 + 0.x) are never silenced.
+  let scaleFloor: number;
+  if (rawValues && n > 0) {
+    let minV = rawValues[0]!;
+    let maxV = rawValues[0]!;
+    for (let i = 1; i < n; i++) {
+      const v = rawValues[i]!;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
     }
+    const dataSpan = maxV - minV;
+    if (dataSpan === 0) {
+      // Strictly constant raw data: only suppress pure location-subtraction roundoff
+      scaleFloor = Math.max(1e-300, Math.abs(rawValues[0]!) * 4 * EPS);
+    } else {
+      scaleFloor = Math.max(1e-300, Math.max(maxAbsRes, dataSpan) * 1e-12);
+    }
+  } else {
+    scaleFloor = Math.max(1e-300, maxAbsRes * 1e-12);
   }
-  const scaleFloor = Math.max(1e-300, maxAbsData * 1e-12);
   if (maxAbsRes <= scaleFloor) {
     return {
       n,
@@ -362,35 +399,55 @@ export function routFromResiduals(
 
 /**
  * Motulsky & Brown (2006) ROUT outlier detection for a 1D column (K = 1 Lorentzian location).
+ * Returns `outlierIndices` and `points[i].index` in the caller's raw input coordinate space.
  */
 export function routOutliers(
-  values: ArrayLike<number>,
+  values: ArrayLike<number | null | undefined>,
   qPercent = 1.0,
 ): RoutResult {
-  const x = cleanFinite(values);
+  const { x, rawIndices } = cleanFiniteWithIndices(values);
   const n = x.length;
+  const remapIndices = (res: RoutResult): RoutResult => ({
+    ...res,
+    outlierIndices: res.outlierIndices.map((idx) => rawIndices[idx]!),
+    points: res.points.map((pt) => ({ ...pt, index: rawIndices[pt.index]! })),
+  });
+
   if (n < 3) {
     const loc = n > 0 ? median(x) : NaN;
-    return routFromResiduals(new Float64Array(n), 1, qPercent, x, loc, 0);
+    return remapIndices(
+      routFromResiduals(new Float64Array(n), 1, qPercent, x, loc, 0),
+    );
   }
 
   const med = median(x);
+  // Shift by sample median so Lorentzian fitting & residuals preserve full precision at high offsets
+  const y = new Float64Array(n);
   const absDev = new Float64Array(n);
-  for (let i = 0; i < n; i++) absDev[i] = Math.abs(x[i]! - med);
+  for (let i = 0; i < n; i++) {
+    const yi = x[i]! - med;
+    y[i] = yi;
+    absDev[i] = Math.abs(yi);
+  }
   const mad = median(absDev);
-  const { m2 } = welfordMeanM2(x);
+  const { m2 } = welfordMeanM2(y);
   const sd = Math.sqrt(m2 / (n - 1));
   const scale = mad > 0 ? mad / MAD_TO_SD : sd;
 
   if (scale <= 0) {
-    return routFromResiduals(new Float64Array(n), 1, qPercent, x, med, 0);
+    return remapIndices(
+      routFromResiduals(new Float64Array(n), 1, qPercent, x, med, 0),
+    );
   }
 
-  const loc = fitLorentzianLocation(x, med, scale);
+  const locOffset = fitLorentzianOffset(y, scale);
+  const loc = med + locOffset;
   const residuals = new Float64Array(n);
-  for (let i = 0; i < n; i++) residuals[i] = x[i]! - loc;
+  for (let i = 0; i < n; i++) residuals[i] = y[i]! - locOffset;
 
-  return routFromResiduals(residuals, 1, qPercent, x, loc, scale);
+  return remapIndices(
+    routFromResiduals(residuals, 1, qPercent, x, loc, scale),
+  );
 }
 
 /**

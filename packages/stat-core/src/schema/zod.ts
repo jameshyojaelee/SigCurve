@@ -450,6 +450,7 @@ export const EquationIdSchema = z.enum([
   'mixed_inhibition',
   'substrate_inhibition',
   'kcat',
+  'morrison_tight_binding',
   'one_site_specific',
   'one_site_total',
   'two_site_specific',
@@ -466,6 +467,7 @@ export const EquationIdSchema = z.enum([
   'exponential_growth',
   'logistic_growth',
   'gompertz_growth',
+  'richards_growth',
   'gaussian_peak',
   'lorentzian_peak',
   'linear',
@@ -599,6 +601,7 @@ export const AnalysisSpecSchema = z.discriminatedUnion('kind', [
     ciType: z.enum(['log_log', 'asymptotic']).optional(),
     alpha: z.number().gt(0).lt(1).optional(),
     riskTableTimes: z.array(z.number().finite()).optional(),
+    trendScores: z.array(z.number().finite()).optional(),
   }),
   z.object({
     kind: z.literal('roc'),

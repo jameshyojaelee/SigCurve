@@ -390,17 +390,57 @@ export function compareSurvivalCurves(
 
   if (test === 'log_rank_trend') {
     df = 1;
+    if (options.scores !== undefined) {
+      let validScores = options.scores.length === K;
+      if (validScores) {
+        for (let a = 0; a < K; a++) {
+          if (!Number.isFinite(options.scores[a]!)) {
+            validScores = false;
+            break;
+          }
+        }
+      }
+      if (!validScores) {
+        return {
+          test,
+          chi2: NaN,
+          df: 1,
+          pValue: NaN,
+          significant: false,
+          stars: 'ns',
+          observed: Array.from(obsTot),
+          expected: Array.from(expTot),
+        };
+      }
+    }
     const scores = options.scores
       ? Float64Array.from(options.scores)
       : Float64Array.from({ length: K }, (_, i) => i + 1);
-    const num = vecDot(scores, U);
-    let den = 0;
-    for (let a = 0; a < K; a++) {
-      for (let b = 0; b < K; b++) {
-        den += scores[a]! * V[a]![b]! * scores[b]!;
-      }
+
+    // Guard zero-variance (constant) trend scores against 0/0 float64 roundoff
+    let minS = scores[0]!;
+    let maxS = scores[0]!;
+    for (let a = 1; a < K; a++) {
+      const sa = scores[a]!;
+      if (sa < minS) minS = sa;
+      if (sa > maxS) maxS = sa;
     }
-    chi2 = den > 0 ? (num * num) / den : 0;
+
+    if (maxS - minS <= 0) {
+      chi2 = 0;
+    } else {
+      const num = vecDot(scores, U);
+      let den = 0;
+      let traceScale = 0;
+      for (let a = 0; a < K; a++) {
+        traceScale += scores[a]! * scores[a]! * Math.abs(V[a]![a]!);
+        for (let b = 0; b < K; b++) {
+          den += scores[a]! * V[a]![b]! * scores[b]!;
+        }
+      }
+      const eps = Math.max(1e-15, 1e-12 * traceScale);
+      chi2 = den > eps ? (num * num) / den : 0;
+    }
   } else {
     let activeArms = 0;
     for (let a = 0; a < K; a++) {
@@ -530,6 +570,7 @@ export function runSurvivalAnalysis(
   arms: readonly SurvivalArmInput[],
   options: {
     comparisonTest?: 'log_rank' | 'gehan_breslow_wilcoxon' | 'log_rank_trend';
+    trendScores?: readonly number[];
     ciType?: 'log_log' | 'asymptotic';
     alpha?: number;
     riskTableTimes?: readonly number[];
@@ -552,7 +593,11 @@ export function runSurvivalAnalysis(
 
   let comparison: SurvivalAnalysisResult['comparison'];
   if (arms.length >= 2) {
-    const cmp = compareSurvivalCurves(arms, { test: comparisonTest, alpha });
+    const cmp = compareSurvivalCurves(arms, {
+      test: comparisonTest,
+      scores: options.trendScores,
+      alpha,
+    });
     comparison = {
       test: cmp.test,
       chi2: cmp.chi2,

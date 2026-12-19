@@ -441,6 +441,7 @@ export type EquationId =
   | 'mixed_inhibition'
   | 'substrate_inhibition'
   | 'kcat'
+  | 'morrison_tight_binding'
   // Receptor Binding
   | 'one_site_specific'
   | 'one_site_total'
@@ -459,6 +460,7 @@ export type EquationId =
   | 'exponential_growth'
   | 'logistic_growth'
   | 'gompertz_growth'
+  | 'richards_growth'
   | 'gaussian_peak'
   | 'lorentzian_peak'
   // Linear, Polynomial & Method Comparison
@@ -600,6 +602,7 @@ export interface SurvivalAnalysisSpec {
   ciType?: 'log_log' | 'asymptotic';
   alpha?: number;
   riskTableTimes?: number[];
+  trendScores?: number[];
 }
 
 export interface RocCurveTarget {

@@ -196,7 +196,46 @@ export function spearmanCorrelation(
 }
 
 /**
- * Kendall's tau-b rank correlation with exact tie-corrected asymptotic variance.
+ * Iterative bottom-up merge sort returning index permutation [0..n-1] ordered by `compare`.
+ * O(n log n), stable, non-recursive, zero object allocations.
+ */
+function sortIndices(
+  n: number,
+  compare: (a: number, b: number) => number,
+): Int32Array {
+  const a = new Int32Array(n);
+  const b = new Int32Array(n);
+  for (let i = 0; i < n; i++) a[i] = i;
+  let src = a;
+  let dst = b;
+  for (let width = 1; width < n; width <<= 1) {
+    for (let i = 0; i < n; i += width << 1) {
+      const mid = Math.min(i + width, n);
+      const end = Math.min(i + (width << 1), n);
+      let l = i;
+      let r = mid;
+      let out = i;
+      while (l < mid && r < end) {
+        if (compare(src[l]!, src[r]!) <= 0) {
+          dst[out++] = src[l++]!;
+        } else {
+          dst[out++] = src[r++]!;
+        }
+      }
+      while (l < mid) dst[out++] = src[l++]!;
+      while (r < end) dst[out++] = src[r++]!;
+    }
+    const tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  return src;
+}
+
+/**
+ * Kendall's tau-b rank correlation using O(n log n) Knight (1966) / Fenwick-tree
+ * sweep with exact tie-corrected null variance for hypothesis testing and exact
+ * O(n log n) non-null leave-one-out jackknife SE for confidence intervals.
  * Matches R stats::cor.test(..., method = "kendall") & scipy.stats.kendalltau to < 1e-13.
  */
 export function kendallTauB(
@@ -220,48 +259,128 @@ export function kendallTauB(
     };
   }
 
-  let concordant = 0;
-  let discordant = 0;
-  for (let i = 0; i < n; i++) {
-    const xi = xc[i]!;
-    const yi = yc[i]!;
-    for (let j = i + 1; j < n; j++) {
-      const dx = xi - xc[j]!;
-      const dy = yi - yc[j]!;
-      const prod = dx * dy;
-      if (prod > 0) concordant++;
-      else if (prod < 0) discordant++;
-    }
-  }
-
-  const rx = computeRanks(xc);
-  const ry = computeRanks(yc);
-
-  let tx = 0;
-  let vt = 0;
-  let t1 = 0;
-  let t2 = 0;
-  for (const t of rx.tieSizes) {
-    tx += (t * (t - 1)) / 2;
-    vt += t * (t - 1) * (2 * t + 5);
-    t1 += t * (t - 1);
-    t2 += t * (t - 1) * (t - 2);
-  }
-
+  // Step 1: Rank-compress y in O(n log n) and accumulate y-tie statistics
+  const yOrder = sortIndices(n, (a, b) =>
+    yc[a]! < yc[b]! ? -1 : yc[a]! > yc[b]! ? 1 : 0,
+  );
+  const yRank = new Int32Array(n);
+  const eY = new Int32Array(n);
+  const yCount = new Int32Array(n + 1);
+  let M = 0;
   let ty = 0;
   let vu = 0;
   let u1 = 0;
   let u2 = 0;
-  for (const u of ry.tieSizes) {
-    ty += (u * (u - 1)) / 2;
-    vu += u * (u - 1) * (2 * u + 5);
-    u1 += u * (u - 1);
-    u2 += u * (u - 1) * (u - 2);
+
+  for (let i = 0; i < n; ) {
+    let j = i + 1;
+    const val = yc[yOrder[i]!]!;
+    while (j < n && yc[yOrder[j]!]! === val) j++;
+    M++;
+    const u = j - i;
+    yCount[M] = u;
+    if (u > 1) {
+      ty += (u * (u - 1)) / 2;
+      vu += u * (u - 1) * (2 * u + 5);
+      u1 += u * (u - 1);
+      u2 += u * (u - 1) * (u - 2);
+    }
+    for (let k = i; k < j; k++) {
+      const idx = yOrder[k]!;
+      yRank[idx] = M;
+      eY[idx] = u - 1;
+    }
+    i = j;
+  }
+
+  const totLessY = new Int32Array(M + 1);
+  const totGreaterY = new Int32Array(M + 1);
+  let cumY = 0;
+  for (let r = 1; r <= M; r++) {
+    totLessY[r] = cumY;
+    cumY += yCount[r]!;
+    totGreaterY[r] = n - cumY;
+  }
+
+  // Step 2: Sort pairs lexicographically by (x ascending, yRank ascending)
+  const xOrder = sortIndices(n, (a, b) =>
+    xc[a]! < xc[b]!
+      ? -1
+      : xc[a]! > xc[b]!
+        ? 1
+        : yRank[a]! - yRank[b]!,
+  );
+
+  // Step 3: Sweep x-batches with a Fenwick tree to compute exact concordant/discordant
+  // pair counts, x-tie statistics, and per-observation s_i = c_i - d_i in O(n log n)
+  const bit = new Int32Array(M + 1);
+  const sObs = new Float64Array(n);
+  const eX = new Int32Array(n);
+  let tx = 0;
+  let vt = 0;
+  let t1 = 0;
+  let t2 = 0;
+  let concordant = 0;
+  let discordant = 0;
+  let nBefore = 0;
+
+  for (let start = 0; start < n; ) {
+    let end = start + 1;
+    const xVal = xc[xOrder[start]!]!;
+    while (end < n && xc[xOrder[end]!]! === xVal) end++;
+    const t = end - start;
+    if (t > 1) {
+      tx += (t * (t - 1)) / 2;
+      vt += t * (t - 1) * (2 * t + 5);
+      t1 += t * (t - 1);
+      t2 += t * (t - 1) * (t - 2);
+    }
+
+    let subStart = start;
+    while (subStart < end) {
+      let subEnd = subStart + 1;
+      const r = yRank[xOrder[subStart]!]!;
+      while (subEnd < end && yRank[xOrder[subEnd]!]! === r) subEnd++;
+      const batchLessY = subStart - start;
+      const batchGreaterY = end - subEnd;
+
+      let lLess = 0;
+      for (let idx = r - 1; idx > 0; idx -= idx & -idx) lLess += bit[idx]!;
+      let lLeq = 0;
+      for (let idx = r; idx > 0; idx -= idx & -idx) lLeq += bit[idx]!;
+      const lGreater = nBefore - lLeq;
+
+      const rLess = totLessY[r]! - lLess - batchLessY;
+      const rGreater = totGreaterY[r]! - lGreater - batchGreaterY;
+      const si = (lLess + rGreater) - (lGreater + rLess);
+
+      const subLen = subEnd - subStart;
+      concordant += subLen * lLess;
+      discordant += subLen * lGreater;
+
+      for (let k = subStart; k < subEnd; k++) {
+        const origIdx = xOrder[k]!;
+        sObs[origIdx] = si;
+        eX[origIdx] = t - 1;
+      }
+      subStart = subEnd;
+    }
+
+    for (let k = start; k < end; k++) {
+      let idx = yRank[xOrder[k]!]!;
+      while (idx <= M) {
+        bit[idx] = bit[idx]! + 1;
+        idx += idx & -idx;
+      }
+    }
+    nBefore += t;
+    start = end;
   }
 
   const n0 = (n * (n - 1)) / 2;
-  const denomSq = (n0 - tx) * (n0 - ty);
-  if (denomSq <= 0) {
+  const nx = n0 - tx;
+  const ny = n0 - ty;
+  if (nx <= 0 || ny <= 0) {
     return {
       n,
       r: NaN,
@@ -276,8 +395,10 @@ export function kendallTauB(
   }
 
   const S = concordant - discordant;
-  const tauB = Math.max(-1, Math.min(1, S / Math.sqrt(denomSq)));
+  const denom = Math.sqrt(nx) * Math.sqrt(ny);
+  const tauB = Math.max(-1, Math.min(1, S / denom));
 
+  // Exact null-hypothesis variance Var_H0(S) for H0: tau = 0 hypothesis test
   const v0 = n * (n - 1) * (2 * n + 5);
   const v1 = (t1 * u1) / (2 * n * (n - 1));
   const v2 = n > 2 ? (t2 * u2) / (9 * n * (n - 1) * (n - 2)) : 0;
@@ -286,9 +407,54 @@ export function kendallTauB(
   const z = varS > 0 ? S / Math.sqrt(varS) : S === 0 ? 0 : Math.sign(S) * Infinity;
   const pValue = Number.isFinite(z) ? Math.min(1, 2 * normalSf(Math.abs(z))) : z === 0 ? 1 : 0;
 
-  // Asymptotic CI for tau_b via standard error of S / sqrt(denomSq)
-  const seTau = varS > 0 ? Math.sqrt(varS / denomSq) : 0;
-  const zCrit = normalQuantile(1 - alpha / 2);
+  // Non-null CI for tau_b via exact O(n) leave-one-out jackknife variance
+  let ciLower = NaN;
+  let ciUpper = NaN;
+  if (n >= 3) {
+    if (Math.abs(tauB) >= 1) {
+      ciLower = tauB;
+      ciUpper = tauB;
+    } else {
+      const n0Minus = n0 - (n - 1);
+      let jMean = 0;
+      let jM2 = 0;
+      let allValid = true;
+
+      for (let i = 0; i < n; i++) {
+        const nxMinus = n0Minus - (tx - eX[i]!);
+        const nyMinus = n0Minus - (ty - eY[i]!);
+        if (nxMinus <= 0 || nyMinus <= 0) {
+          allValid = false;
+          break;
+        }
+        const tauMinus = (S - sObs[i]!) / (Math.sqrt(nxMinus) * Math.sqrt(nyMinus));
+        const delta = tauMinus - jMean;
+        jMean += delta / (i + 1);
+        jM2 += delta * (tauMinus - jMean);
+      }
+
+      let seTau: number;
+      if (allValid) {
+        seTau = Math.sqrt(Math.max(0, ((n - 1) / n) * jM2));
+      } else {
+        // Fallback when removing a single point collapses a variable to a constant:
+        // Agresti / Brown-Benedetti non-null influence-function variance
+        let varInf = 0;
+        for (let i = 0; i < n; i++) {
+          const dS = sObs[i]!;
+          const dNx = n - 1 - eX[i]!;
+          const dNy = n - 1 - eY[i]!;
+          const psi = (dS - 0.5 * S * (dNx / nx + dNy / ny)) / denom;
+          varInf += psi * psi;
+        }
+        seTau = Math.sqrt(Math.max(0, ((n - 1) / n) * varInf));
+      }
+
+      const zCrit = normalQuantile(1 - alpha / 2);
+      ciLower = Math.max(-1, tauB - zCrit * seTau);
+      ciUpper = Math.min(1, tauB + zCrit * seTau);
+    }
+  }
 
   return {
     n,
@@ -296,8 +462,8 @@ export function kendallTauB(
     rSquared: tauB * tauB,
     statistic: z,
     pValue,
-    ciLower: Math.max(-1, tauB - zCrit * seTau),
-    ciUpper: Math.min(1, tauB + zCrit * seTau),
+    ciLower,
+    ciUpper,
     significant: Number.isFinite(pValue) && pValue < alpha,
     stars: formatSignificanceStars(pValue),
   };
@@ -338,16 +504,26 @@ export function correlationMatrix(
   }> = [];
 
   for (let i = 0; i < p; i++) {
-    // Diagonal
+    // Diagonal: constant (zero-variance) columns have undefined correlation (null),
+    // consistent with pearsonCorrelation(x, x) / spearmanCorrelation(x, x) / kendallTauB(x, x).
     let nValid = 0;
+    let firstVal = NaN;
+    let hasVariance = false;
     const valsI = variables[i]!.values;
     for (let k = 0; k < valsI.length; k++) {
       const v = valsI[k];
-      if (typeof v === 'number' && Number.isFinite(v)) nValid++;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (nValid === 0) {
+          firstVal = v;
+        } else if (v !== firstVal) {
+          hasVariance = true;
+        }
+        nValid++;
+      }
     }
     nMatrix[i]![i] = nValid;
-    rMatrix[i]![i] = nValid >= 2 ? 1 : null;
-    pMatrix[i]![i] = nValid >= 3 ? 0 : null;
+    rMatrix[i]![i] = nValid >= 2 && hasVariance ? 1 : null;
+    pMatrix[i]![i] = nValid >= 3 && hasVariance ? 0 : null;
 
     for (let j = i + 1; j < p; j++) {
       const res =
@@ -372,7 +548,7 @@ export function correlationMatrix(
 
   if (fdrAdjust && pairMeta.length > 0) {
     qMatrix = Array.from({ length: p }, (_, i) =>
-      Array.from({ length: p }, (_, j) => (i === j ? 0 : null)),
+      Array.from({ length: p }, (_, j) => (i === j ? pMatrix[i]![i]! : null)),
     );
     const finiteIndices: number[] = [];
     const finitePs: number[] = [];

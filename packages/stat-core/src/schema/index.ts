@@ -211,15 +211,99 @@ export function createDefaultLayoutSpec(options: CreateDefaultLayoutSpecOptions)
   };
 }
 
+interface ExclusionIndexCacheEntry {
+  exclusionsRef: readonly CellExclusion[];
+  length: number;
+  firstRef: CellExclusion | undefined;
+  lastRef: CellExclusion | undefined;
+  byKey: Map<string, CellExclusion | CellExclusion[]>;
+}
+
+const exclusionIndexCache = new WeakMap<
+  Pick<DataTable, 'exclusions'>,
+  ExclusionIndexCacheEntry
+>();
+
+function makeExclusionKey(columnId: string, subcolumnIndex: number, rowIndex: number): string {
+  return `${columnId}\0${subcolumnIndex}\0${rowIndex}`;
+}
+
+function getExclusionIndex(
+  table: Pick<DataTable, 'exclusions'>,
+): Map<string, CellExclusion | CellExclusion[]> {
+  const exclusions = table.exclusions;
+  const len = exclusions.length;
+  const firstRef = len > 0 ? exclusions[0] : undefined;
+  const lastRef = len > 0 ? exclusions[len - 1] : undefined;
+
+  const cached = exclusionIndexCache.get(table);
+  if (
+    cached &&
+    cached.exclusionsRef === exclusions &&
+    cached.length === len &&
+    cached.firstRef === firstRef &&
+    cached.lastRef === lastRef
+  ) {
+    return cached.byKey;
+  }
+
+  const byKey = new Map<string, CellExclusion | CellExclusion[]>();
+  for (let i = 0; i < len; i += 1) {
+    const ex = exclusions[i]!;
+    const key = makeExclusionKey(
+      ex.cellRef.columnId,
+      ex.cellRef.subcolumnIndex,
+      ex.cellRef.rowIndex,
+    );
+    const existing = byKey.get(key);
+    if (existing === undefined) {
+      byKey.set(key, ex);
+    } else if (Array.isArray(existing)) {
+      existing.push(ex);
+    } else {
+      byKey.set(key, [existing, ex]);
+    }
+  }
+
+  exclusionIndexCache.set(table, {
+    exclusionsRef: exclusions,
+    length: len,
+    firstRef,
+    lastRef,
+    byKey,
+  });
+  return byKey;
+}
+
 /**
  * Return the active CellExclusion matching a cell reference, if any.
+ * Uses a WeakMap-backed per-table index for O(1) lookups while automatically
+ * invalidating when `table.exclusions` reference, length, or endpoints change.
  */
 export function getActiveExclusion(
   table: Pick<DataTable, 'exclusions'>,
   ref: CellRef,
 ): CellExclusion | undefined {
-  for (let i = table.exclusions.length - 1; i >= 0; i -= 1) {
-    const ex = table.exclusions[i];
+  if (table.exclusions.length === 0) return undefined;
+  const byKey = getExclusionIndex(table);
+  const key = makeExclusionKey(ref.columnId, ref.subcolumnIndex, ref.rowIndex);
+  const hit = byKey.get(key);
+  if (hit === undefined) return undefined;
+
+  if (!Array.isArray(hit)) {
+    if (
+      hit.active &&
+      hit.cellRef.columnId === ref.columnId &&
+      hit.cellRef.subcolumnIndex === ref.subcolumnIndex &&
+      hit.cellRef.rowIndex === ref.rowIndex
+    ) {
+      return hit;
+    }
+    return undefined;
+  }
+
+  for (let i = hit.length - 1; i >= 0; i -= 1) {
+    const ex = hit[i]!;
     if (
       ex.active &&
       ex.cellRef.columnId === ref.columnId &&

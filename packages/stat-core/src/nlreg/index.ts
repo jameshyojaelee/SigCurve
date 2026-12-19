@@ -92,8 +92,11 @@ export {
 } from './profile-ci.js';
 
 export {
+  blandAltman,
   demingRegression,
   passingBablokRegression,
+  type BlandAltmanOptions,
+  type BlandAltmanResult,
   type DemingRegressionOptions,
   type DemingRegressionResult,
   type PassingBablokOptions,

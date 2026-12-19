@@ -140,9 +140,262 @@ export function wilcoxonExactPmf(n: number): Float64Array {
 // Hodges-Lehmann Estimator & Confidence Interval Helpers
 // ============================================================================
 
+const HL_DIRECT_PAIR_CAP = 250_000;
+const HL_SELECT_DIRECT_CUTOFF = 4096;
+
+/**
+ * Deterministic O(m) weighted median via 3-way Dutch-national-flag partitioning
+ * (handles arbitrary ties without quadratic degradation).
+ */
+function weightedMedian(
+  vals: Float64Array,
+  weights: Float64Array,
+  count: number,
+  totalWeight: number,
+): number {
+  let lo = 0;
+  let hi = count - 1;
+  let target = 0.5 * totalWeight;
+
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const a = vals[lo]!;
+    const b = vals[mid]!;
+    const c = vals[hi]!;
+    let piv: number;
+    if ((a <= b && b <= c) || (c <= b && b <= a)) piv = b;
+    else if ((b <= a && a <= c) || (c <= a && a <= b)) piv = a;
+    else piv = c;
+
+    let lt = lo;
+    let i = lo;
+    let gt = hi;
+    let wLess = 0;
+    let wEq = 0;
+
+    while (i <= gt) {
+      const vi = vals[i]!;
+      if (vi < piv) {
+        wLess += weights[i]!;
+        if (i !== lt) {
+          vals[i] = vals[lt]!;
+          vals[lt] = vi;
+          const wi = weights[i]!;
+          weights[i] = weights[lt]!;
+          weights[lt] = wi;
+        }
+        lt++;
+        i++;
+      } else if (vi > piv) {
+        vals[i] = vals[gt]!;
+        vals[gt] = vi;
+        const wi = weights[i]!;
+        weights[i] = weights[gt]!;
+        weights[gt] = wi;
+        gt--;
+      } else {
+        wEq += weights[i]!;
+        i++;
+      }
+    }
+
+    if (target < wLess) {
+      hi = lt - 1;
+    } else if (target < wLess + wEq) {
+      return piv;
+    } else {
+      target -= wLess + wEq;
+      lo = gt + 1;
+    }
+  }
+  return vals[lo]!;
+}
+
+/**
+ * Exact O((m + n) log(m + n)) time, O(m + n) memory selection of the 0-based k-th smallest
+ * element in the sorted Cartesian sum matrix M[i][j] = x[i] + y[j] (Johnson & Mizoguchi 1978 /
+ * Monahan 1984). Both x and y must be sorted ascending.
+ */
+function selectCartesianSum(
+  xSorted: Float64Array,
+  ySorted: Float64Array,
+  k: number,
+): number {
+  // Ensure m <= n so row-level bookkeeping is minimal
+  const x = xSorted.length <= ySorted.length ? xSorted : ySorted;
+  const y = xSorted.length <= ySorted.length ? ySorted : xSorted;
+  const m = x.length;
+  const n = y.length;
+
+  const left = new Int32Array(m);
+  const right = new Int32Array(m);
+  right.fill(n - 1);
+
+  const rowMids = new Float64Array(m);
+  const rowWeights = new Float64Array(m);
+  const jLessArr = new Int32Array(m);
+  const jLeqArr = new Int32Array(m);
+
+  let remaining = m * n;
+
+  while (remaining > HL_SELECT_DIRECT_CUTOFF) {
+    // Collect active row medians & weights
+    let activeCount = 0;
+    for (let i = 0; i < m; i++) {
+      const l = left[i]!;
+      const r = right[i]!;
+      if (l <= r) {
+        rowMids[activeCount] = x[i]! + y[(l + r) >> 1]!;
+        rowWeights[activeCount] = r - l + 1;
+        activeCount++;
+      }
+    }
+    const pivot = weightedMedian(rowMids, rowWeights, activeCount, remaining);
+
+    // Two-pointer staircase count of < pivot and <= pivot across full m x n monotone matrix
+    let totalLess = 0;
+    let totalLeq = 0;
+    let jLess = n;
+    let jLeq = n;
+    for (let i = 0; i < m; i++) {
+      const xi = x[i]!;
+      while (jLess > 0 && xi + y[jLess - 1]! >= pivot) jLess--;
+      while (jLeq > 0 && xi + y[jLeq - 1]! > pivot) jLeq--;
+      jLessArr[i] = jLess;
+      jLeqArr[i] = jLeq;
+      totalLess += jLess;
+      totalLeq += jLeq;
+    }
+
+    if (k < totalLess) {
+      let nextRem = 0;
+      for (let i = 0; i < m; i++) {
+        const nr = Math.min(right[i]!, jLessArr[i]! - 1);
+        right[i] = nr;
+        if (left[i]! <= nr) nextRem += nr - left[i]! + 1;
+      }
+      remaining = nextRem;
+    } else if (k >= totalLeq) {
+      let nextRem = 0;
+      for (let i = 0; i < m; i++) {
+        const nl = Math.max(left[i]!, jLeqArr[i]!);
+        left[i] = nl;
+        if (nl <= right[i]!) nextRem += right[i]! - nl + 1;
+      }
+      remaining = nextRem;
+    } else {
+      return pivot;
+    }
+  }
+
+  // Extract remaining <= 4096 candidates, sort, and index exactly
+  const buf = new Float64Array(remaining);
+  let pos = 0;
+  let countBelow = 0;
+  for (let i = 0; i < m; i++) {
+    const l = left[i]!;
+    const r = right[i]!;
+    countBelow += l;
+    const xi = x[i]!;
+    for (let j = l; j <= r; j++) {
+      buf[pos++] = xi + y[j]!;
+    }
+  }
+  buf.sort();
+  return buf[Math.max(0, Math.min(pos - 1, k - countBelow))]!;
+}
+
+/**
+ * Exact O(n log n) time, O(n) memory selection of the 0-based k-th smallest
+ * Walsh average 0.5 * (d[i] + d[j]) over 0 <= i <= j < n for sorted ascending d.
+ */
+function selectTriangularWalsh(dSorted: Float64Array, k: number): number {
+  const n = dSorted.length;
+  const left = new Int32Array(n);
+  const right = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    left[i] = i;
+    right[i] = n - 1;
+  }
+
+  const rowMids = new Float64Array(n);
+  const rowWeights = new Float64Array(n);
+  const jLessArr = new Int32Array(n);
+  const jLeqArr = new Int32Array(n);
+
+  let remaining = (n * (n + 1)) / 2;
+
+  while (remaining > HL_SELECT_DIRECT_CUTOFF) {
+    let activeCount = 0;
+    for (let i = 0; i < n; i++) {
+      const l = left[i]!;
+      const r = right[i]!;
+      if (l <= r) {
+        rowMids[activeCount] = 0.5 * (dSorted[i]! + dSorted[(l + r) >> 1]!);
+        rowWeights[activeCount] = r - l + 1;
+        activeCount++;
+      }
+    }
+    const pivot = weightedMedian(rowMids, rowWeights, activeCount, remaining);
+
+    let totalLess = 0;
+    let totalLeq = 0;
+    let jLess = n;
+    let jLeq = n;
+    for (let i = 0; i < n; i++) {
+      const di = dSorted[i]!;
+      while (jLess > i && 0.5 * (di + dSorted[jLess - 1]!) >= pivot) jLess--;
+      if (jLess < i) jLess = i;
+      while (jLeq > i && 0.5 * (di + dSorted[jLeq - 1]!) > pivot) jLeq--;
+      if (jLeq < i) jLeq = i;
+      jLessArr[i] = jLess;
+      jLeqArr[i] = jLeq;
+      totalLess += jLess - i;
+      totalLeq += jLeq - i;
+    }
+
+    if (k < totalLess) {
+      let nextRem = 0;
+      for (let i = 0; i < n; i++) {
+        const nr = Math.min(right[i]!, jLessArr[i]! - 1);
+        right[i] = nr;
+        if (left[i]! <= nr) nextRem += nr - left[i]! + 1;
+      }
+      remaining = nextRem;
+    } else if (k >= totalLeq) {
+      let nextRem = 0;
+      for (let i = 0; i < n; i++) {
+        const nl = Math.max(left[i]!, jLeqArr[i]!);
+        left[i] = nl;
+        if (nl <= right[i]!) nextRem += right[i]! - nl + 1;
+      }
+      remaining = nextRem;
+    } else {
+      return pivot;
+    }
+  }
+
+  const buf = new Float64Array(remaining);
+  let pos = 0;
+  let countBelow = 0;
+  for (let i = 0; i < n; i++) {
+    const l = left[i]!;
+    const r = right[i]!;
+    countBelow += l - i;
+    const di = dSorted[i]!;
+    for (let j = l; j <= r; j++) {
+      buf[pos++] = 0.5 * (di + dSorted[j]!);
+    }
+  }
+  buf.sort();
+  return buf[Math.max(0, Math.min(pos - 1, k - countBelow))]!;
+}
+
 /**
  * Computes Hodges-Lehmann two-sample location shift median(a_i - b_j) and 1-alpha CI.
  * Exact order-statistic inversion matching R's wilcox.test(a, b, conf.int = TRUE).
+ * Uses direct enumeration for n1*n2 <= 250,000 and exact O((n1+n2) log(n1+n2)) Monahan
+ * selection in O(n1+n2) memory for larger sample sizes.
  */
 export function hodgesLehmannTwoSample(
   a: Float64Array,
@@ -162,20 +415,6 @@ export function hodgesLehmannTwoSample(
 
   const alpha = options.alpha ?? 0.05;
   const tail = options.tail ?? 'two_sided';
-
-  // Build sorted pairwise differences d_ij = a_i - b_j
-  // Direct enumeration for total <= 250,000; exact sorted order statistic lookup
-  const diffs = new Float64Array(total);
-  let idx = 0;
-  for (let i = 0; i < n1; i++) {
-    const ai = a[i]!;
-    for (let j = 0; j < n2; j++) {
-      diffs[idx++] = ai - b[j]!;
-    }
-  }
-  diffs.sort();
-
-  const estimate = quantileSorted(diffs, 0.5);
 
   // Determine critical rank q (1-based lower order statistic index)
   const targetTail = tail === 'two_sided' ? alpha / 2 : alpha;
@@ -209,16 +448,55 @@ export function hodgesLehmannTwoSample(
   const loIdx = Math.max(0, Math.min(total - 1, qRank - 1));
   const hiIdx = Math.max(0, Math.min(total - 1, total - qRank));
 
+  let estimate: number;
+  let ciLowerVal: number;
+  let ciUpperVal: number;
+
+  if (total <= HL_DIRECT_PAIR_CAP) {
+    // Direct enumeration for total <= 250,000
+    const diffs = new Float64Array(total);
+    let idx = 0;
+    for (let i = 0; i < n1; i++) {
+      const ai = a[i]!;
+      for (let j = 0; j < n2; j++) {
+        diffs[idx++] = ai - b[j]!;
+      }
+    }
+    diffs.sort();
+    estimate = quantileSorted(diffs, 0.5);
+    ciLowerVal = diffs[loIdx]!;
+    ciUpperVal = diffs[hiIdx]!;
+  } else {
+    // Exact O((n1 + n2) log(n1 + n2)) selection in O(n1 + n2) memory without O(n1*n2) allocation
+    const sa = new Float64Array(a);
+    sa.sort();
+    const negB = new Float64Array(n2);
+    for (let j = 0; j < n2; j++) negB[j] = -b[j]!;
+    negB.sort();
+
+    if (total % 2 === 1) {
+      estimate = selectCartesianSum(sa, negB, Math.floor(total / 2));
+    } else {
+      const midHi = total / 2;
+      estimate =
+        0.5 *
+        (selectCartesianSum(sa, negB, midHi - 1) +
+          selectCartesianSum(sa, negB, midHi));
+    }
+    ciLowerVal = tail === 'less' ? -Infinity : selectCartesianSum(sa, negB, loIdx);
+    ciUpperVal = tail === 'greater' ? Infinity : selectCartesianSum(sa, negB, hiIdx);
+  }
+
   if (tail === 'greater') {
-    return { estimate, ciLower: diffs[loIdx]!, ciUpper: Infinity };
+    return { estimate, ciLower: ciLowerVal, ciUpper: Infinity };
   }
   if (tail === 'less') {
-    return { estimate, ciLower: -Infinity, ciUpper: diffs[hiIdx]! };
+    return { estimate, ciLower: -Infinity, ciUpper: ciUpperVal };
   }
   return {
     estimate,
-    ciLower: diffs[loIdx]!,
-    ciUpper: diffs[hiIdx]!,
+    ciLower: ciLowerVal,
+    ciUpper: ciUpperVal,
   };
 }
 
@@ -246,17 +524,6 @@ export function hodgesLehmannOneSample(
   const alpha = options.alpha ?? 0.05;
   const tail = options.tail ?? 'two_sided';
   const total = (n * (n + 1)) / 2;
-  const walsh = new Float64Array(total);
-  let idx = 0;
-  for (let i = 0; i < n; i++) {
-    const di = diffs[i]!;
-    for (let j = i; j < n; j++) {
-      walsh[idx++] = 0.5 * (di + diffs[j]!);
-    }
-  }
-  walsh.sort();
-
-  const estimate = quantileSorted(walsh, 0.5);
   const targetTail = tail === 'two_sided' ? alpha / 2 : alpha;
   let qRank = 0;
 
@@ -286,16 +553,49 @@ export function hodgesLehmannOneSample(
   const loIdx = Math.max(0, Math.min(total - 1, qRank - 1));
   const hiIdx = Math.max(0, Math.min(total - 1, total - qRank));
 
+  let estimate: number;
+  let ciLowerVal: number;
+  let ciUpperVal: number;
+
+  if (total <= HL_DIRECT_PAIR_CAP) {
+    const walsh = new Float64Array(total);
+    let idx = 0;
+    for (let i = 0; i < n; i++) {
+      const di = diffs[i]!;
+      for (let j = i; j < n; j++) {
+        walsh[idx++] = 0.5 * (di + diffs[j]!);
+      }
+    }
+    walsh.sort();
+    estimate = quantileSorted(walsh, 0.5);
+    ciLowerVal = walsh[loIdx]!;
+    ciUpperVal = walsh[hiIdx]!;
+  } else {
+    const dSorted = new Float64Array(diffs);
+    dSorted.sort();
+    if (total % 2 === 1) {
+      estimate = selectTriangularWalsh(dSorted, Math.floor(total / 2));
+    } else {
+      const midHi = total / 2;
+      estimate =
+        0.5 *
+        (selectTriangularWalsh(dSorted, midHi - 1) +
+          selectTriangularWalsh(dSorted, midHi));
+    }
+    ciLowerVal = tail === 'less' ? -Infinity : selectTriangularWalsh(dSorted, loIdx);
+    ciUpperVal = tail === 'greater' ? Infinity : selectTriangularWalsh(dSorted, hiIdx);
+  }
+
   if (tail === 'greater') {
-    return { estimate, ciLower: walsh[loIdx]!, ciUpper: Infinity };
+    return { estimate, ciLower: ciLowerVal, ciUpper: Infinity };
   }
   if (tail === 'less') {
-    return { estimate, ciLower: -Infinity, ciUpper: walsh[hiIdx]! };
+    return { estimate, ciLower: -Infinity, ciUpper: ciUpperVal };
   }
   return {
     estimate,
-    ciLower: walsh[loIdx]!,
-    ciUpper: walsh[hiIdx]!,
+    ciLower: ciLowerVal,
+    ciUpper: ciUpperVal,
   };
 }
 

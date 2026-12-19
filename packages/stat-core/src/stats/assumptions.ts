@@ -248,7 +248,12 @@ export function dagostinoPearson(
     return { k2: NaN, zSkew: NaN, zKurt: NaN, pValue: NaN, passed: false };
   }
 
-  const { mean, m2: ss } = welfordMeanM2(x);
+  // Shift by anchor before moments so high-offset arrays lose zero ULP precision
+  const anchor = x[n >> 1]!;
+  const shifted = new Float64Array(n);
+  for (let i = 0; i < n; i++) shifted[i] = x[i]! - anchor;
+
+  const { mean: sMean, m2: ss } = welfordMeanM2(shifted);
   if (ss <= 0) {
     return { k2: 0, zSkew: 0, zKurt: 0, pValue: 1, passed: true };
   }
@@ -258,7 +263,7 @@ export function dagostinoPearson(
   let sum3 = 0;
   let sum4 = 0;
   for (let i = 0; i < n; i++) {
-    const z = (x[i]! - mean) / sdPop;
+    const z = (shifted[i]! - sMean) / sdPop;
     const z2 = z * z;
     sum3 += z2 * z;
     sum4 += z2 * z2;
@@ -337,7 +342,11 @@ export function andersonDarling(
   }
 
   const sorted = sortedCopy(clean);
-  const { mean, m2 } = welfordMeanM2(sorted);
+  // Shift sorted array by median anchor so mean/z-scores have zero ULP drift on high-offset data
+  const anchor = sorted[n >> 1]!;
+  const shifted = new Float64Array(n);
+  for (let i = 0; i < n; i++) shifted[i] = sorted[i]! - anchor;
+  const { mean: sMean, m2 } = welfordMeanM2(shifted);
   const sd = Math.sqrt(m2 / (n - 1));
   if (sd <= 0) {
     return { a2: 0, a2Star: 0, pValue: 1, passed: true };
@@ -345,8 +354,8 @@ export function andersonDarling(
 
   let s = 0;
   for (let i = 0; i < n; i++) {
-    const zi = (sorted[i]! - mean) / sd;
-    const zRev = (sorted[n - 1 - i]! - mean) / sd;
+    const zi = (shifted[i]! - sMean) / sd;
+    const zRev = (shifted[n - 1 - i]! - sMean) / sd;
     s += (2 * i + 1) * (logNormalCdf(zi) + logNormalSf(zRev));
   }
 
@@ -493,11 +502,14 @@ export function leveneTest(
   for (let i = 0; i < k; i++) {
     const g = cleaned[i]!;
     const ni = g.length;
-    const ctr = center === 'median' ? median(g) : welfordMeanM2(g).mean;
+    const anchor = g[ni >> 1]!;
+    const shifted = new Float64Array(ni);
+    for (let j = 0; j < ni; j++) shifted[j] = g[j]! - anchor;
+    const ctr = center === 'median' ? median(shifted) : welfordMeanM2(shifted).mean;
     const z = new Float64Array(ni);
     let s = 0;
     for (let j = 0; j < ni; j++) {
-      const zij = Math.abs(g[j]! - ctr);
+      const zij = Math.abs(shifted[j]! - ctr);
       z[j] = zij;
       s += zij;
     }

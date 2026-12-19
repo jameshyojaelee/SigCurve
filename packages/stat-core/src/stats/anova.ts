@@ -86,6 +86,46 @@ export interface TwoWayAnovaOptions {
   postHoc?: PostHocSpec;
 }
 
+export interface TwoWayAnovaDetailedResult extends TwoWayAnovaResult {
+  /** True when missing cells or collinear factors make the full 2-way design rank-deficient. */
+  rankDeficient?: boolean;
+  /** Count of empty (n = 0) row x column cells in the design. */
+  missingCells?: number;
+  /** Number of aliased model parameters (nA * nB - rank). */
+  aliasedParameters?: number;
+  /** Structured diagnostic warnings (e.g. rank-deficiency / Type II fallback). */
+  warnings?: string[];
+}
+
+/**
+ * Computes shifted group mean (relative to global anchor) and compensated sum of squared
+ * deviations M2 (shifted by the group's own first value) to prevent 2^53 overflow and
+ * catastrophic cancellation on high-offset datasets (e.g. NIST StRD SmLs07-09).
+ */
+function shiftedGroupMeanM2(
+  values: ArrayLike<number>,
+  globalAnchor: number,
+): { n: number; meanShift: number; m2: number } {
+  const n = values.length;
+  if (n === 0) return { n: 0, meanShift: NaN, m2: 0 };
+  const g0 = values[0]!;
+  let localSum = 0;
+  for (let i = 0; i < n; i++) {
+    localSum += values[i]! - g0;
+  }
+  const localMean = localSum / n;
+  let m2 = 0;
+  let comp = 0;
+  for (let i = 0; i < n; i++) {
+    const d = (values[i]! - g0) - localMean;
+    m2 += d * d;
+    comp += d;
+  }
+  m2 = Math.max(0, m2 - (comp * comp) / n);
+  const meanShift = (g0 - globalAnchor) + localMean;
+  return { n, meanShift, m2 };
+}
+
 // ============================================================================
 // Orthonormal Helmert Contrast Matrix & Exact Sphericity (GG / HF)
 // ============================================================================
@@ -157,9 +197,11 @@ export function computeSphericityFromSSP(
 
   // Lecoutre (1991) unbiased Huynh-Feldt correction matching R car::Anova & Prism:
   // ((dfErrorSubjects + 1) * q * epsilonGG - 2) / (q * (dfErrorSubjects - q * epsilonGG))
+  // When hfDen <= 0 and hfNum > 0 (near-spherical design with q * epsilonGG >= dfErrorSubjects),
+  // the unbiased estimator diverges past +Infinity and must clamp to 1.0.
   const hfNum = (dfErrorSubjects + 1) * q * epsilonGG - 2;
   const hfDen = q * (dfErrorSubjects - q * epsilonGG);
-  const rawHF = hfDen > 0 ? hfNum / hfDen : epsilonGG;
+  const rawHF = hfDen > 0 ? hfNum / hfDen : hfNum > 0 ? 1 : epsilonGG;
   const epsilonHF = Math.max(epsilonGG, Math.min(1, rawHF));
 
   return { epsilonGG, epsilonHF };
@@ -185,10 +227,8 @@ export function oneWayAnova(
   const k = nonEmpty.length;
 
   let N = 0;
-  let grandSum = 0;
   for (const g of nonEmpty) {
     N += g.length;
-    for (let i = 0; i < g.length; i++) grandSum += g[i]!;
   }
 
   const df1 = k - 1;
@@ -213,14 +253,25 @@ export function oneWayAnova(
     };
   }
 
-  const grandMean = grandSum / N;
-  let ssBetween = 0;
+  // Shift all groups by a common global anchor x0 so grand-mean and between-group SS
+  // avoid 2^53 overflow and ULP quantization on high-offset datasets (e.g. NIST SmLs07-09).
+  const anchor = nonEmpty[0]![0]!;
+  const ns = new Float64Array(k);
+  const meanShifts = new Float64Array(k);
+  let weightedShiftSum = 0;
   let ssWithin = 0;
-  for (const g of nonEmpty) {
-    const { n, mean, m2 } = welfordMeanM2(g);
-    const d = mean - grandMean;
-    ssBetween += n * d * d;
+  for (let i = 0; i < k; i++) {
+    const { n, meanShift, m2 } = shiftedGroupMeanM2(nonEmpty[i]!, anchor);
+    ns[i] = n;
+    meanShifts[i] = meanShift;
+    weightedShiftSum += n * meanShift;
     ssWithin += m2;
+  }
+  const grandMeanShift = weightedShiftSum / N;
+  let ssBetween = 0;
+  for (let i = 0; i < k; i++) {
+    const d = meanShifts[i]! - grandMeanShift;
+    ssBetween += ns[i]! * d * d;
   }
 
   const ssTotal = ssBetween + ssWithin;
@@ -330,14 +381,15 @@ export function welchOneWayAnova(
     };
   }
 
+  const anchor = valid[0]![0]!;
   const ns = new Float64Array(k);
-  const means = new Float64Array(k);
+  const meanShifts = new Float64Array(k);
   const vars = new Float64Array(k);
   let hasZeroVar = false;
   for (let i = 0; i < k; i++) {
-    const { n, mean, m2 } = welfordMeanM2(valid[i]!);
+    const { n, meanShift, m2 } = shiftedGroupMeanM2(valid[i]!, anchor);
     ns[i] = n;
-    means[i] = mean;
+    meanShifts[i] = meanShift;
     vars[i] = m2 / (n - 1);
     if (vars[i]! <= 0) hasZeroVar = true;
   }
@@ -366,19 +418,19 @@ export function welchOneWayAnova(
 
   const weights = new Float64Array(k);
   let sumW = 0;
-  let weightedMeanNum = 0;
+  let weightedMeanShiftNum = 0;
   for (let i = 0; i < k; i++) {
     const wi = ns[i]! / vars[i]!;
     weights[i] = wi;
     sumW += wi;
-    weightedMeanNum += wi * means[i]!;
+    weightedMeanShiftNum += wi * meanShifts[i]!;
   }
-  const grandW = weightedMeanNum / sumW;
+  const grandWShift = weightedMeanShiftNum / sumW;
 
   let ssW = 0;
   let lambda = 0;
   for (let i = 0; i < k; i++) {
-    const d = means[i]! - grandW;
+    const d = meanShifts[i]! - grandWShift;
     ssW += weights[i]! * d * d;
     const oneMinus = 1 - weights[i]! / sumW;
     lambda += (oneMinus * oneMinus) / (ns[i]! - 1);
@@ -455,26 +507,27 @@ export function brownForsytheOneWayAnova(
     };
   }
 
+  const anchor = valid[0]![0]!;
   let N = 0;
-  let grandSum = 0;
+  let grandShiftSum = 0;
   const ns = new Float64Array(k);
-  const means = new Float64Array(k);
+  const meanShifts = new Float64Array(k);
   const vars = new Float64Array(k);
   for (let i = 0; i < k; i++) {
-    const { n, mean, m2 } = welfordMeanM2(valid[i]!);
+    const { n, meanShift, m2 } = shiftedGroupMeanM2(valid[i]!, anchor);
     ns[i] = n;
-    means[i] = mean;
+    meanShifts[i] = meanShift;
     vars[i] = m2 / (n - 1);
     N += n;
-    grandSum += n * mean;
+    grandShiftSum += n * meanShift;
   }
 
-  const grandMean = grandSum / N;
+  const grandMeanShift = grandShiftSum / N;
   let num = 0;
   let den = 0;
   const terms = new Float64Array(k);
   for (let i = 0; i < k; i++) {
-    const d = means[i]! - grandMean;
+    const d = meanShifts[i]! - grandMeanShift;
     num += ns[i]! * d * d;
     const ti = (1 - ns[i]! / N) * vars[i]!;
     terms[i] = ti;
@@ -1022,7 +1075,7 @@ function dropColumns(X: Matrix, dropSet: ReadonlySet<number>): Matrix {
 export function twoWayAnovaType3(
   observations: readonly TwoWayObservation[],
   options: TwoWayAnovaOptions = {},
-): TwoWayAnovaResult {
+): TwoWayAnovaDetailedResult {
   const alpha = options.alpha ?? 0.05;
   const rowFactorName = options.rowFactorName ?? 'Row Factor';
   const colFactorName = options.colFactorName ?? 'Column Factor';
@@ -1057,8 +1110,10 @@ export function twoWayAnovaType3(
   }
 
   const cellSummaries: TwoWayAnovaResult['cellSummaries'] = [];
+  let missingCells = 0;
   for (let a = 0; a < nA; a++) {
     for (let b = 0; b < nB; b++) {
+      if (cellValues[a]![b]!.length === 0) missingCells++;
       cellSummaries.push({
         rowLabel: rowLevels[a]!,
         groupId: colLevels[b]!,
@@ -1078,7 +1133,7 @@ export function twoWayAnovaType3(
   const dfABExpected = dfAExpected * dfBExpected;
   const pCols = 1 + dfAExpected + dfBExpected + dfABExpected;
 
-  if (nA < 2 || nB < 2 || N <= pCols) {
+  if (nA < 2 || nB < 2 || N <= 2) {
     return {
       kind: 'two_way_anova',
       method: 'ordinary_type3',
@@ -1087,6 +1142,8 @@ export function twoWayAnovaType3(
       table: [],
       effects: [],
       cellSummaries,
+      rankDeficient: missingCells > 0,
+      missingCells,
     };
   }
 
@@ -1124,19 +1181,81 @@ export function twoWayAnovaType3(
     }
   }
 
-  // Exact QR projection for full model and each Type III reduced model
+  // Exact QR projection for full model and each reduced model
   const fullFit = qrSolveLeastSquares(X, yVec);
   const ssRes = fullFit.rss;
   const dfRes = N - fullFit.rank;
-  const msRes = dfRes > 0 ? ssRes / dfRes : 0;
+  if (dfRes < 1) {
+    return {
+      kind: 'two_way_anova',
+      method: 'ordinary_type3',
+      alpha,
+      ssType: 'III',
+      table: [],
+      effects: [],
+      cellSummaries,
+      rankDeficient: fullFit.rank < pCols,
+      missingCells,
+      aliasedParameters: pCols - fullFit.rank,
+      warnings: [
+        `Insufficient residual degrees of freedom (N=${N}, rank=${fullFit.rank}, dfRes=${dfRes}).`,
+      ],
+    };
+  }
+  const msRes = ssRes / dfRes;
 
-  const fitNoA = qrSolveLeastSquares(dropColumns(X, colsA), yVec);
-  const fitNoB = qrSolveLeastSquares(dropColumns(X, colsB), yVec);
   const fitNoAB = qrSolveLeastSquares(dropColumns(X, colsAB), yVec);
+  const rankDiffAB = fullFit.rank - fitNoAB.rank;
+  const dfAB = Math.max(0, rankDiffAB);
+  const ssAB = dfAB > 0 ? Math.max(0, fitNoAB.rss - ssRes) : 0;
+  const msAB = dfAB > 0 ? ssAB / dfAB : NaN;
+  const fAB = dfAB > 0 ? (msRes > 0 ? msAB / msRes : msAB === 0 ? 0 : Infinity) : NaN;
+  const pAB =
+    dfAB > 0 && dfRes > 0
+      ? Number.isFinite(fAB)
+        ? fSf(fAB, dfAB, dfRes)
+        : fAB === Infinity
+          ? 0
+          : 1
+      : NaN;
 
-  const rankDiffA = fullFit.rank - fitNoA.rank;
-  const dfA = Math.max(0, rankDiffA);
-  const ssA = dfA > 0 ? Math.max(0, fitNoA.rss - ssRes) : 0;
+  const isRankDeficient = fullFit.rank < pCols;
+  const aliasedParameters = pCols - fullFit.rank;
+  let warnings: string[] | undefined;
+
+  let dfA: number;
+  let ssA: number;
+  let dfB: number;
+  let ssB: number;
+
+  if (!isRankDeficient) {
+    // Full-rank design: exact Type III SS via sum-to-zero QR drop-term projections
+    const fitNoA = qrSolveLeastSquares(dropColumns(X, colsA), yVec);
+    const fitNoB = qrSolveLeastSquares(dropColumns(X, colsB), yVec);
+    dfA = Math.max(0, fullFit.rank - fitNoA.rank);
+    ssA = dfA > 0 ? Math.max(0, fitNoA.rss - ssRes) : 0;
+    dfB = Math.max(0, fullFit.rank - fitNoB.rank);
+    ssB = dfB > 0 ? Math.max(0, fitNoB.rss - ssRes) : 0;
+  } else {
+    // Rank-deficient / missing-cell design: unweighted Type III marginal main effects are aliased
+    // (dropping colsA or colsB from full X leaves rank unchanged when aliased interaction columns
+    // absorb them). Compute coding- and order-invariant estimable main effects from the additive
+    // reduced model (Type II SS: SS(A|B) and SS(B|A)) tested against the full-model residual MS.
+    const dropAAndAB = new Set<number>([...colsA, ...colsAB]);
+    const dropBAndAB = new Set<number>([...colsB, ...colsAB]);
+    const fitOnlyB = qrSolveLeastSquares(dropColumns(X, dropAAndAB), yVec);
+    const fitOnlyA = qrSolveLeastSquares(dropColumns(X, dropBAndAB), yVec);
+
+    dfA = Math.max(0, fitNoAB.rank - fitOnlyB.rank);
+    ssA = dfA > 0 ? Math.max(0, fitOnlyB.rss - fitNoAB.rss) : 0;
+    dfB = Math.max(0, fitNoAB.rank - fitOnlyA.rank);
+    ssB = dfB > 0 ? Math.max(0, fitOnlyA.rss - fitNoAB.rss) : 0;
+
+    warnings = [
+      `Rank-deficient 2-way design (rank ${fullFit.rank}/${pCols}, ${missingCells} empty cell${missingCells === 1 ? '' : 's'}, ${aliasedParameters} aliased parameter${aliasedParameters === 1 ? '' : 's'}). Unweighted Type III main effects are non-estimable due to missing cells; main effects were computed from the estimable additive reduced model (Type II SS) against the full-model residual MS.`,
+    ];
+  }
+
   const msA = dfA > 0 ? ssA / dfA : NaN;
   const fA = dfA > 0 ? (msRes > 0 ? msA / msRes : msA === 0 ? 0 : Infinity) : NaN;
   const pA =
@@ -1148,9 +1267,6 @@ export function twoWayAnovaType3(
           : 1
       : NaN;
 
-  const rankDiffB = fullFit.rank - fitNoB.rank;
-  const dfB = Math.max(0, rankDiffB);
-  const ssB = dfB > 0 ? Math.max(0, fitNoB.rss - ssRes) : 0;
   const msB = dfB > 0 ? ssB / dfB : NaN;
   const fB = dfB > 0 ? (msRes > 0 ? msB / msRes : msB === 0 ? 0 : Infinity) : NaN;
   const pB =
@@ -1158,20 +1274,6 @@ export function twoWayAnovaType3(
       ? Number.isFinite(fB)
         ? fSf(fB, dfB, dfRes)
         : fB === Infinity
-          ? 0
-          : 1
-      : NaN;
-
-  const rankDiffAB = fullFit.rank - fitNoAB.rank;
-  const dfAB = Math.max(0, rankDiffAB);
-  const ssAB = dfAB > 0 ? Math.max(0, fitNoAB.rss - ssRes) : 0;
-  const msAB = dfAB > 0 ? ssAB / dfAB : NaN;
-  const fAB = dfAB > 0 ? (msRes > 0 ? msAB / msRes : msAB === 0 ? 0 : Infinity) : NaN;
-  const pAB =
-    dfAB > 0 && dfRes > 0
-      ? Number.isFinite(fAB)
-        ? fSf(fAB, dfAB, dfRes)
-        : fAB === Infinity
           ? 0
           : 1
       : NaN;
@@ -1232,17 +1334,32 @@ export function twoWayAnovaType3(
   }));
 
   // Optional 2-way post-hoc (within_rows, within_columns, or all cell pairs)
+  // Always filter empty cells (n = 0) so Tukey k counts only populated groups and zero NaN/Inf comparisons occur.
   let postHoc: PostHocResult | undefined;
   if (options.postHoc && dfRes > 0) {
     const family = options.postHoc.family ?? 'within_rows';
     if (family === 'within_rows') {
       const allComps = [];
       for (let a = 0; a < nA; a++) {
-        const rowGroups: NamedNumericGroup[] = colLevels.map((colLv, b) => ({
-          id: colLv,
-          name: colLv,
-          values: cellValues[a]![b]!,
-        }));
+        const rowGroups: NamedNumericGroup[] = [];
+        for (let b = 0; b < nB; b++) {
+          const vals = cellValues[a]![b]!;
+          if (vals.length > 0) {
+            rowGroups.push({
+              id: colLevels[b]!,
+              name: colLevels[b]!,
+              values: vals,
+            });
+          }
+        }
+        if (rowGroups.length < 2) continue;
+        if (
+          options.postHoc.method === 'dunnett' &&
+          options.postHoc.controlGroupId &&
+          !rowGroups.some((g) => g.id === options.postHoc!.controlGroupId)
+        ) {
+          continue;
+        }
         const res = runPostHoc(
           rowGroups,
           { ...options.postHoc, family: 'all_pairs', alpha: options.postHoc.alpha ?? alpha },
@@ -1259,11 +1376,25 @@ export function twoWayAnovaType3(
     } else if (family === 'within_columns') {
       const allComps = [];
       for (let b = 0; b < nB; b++) {
-        const colGroups: NamedNumericGroup[] = rowLevels.map((rowLv, a) => ({
-          id: rowLv,
-          name: rowLv,
-          values: cellValues[a]![b]!,
-        }));
+        const colGroups: NamedNumericGroup[] = [];
+        for (let a = 0; a < nA; a++) {
+          const vals = cellValues[a]![b]!;
+          if (vals.length > 0) {
+            colGroups.push({
+              id: rowLevels[a]!,
+              name: rowLevels[a]!,
+              values: vals,
+            });
+          }
+        }
+        if (colGroups.length < 2) continue;
+        if (
+          options.postHoc.method === 'dunnett' &&
+          options.postHoc.controlGroupId &&
+          !colGroups.some((g) => g.id === options.postHoc!.controlGroupId)
+        ) {
+          continue;
+        }
         const res = runPostHoc(
           colGroups,
           { ...options.postHoc, family: 'all_pairs', alpha: options.postHoc.alpha ?? alpha },
@@ -1281,18 +1412,30 @@ export function twoWayAnovaType3(
       const allCells: NamedNumericGroup[] = [];
       for (let a = 0; a < nA; a++) {
         for (let b = 0; b < nB; b++) {
-          allCells.push({
-            id: `${rowLevels[a]!}::${colLevels[b]!}`,
-            name: `${rowLevels[a]!} / ${colLevels[b]!}`,
-            values: cellValues[a]![b]!,
-          });
+          const vals = cellValues[a]![b]!;
+          if (vals.length > 0) {
+            allCells.push({
+              id: `${rowLevels[a]!}::${colLevels[b]!}`,
+              name: `${rowLevels[a]!} / ${colLevels[b]!}`,
+              values: vals,
+            });
+          }
         }
       }
-      postHoc = runPostHoc(
-        allCells,
-        { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha },
-        { msError: msRes, dfError: dfRes },
-      );
+      if (allCells.length >= 2) {
+        postHoc = runPostHoc(
+          allCells,
+          { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha },
+          { msError: msRes, dfError: dfRes },
+        );
+      } else {
+        postHoc = {
+          method: options.postHoc.method,
+          family,
+          alpha: options.postHoc.alpha ?? alpha,
+          comparisons: [],
+        };
+      }
     }
   }
 
@@ -1305,6 +1448,10 @@ export function twoWayAnovaType3(
     effects,
     cellSummaries,
     postHoc,
+    rankDeficient: isRankDeficient,
+    missingCells,
+    aliasedParameters,
+    ...(warnings ? { warnings } : {}),
   };
 }
 

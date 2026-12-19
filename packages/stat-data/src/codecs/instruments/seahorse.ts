@@ -295,14 +295,33 @@ function findSeahorseHeaderRow(rows: readonly string[][]): SeahorseHeaderMatch |
   return null;
 }
 
-function extractSeahorseGrid(input: string | Uint8Array): SeahorseGridExtraction | null {
+const SEAHORSE_PREFERRED_SHEET_RE = /rate|assay\s*configuration|seahorse|mito|glycolysis/i;
+const SEAHORSE_SKIP_SHEETS = [/^raw$/i, /^styles$/i, /^calibration$/i, /^operation\s*log$/i];
+
+function extractSeahorseGrid(
+  input: string | Uint8Array,
+  options: { maxRows?: number } = {},
+): SeahorseGridExtraction | null {
   if (isZipBytes(input)) {
     try {
-      const wb = readXlsxWorkbook(input as Uint8Array);
+      const bytes = input as Uint8Array;
+      // Fast path: read only Rate / Assay Configuration / Seahorse sheets, skipping multi-MB Raw sensor sheets
+      let wb = readXlsxWorkbook(bytes, {
+        sheetFilter: (name) => SEAHORSE_PREFERRED_SHEET_RE.test(name),
+        ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+      });
+
+      let hasVendorCue = wb.sheets.length > 0;
+      if (wb.sheets.length === 0) {
+        // Fallback for custom-named sheets (e.g. Sheet1), still skipping giant Raw/diagnostic sheets
+        wb = readXlsxWorkbook(bytes, {
+          skipSheets: SEAHORSE_SKIP_SHEETS,
+          ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+        });
+        hasVendorCue = wb.sheets.some((s) => SEAHORSE_PREFERRED_SHEET_RE.test(s.name));
+      }
+
       const metadata: Record<string, string> = {};
-      let hasVendorCue = wb.sheets.some((s) =>
-        /rate|assay\s*configuration|seahorse|mito|glycolysis/i.test(s.name),
-      );
 
       // Prioritize sheets whose name suggests Rate data
       const orderedSheets = [...wb.sheets].sort((a, b) => {
@@ -312,6 +331,19 @@ function extractSeahorseGrid(input: string | Uint8Array): SeahorseGridExtraction
       });
 
       const injectionPorts = extractAssayConfigPorts(wb);
+
+      // Extract Assay Name from Assay Configuration sheet when available
+      const cfgSheet = wb.sheets.find((s) => /assay\s*configuration/i.test(s.name.trim()));
+      if (cfgSheet) {
+        for (const row of cfgSheet.rows.slice(0, 30)) {
+          const k = normalizeCellStr(row[0]).replace(/:$/, '').trim();
+          const v = normalizeCellStr(row[1]);
+          if (k && v && /^assay\s*name$/i.test(k)) {
+            metadata['Assay Name'] = v;
+            break;
+          }
+        }
+      }
 
       for (const sheet of orderedSheets) {
         const strRows = sheet.rows.map((row) => row.map((c) => normalizeCellStr(c)));
@@ -402,7 +434,7 @@ function round3(n: number): number {
 }
 
 export function detectSeahorse(input: string | Uint8Array, filename?: string): InstrumentDetection {
-  const extracted = extractSeahorseGrid(input);
+  const extracted = extractSeahorseGrid(input, { maxRows: 40 });
   if (!extracted) {
     return { matched: false, confidence: 0, summary: '' };
   }

@@ -1548,9 +1548,14 @@ def py_padjust_all(pvals: list[float], q: float = 0.05) -> dict[str, list[float]
         if p[idx] <= (rank_0 + 1) / m * q_prime:
             r1 = rank_0 + 1
     m0_hat = m - r1
-    # Stage-2 BH q-values scaled by (m0_hat / m) * (1 + q)
-    # Note: GraphPad Prism computes adaptive BKY q-values per p-value via exact threshold
-    bky_stage2 = np.minimum(1.0, bh * (m0_hat / m) * (1.0 + q)) if m0_hat > 0 else np.zeros(m)
+    # Stage-2 BH q-values scaled by (m0_hat / m) * (1 + q); per BKY (2006) Def. 6
+    # and statsmodels fdr_tsbky, when r1 == m (m0_hat == 0) stop after Stage 1 and
+    # return min(1.0, bh * (1 + q)).
+    bky_stage2 = (
+        np.minimum(1.0, bh * (m0_hat / m) * (1.0 + q))
+        if m0_hat > 0
+        else np.minimum(1.0, bh * (1.0 + q))
+    )
     bky_q[:] = bky_stage2
 
     out: dict[str, Any] = {

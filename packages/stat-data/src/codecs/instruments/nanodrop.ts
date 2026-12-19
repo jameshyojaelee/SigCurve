@@ -27,7 +27,9 @@ import {
   detectDecimalSeparator,
   parseLocaleNumber,
   parseRfc4180,
+  type DecimalSeparator,
 } from '../csv.js';
+import { readXlsxWorkbook, type XlsxCellValue } from '../xlsx.js';
 import {
   decodeInstrumentText,
   groupSampleLabels,
@@ -109,25 +111,76 @@ function findNanoDropHeader(rows: readonly string[][]): NanoDropHeaderMatch | nu
   return null;
 }
 
-export function detectNanoDrop(
+function xlsxCellToStr(v: XlsxCellValue | undefined): string {
+  if (v === null || v === undefined) return '';
+  return String(v);
+}
+
+interface NanoDropExtractedTable {
+  rows: string[][];
+  hdr: NanoDropHeaderMatch;
+  sourceKind: 'xlsx' | 'text';
+  delim: ',' | '\t' | ';';
+  sheetName?: string;
+}
+
+function extractNanoDropTable(
   input: string | Uint8Array,
-  filename?: string,
-): InstrumentDetection {
+  maxRows?: number,
+): NanoDropExtractedTable | null {
   if (isZipBytes(input)) {
-    return { matched: false, confidence: 0, summary: 'Binary archive (not NanoDrop TSV/CSV).' };
+    try {
+      const wb = readXlsxWorkbook(input as Uint8Array, {
+        skipSheets: [/^raw$/i, /^amplification\s+data$/i, /^multicomponent\s+data$/i],
+        ...(maxRows !== undefined ? { maxRows } : {}),
+      });
+      for (const sheet of wb.sheets) {
+        const strRows = sheet.rows.map((row) => row.map(xlsxCellToStr));
+        const hdr = findNanoDropHeader(strRows);
+        if (hdr) {
+          return {
+            rows: strRows,
+            hdr,
+            sourceKind: 'xlsx',
+            delim: '\t',
+            sheetName: sheet.name,
+          };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
+
   const text = decodeInstrumentText(input);
   if (!text.trim() || /^\s*</.test(text)) {
-    return { matched: false, confidence: 0, summary: 'Not a NanoDrop TSV/CSV export.' };
+    return null;
   }
 
   const delim = detectCsvDelimiter(text);
   const rows = parseRfc4180(text, delim);
   const hdr = findNanoDropHeader(rows);
-  if (!hdr) {
+  if (!hdr) return null;
+
+  return {
+    rows,
+    hdr,
+    sourceKind: 'text',
+    delim,
+  };
+}
+
+export function detectNanoDrop(
+  input: string | Uint8Array,
+  filename?: string,
+): InstrumentDetection {
+  const extracted = extractNanoDropTable(input, 50);
+  if (!extracted) {
     return { matched: false, confidence: 0, summary: 'No NanoDrop A260/A280 headers detected.' };
   }
 
+  const { rows, hdr, sourceKind } = extracted;
   let confidence = 0.88;
   if (hdr.hasNucleicAcid && hdr.has260280 && hdr.has260230) {
     confidence = 0.97;
@@ -143,10 +196,14 @@ export function detectNanoDrop(
   }
 
   const dataRows = rows.slice(hdr.rowIndex + 1).filter((r) => r.some((c) => c.trim() !== '')).length;
+  if (dataRows === 0) {
+    return { matched: false, confidence: 0, summary: 'NanoDrop header found with no measurement rows.' };
+  }
+  const fmtTag = sourceKind === 'xlsx' ? 'XLSX ' : '';
   return {
     matched: true,
     confidence,
-    summary: `NanoDrop UV-Vis Spectrophotometer export (${dataRows} samples)`,
+    summary: `NanoDrop UV-Vis Spectrophotometer ${fmtTag}export (${dataRows} samples)`,
   };
 }
 
@@ -211,19 +268,18 @@ export function parseNanoDrop(
   filename?: string,
 ): InstrumentImportResult {
   const now = new Date().toISOString();
-  const text = decodeInstrumentText(input);
-  const delim = detectCsvDelimiter(text);
-  const allRows = parseRfc4180(text, delim);
-  const hdr = findNanoDropHeader(allRows);
-  if (!hdr) {
+  const extracted = extractNanoDropTable(input);
+  if (!extracted) {
     throw new Error('Could not locate NanoDrop header row (expected Nucleic Acid / Conc. + A260/A280).');
   }
 
+  const { rows: allRows, hdr, sourceKind, delim } = extracted;
   const headers = hdr.headers;
   const dataRows = allRows
     .slice(hdr.rowIndex + 1)
     .filter((r) => r.some((c) => c.trim().length > 0));
-  const decSep = detectDecimalSeparator(dataRows, delim);
+  const decSep: DecimalSeparator =
+    sourceKind === 'xlsx' ? '.' : detectDecimalSeparator(dataRows, delim);
 
   const sampleCol = findCol(headers, [
     /^sample\s*id$/i,
@@ -715,7 +771,7 @@ export const nanoDropAdapter: InstrumentAdapter = {
   displayName: 'NanoDrop TSV',
   vendorHint: 'NanoDrop One / 2000 UV-Vis Spectrophotometer',
   category: 'nucleic_acid_qc',
-  extensions: ['.tsv', '.csv', '.txt'],
+  extensions: ['.tsv', '.csv', '.txt', '.xlsx'],
   sampleFilename: 'nanodrop-rna-qc.tsv',
   sampleContent: SAMPLE_NANODROP_TSV,
   detect: detectNanoDrop,

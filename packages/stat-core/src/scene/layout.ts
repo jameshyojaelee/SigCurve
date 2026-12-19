@@ -1314,6 +1314,59 @@ export function layoutSignificanceBrackets(
   return placed;
 }
 
+function shiftSceneNodeY(node: SceneNode, dy: number): void {
+  switch (node.kind) {
+    case 'rect':
+      node.y += dy;
+      break;
+    case 'line':
+      node.y1 += dy;
+      node.y2 += dy;
+      break;
+    case 'circle':
+      node.cy += dy;
+      break;
+    case 'polyline':
+    case 'polygon':
+      node.points = node.points.map(([x, y]) => [x, y + dy] as const);
+      break;
+    case 'path':
+      node.commands = node.commands.map((cmd) => {
+        switch (cmd.op) {
+          case 'M':
+          case 'L':
+            return { ...cmd, y: cmd.y + dy };
+          case 'Q':
+            return { ...cmd, y1: cmd.y1 + dy, y: cmd.y + dy };
+          case 'C':
+            return { ...cmd, y1: cmd.y1 + dy, y2: cmd.y2 + dy, y: cmd.y + dy };
+          case 'Z':
+            return cmd;
+        }
+      });
+      break;
+    case 'text':
+      if (node.dataAttr?.role === 'plot-title') return;
+      node.y += dy;
+      break;
+    case 'group':
+      if (node.dataAttr?.yMm !== undefined) {
+        const prevY = Number(node.dataAttr.yMm);
+        if (Number.isFinite(prevY)) {
+          node.dataAttr.yMm = String(Math.round((prevY + dy) * 100) / 100);
+        }
+      }
+      if (node.translateY !== undefined) {
+        node.translateY += dy;
+      } else {
+        for (const child of node.children) {
+          shiftSceneNodeY(child, dy);
+        }
+      }
+      break;
+  }
+}
+
 /** Render placed significance brackets onto the semantic `brackets` layer. */
 export function renderSignificanceBracketsToScene(
   doc: SceneDocument,
@@ -1321,9 +1374,70 @@ export function renderSignificanceBracketsToScene(
   typo: TypographySpec,
 ): void {
   if (brackets.length === 0) return;
+
+  // Dynamically expand SVG top headroom whenever stacked brackets or p-value labels
+  // extend above the plot title or top viewBox margin, keeping all labels strictly y >= 0.
+  let minBracketTopY = Infinity;
+  for (const b of brackets) {
+    const isStarOnly = /^\*+$/.test(b.label);
+    const fontSizePt = isStarOnly ? typo.annotationSizePt + 1.5 : typo.annotationSizePt;
+    const fontHeightMm = fontSizePt * PT_TO_MM;
+    const labelTopY = b.labelYMm - fontHeightMm * 0.95;
+    minBracketTopY = Math.min(minBracketTopY, b.yMm, labelTopY);
+  }
+
+  let safeTopY = 1.5;
+  const annLayer = doc.layers.find((l) => l.id === 'annotations');
+  if (annLayer) {
+    for (const n of annLayer.nodes) {
+      if (n.kind === 'text' && n.dataAttr?.role === 'plot-title') {
+        const titleBottomY = n.y + n.fontSizePt * PT_TO_MM * 0.25;
+        safeTopY = Math.max(safeTopY, titleBottomY + 1.4);
+      }
+    }
+  }
+
+  let extraTopMm = 0;
+  if (Number.isFinite(minBracketTopY) && minBracketTopY < safeTopY) {
+    extraTopMm = Math.ceil((safeTopY - minBracketTopY) * 100) / 100;
+    doc.heightMm = Math.round((doc.heightMm + extraTopMm) * 1000) / 1000;
+    if (doc.clips) {
+      for (const clip of doc.clips) {
+        clip.y += extraTopMm;
+      }
+    }
+    if (doc.metadata?.plotBoxMm) {
+      doc.metadata.plotBoxMm.y += extraTopMm;
+    }
+    for (const docLayer of doc.layers) {
+      if (docLayer.id === 'background') {
+        for (const node of docLayer.nodes) {
+          if (node.kind === 'rect' && node.x === 0 && node.y === 0) {
+            node.height = doc.heightMm;
+          } else {
+            shiftSceneNodeY(node, extraTopMm);
+          }
+        }
+      } else {
+        for (const node of docLayer.nodes) {
+          shiftSceneNodeY(node, extraTopMm);
+        }
+      }
+    }
+  }
+
   const layer = getOrCreateLayer(doc, 'brackets');
   for (const b of brackets) {
     const isStarOnly = /^\*+$/.test(b.label);
+    const fontSizePt = isStarOnly ? typo.annotationSizePt + 1.5 : typo.annotationSizePt;
+    const yMm = b.yMm + extraTopMm;
+    const labelYMm = b.labelYMm + extraTopMm;
+    const labelW = estimateTextWidthMm(b.label, fontSizePt, isStarOnly);
+    const labelXMm =
+      doc.widthMm > labelW + 2.0
+        ? Math.max(labelW / 2 + 1.0, Math.min(doc.widthMm - labelW / 2 - 1.0, b.labelXMm))
+        : b.labelXMm;
+
     const group: SceneNode = {
       kind: 'group',
       id: `bracket-${b.id}`,
@@ -1331,16 +1445,16 @@ export function renderSignificanceBracketsToScene(
       dataAttr: {
         role: 'significance-bracket',
         bracketId: b.id,
-        yMm: String(Math.round(b.yMm * 100) / 100),
+        yMm: String(Math.round(yMm * 100) / 100),
       },
       children: [
         {
           kind: 'polyline',
           points: [
-            [b.x1Mm, b.yMm + b.tipLengthMm],
-            [b.x1Mm, b.yMm],
-            [b.x2Mm, b.yMm],
-            [b.x2Mm, b.yMm + b.tipLengthMm],
+            [b.x1Mm, yMm + b.tipLengthMm],
+            [b.x1Mm, yMm],
+            [b.x2Mm, yMm],
+            [b.x2Mm, yMm + b.tipLengthMm],
           ],
           fill: 'none',
           stroke: typo.inkColor,
@@ -1350,11 +1464,11 @@ export function renderSignificanceBracketsToScene(
         },
         {
           kind: 'text',
-          x: b.labelXMm,
-          y: b.labelYMm,
+          x: labelXMm,
+          y: labelYMm,
           text: b.label,
           fontFamily: typo.fontFamily,
-          fontSizePt: isStarOnly ? typo.annotationSizePt + 1.5 : typo.annotationSizePt,
+          fontSizePt,
           fontWeight: isStarOnly ? 'bold' : 'normal',
           fill: typo.inkColor,
           textAnchor: 'middle',
@@ -1689,9 +1803,15 @@ export function createSeededRng(seed: number): () => number {
   };
 }
 
+const BEESWARM_FAST_JITTER_THRESHOLD = 2500;
+const GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
+
 /**
  * Deterministic beeswarm horizontal offset solver (in mm) so individual data points
  * never obscure each other while staying within `[-halfWidthMm, +halfWidthMm]`.
+ *
+ * Uses an O(N log N) sorted sliding-window spatial index for N <= 2500 and a
+ * deterministic density-stratified fast spread in O(N) when group N > 2500.
  */
 export function computeBeeswarmOffsetsMm(
   yMmValues: readonly number[],
@@ -1700,31 +1820,116 @@ export function computeBeeswarmOffsetsMm(
 ): number[] {
   const n = yMmValues.length;
   const offsets = new Array<number>(n).fill(0);
-  if (n <= 1) return offsets;
+  if (n <= 1 || halfWidthMm <= 0) return offsets;
 
-  const minDist = pointRadiusMm * 2.15;
+  // Large-N O(N) deterministic density-stratified spread (avoids saturating beeswarm bands)
+  if (n > BEESWARM_FAST_JITTER_THRESHOLD) {
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const y = yMmValues[i];
+      if (Number.isFinite(y)) {
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+      }
+    }
+    const maxSpread = halfWidthMm * 0.92;
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) {
+      for (let i = 0; i < n; i++) {
+        const sign = (i & 1) === 0 ? 1 : -1;
+        const frac = (i * GOLDEN_RATIO_CONJUGATE) % 1;
+        offsets[i] = sign * frac * maxSpread;
+      }
+      return offsets;
+    }
+
+    const binHeight = Math.max(0.25, pointRadiusMm * 2.0);
+    const numBins = Math.max(16, Math.min(256, Math.ceil((yMax - yMin) / binHeight)));
+    const invSpan = (numBins - 1) / (yMax - yMin);
+    const binCounts = new Int32Array(numBins);
+    const pointBins = new Int32Array(n);
+    let maxBinCount = 1;
+
+    for (let i = 0; i < n; i++) {
+      const y = yMmValues[i];
+      const b = Number.isFinite(y)
+        ? Math.max(0, Math.min(numBins - 1, Math.floor((y - yMin) * invSpan)))
+        : 0;
+      pointBins[i] = b;
+      const c = ++binCounts[b];
+      if (c > maxBinCount) maxBinCount = c;
+    }
+
+    const binSeen = new Int32Array(numBins);
+    const minNonSingletonHalfW = Math.min(maxSpread, Math.max(pointRadiusMm * 2.2, maxSpread * 0.12));
+    for (let i = 0; i < n; i++) {
+      const b = pointBins[i];
+      const count = binCounts[b];
+      if (count <= 1) {
+        offsets[i] = 0;
+        continue;
+      }
+      const k = binSeen[b]++;
+      if (k === 0) {
+        offsets[i] = 0;
+        continue;
+      }
+      const densityScale = Math.sqrt(count / maxBinCount);
+      const localHalfW = Math.max(minNonSingletonHalfW, maxSpread * densityScale);
+      const sign = (k & 1) === 1 ? 1 : -1;
+      const frac = (k * GOLDEN_RATIO_CONJUGATE) % 1;
+      offsets[i] = sign * frac * localHalfW;
+    }
+    return offsets;
+  }
+
+  // Exact collision-free beeswarm using O(N log N) y-sorted sliding window
+  const minDist = Math.max(1e-4, pointRadiusMm * 2.15);
   const minDistSq = minDist * minDist;
-  const order = Array.from({ length: n }, (_, i) => i).sort(
-    (a, b) => yMmValues[a] - yMmValues[b],
-  );
-  const placed: Array<{ x: number; y: number }> = [];
+  const order = new Int32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  order.sort((a, b) => {
+    const ya = yMmValues[a];
+    const yb = yMmValues[b];
+    if (ya < yb) return -1;
+    if (ya > yb) return 1;
+    return a - b;
+  });
 
-  for (const idx of order) {
+  const placedX = new Float64Array(n);
+  const placedY = new Float64Array(n);
+  let placedCount = 0;
+  let winStart = 0;
+  let totalProcessed = 0;
+
+  const step = Math.max(0.25, pointRadiusMm * 0.75);
+  const maxSteps = Math.max(1, Math.ceil(halfWidthMm / step));
+
+  for (let oi = 0; oi < n; oi++) {
+    const idx = order[oi];
     const y = yMmValues[idx];
+    if (!Number.isFinite(y)) {
+      offsets[idx] = 0;
+      continue;
+    }
+
+    // Advance sliding window past points that are >= minDist below current y
+    while (winStart < placedCount && y - placedY[winStart] >= minDist) {
+      winStart++;
+    }
+
     let bestX = 0;
-    const step = Math.max(0.25, pointRadiusMm * 0.75);
-    const maxSteps = Math.max(1, Math.ceil(halfWidthMm / step));
     let found = false;
 
     for (let s = 0; s <= maxSteps; s++) {
-      const candidates = s === 0 ? [0] : [s * step, -s * step];
-      for (const cx of candidates) {
+      const candidateCount = s === 0 ? 1 : 2;
+      for (let c = 0; c < candidateCount; c++) {
+        const cx = s === 0 ? 0 : c === 0 ? s * step : -s * step;
         if (Math.abs(cx) > halfWidthMm) continue;
         let ok = true;
-        for (const p of placed) {
-          const dy = y - p.y;
-          if (Math.abs(dy) >= minDist) continue;
-          const dx = cx - p.x;
+        for (let j = placedCount - 1; j >= winStart; j--) {
+          const dy = y - placedY[j];
+          const dx = cx - placedX[j];
           if (dx * dx + dy * dy < minDistSq) {
             ok = false;
             break;
@@ -1739,14 +1944,19 @@ export function computeBeeswarmOffsetsMm(
       if (found) break;
     }
 
-    if (!found) {
-      // Fallback: deterministic alternating spread inside bounds
-      const sign = placed.length % 2 === 0 ? 1 : -1;
-      const frac = ((placed.length * 0.6180339887) % 1);
-      bestX = sign * frac * halfWidthMm * 0.92;
+    if (found) {
+      offsets[idx] = bestX;
+      placedX[placedCount] = bestX;
+      placedY[placedCount] = y;
+      placedCount++;
+    } else {
+      // Band is saturated with non-overlapping points: deterministic alternating spread
+      // without polluting the active collision window (guarantees O(N log N) even on all-tied Y).
+      const sign = totalProcessed % 2 === 0 ? 1 : -1;
+      const frac = (totalProcessed * GOLDEN_RATIO_CONJUGATE) % 1;
+      offsets[idx] = sign * frac * halfWidthMm * 0.92;
     }
-    offsets[idx] = bestX;
-    placed.push({ x: bestX, y });
+    totalProcessed++;
   }
   return offsets;
 }

@@ -435,8 +435,24 @@ function buildInlineDataFrameR(table: DataTable): string[] {
           const colName = col.name || `col_${idx + 1}`;
           const vec =
             col.kind === 'numeric'
-              ? rVecNum(col.values.map((v) => (typeof v === 'number' ? v : null)))
-              : rVecStr(col.values.map((v) => (v === null || v === undefined ? '' : String(v))));
+              ? rVecNum(
+                  col.values.map((v, r) =>
+                    isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })
+                      ? null
+                      : typeof v === 'number'
+                        ? v
+                        : null,
+                  ),
+                )
+              : rVecStr(
+                  col.values.map((v, r) =>
+                    isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r }) ||
+                    v === null ||
+                    v === undefined
+                      ? ''
+                      : String(v),
+                  ),
+                );
           return `  ${rStr(colName)} = ${vec},`;
         });
         lines.push('df <- data.frame(', ...colLines, '  check.names = FALSE', ')');
@@ -457,7 +473,14 @@ function collectRequiredRPackages(table: DataTable, analysis?: AnalysisNode): {
 
   if (table.kind === 'xy') {
     const eqId = spec?.kind === 'nonlinear_regression' ? spec.equationId : 'log_inhibitor_4pl';
-    if (eqId !== 'michaelis_menten' && eqId !== 'one_site_specific' && eqId !== 'one_phase_decay') {
+    if (
+      eqId !== 'michaelis_menten' &&
+      eqId !== 'one_site_specific' &&
+      eqId !== 'one_phase_decay' &&
+      eqId !== 'linear' &&
+      eqId !== 'deming' &&
+      eqId !== 'passing_bablok'
+    ) {
       optional.push('drc');
     }
   } else if (table.kind === 'survival') {
@@ -475,7 +498,7 @@ function collectRequiredRPackages(table: DataTable, analysis?: AnalysisNode): {
       optional.push('pROC');
     } else if (spec?.kind === 'reml_mixed') {
       optional.push('nlme', 'emmeans');
-    } else if (spec?.kind !== 'two_sample_test') {
+    } else if (spec?.kind !== 'two_sample_test' && spec?.kind !== 'outliers') {
       optional.push('emmeans');
     }
   }
@@ -662,6 +685,223 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
     const eqId = spec?.kind === 'nonlinear_regression' ? spec.equationId : 'log_inhibitor_4pl';
     const alpha = spec?.kind === 'nonlinear_regression' ? (spec.alpha ?? 0.05) : 0.05;
     const weighting = spec?.kind === 'nonlinear_regression' ? (spec.weighting ?? 'none') : 'none';
+
+    if (eqId === 'linear') {
+      lines.push(
+        '# Simple linear regression (Y = Slope * X + YIntercept)',
+        'compute_weights_r <- function(x, y, mode = "none") {',
+        '  if (mode == "none") return(rep(1, length(y)))',
+        '  if (mode %in% c("1/Y", "1/Y2", "1/Y^2")) {',
+        '    ay <- abs(y); pos <- ay[ay > max(ay) * 1e-12]',
+        '    fl <- if (length(pos) > 0) min(pos) else 1e-12',
+        '    d <- pmax(ay, fl)',
+        '    return(if (grepl("2", mode)) 1 / (d^2) else 1 / d)',
+        '  }',
+        '  if (mode %in% c("1/X", "1/X2", "1/X^2")) {',
+        '    ax <- abs(x); pos <- ax[ax > max(ax) * 1e-12]',
+        '    fl <- if (length(pos) > 0) min(pos) else 1e-12',
+        '    d <- pmax(ax, fl)',
+        '    return(if (grepl("2", mode)) 1 / (d^2) else 1 / d)',
+        '  }',
+        '  rep(1, length(y))',
+        '}',
+        'fit_records <- list()',
+        'pred_list <- lapply(levels(df$series), function(s) {',
+        '  sub <- df[df$series == s & is.finite(df$x) & is.finite(df$y), , drop = FALSE]',
+        '  if (nrow(sub) == 0) return(data.frame(x = numeric(0), y_fit = numeric(0), series = factor(character(0), levels = levels(df$series))))',
+        '  x_seq <- seq(min(sub$x), max(sub$x), length.out = 160)',
+        '  if (nrow(sub) >= 2 && length(unique(sub$x)) >= 2) {',
+        `    w <- compute_weights_r(sub$x, sub$y, ${rStr(weighting)})`,
+        '    fit_lm <- lm(y ~ x, data = sub, weights = w)',
+        '    sm_lm <- summary(fit_lm)',
+        '    print(sm_lm)',
+        '    coefs <- coef(fit_lm)',
+        '    y_int <- unname(coefs[1]); slope <- unname(coefs[2])',
+        `    ci_mat <- suppressWarnings(confint(fit_lm, level = ${1 - alpha}))`,
+        '    se_int <- if (nrow(sm_lm$coefficients) >= 1) sm_lm$coefficients[1, "Std. Error"] else NA_real_',
+        '    se_slope <- if (nrow(sm_lm$coefficients) >= 2) sm_lm$coefficients[2, "Std. Error"] else NA_real_',
+        '    p_slope <- if (nrow(sm_lm$coefficients) >= 2) sm_lm$coefficients[2, "Pr(>|t|)"] else NA_real_',
+        '    ssr <- sum(w * residuals(fit_lm)^2)',
+        '    y_bar_w <- sum(w * sub$y) / sum(w)',
+        '    sst <- sum(w * (sub$y - y_bar_w)^2)',
+        '    r2 <- if (sst > 0) 1 - ssr / sst else if (ssr == 0) 1 else 0',
+        '    df_res <- df.residual(fit_lm)',
+        '    syx <- if (df_res > 0) sqrt(ssr / df_res) else NA_real_',
+        '    x_int <- if (is.finite(slope) && abs(slope) > 1e-15) -y_int / slope else NA_real_',
+        '    p_out <- list(',
+        '      Slope = list(value = slope, se = se_slope, ciLower = unname(ci_mat[2, 1]), ciUpper = unname(ci_mat[2, 2]), profileCiLower = unname(ci_mat[2, 1]), profileCiUpper = unname(ci_mat[2, 2]), waldCiLower = unname(ci_mat[2, 1]), waldCiUpper = unname(ci_mat[2, 2])),',
+        '      YIntercept = list(value = y_int, se = se_int, ciLower = unname(ci_mat[1, 1]), ciUpper = unname(ci_mat[1, 2]), profileCiLower = unname(ci_mat[1, 1]), profileCiUpper = unname(ci_mat[1, 2]), waldCiLower = unname(ci_mat[1, 1]), waldCiUpper = unname(ci_mat[1, 2]))',
+        '    )',
+        '    fit_records[[length(fit_records) + 1]] <<- list(series = s, rSquared = r2, ssr = ssr, syx = syx, df = df_res, xIntercept = x_int, slopePValue = p_slope, parameters = p_out)',
+        '    cat(sprintf("Series %s linear fit: Y = %.6g * X + %.6g, R2 = %.5f, p(slope) = %.6g\\n", s, slope, y_int, r2, p_slope))',
+        '    return(data.frame(x = x_seq, y_fit = y_int + slope * x_seq, series = factor(s, levels = levels(df$series))))',
+        '  }',
+        '  data.frame(x = x_seq, y_fit = rep(mean(sub$y), length(x_seq)), series = factor(s, levels = levels(df$series)))',
+        '})',
+        'pred_grid <- do.call(rbind, pred_list)',
+        'parity_summary <- list(analysisKind = "nonlinear_regression", equationId = "linear", fits = fit_records)',
+      );
+      return lines;
+    }
+
+    if (eqId === 'deming') {
+      const lambda = spec?.kind === 'nonlinear_regression' ? (spec.demingVarianceRatio ?? 1.0) : 1.0;
+      lines.push(
+        `# Deming Type II Linear Regression (variance ratio lambda = sigma_y^2 / sigma_x^2 = ${lambda}, Linnet jackknife SEs)`,
+        'deming_core_r <- function(x, y, lambda = 1.0) {',
+        '  mx <- mean(x); my <- mean(y)',
+        '  dx <- x - mx; dy <- y - my',
+        '  sxx <- sum(dx * dx); syy <- sum(dy * dy); sxy <- sum(dx * dy)',
+        '  d <- syy - lambda * sxx',
+        '  if (abs(sxy) <= 1e-300) {',
+        '    slope <- if (d > 0) Inf else 0',
+        '  } else {',
+        '    disc <- sqrt(d * d + 4 * lambda * sxy * sxy)',
+        '    slope <- if (d >= 0) (d + disc) / (2 * sxy) else (2 * lambda * sxy) / (disc - d)',
+        '  }',
+        '  intercept <- if (is.finite(slope)) my - slope * mx else NA_real_',
+        '  ss_w <- if (is.finite(slope)) max(0, (syy - 2 * slope * sxy + slope * slope * sxx) / (slope * slope + lambda)) else NA_real_',
+        '  list(slope = slope, intercept = intercept, sxx = sxx, syy = syy, sxy = sxy, ssWeighted = ss_w)',
+        '}',
+        'deming_fit_r <- function(x, y, lambda = 1.0, alpha = 0.05) {',
+        '  ok <- is.finite(x) & is.finite(y)',
+        '  x <- x[ok]; y <- y[ok]; n <- length(x)',
+        '  if (n < 3L) return(NULL)',
+        '  core <- deming_core_r(x, y, lambda)',
+        '  slope <- core$slope; intercept <- core$intercept',
+        '  df_d <- n - 2L; denom <- slope * slope + lambda; ss_w <- core$ssWeighted',
+        '  sigma_x <- sqrt(max(0, ss_w / df_d)); sigma_y <- sqrt(max(0, lambda * ss_w / df_d))',
+        '  syx <- sqrt(max(0, (ss_w * denom) / df_d))',
+        '  r_val <- if (core$sxx > 0 && core$syy > 0) core$sxy / sqrt(core$sxx * core$syy) else 0',
+        '  jb <- numeric(n); ja <- numeric(n)',
+        '  for (i in seq_len(n)) {',
+        '    sf <- deming_core_r(x[-i], y[-i], lambda)',
+        '    jb[i] <- sf$slope; ja[i] <- sf$intercept',
+        '  }',
+        '  fac <- (n - 1) / n',
+        '  slope_se <- sqrt(max(0, fac * sum((jb - mean(jb))^2)))',
+        '  int_se <- sqrt(max(0, fac * sum((ja - mean(ja))^2)))',
+        '  t_crit <- qt(1 - 0.5 * alpha, df = df_d)',
+        '  slope_ci <- c(slope - t_crit * slope_se, slope + t_crit * slope_se)',
+        '  int_ci <- c(intercept - t_crit * int_se, intercept + t_crit * int_se)',
+        '  x_int <- if (is.finite(slope) && abs(slope) > 1e-15) -intercept / slope else NA_real_',
+        '  list(n = n, df = df_d, lambda = lambda, slope = slope, slopeSE = slope_se, slopeCI = slope_ci, intercept = intercept, interceptSE = int_se, interceptCI = int_ci, xIntercept = x_int, sigmaX = sigma_x, sigmaY = sigma_y, ssWeighted = ss_w, syx = syx, rSquared = r_val * r_val)',
+        '}',
+        'fit_records <- list()',
+        'pred_list <- lapply(levels(df$series), function(s) {',
+        '  sub <- df[df$series == s & is.finite(df$x) & is.finite(df$y), , drop = FALSE]',
+        '  if (nrow(sub) == 0) return(data.frame(x = numeric(0), y_fit = numeric(0), series = factor(character(0), levels = levels(df$series))))',
+        '  x_seq <- seq(min(sub$x), max(sub$x), length.out = 160)',
+        `  dm <- deming_fit_r(sub$x, sub$y, lambda = ${lambda}, alpha = ${alpha})`,
+        '  if (!is.null(dm)) {',
+        '    p_out <- list(',
+        '      Slope = list(value = dm$slope, se = dm$slopeSE, ciLower = dm$slopeCI[1], ciUpper = dm$slopeCI[2], profileCiLower = dm$slopeCI[1], profileCiUpper = dm$slopeCI[2], waldCiLower = dm$slopeCI[1], waldCiUpper = dm$slopeCI[2]),',
+        '      YIntercept = list(value = dm$intercept, se = dm$interceptSE, ciLower = dm$interceptCI[1], ciUpper = dm$interceptCI[2], profileCiLower = dm$interceptCI[1], profileCiUpper = dm$interceptCI[2], waldCiLower = dm$interceptCI[1], waldCiUpper = dm$interceptCI[2])',
+        '    )',
+        '    fit_records[[length(fit_records) + 1]] <<- list(series = s, lambda = dm$lambda, rSquared = dm$rSquared, ssr = dm$ssWeighted, syx = dm$syx, df = dm$df, xIntercept = dm$xIntercept, sigmaX = dm$sigmaX, sigmaY = dm$sigmaY, parameters = p_out)',
+        '    cat(sprintf("Series %s Deming fit (lambda=%.4g): Slope = %.6g (SE=%.4g, 95%% CI [%.4g, %.4g]), YIntercept = %.6g (SE=%.4g, 95%% CI [%.4g, %.4g])\\n", s, dm$lambda, dm$slope, dm$slopeSE, dm$slopeCI[1], dm$slopeCI[2], dm$intercept, dm$interceptSE, dm$interceptCI[1], dm$interceptCI[2]))',
+        '    return(data.frame(x = x_seq, y_fit = dm$intercept + dm$slope * x_seq, series = factor(s, levels = levels(df$series))))',
+        '  }',
+        '  data.frame(x = x_seq, y_fit = rep(mean(sub$y), length(x_seq)), series = factor(s, levels = levels(df$series)))',
+        '})',
+        'pred_grid <- do.call(rbind, pred_list)',
+        `parity_summary <- list(analysisKind = "nonlinear_regression", equationId = "deming", lambda = ${lambda}, fits = fit_records)`,
+      );
+      return lines;
+    }
+
+    if (eqId === 'passing_bablok') {
+      lines.push(
+        '# Passing-Bablok (1983) Nonparametric Method-Comparison Regression + CUSUM Linearity Test',
+        'kolmogorov_survival_r <- function(x) {',
+        '  if (!(x > 0)) return(1.0)',
+        '  if (x > 5) return(0.0)',
+        '  k <- seq_len(100)',
+        '  terms <- exp(-2 * k * k * x * x)',
+        '  signs <- ifelse(k %% 2L == 1L, 1, -1)',
+        '  max(0, min(1, 2 * sum(signs * terms)))',
+        '}',
+        'passing_bablok_fit_r <- function(x, y, alpha = 0.05) {',
+        '  ok <- is.finite(x) & is.finite(y)',
+        '  x <- x[ok]; y <- y[ok]; n <- length(x)',
+        '  if (n < 3L) return(NULL)',
+        '  ord <- order(x, y); xs <- x[ord]; ys <- y[ord]',
+        '  slopes <- numeric(0); offset_k <- 0L',
+        '  for (i in seq_len(n - 1L)) {',
+        '    dx <- xs[(i + 1L):n] - xs[i]',
+        '    dy <- ys[(i + 1L):n] - ys[i]',
+        '    keep <- !(dx == 0 & dy == 0)',
+        '    if (!any(keep)) next',
+        '    dx <- dx[keep]; dy <- dy[keep]',
+        '    s_ij <- ifelse(dx == 0, ifelse(dy > 0, Inf, -Inf), dy / dx)',
+        '    s_ij <- s_ij[s_ij != -1]',
+        '    if (length(s_ij) == 0L) next',
+        '    offset_k <- offset_k + sum(s_ij < -1)',
+        '    slopes <- c(slopes, s_ij)',
+        '  }',
+        '  N <- length(slopes)',
+        '  if (N == 0L) return(NULL)',
+        '  slopes <- sort(slopes)',
+        '  if (N %% 2L == 1L) {',
+        '    idx <- min(N, max(1L, (N + 1L) %/% 2L + offset_k))',
+        '    slope <- slopes[idx]',
+        '  } else {',
+        '    idx1 <- min(N, max(1L, N %/% 2L + offset_k))',
+        '    idx2 <- min(N, max(1L, N %/% 2L + 1L + offset_k))',
+        '    slope <- 0.5 * (slopes[idx1] + slopes[idx2])',
+        '  }',
+        '  z_crit <- qnorm(1 - 0.5 * alpha)',
+        '  c_gamma <- z_crit * sqrt((n * (n - 1) * (2 * n + 5)) / 18)',
+        '  m1 <- as.integer(floor((N - c_gamma) / 2 + 0.5))',
+        '  m2 <- N - m1 + 1L',
+        '  idx_lo <- m1 + offset_k; idx_hi <- m2 + offset_k',
+        '  slope_lo <- if (idx_lo >= 1L && idx_lo <= N && is.finite(slopes[idx_lo])) slopes[idx_lo] else NA_real_',
+        '  slope_hi <- if (idx_hi >= 1L && idx_hi <= N && is.finite(slopes[idx_hi])) slopes[idx_hi] else NA_real_',
+        '  intercept <- median(y - slope * x)',
+        '  int_lo <- NA_real_; int_hi <- NA_real_',
+        '  if (is.finite(slope_lo) && is.finite(slope_hi)) {',
+        '    a1 <- median(y - slope_hi * x); a2 <- median(y - slope_lo * x)',
+        '    int_lo <- min(a1, a2); int_hi <- max(a1, a2)',
+        '  }',
+        '  fitted_y <- intercept + slope * x',
+        '  resids <- y - fitted_y',
+        '  ssr <- sum(resids^2); df_pb <- max(n - 2L, 0L)',
+        '  syx <- if (df_pb > 0L) sqrt(ssr / df_pb) else NA_real_',
+        '  eps_line <- 1e-12 * max(1, abs(intercept))',
+        '  n_above <- sum(resids > eps_line); n_below <- sum(resids < -eps_line)',
+        '  h_stat <- 0; cusum_p <- 1',
+        '  if (n_above > 0L && n_below > 0L && is.finite(slope) && abs(slope) > 1e-15) {',
+        '    pos_s <- sqrt(n_below / n_above); neg_s <- -sqrt(n_above / n_below)',
+        '    scores <- ifelse(resids > eps_line, pos_s, ifelse(resids < -eps_line, neg_s, 0))',
+        '    dists <- (y + x / slope - intercept) / sqrt(1 + 1 / (slope * slope))',
+        '    ord_d <- order(dists)',
+        '    h_stat <- max(abs(cumsum(scores[ord_d]))) / sqrt(n_above + n_below)',
+        '    cusum_p <- kolmogorov_survival_r(h_stat)',
+        '  }',
+        '  list(n = n, validSlopeCount = N, offsetK = offset_k, df = df_pb, ssr = ssr, syx = syx, slope = slope, slopeCI = c(slope_lo, slope_hi), intercept = intercept, interceptCI = c(int_lo, int_hi), cusumH = h_stat, cusumPValue = cusum_p)',
+        '}',
+        'fit_records <- list()',
+        'pred_list <- lapply(levels(df$series), function(s) {',
+        '  sub <- df[df$series == s & is.finite(df$x) & is.finite(df$y), , drop = FALSE]',
+        '  if (nrow(sub) == 0) return(data.frame(x = numeric(0), y_fit = numeric(0), series = factor(character(0), levels = levels(df$series))))',
+        '  x_seq <- seq(min(sub$x), max(sub$x), length.out = 160)',
+        `  pb <- passing_bablok_fit_r(sub$x, sub$y, alpha = ${alpha})`,
+        '  if (!is.null(pb)) {',
+        '    p_out <- list(',
+        '      Slope = list(value = pb$slope, ciLower = pb$slopeCI[1], ciUpper = pb$slopeCI[2], profileCiLower = pb$slopeCI[1], profileCiUpper = pb$slopeCI[2]),',
+        '      YIntercept = list(value = pb$intercept, ciLower = pb$interceptCI[1], ciUpper = pb$interceptCI[2], profileCiLower = pb$interceptCI[1], profileCiUpper = pb$interceptCI[2])',
+        '    )',
+        '    fit_records[[length(fit_records) + 1]] <<- list(series = s, nPoints = pb$n, validSlopeCount = pb$validSlopeCount, offsetK = pb$offsetK, ssr = pb$ssr, syx = pb$syx, df = pb$df, cusumH = pb$cusumH, cusumPValue = pb$cusumPValue, parameters = p_out)',
+        '    cat(sprintf("Series %s Passing-Bablok fit: Slope = %.6g (95%% CI [%.4g, %.4g]), YIntercept = %.6g (95%% CI [%.4g, %.4g]), CUSUM H = %.4f (p = %.4g)\\n", s, pb$slope, pb$slopeCI[1], pb$slopeCI[2], pb$intercept, pb$interceptCI[1], pb$interceptCI[2], pb$cusumH, pb$cusumPValue))',
+        '    return(data.frame(x = x_seq, y_fit = pb$intercept + pb$slope * x_seq, series = factor(s, levels = levels(df$series))))',
+        '  }',
+        '  data.frame(x = x_seq, y_fit = rep(mean(sub$y), length(x_seq)), series = factor(s, levels = levels(df$series)))',
+        '})',
+        'pred_grid <- do.call(rbind, pred_list)',
+        'parity_summary <- list(analysisKind = "nonlinear_regression", equationId = "passing_bablok", fits = fit_records)',
+      );
+      return lines;
+    }
 
     lines.push(...emitProfileLikelihoodHelpersR());
 
@@ -1371,6 +1611,288 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '  parity_summary <- list(analysisKind = "reml_mixed", design = "one_way_rm", converged = TRUE, f = f_v, dfNum = df_n, dfDen = df_d, pValue = p_v, logLik = as.numeric(logLik(reml_cell)), varSubject = var_subj, varResidual = var_res)',
         '}',
       );
+    } else if (spec?.kind === 'outliers') {
+      const method = spec.method;
+      const qPercent = spec.qPercent ?? 1.0;
+      const alpha = spec.alpha ?? 0.05;
+      const selectedCols =
+        spec.columnIds && spec.columnIds.length > 0
+          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
+          : colTable.columns.map((c) => c.name);
+
+      if (method === 'rout') {
+        lines.push(
+          `# Motulsky & Brown (2006) ROUT Outlier Detection (Lorentzian robust fit + RSDR + BH-FDR, Q = ${qPercent}%)`,
+          'fit_lorentzian_loc_r <- function(x, init_mu, scale_v) {',
+          '  inv_s <- 1 / scale_v',
+          '  eval_loss <- function(mu) sum(log1p(((x - mu) * inv_s)^2))',
+          '  mu <- init_mu; loss <- eval_loss(mu)',
+          '  for (it in seq_len(60L)) {',
+          '    r <- (x - mu) * inv_s; w <- 1 / (1 + r * r)',
+          '    ws <- sum(w); if (ws <= 0) break',
+          '    next_mu <- sum(w * x) / ws',
+          '    next_loss <- eval_loss(next_mu)',
+          '    diff_v <- abs(next_mu - mu)',
+          '    if (next_loss <= loss) { mu <- next_mu; loss <- next_loss }',
+          '    if (diff_v <= 1e-13 * max(1, abs(mu))) break',
+          '  }',
+          '  for (it in seq_len(30L)) {',
+          '    r <- (x - mu) * inv_s; d <- 1 + r * r',
+          '    grad <- sum((-2 * r * inv_s) / d)',
+          '    hess <- sum((2 * (1 - r * r) * inv_s * inv_s) / (d * d))',
+          '    if (abs(grad) <= 1e-14 * inv_s * length(x)) break',
+          '    if (hess <= 1e-12 * inv_s * inv_s) break',
+          '    step <- -grad / hess; accepted <- FALSE',
+          '    for (ls in seq_len(12L)) {',
+          '      cand <- mu + step; cand_loss <- eval_loss(cand)',
+          '      if (cand_loss <= loss) { mu <- cand; loss <- cand_loss; accepted <- TRUE; break }',
+          '      step <- step * 0.5',
+          '    }',
+          '    if (!accepted || abs(step) <= 1e-14 * max(1, abs(mu))) break',
+          '  }',
+          '  mu',
+          '}',
+          'rout_outliers_r <- function(x, row_indices, q_percent = 1.0) {',
+          '  n <- length(x); df_r <- n - 1L',
+          '  if (n < 3L) {',
+          '    loc <- if (n > 0L) median(x) else NA_real_',
+          '    return(list(n = n, location = loc, rsdr = 0, flagged = rep(FALSE, n), tScores = rep(0, n), pValues = rep(1, n), qValues = rep(1, n), rowIndices = row_indices))',
+          '  }',
+          '  med <- median(x); mad_v <- median(abs(x - med))',
+          '  scale_v <- if (mad_v > 0) mad_v / 0.6744897501960817 else stats::sd(x)',
+          '  if (!is.finite(scale_v) || scale_v <= 0) {',
+          '    return(list(n = n, location = med, rsdr = 0, flagged = rep(FALSE, n), tScores = rep(0, n), pValues = rep(1, n), qValues = rep(1, n), rowIndices = row_indices))',
+          '  }',
+          '  loc <- fit_lorentzian_loc_r(x, med, scale_v)',
+          '  res <- x - loc; abs_res <- abs(res)',
+          '  p68 <- as.numeric(stats::quantile(abs_res, probs = 0.6826894921370858, type = 7, names = FALSE))',
+          '  rsdr <- p68 * (n / df_r)',
+          '  scale_floor <- max(1e-300, max(abs(x), abs_res) * 1e-12)',
+          '  if (max(abs_res) <= scale_floor) {',
+          '    return(list(n = n, location = loc, rsdr = rsdr, flagged = rep(FALSE, n), tScores = rep(0, n), pValues = rep(1, n), qValues = rep(1, n), rowIndices = row_indices))',
+          '  }',
+          '  eff_rsdr <- max(rsdr, scale_floor)',
+          '  t_scores <- abs_res / eff_rsdr',
+          '  p_vals <- pmin(1, 2 * pt(t_scores, df = df_r, lower.tail = FALSE))',
+          '  ord <- order(abs_res)',
+          '  q_vals <- numeric(n); min_q <- 1.0',
+          '  for (pos in seq_len(n)) {',
+          '    idx <- ord[pos]; rank_top <- n - pos + 1L',
+          '    q_raw <- (p_vals[idx] * n) / rank_top',
+          '    if (q_raw < min_q) min_q <- q_raw',
+          '    q_vals[idx] <- min(1.0, min_q)',
+          '  }',
+          '  q_frac <- q_percent / 100',
+          '  start_pos <- max(1L, as.integer(floor(0.7 * n)) + 1L)',
+          '  first_pos <- 0L',
+          '  if (start_pos <= n) {',
+          '    for (pos in seq(n, start_pos, by = -1L)) {',
+          '      rank_top <- n - pos + 1L',
+          '      alpha_i <- (q_frac * rank_top) / n',
+          '      if (p_vals[ord[pos]] <= alpha_i) first_pos <- pos',
+          '    }',
+          '  }',
+          '  flagged <- rep(FALSE, n)',
+          '  if (first_pos > 0L) flagged[ord[first_pos:n]] <- TRUE',
+          '  list(n = n, location = loc, rsdr = rsdr, flagged = flagged, tScores = t_scores, pValues = p_vals, qValues = q_vals, rowIndices = row_indices)',
+          '}',
+          `out_target_cols <- ${rVecStr(selectedCols)}`,
+          'out_groups <- list(); out_plot_list <- list(); out_center_list <- list()',
+          'for (gname in out_target_cols) {',
+          '  sub <- df[as.character(df$group) == gname & is.finite(df$value), , drop = FALSE]',
+          '  if (nrow(sub) == 0L) next',
+          '  r_idx <- as.integer(as.character(sub$subject)) - 1L',
+          `  rr <- rout_outliers_r(sub$value, r_idx, q_percent = ${qPercent})`,
+          '  det_list <- lapply(seq_len(rr$n), function(k) list(rowIndex = rr$rowIndices[k], value = sub$value[k], score = rr$tScores[k], pValue = rr$pValues[k], qValue = rr$qValues[k], flagged = rr$flagged[k]))',
+          '  fl_vals <- sub$value[rr$flagged]; fl_rows <- rr$rowIndices[rr$flagged]',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = rr$n, robustMean = rr$location, rsdr = rr$rsdr, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(gname, rr$n), levels = out_target_cols), value = sub$value, status = ifelse(rr$flagged, "Outlier", "Normal"))',
+          '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(gname, levels = out_target_cols), center = rr$location, spread = rr$rsdr)',
+          `  cat(sprintf("ROUT (Q=%g%%) [%s]: n=%d, robustMean=%.4f, RSDR=%.4f, flagged=%d%s\\n", ${qPercent}, gname, rr$n, rr$location, rr$rsdr, length(fl_vals), if (length(fl_vals) > 0L) paste0(" (", paste(signif(fl_vals, 6), collapse = ", "), ")") else ""))`,
+          '}',
+          'outlier_plot_df <- if (length(out_plot_list) > 0L) do.call(rbind, out_plot_list) else data.frame(group = factor(character(0)), value = numeric(0), status = character(0))',
+          'outlier_center_df <- if (length(out_center_list) > 0L) do.call(rbind, out_center_list) else data.frame(group = factor(character(0)), center = numeric(0), spread = numeric(0))',
+          `parity_summary <- list(analysisKind = "outliers", method = "rout", qPercent = ${qPercent}, perGroup = out_groups)`,
+        );
+      } else {
+        lines.push(
+          `# Grubbs' ESD Outlier Test (two-sided, alpha = ${alpha})`,
+          'grubbs_test_r <- function(x, row_indices, alpha = 0.05) {',
+          '  n <- length(x)',
+          '  if (n < 3L) return(list(n = n, mean = if (n > 0L) mean(x) else NA_real_, sd = NA_real_, g = 0, gCrit = NA_real_, outlierPos = NA_integer_, outlierRowIndex = NA_integer_, outlierValue = NA_real_, pValue = 1, isOutlier = FALSE))',
+          '  m <- mean(x); s <- stats::sd(x)',
+          '  if (!is.finite(s) || s <= 0) return(list(n = n, mean = m, sd = 0, g = 0, gCrit = NA_real_, outlierPos = NA_integer_, outlierRowIndex = NA_integer_, outlierValue = NA_real_, pValue = 1, isOutlier = FALSE))',
+          '  devs <- abs(x - m); idx <- which.max(devs)',
+          '  g_stat <- devs[idx] / s',
+          '  t_crit <- qt(1 - alpha / (2 * n), df = n - 2L)',
+          '  g_crit <- ((n - 1) / sqrt(n)) * sqrt((t_crit^2) / (n - 2 + t_crit^2))',
+          '  max_g2 <- ((n - 1)^2) / n',
+          '  denom <- max(1e-300, max_g2 - g_stat^2)',
+          '  t_obs <- sqrt(max(0, ((n - 2) * g_stat^2) / denom))',
+          '  p_val <- min(1, 2 * n * pt(t_obs, df = n - 2L, lower.tail = FALSE))',
+          '  is_out <- g_stat > g_crit',
+          '  list(n = n, mean = m, sd = s, g = g_stat, gCrit = g_crit, outlierPos = idx, outlierRowIndex = row_indices[idx], outlierValue = x[idx], pValue = p_val, isOutlier = is_out)',
+          '}',
+          `out_target_cols <- ${rVecStr(selectedCols)}`,
+          'out_groups <- list(); out_plot_list <- list(); out_center_list <- list()',
+          'for (gname in out_target_cols) {',
+          '  sub <- df[as.character(df$group) == gname & is.finite(df$value), , drop = FALSE]',
+          '  if (nrow(sub) == 0L) next',
+          '  r_idx <- as.integer(as.character(sub$subject)) - 1L',
+          `  gr <- grubbs_test_r(sub$value, r_idx, alpha = ${alpha})`,
+          '  flagged_vec <- rep(FALSE, nrow(sub))',
+          '  det_list <- list()',
+          '  if (!is.na(gr$outlierPos)) {',
+          '    flagged_vec[gr$outlierPos] <- gr$isOutlier',
+          '    det_list[[1L]] <- list(rowIndex = gr$outlierRowIndex, value = gr$outlierValue, score = gr$g, pValue = gr$pValue, flagged = gr$isOutlier)',
+          '  }',
+          '  fl_vals <- sub$value[flagged_vec]; fl_rows <- r_idx[flagged_vec]',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = gr$n, mean = gr$mean, sd = gr$sd, g = gr$g, gCrit = gr$gCrit, pValue = gr$pValue, isOutlier = gr$isOutlier, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(gname, nrow(sub)), levels = out_target_cols), value = sub$value, status = ifelse(flagged_vec, "Outlier", "Normal"))',
+          '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(gname, levels = out_target_cols), center = gr$mean, spread = if (is.finite(gr$sd)) gr$sd else 0)',
+          `  cat(sprintf("Grubbs (alpha=%g) [%s]: n=%d, G=%.4f (Gcrit=%.4f), p=%.6g, outlier=%s\\n", ${alpha}, gname, gr$n, gr$g, gr$gCrit, gr$pValue, if (gr$isOutlier) sprintf("TRUE (%.6g)", gr$outlierValue) else "FALSE"))`,
+          '}',
+          'outlier_plot_df <- if (length(out_plot_list) > 0L) do.call(rbind, out_plot_list) else data.frame(group = factor(character(0)), value = numeric(0), status = character(0))',
+          'outlier_center_df <- if (length(out_center_list) > 0L) do.call(rbind, out_center_list) else data.frame(group = factor(character(0)), center = numeric(0), spread = numeric(0))',
+          `parity_summary <- list(analysisKind = "outliers", method = "grubbs", alpha = ${alpha}, perGroup = out_groups)`,
+        );
+      }
+    } else if (spec?.kind === 'one_way_anova' && spec.method === 'rm_one_way') {
+      const sphCorr = spec.sphericityCorrection ?? 'geisser_greenhouse';
+      const postHocMethod = spec.postHoc?.method;
+      const postHocFamily =
+        spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
+      const alpha = spec.alpha ?? 0.05;
+      const fdrQ = spec.postHoc?.fdrQ ?? alpha;
+      const ctrlName =
+        spec.postHoc?.controlGroupId
+          ? findColName(spec.postHoc.controlGroupId, 0)
+          : (colTable.columns[0]?.name ?? '');
+      const selectedCols =
+        spec.columnIds && spec.columnIds.length > 0
+          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
+          : colTable.columns.map((c) => c.name);
+
+      lines.push(
+        `# 1-Way Repeated-Measures ANOVA (subject error stratum + exact GG & Lecoutre HF sphericity, correction = ${sphCorr})`,
+        `rm_levels <- ${rVecStr(selectedCols)}`,
+        'df_rm_sub <- df[as.character(df$group) %in% rm_levels & is.finite(df$value), , drop = FALSE]',
+        'df_rm_sub$group <- factor(as.character(df_rm_sub$group), levels = rm_levels)',
+        'subj_ids <- unique(as.character(df_rm_sub$subject))',
+        'k_rm <- length(rm_levels)',
+        'Y_rows <- list(); complete_subjs <- character(0)',
+        'for (sid in subj_ids) {',
+        '  s_sub <- df_rm_sub[as.character(df_rm_sub$subject) == sid, , drop = FALSE]',
+        '  if (nrow(s_sub) == k_rm && length(unique(as.character(s_sub$group))) == k_rm) {',
+        '    ord_g <- match(rm_levels, as.character(s_sub$group))',
+        '    vals <- s_sub$value[ord_g]',
+        '    if (all(is.finite(vals))) {',
+        '      Y_rows[[length(Y_rows) + 1L]] <- vals',
+        '      complete_subjs <- c(complete_subjs, sid)',
+        '    }',
+        '  }',
+        '}',
+        'n_subj <- length(complete_subjs)',
+        'if (n_subj >= 2L && k_rm >= 2L) {',
+        '  Y_mat <- do.call(rbind, Y_rows)',
+        '  colnames(Y_mat) <- rm_levels',
+        '  df_rm <- df_rm_sub[as.character(df_rm_sub$subject) %in% complete_subjs, , drop = FALSE]',
+        '  df_rm$subject <- factor(as.character(df_rm$subject), levels = complete_subjs)',
+        '  fit_rm <- aov(value ~ group + Error(subject / group), data = df_rm)',
+        '  sm_rm <- summary(fit_rm)',
+        '  print(sm_rm)',
+        '  within_tbl <- sm_rm[["Error: subject:group"]][[1]]',
+        '  ss_cond <- unname(within_tbl["group", "Sum Sq"])',
+        '  df1_raw <- unname(within_tbl["group", "Df"])',
+        '  ss_err <- unname(within_tbl["Residuals", "Sum Sq"])',
+        '  df2_raw <- unname(within_tbl["Residuals", "Df"])',
+        '  ms_err <- unname(within_tbl["Residuals", "Mean Sq"])',
+        '  f_val <- unname(within_tbl["group", "F value"])',
+        '  # Exact Geisser-Greenhouse & Lecoutre (1991) Huynh-Feldt sphericity via orthonormal Helmert contrasts',
+        '  q_sph <- k_rm - 1L',
+        '  if (q_sph <= 1L) {',
+        '    eps_gg <- 1.0; eps_hf <- 1.0',
+        '  } else {',
+        '    C_h <- matrix(0, nrow = q_sph, ncol = k_rm)',
+        '    for (ri in seq_len(q_sph)) {',
+        '      nrm <- sqrt(ri * (ri + 1))',
+        '      C_h[ri, seq_len(ri)] <- 1 / nrm',
+        '      C_h[ri, ri + 1L] <- -ri / nrm',
+        '    }',
+        '    Yc <- scale(Y_mat, center = TRUE, scale = FALSE)',
+        '    Z_mat <- Yc %*% t(C_h)',
+        '    E_ssp <- crossprod(Z_mat)',
+        '    tr_e <- sum(diag(E_ssp)); tr_e2 <- sum(E_ssp * E_ssp)',
+        '    raw_gg <- if (tr_e2 > 0) (tr_e * tr_e) / (q_sph * tr_e2) else 1.0',
+        '    eps_gg <- max(1 / q_sph, min(1.0, raw_gg))',
+        '    df_s <- n_subj - 1',
+        '    hf_num <- (df_s + 1) * q_sph * eps_gg - 2',
+        '    hf_den <- q_sph * (df_s - q_sph * eps_gg)',
+        '    raw_hf <- if (hf_den > 0) hf_num / hf_den else eps_gg',
+        '    eps_hf <- max(eps_gg, min(1.0, raw_hf))',
+        '  }',
+        '  p_uncorr <- if (is.finite(f_val)) pf(f_val, df1_raw, df2_raw, lower.tail = FALSE) else if (f_val == Inf) 0 else 1',
+        '  p_gg <- if (is.finite(f_val)) pf(f_val, df1_raw * eps_gg, df2_raw * eps_gg, lower.tail = FALSE) else if (f_val == Inf) 0 else 1',
+        '  p_hf <- if (is.finite(f_val)) pf(f_val, df1_raw * eps_hf, df2_raw * eps_hf, lower.tail = FALSE) else if (f_val == Inf) 0 else 1',
+        `  sph_corr <- ${rStr(sphCorr)}`,
+        '  active_eps <- if (sph_corr == "geisser_greenhouse") eps_gg else if (sph_corr == "huynh_feldt") eps_hf else 1.0',
+        '  active_p <- if (sph_corr == "geisser_greenhouse") p_gg else if (sph_corr == "huynh_feldt") p_hf else p_uncorr',
+        '  df1_eff <- df1_raw * active_eps; df2_eff <- df2_raw * active_eps',
+        '  cat(sprintf("1-Way RM ANOVA (n=%d subjects, k=%d conditions): F(%.3f, %.3f) = %.4f, p(%s) = %.6g [uncorr p=%.6g, GG eps=%.4f p=%.6g, HF eps=%.4f p=%.6g]\\n", n_subj, k_rm, df1_eff, df2_eff, f_val, sph_corr, active_p, p_uncorr, eps_gg, p_gg, eps_hf, p_hf))',
+        ...(postHocMethod
+          ? [
+              '  # Within-subjects pairwise post-hoc using MS_error and df2_raw',
+              '  ms_c <- colMeans(Y_mat)',
+              `  ctrl_idx <- match(${rStr(ctrlName)}, rm_levels); if (is.na(ctrl_idx)) ctrl_idx <- 1L`,
+              '  pairs_i <- integer(0); pairs_j <- integer(0)',
+              ...(postHocFamily === 'vs_control'
+                ? ['  for (i in seq_len(k_rm)) if (i != ctrl_idx) { pairs_i <- c(pairs_i, i); pairs_j <- c(pairs_j, ctrl_idx) }']
+                : ['  for (i in seq_len(k_rm - 1L)) for (j in (i + 1L):k_rm) { pairs_i <- c(pairs_i, i); pairs_j <- c(pairs_j, j) }']),
+              '  m_cmp <- length(pairs_i)',
+              '  diffs <- numeric(m_cmp); stats_v <- numeric(m_cmp); raw_ps <- numeric(m_cmp); adj_ps <- rep(1, m_cmp)',
+              `  ph_method <- ${rStr(postHocMethod)}`,
+              '  se_rm <- sqrt(ms_err * (2 / n_subj))',
+              '  for (idx_ in seq_len(m_cmp)) {',
+              '    i <- pairs_i[idx_]; j <- pairs_j[idx_]',
+              '    diffs[idx_] <- ms_c[i] - ms_c[j]',
+              '    if (ph_method == "tukey") {',
+              '      q_v <- if (se_rm > 0) abs(diffs[idx_]) / sqrt(ms_err / n_subj) else 0',
+              '      stats_v[idx_] <- q_v; raw_ps[idx_] <- ptukey(q_v, k_rm, df2_raw, lower.tail = FALSE); adj_ps[idx_] <- raw_ps[idx_]',
+              '    } else {',
+              '      t_v <- if (se_rm > 0) diffs[idx_] / se_rm else 0',
+              '      stats_v[idx_] <- t_v; raw_ps[idx_] <- min(1, 2 * pt(abs(t_v), df = df2_raw, lower.tail = FALSE))',
+              '    }',
+              '  }',
+              '  if (ph_method == "bonferroni") {',
+              '    adj_ps <- pmin(1, m_cmp * raw_ps)',
+              '  } else if (ph_method == "sidak") {',
+              '    adj_ps <- ifelse(raw_ps >= 1, 1, pmin(1, pmax(0, -expm1(m_cmp * log1p(-raw_ps)))))',
+              '  } else if (ph_method == "holm_sidak") {',
+              '    ord_p <- order(raw_ps); run_max <- 0',
+              '    for (rk in seq_len(m_cmp)) {',
+              '      ix <- ord_p[rk]; pv <- raw_ps[ix]',
+              '      val <- if (pv >= 1) 1 else if (pv <= 0) 0 else min(1, -expm1((m_cmp - rk + 1) * log1p(-pv)))',
+              '      run_max <- max(run_max, val); adj_ps[ix] <- run_max',
+              '    }',
+              '  } else if (ph_method %in% c("bh_fdr", "bky_fdr")) {',
+              '    bh <- p.adjust(raw_ps, method = "BH")',
+              '    if (ph_method == "bh_fdr") adj_ps <- bh else {',
+              `      q_tgt <- ${fdrQ}; q_prime <- q_tgt / (1 + q_tgt); ord_p <- order(raw_ps)`,
+              '      hits <- which(raw_ps[ord_p] <= (seq_len(m_cmp) / m_cmp) * q_prime)',
+              '      r1 <- if (length(hits) > 0L) max(hits) else 0L; m0 <- m_cmp - r1',
+              '      adj_ps <- if (m0 == 0L) rep(0, m_cmp) else pmin(1, bh * (m0 / m_cmp) * (1 + q_tgt))',
+              '    }',
+              '  } else if (ph_method != "tukey") {',
+              '    adj_ps <- raw_ps',
+              '  }',
+              '  ph_out <- lapply(seq_len(m_cmp), function(idx_) list(groupA = rm_levels[pairs_i[idx_]], groupB = rm_levels[pairs_j[idx_]], meanDiff = diffs[idx_], statistic = stats_v[idx_], rawPValue = raw_ps[idx_], adjustedPValue = adj_ps[idx_]))',
+              '  parity_summary <- list(analysisKind = "one_way_anova", method = "rm_one_way", f = f_val, df1 = df1_eff, df2 = df2_eff, df1Raw = df1_raw, df2Raw = df2_raw, pValue = active_p, uncorrectedPValue = p_uncorr, ggPValue = p_gg, hfPValue = p_hf, epsilonGG = eps_gg, epsilonHF = eps_hf, sphericityCorrection = sph_corr, nSubjects = n_subj, postHocMethod = ph_method, postHoc = ph_out)',
+            ]
+          : [
+              '  parity_summary <- list(analysisKind = "one_way_anova", method = "rm_one_way", f = f_val, df1 = df1_eff, df2 = df2_eff, df1Raw = df1_raw, df2Raw = df2_raw, pValue = active_p, uncorrectedPValue = p_uncorr, ggPValue = p_gg, hfPValue = p_hf, epsilonGG = eps_gg, epsilonHF = eps_hf, sphericityCorrection = sph_corr, nSubjects = n_subj)',
+            ]),
+        '}',
+      );
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'kruskal_wallis') {
       const kwPostHoc = spec.postHoc?.method;
       lines.push(
@@ -1577,6 +2099,227 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
     return lines;
   }
 
+  if (table.kind === 'multiple_variables') {
+    if (spec?.kind === 'correlation') {
+      const method = spec.method ?? 'pearson';
+      const fdrAdjust = spec.fdrAdjust ?? true;
+      const alpha = spec.alpha ?? 0.05;
+      const numCols = table.columns
+        .filter(
+          (c) =>
+            c.kind === 'numeric' &&
+            (!spec.columnIds || spec.columnIds.length === 0 || spec.columnIds.includes(c.id)),
+        )
+        .map((c) => c.name);
+
+      lines.push(
+        `# Pairwise Correlation Analysis (${method}, alpha = ${alpha}, BH-FDR = ${fdrAdjust ? 'TRUE' : 'FALSE'})`,
+        `corr_vars <- ${rVecStr(numCols)}`,
+        `corr_method <- ${rStr(method)}`,
+        `corr_alpha <- ${alpha}`,
+        `corr_fdr <- ${fdrAdjust ? 'TRUE' : 'FALSE'}`,
+        'p_vars <- length(corr_vars)',
+        'r_mat <- matrix(NA_real_, nrow = p_vars, ncol = p_vars, dimnames = list(corr_vars, corr_vars))',
+        'p_mat <- matrix(NA_real_, nrow = p_vars, ncol = p_vars, dimnames = list(corr_vars, corr_vars))',
+        'n_mat <- matrix(0L, nrow = p_vars, ncol = p_vars, dimnames = list(corr_vars, corr_vars))',
+        'pair_meta <- list()',
+        'if (p_vars >= 1L && nrow(df) > 0L) {',
+        '  for (i in seq_len(p_vars)) {',
+        '    xi_all <- as.numeric(df[[corr_vars[i]]])',
+        '    n_i <- sum(is.finite(xi_all))',
+        '    n_mat[i, i] <- n_i',
+        '    r_mat[i, i] <- if (n_i >= 2L) 1.0 else NA_real_',
+        '    p_mat[i, i] <- if (n_i >= 3L) 0.0 else NA_real_',
+        '    if (i < p_vars) {',
+        '      for (j in (i + 1L):p_vars) {',
+        '        xj_all <- as.numeric(df[[corr_vars[j]]])',
+        '        ok <- is.finite(xi_all) & is.finite(xj_all)',
+        '        x_c <- xi_all[ok]; y_c <- xj_all[ok]; n_ij <- length(x_c)',
+        '        n_mat[i, j] <- n_ij; n_mat[j, i] <- n_ij',
+        '        r_ij <- NA_real_; p_ij <- NA_real_; ci_lo <- NA_real_; ci_hi <- NA_real_',
+        '        if (n_ij >= 2L && stats::sd(x_c) > 0 && stats::sd(y_c) > 0) {',
+        '          if (corr_method == "pearson") {',
+        '            r_ij <- max(-1, min(1, stats::cor(x_c, y_c, method = "pearson")))',
+        '            if (n_ij >= 3L) {',
+        '              if (abs(r_ij) >= 1) { p_ij <- 0 } else {',
+        '                t_s <- r_ij * sqrt((n_ij - 2) / (1 - r_ij^2))',
+        '                p_ij <- min(1, 2 * pt(abs(t_s), df = n_ij - 2, lower.tail = FALSE))',
+        '              }',
+        '            }',
+        '            if (n_ij >= 4L) {',
+        '              if (abs(r_ij) >= 1) { ci_lo <- r_ij; ci_hi <- r_ij } else {',
+        '                zr <- atanh(r_ij); half <- qnorm(1 - corr_alpha / 2) / sqrt(n_ij - 3)',
+        '                ci_lo <- tanh(zr - half); ci_hi <- tanh(zr + half)',
+        '              }',
+        '            }',
+        '          } else if (corr_method == "spearman") {',
+        '            rx <- rank(x_c, ties.method = "average"); ry <- rank(y_c, ties.method = "average")',
+        '            if (stats::sd(rx) > 0 && stats::sd(ry) > 0) {',
+        '              r_ij <- max(-1, min(1, stats::cor(rx, ry, method = "pearson")))',
+        '              if (n_ij >= 3L) {',
+        '                if (abs(r_ij) >= 1) { p_ij <- 0 } else {',
+        '                  t_s <- r_ij * sqrt((n_ij - 2) / (1 - r_ij^2))',
+        '                  p_ij <- min(1, 2 * pt(abs(t_s), df = n_ij - 2, lower.tail = FALSE))',
+        '                }',
+        '              }',
+        '              if (n_ij >= 4L) {',
+        '                if (abs(r_ij) >= 1) { ci_lo <- r_ij; ci_hi <- r_ij } else {',
+        '                  zr <- atanh(r_ij); half <- qnorm(1 - corr_alpha / 2) * sqrt((1 + (r_ij^2) / 2) / (n_ij - 3))',
+        '                  ci_lo <- tanh(zr - half); ci_hi <- tanh(zr + half)',
+        '                }',
+        '              }',
+        '            }',
+        '          } else {',
+        '            ct <- suppressWarnings(stats::cor.test(x_c, y_c, method = "kendall", exact = FALSE))',
+        '            r_ij <- unname(ct$estimate); p_ij <- ct$p.value',
+        '            if (n_ij >= 3L) {',
+        '              if (abs(r_ij) >= 1) { ci_lo <- r_ij; ci_hi <- r_ij } else {',
+        '                jk <- suppressWarnings(vapply(seq_len(n_ij), function(k) stats::cor(x_c[-k], y_c[-k], method = "kendall"), numeric(1)))',
+        '                if (all(is.finite(jk))) {',
+        '                  se_tau <- sqrt(max(0, ((n_ij - 1) / n_ij) * sum((jk - mean(jk))^2)))',
+        '                } else {',
+        '                  z_s <- unname(ct$statistic)',
+        '                  se_tau <- if (is.finite(z_s) && abs(z_s) > 1e-12) abs(r_ij / z_s) else 0',
+        '                }',
+        '                zc <- qnorm(1 - corr_alpha / 2)',
+        '                ci_lo <- max(-1, r_ij - zc * se_tau); ci_hi <- min(1, r_ij + zc * se_tau)',
+        '              }',
+        '            }',
+        '          }',
+        '        }',
+        '        r_mat[i, j] <- r_ij; r_mat[j, i] <- r_ij',
+        '        p_mat[i, j] <- p_ij; p_mat[j, i] <- p_ij',
+        '        pair_meta[[length(pair_meta) + 1L]] <- list(i = i, j = j, varA = corr_vars[i], varB = corr_vars[j], n = n_ij, r = r_ij, rSquared = r_ij^2, pValue = p_ij, ciLower = ci_lo, ciUpper = ci_hi)',
+        '      }',
+        '    }',
+        '  }',
+        '}',
+        'q_mat <- NULL',
+        'if (corr_fdr && length(pair_meta) > 0L) {',
+        '  q_mat <- matrix(NA_real_, nrow = p_vars, ncol = p_vars, dimnames = list(corr_vars, corr_vars))',
+        '  diag(q_mat) <- 0.0',
+        '  raw_ps <- vapply(pair_meta, function(pm) pm$pValue, numeric(1))',
+        '  fin_idx <- which(is.finite(raw_ps))',
+        '  if (length(fin_idx) > 0L) {',
+        '    q_fin <- p.adjust(raw_ps[fin_idx], method = "BH")',
+        '    for (k in seq_along(fin_idx)) {',
+        '      pm_i <- fin_idx[k]; qv <- q_fin[k]',
+        '      pair_meta[[pm_i]]$qValue <- qv',
+        '      q_mat[pair_meta[[pm_i]]$i, pair_meta[[pm_i]]$j] <- qv',
+        '      q_mat[pair_meta[[pm_i]]$j, pair_meta[[pm_i]]$i] <- qv',
+        '    }',
+        '  }',
+        '}',
+        'cat("Correlation matrix (", corr_method, "):\\n", sep = "")',
+        'print(round(r_mat, 4))',
+        'pair_records <- lapply(pair_meta, function(pm) {',
+        '  rec <- list(varA = pm$varA, varB = pm$varB, n = pm$n, r = pm$r, rSquared = pm$rSquared, pValue = pm$pValue, ciLower = pm$ciLower, ciUpper = pm$ciUpper)',
+        '  if (!is.null(pm$qValue)) rec$qValue <- pm$qValue',
+        '  rec',
+        '})',
+        'mat_to_rows <- function(M) lapply(seq_len(nrow(M)), function(i) as.list(unname(M[i, ])))',
+        'parity_summary <- list(',
+        '  analysisKind = "correlation",',
+        '  method = corr_method,',
+        '  alpha = corr_alpha,',
+        '  fdrAdjust = corr_fdr,',
+        '  variables = as.list(corr_vars),',
+        '  rMatrix = if (p_vars > 0L) mat_to_rows(r_mat) else list(),',
+        '  pMatrix = if (p_vars > 0L) mat_to_rows(p_mat) else list(),',
+        '  qMatrix = if (!is.null(q_mat) && p_vars > 0L) mat_to_rows(q_mat) else NULL,',
+        '  nMatrix = if (p_vars > 0L) mat_to_rows(n_mat) else list(),',
+        '  pairs = pair_records',
+        ')',
+      );
+      return lines;
+    }
+
+    if (spec?.kind === 'pca') {
+      const standardize = spec.standardize ?? true;
+      const numCols = table.columns
+        .filter(
+          (c) =>
+            c.kind === 'numeric' &&
+            (!spec.columnIds || spec.columnIds.length === 0 || spec.columnIds.includes(c.id)),
+        )
+        .map((c) => c.name);
+      const groupColName = spec.groupColumnId
+        ? table.columns.find((c) => c.id === spec.groupColumnId)?.name
+        : undefined;
+      const maxCompExpr =
+        spec.maxComponents !== undefined ? String(Math.max(1, Math.floor(spec.maxComponents))) : 'NULL';
+
+      lines.push(
+        `# Principal Component Analysis (prcomp, center = TRUE, scale. = ${standardize ? 'TRUE' : 'FALSE'})`,
+        `pca_vars <- ${rVecStr(numCols)}`,
+        `pca_standardize <- ${standardize ? 'TRUE' : 'FALSE'}`,
+        `pca_max_comp <- ${maxCompExpr}`,
+        `pca_group_col <- ${groupColName ? rStr(groupColName) : 'NULL'}`,
+        'pca_score_df <- data.frame()',
+        'pca_load_df <- data.frame()',
+        'pca_var_exp <- numeric(0)',
+        'if (length(pca_vars) >= 1L && nrow(df) >= 2L) {',
+        '  X_df <- df[, pca_vars, drop = FALSE]',
+        '  X_mat <- as.matrix(X_df)',
+        '  storage.mode(X_mat) <- "double"',
+        '  cc <- apply(X_mat, 1L, function(row) all(is.finite(row)))',
+        '  X_clean <- X_mat[cc, , drop = FALSE]',
+        '  if (nrow(X_clean) >= 2L) {',
+        '    col_sds <- apply(X_clean, 2L, stats::sd)',
+        '    if (pca_standardize && any(!is.finite(col_sds) | col_sds <= 0)) {',
+        '      X_proc <- scale(X_clean, center = TRUE, scale = FALSE)',
+        '      nz <- is.finite(col_sds) & col_sds > 0',
+        '      X_proc[, nz] <- sweep(X_proc[, nz, drop = FALSE], 2L, col_sds[nz], "/")',
+        '      X_proc[, !nz] <- 0',
+        '      pca_fit <- stats::prcomp(X_proc, center = FALSE, scale. = FALSE)',
+        '    } else {',
+        '      pca_fit <- stats::prcomp(X_clean, center = TRUE, scale. = pca_standardize)',
+        '    }',
+        '    print(summary(pca_fit))',
+        '    eigs_all <- pca_fit$sdev^2',
+        '    total_var <- sum(eigs_all)',
+        '    var_exp_all <- if (total_var > 0) eigs_all / total_var else rep(0, length(eigs_all))',
+        '    cum_var_all <- pmin(1.0, cumsum(var_exp_all))',
+        '    n_comp <- if (!is.null(pca_max_comp)) min(length(eigs_all), as.integer(pca_max_comp)) else length(eigs_all)',
+        '    rot <- pca_fit$rotation[, seq_len(n_comp), drop = FALSE]',
+        '    scr <- pca_fit$x[, seq_len(n_comp), drop = FALSE]',
+        '    # Deterministic sign convention: largest-magnitude loading entry in each PC is positive',
+        '    for (ci in seq_len(n_comp)) {',
+        '      col_v <- rot[, ci]',
+        '      mi <- which.max(abs(col_v))',
+        '      if (length(mi) == 1L && col_v[mi] < 0) {',
+        '        rot[, ci] <- -rot[, ci]',
+        '        scr[, ci] <- -scr[, ci]',
+        '      }',
+        '    }',
+        '    pca_var_exp <- var_exp_all',
+        '    pca_score_df <- as.data.frame(scr)',
+        '    if (!is.null(pca_group_col) && pca_group_col %in% names(df)) {',
+        '      pca_score_df$.group <- factor(as.character(df[[pca_group_col]][cc]))',
+        '    }',
+        '    if (n_comp >= 2L) {',
+        '      pca_load_df <- data.frame(variable = pca_vars, PC1 = rot[, 1L], PC2 = rot[, 2L], stringsAsFactors = FALSE)',
+        '    }',
+        '    mat_to_rows <- function(M) lapply(seq_len(nrow(M)), function(i) as.list(unname(M[i, ])))',
+        '    parity_summary <- list(',
+        '      analysisKind = "pca",',
+        '      standardize = pca_standardize,',
+        '      nSamples = nrow(X_clean),',
+        '      nVariables = ncol(X_clean),',
+        '      variables = as.list(pca_vars),',
+        '      eigenvalues = as.list(unname(eigs_all[seq_len(n_comp)])),',
+        '      varianceExplained = as.list(unname(var_exp_all[seq_len(n_comp)])),',
+        '      cumulativeVariance = as.list(unname(cum_var_all[seq_len(n_comp)])),',
+        '      loadings = mat_to_rows(rot),',
+        '      scores = mat_to_rows(scr)',
+        '    )',
+        '  }',
+        '}',
+      );
+      return lines;
+    }
+  }
+
   return lines;
 }
 
@@ -1605,6 +2348,10 @@ function buildPlotBlockR(
     '# --- Publication Figure (ggplot2 + ggprism) ---',
     'library(ggplot2)',
     `palette_hex <- ${palVec}`,
+    'expand_palette <- function(pal, n) {',
+    '  n <- max(1L, as.integer(n))',
+    '  if (n <= length(pal)) pal[seq_len(n)] else grDevices::colorRampPalette(pal)(n)',
+    '}',
     'pub_theme <- if (requireNamespace("ggprism", quietly = TRUE)) {',
     '  ggprism::theme_prism(base_size = 8, base_family = "sans")',
     '} else {',
@@ -1636,7 +2383,7 @@ function buildPlotBlockR(
         : []),
       '  geom_point(size = 1.6, alpha = 0.85) +',
       '  geom_line(data = pred_grid, aes(x = x, y = y_fit, color = series), linewidth = 0.7) +',
-      '  scale_color_manual(values = palette_hex) +',
+      '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$series)))) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}, color = NULL) +`,
       '  pub_theme',
     );
@@ -1658,24 +2405,30 @@ function buildPlotBlockR(
       '} else {',
       '  km_df <- data.frame(time = numeric(0), surv = numeric(0), lower = numeric(0), upper = numeric(0), arm = factor(character(0)))',
       '}',
+      'surv_pal <- expand_palette(palette_hex, length(levels(df$arm)))',
       'p <- ggplot(km_df, aes(x = time, y = surv, color = arm, fill = arm)) +',
       '  geom_step(linewidth = 0.7) +',
-      '  scale_color_manual(values = palette_hex) +',
-      '  scale_fill_manual(values = palette_hex) +',
+      '  scale_color_manual(values = surv_pal) +',
+      '  scale_fill_manual(values = surv_pal) +',
       '  ylim(0, 100) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || 'Time')}, y = "Survival (%)", color = NULL) +`,
       '  pub_theme',
     );
   } else if (table.kind === 'nested') {
     lines.push(
+      'n_bio <- max(1L, length(unique(df$bio_replicate)))',
+      'bio_colors <- expand_palette(palette_hex, n_bio)',
+      'bio_shapes <- rep(c(16L, 17L, 15L, 18L, 1L, 2L, 0L, 5L), length.out = n_bio)',
       'p <- ggplot(df, aes(x = condition, y = value)) +',
       '  geom_jitter(aes(color = bio_replicate), width = 0.16, height = 0, size = 1.2, alpha = 0.35) +',
       '  geom_point(data = bio_means, aes(color = bio_replicate, shape = bio_replicate), size = 3.0, stroke = 0.6) +',
       '  stat_summary(data = bio_means, fun = mean, geom = "crossbar", width = 0.42, linewidth = 0.5, color = "#111114") +',
       '  stat_summary(data = bio_means, fun.data = mean_sd_df, geom = "errorbar", width = 0.2, linewidth = 0.45, color = "#111114") +',
-      '  scale_color_manual(values = palette_hex) +',
+      '  scale_color_manual(values = bio_colors) +',
+      '  scale_shape_manual(values = bio_shapes) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || 'Treatment')}, y = ${rStr(yLabel)}, color = NULL, shape = NULL) +`,
       '  pub_theme',
+      'if (n_bio > 10L) p <- p + theme(legend.position = "none")',
     );
   } else if (table.kind === 'grouped') {
     const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
@@ -1685,7 +2438,7 @@ function buildPlotBlockR(
         'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
         '  geom_point(position = pd, size = 2.2) +',
         '  geom_errorbar(aes(ymin = value - ifelse(is.na(err), 0, err), ymax = value + ifelse(is.na(err), 0, err)), width = 0.22, linewidth = 0.45, position = pd) +',
-        '  scale_color_manual(values = palette_hex) +',
+        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))) +',
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
         '  pub_theme',
       );
@@ -1696,7 +2449,7 @@ function buildPlotBlockR(
         '  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.72), size = 1.5, alpha = 0.85) +',
         '  stat_summary(fun = mean, geom = "crossbar", width = 0.45, linewidth = 0.45, position = pd) +',
         '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.4, position = pd) +',
-        '  scale_color_manual(values = palette_hex) +',
+        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))) +',
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
         '  pub_theme',
       );
@@ -1705,7 +2458,7 @@ function buildPlotBlockR(
     lines.push(
       'p <- ggplot(df, aes(x = group, y = count, fill = outcome)) +',
       '  geom_col(width = 0.6) +',
-      '  scale_fill_manual(values = palette_hex) +',
+      '  scale_fill_manual(values = expand_palette(palette_hex, length(levels(df$outcome)))) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = "Count", fill = NULL) +`,
       '  pub_theme',
     );
@@ -1714,37 +2467,112 @@ function buildPlotBlockR(
     lines.push(
       'p <- ggplot(df, aes(x = slice, y = value, fill = slice)) +',
       '  geom_col(width = 0.65) +',
-      '  scale_fill_manual(values = rep(palette_hex, length.out = max(1, nrow(df)))) +',
+      '  scale_fill_manual(values = expand_palette(palette_hex, max(1L, nrow(df)))) +',
       `  labs(title = ${rStr(title)}, x = "", y = ${rStr(valLabel)}, fill = NULL) +`,
       '  pub_theme + theme(legend.position = "none")',
     );
   } else if (table.kind === 'multiple_variables') {
-    lines.push(
-      'num_cols <- names(df)[vapply(df, is.numeric, logical(1))]',
-      'if (length(num_cols) >= 2 && nrow(df) > 0) {',
-      '  plot_df <- data.frame(x_var = df[[num_cols[1]]], y_var = df[[num_cols[2]]])',
-      '  p <- ggplot(plot_df, aes(x = x_var, y = y_var)) +',
-      '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
-      `    labs(title = ${rStr(title)}, x = num_cols[1], y = num_cols[2]) +`,
-      '    pub_theme',
-      '} else if (length(num_cols) == 1 && nrow(df) > 0) {',
-      '  plot_df <- data.frame(idx = seq_len(nrow(df)), y_var = df[[num_cols[1]]])',
-      '  p <- ggplot(plot_df, aes(x = idx, y = y_var)) +',
-      '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
-      `    labs(title = ${rStr(title)}, x = "Observation", y = num_cols[1]) +`,
-      '    pub_theme',
-      '} else {',
-      `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
-      '}',
-    );
+    if (analysis?.spec.kind === 'correlation') {
+      lines.push(
+        'if (length(corr_vars) >= 2L && nrow(df) > 0L) {',
+        '  hm_df <- expand.grid(var1 = corr_vars, var2 = rev(corr_vars), stringsAsFactors = FALSE)',
+        '  hm_df$r <- mapply(function(a, b) r_mat[a, b], hm_df$var1, hm_df$var2)',
+        '  hm_df$var1 <- factor(hm_df$var1, levels = corr_vars)',
+        '  hm_df$var2 <- factor(hm_df$var2, levels = rev(corr_vars))',
+        '  hm_df$label <- ifelse(is.finite(hm_df$r), sprintf("%.2f", hm_df$r), "")',
+        '  p <- ggplot(hm_df, aes(x = var1, y = var2, fill = r)) +',
+        '    geom_tile(color = "#FFFFFF", linewidth = 0.5) +',
+        '    geom_text(aes(label = label), size = 2.4, color = "#111114") +',
+        '    scale_fill_gradient2(low = "#2563EB", mid = "#FFFFFF", high = "#DC2626", midpoint = 0, limits = c(-1, 1), na.value = "#E5E7EB", name = "r") +',
+        '    coord_fixed() +',
+        `    labs(title = ${rStr(title)}, x = NULL, y = NULL) +`,
+        '    pub_theme + theme(axis.text.x = element_text(angle = 35, hjust = 1))',
+        '} else {',
+        `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
+        '}',
+      );
+    } else if (analysis?.spec.kind === 'pca') {
+      lines.push(
+        'if (nrow(pca_score_df) > 0L && ncol(pca_score_df) >= 2L && "PC2" %in% names(pca_score_df)) {',
+        '  x_pc_lbl <- sprintf("PC1 (%.1f%%)", pca_var_exp[1L] * 100)',
+        '  y_pc_lbl <- sprintf("PC2 (%.1f%%)", pca_var_exp[2L] * 100)',
+        '  if (".group" %in% names(pca_score_df)) {',
+        '    n_grp <- length(levels(pca_score_df$.group))',
+        '    p <- ggplot(pca_score_df, aes(x = PC1, y = PC2, color = .group)) +',
+        '      geom_hline(yintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
+        '      geom_vline(xintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
+        '      geom_point(size = 1.8, alpha = 0.85) +',
+        '      scale_color_manual(values = expand_palette(palette_hex, n_grp)) +',
+        `      labs(title = ${rStr(title)}, x = x_pc_lbl, y = y_pc_lbl, color = NULL) +`,
+        '      pub_theme',
+        '  } else {',
+        '    p <- ggplot(pca_score_df, aes(x = PC1, y = PC2)) +',
+        '      geom_hline(yintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
+        '      geom_vline(xintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
+        '      geom_point(color = palette_hex[1L], size = 1.8, alpha = 0.85) +',
+        `      labs(title = ${rStr(title)}, x = x_pc_lbl, y = y_pc_lbl) +`,
+        '      pub_theme',
+        '  }',
+        '  if (nrow(pca_load_df) > 0L && nrow(pca_load_df) <= 12L) {',
+        '    sc_rad <- max(abs(c(pca_score_df$PC1, pca_score_df$PC2)), na.rm = TRUE)',
+        '    ld_rad <- max(sqrt(pca_load_df$PC1^2 + pca_load_df$PC2^2), na.rm = TRUE)',
+        '    if (is.finite(sc_rad) && is.finite(ld_rad) && ld_rad > 0) {',
+        '      arr_s <- 0.72 * sc_rad / ld_rad',
+        '      pca_load_df$xend <- pca_load_df$PC1 * arr_s',
+        '      pca_load_df$yend <- pca_load_df$PC2 * arr_s',
+        '      p <- p + geom_segment(data = pca_load_df, aes(x = 0, y = 0, xend = xend, yend = yend), inherit.aes = FALSE, color = "#374151", linewidth = 0.4, arrow = grid::arrow(length = grid::unit(1.5, "mm"))) +',
+        '        geom_text(data = pca_load_df, aes(x = xend * 1.08, y = yend * 1.08, label = variable), inherit.aes = FALSE, size = 2.1, color = "#111114")',
+        '    }',
+        '  }',
+        '} else if (nrow(pca_score_df) > 0L && "PC1" %in% names(pca_score_df)) {',
+        '  pca_score_df$idx <- seq_len(nrow(pca_score_df))',
+        '  p <- ggplot(pca_score_df, aes(x = idx, y = PC1)) +',
+        '    geom_point(color = palette_hex[1L], size = 1.8, alpha = 0.85) +',
+        `    labs(title = ${rStr(title)}, x = "Sample", y = sprintf("PC1 (%.1f%%)", pca_var_exp[1L] * 100)) +`,
+        '    pub_theme',
+        '} else {',
+        `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
+        '}',
+      );
+    } else {
+      lines.push(
+        'num_cols <- names(df)[vapply(df, is.numeric, logical(1))]',
+        'if (length(num_cols) >= 2 && nrow(df) > 0) {',
+        '  plot_df <- data.frame(x_var = df[[num_cols[1]]], y_var = df[[num_cols[2]]])',
+        '  p <- ggplot(plot_df, aes(x = x_var, y = y_var)) +',
+        '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
+        `    labs(title = ${rStr(title)}, x = num_cols[1], y = num_cols[2]) +`,
+        '    pub_theme',
+        '} else if (length(num_cols) == 1 && nrow(df) > 0) {',
+        '  plot_df <- data.frame(idx = seq_len(nrow(df)), y_var = df[[num_cols[1]]])',
+        '  p <- ggplot(plot_df, aes(x = idx, y = y_var)) +',
+        '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
+        `    labs(title = ${rStr(title)}, x = "Observation", y = num_cols[1]) +`,
+        '    pub_theme',
+        '} else {',
+        `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
+        '}',
+      );
+    }
   } else if (analysis?.spec.kind === 'roc') {
     lines.push(
       'p <- ggplot(roc_plot_df, aes(x = fpr, y = tpr, color = curve)) +',
       '  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#9CA3AF", linewidth = 0.4) +',
       '  geom_line(linewidth = 0.75) +',
-      '  scale_color_manual(values = palette_hex) +',
+      '  scale_color_manual(values = expand_palette(palette_hex, length(unique(roc_plot_df$curve)))) +',
       '  xlim(0, 1) + ylim(0, 1) +',
       `  labs(title = ${rStr(title)}, x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)", color = NULL) +`,
+      '  pub_theme',
+    );
+  } else if (analysis?.spec.kind === 'outliers') {
+    lines.push(
+      'p <- ggplot(outlier_plot_df, aes(x = group, y = value)) +',
+      '  geom_jitter(aes(color = status, shape = status), width = 0.14, height = 0, size = 2.0, alpha = 0.9) +',
+      '  geom_crossbar(data = outlier_center_df, aes(x = group, y = center, ymin = center, ymax = center), width = 0.42, linewidth = 0.5, color = "#111114", inherit.aes = FALSE) +',
+      '  geom_errorbar(data = outlier_center_df, aes(x = group, ymin = center - spread, ymax = center + spread), width = 0.2, linewidth = 0.45, color = "#111114", inherit.aes = FALSE) +',
+      '  scale_color_manual(values = c("Normal" = palette_hex[1L], "Outlier" = "#DC2626")) +',
+      '  scale_shape_manual(values = c("Normal" = 16L, "Outlier" = 18L)) +',
+      `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}, color = NULL, shape = NULL) +`,
       '  pub_theme',
     );
   } else {
@@ -1754,7 +2582,7 @@ function buildPlotBlockR(
         'p <- ggplot(df, aes(x = group, y = value, group = subject)) +',
         '  geom_line(color = "#9CA3AF", linewidth = 0.45, alpha = 0.75) +',
         '  geom_point(aes(color = group), size = 2.0, alpha = 0.9) +',
-        '  scale_color_manual(values = palette_hex) +',
+        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))) +',
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}) +`,
         '  pub_theme + theme(legend.position = "none")',
       );
@@ -1764,7 +2592,7 @@ function buildPlotBlockR(
         '  geom_jitter(width = 0.16, height = 0, size = 1.8, alpha = 0.85) +',
         '  stat_summary(fun = mean, geom = "crossbar", width = 0.44, linewidth = 0.5, color = "#111114") +',
         '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.45, color = "#111114") +',
-        '  scale_color_manual(values = palette_hex) +',
+        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))) +',
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}) +`,
         '  pub_theme + theme(legend.position = "none")',
       );
