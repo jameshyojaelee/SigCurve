@@ -1,6 +1,6 @@
 /**
  * Contingency Table Inference & Effect-Size Confidence Intervals:
- * - 2x2 Fisher's exact test (exact log-space hypergeometric)
+ * - 2x2 Fisher's exact test (normalized hypergeometric weights)
  * - RxC Fisher-Freeman-Halton exact test (Mehta-Patel branch-and-bound network algorithm)
  * - Pearson chi-square test (with optional Yates' continuity correction for 2x2)
  * - Cochran-Armitage chi-square test for trend (2xC or Rx2, matches R prop.trend.test)
@@ -13,7 +13,6 @@
 
 import {
   chi2Sf,
-  lnChoose,
   lnFactorial,
   normalQuantile,
 } from '../math/index.js';
@@ -79,7 +78,7 @@ function wilsonProportionCI(
 
 /**
  * Exact 2x2 Fisher's test on [[a, b], [c, d]].
- * Matches R stats::fisher.test() and scipy.stats.fisher_exact() to < 1e-13.
+ * The two-sided tail includes tables with the same probability as the observation.
  */
 export function fisherExact2x2(
   a: number,
@@ -99,6 +98,9 @@ export function fisherExact2x2(
   const r2 = ci + di;
   const c1 = ai + ci;
   const N = r1 + r2;
+  if (!Number.isSafeInteger(N)) {
+    throw new Error('The total count must be a safe integer');
+  }
 
   const or =
     bi === 0 || ci === 0
@@ -113,26 +115,69 @@ export function fisherExact2x2(
 
   const lo = Math.max(0, c1 - r2);
   const hi = Math.min(r1, c1);
-  const lnDenom = lnChoose(N, c1);
-  const lnPobs = lnChoose(r1, ai) + lnChoose(r2, c1 - ai) - lnDenom;
-  const pObs = Math.exp(lnPobs);
+  // Start at the mode. Ratios of adjacent hypergeometric weights avoid
+  // subtracting large log-factorials when two tables have equal probability.
+  const mode = Math.min(hi, Math.max(lo, Math.floor(((r1 + 1) * (c1 + 1)) / (N + 2))));
+  const down = (k: number) => (k * (r2 - c1 + k)) / ((r1 - k + 1) * (c1 - k + 1));
+  const up = (k: number) => ((r1 - k) * (c1 - k)) / ((k + 1) * (r2 - c1 + k + 1));
 
-  let pTwo = 0;
-  let pLess = 0;
-  let pGreater = 0;
-  const thresh = pObs * (1 + 1e-12);
+  // Power-of-two scaling keeps tiny tails out of the subnormal range during
+  // the recurrence. Even summing every omitted weight would add less than
+  // half of the smallest representable probability after normalization.
+  const scale = 2 ** 512;
+  const cutoff = (scale * Number.MIN_VALUE) / (4 * (hi - lo + 1));
+  let observed = scale;
+  for (let k = mode; k > ai && observed >= cutoff; k--) observed *= down(k);
+  for (let k = mode; k < ai && observed >= cutoff; k++) observed *= up(k);
 
-  for (let k = lo; k <= hi; k++) {
-    const pk = Math.exp(lnChoose(r1, k) + lnChoose(r2, c1 - k) - lnDenom);
-    if (pk <= thresh) pTwo += pk;
-    if (k <= ai) pLess += pk;
-    if (k >= ai) pGreater += pk;
+  function inTail(k: number, weight: number): boolean {
+    if (k === ai) return true;
+    const steps = Math.abs(k - mode) + Math.abs(ai - mode);
+    const rounding = 8 * steps * Number.EPSILON * Math.max(observed, weight);
+    if (Math.abs(weight - observed) > rounding) return weight < observed;
+    // For mirrored counts, C(n, larger) / C(n, smaller) increases with n.
+    // Compare the margins directly, even when they differ by just one.
+    if (k === c1 - ai) return k > ai ? r1 <= r2 : r1 >= r2;
+    if (k === r1 - ai) return k > ai ? c1 <= N - c1 : c1 >= N - c1;
+
+    // Compare the remaining ambiguous ratios using integer products.
+    let numerator = 1n;
+    let denominator = 1n;
+    for (let j = Math.min(k, ai); j < Math.max(k, ai); j++) {
+      numerator *= BigInt(r1 - j) * BigInt(c1 - j);
+      denominator *= BigInt(j + 1) * BigInt(r2 - c1 + j + 1);
+    }
+    return k > ai ? numerator <= denominator : numerator >= denominator;
+  }
+
+  let total = 0;
+  let two = 0;
+  let less = 0;
+  let greater = 0;
+  function add(k: number, weight: number) {
+    if (weight < cutoff) return;
+    total += weight;
+    if (inTail(k, weight)) two += weight;
+    if (k <= ai) less += weight;
+    if (k >= ai) greater += weight;
+  }
+
+  add(mode, scale);
+  let weight = scale;
+  for (let k = mode; k > lo && weight >= cutoff; k--) {
+    weight *= down(k);
+    add(k - 1, weight);
+  }
+  weight = scale;
+  for (let k = mode; k < hi && weight >= cutoff; k++) {
+    weight *= up(k);
+    add(k + 1, weight);
   }
 
   return {
-    pValue: Math.min(1, pTwo),
-    pLess: Math.min(1, pLess),
-    pGreater: Math.min(1, pGreater),
+    pValue: two / total,
+    pLess: less / total,
+    pGreater: greater / total,
     oddsRatio: or,
     exact: true,
   };
