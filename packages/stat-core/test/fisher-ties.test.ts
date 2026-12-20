@@ -32,8 +32,12 @@ describe('Fisher exact probability ordering', () => {
   });
 
   it('excludes a strictly more likely table even when the probabilities nearly tie', () => {
-    const r = fisherExact2x2(1, 0, 999999999999, 1000000000001);
-    expect(r.pValue).toBeCloseTo(1e12 / (2e12 + 1), 14);
+    // The mirror is strictly more probable in either orientation.
+    const expected = 1e12 / (2e12 + 1);
+    expect(fisherExact2x2(1, 0, 999999999999, 1000000000001).pValue).toBeCloseTo(expected, 14);
+    expect(fisherExact2x2(0, 1, 1000000000001, 999999999999).pValue).toBeCloseTo(expected, 14);
+    expect(fisherExact2x2(1, 999999999999, 0, 1000000000001).pValue).toBeCloseTo(expected, 14);
+    expect(fisherExact2x2(0, 1000000000001, 1, 999999999999).pValue).toBeCloseTo(expected, 14);
     // Here the weights of k = 0 and k = 2 differ by only two after cancellation.
     const nonAdjacent = fisherExact2x2(2, 1, 1336138, 2314262);
     expect(nonAdjacent.pValue).toBeCloseTo(0.30384743768705874, 14);

@@ -809,19 +809,20 @@ export const ALGORITHM_REGISTRY: Readonly<Record<AlgorithmId, MethodSignature>> 
     algorithmId: 'fisher_exact',
     displayName: "Fisher's Exact Test (2×2 & R×C Fisher-Freeman-Halton)",
     variant:
-      '2×2 exact log-space hypergeometric two-sided sum-of-small-probabilities (P(k) <= P_obs); R×C exact Mehta-Patel column-wise network branch-and-bound (2M node budget, deterministic 50k Fisher-Yates MC fallback)',
+      '2×2 normalized adjacent hypergeometric weights with exact comparisons for ambiguous ties (P(k) <= P_obs). R×C uses Mehta-Patel column-wise network branch-and-bound (2M node budget, deterministic 50k Fisher-Yates MC fallback).',
     formulaSummary:
       '2×2: p = Σ_{k : P(k) <= P(a)} C(r_1, k)C(r_2, c_1 - k) / C(N, c_1); R×C: Σ_{T : P(T) <= P(T_obs)} P(T | row & col margins)',
     citation:
       'Fisher (1922), J. R. Stat. Soc. 85:87-94; Mehta & Patel (1983), JASA 78(382):427-434',
     rEquivalent: 'stats::fisher.test(mat)',
-    pythonEquivalent: 'scipy.stats.fisher_exact(mat) # 2x2 only; R×C uses Mehta-Patel exact or MC',
-    prismParityStatus: 'exact',
+    pythonEquivalent: 'scipy.stats.fisher_exact(mat) # 2×2, two-sided',
+    prismParityStatus: 'documented_variant',
     prismParityNote:
-      "Exact match to R stats::fisher.test(), scipy.stats.fisher_exact() (2×2), and GraphPad Prism 10 default two-sided Fisher's exact test (sum of small probabilities).",
+      'Uses the default two-sided probability ordering. Numerical agreement on near ties depends on how probabilities are compared.',
     knownDivergences: [
+      'For 2×2 tables R stats::fisher.test includes probabilities up to 1 + 1e-7 times the observed probability. SigCurve excludes strictly more probable tables even within this tolerance.',
       'Prism offers a legacy "double the one-sided p-value" option that differs from sum-of-small-probabilities on asymmetric tables; SigCurve, R, SciPy, and Prism default all use sum-of-small-probabilities.',
-      'scipy.stats.fisher_exact() supports only 2×2 tables; SigCurve implements exact Mehta-Patel Fisher-Freeman-Halton for arbitrary R×C tables.',
+      'For R×C tables SigCurve uses Fisher-Freeman-Halton with a sampling fallback when the search budget is exceeded.',
     ],
   },
 

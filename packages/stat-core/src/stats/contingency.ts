@@ -135,10 +135,12 @@ export function fisherExact2x2(
     const steps = Math.abs(k - mode) + Math.abs(ai - mode);
     const rounding = 8 * steps * Number.EPSILON * Math.max(observed, weight);
     if (Math.abs(weight - observed) > rounding) return weight < observed;
-    if ((r1 === r2 && k + ai === c1) || (c1 === N - c1 && k + ai === r1)) return true;
+    // For mirrored counts, C(n, larger) / C(n, smaller) increases with n.
+    // Compare the margins directly, even when they differ by just one.
+    if (k === c1 - ai) return k > ai ? r1 <= r2 : r1 >= r2;
+    if (k === r1 - ai) return k > ai ? c1 <= N - c1 : c1 >= N - c1;
 
-    // Only ambiguous comparisons need exact arithmetic. Cancel common
-    // factors before comparing P(max(k, ai)) / P(min(k, ai)).
+    // Compare the remaining ambiguous ratios using integer products.
     let numerator = 1n;
     let denominator = 1n;
     for (let j = Math.min(k, ai); j < Math.max(k, ai); j++) {
