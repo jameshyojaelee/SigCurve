@@ -52,7 +52,7 @@ const LN_2PI = Math.log(2 * Math.PI);
 // Geisser-Greenhouse Sphericity Helpers for REML dfMethod='geisser_greenhouse'
 // ============================================================================
 
-function remlOrthonormalHelmert(k: number): Matrix {
+export function remlOrthonormalHelmert(k: number): Matrix {
   if (k < 2) return matZeros(0, k);
   const rows = k - 1;
   const C = matZeros(rows, k);
@@ -62,6 +62,49 @@ function remlOrthonormalHelmert(k: number): Matrix {
     C.data[i * k + (i + 1)] = -(i + 1) / norm;
   }
   return C;
+}
+
+/**
+ * Orthonormalizes the rows of contrast matrix L via two-pass Modified Gram-Schmidt
+ * so Fai-Cornelius (1996) Satterthwaite eigendecomposition is strictly invariant to
+ * level/group ordering and arbitrary invertible contrast re-parameterizations.
+ */
+function orthonormalizeRows(L: Matrix): Matrix {
+  const q = L.rows;
+  const p = L.cols;
+  if (q === 0) return L;
+  const Q = matZeros(q, p);
+  let outRows = 0;
+  for (let i = 0; i < q; i++) {
+    const v = new Float64Array(p);
+    for (let j = 0; j < p; j++) v[j] = L.data[i * p + j]!;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let r = 0; r < outRows; r++) {
+        let dot = 0;
+        const rOff = r * p;
+        for (let j = 0; j < p; j++) dot += Q.data[rOff + j]! * v[j]!;
+        for (let j = 0; j < p; j++) v[j] = v[j]! - dot * Q.data[rOff + j]!;
+      }
+    }
+    let normSq = 0;
+    for (let j = 0; j < p; j++) normSq += v[j]! * v[j]!;
+    if (normSq > 1e-24) {
+      const invNorm = 1 / Math.sqrt(normSq);
+      const oOff = outRows * p;
+      for (let j = 0; j < p; j++) Q.data[oOff + j] = v[j]! * invNorm;
+      outRows++;
+    }
+  }
+  if (outRows === q) return Q;
+  const trimmed = matZeros(outRows, p);
+  trimmed.data.set(Q.data.subarray(0, outRows * p));
+  return trimmed;
+}
+
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
 }
 
 function remlKronecker(A: Matrix, B: Matrix): Matrix {
@@ -208,6 +251,45 @@ export function fitRemlRandomIntercept(
     throw new Error(`Invalid REML dimensions: N=${N}, X=(${X.rows}x${X.cols}), groups=${groupIds.length}`);
   }
 
+  // Detect whether the constant vector 1_N lies in col(X) (cell-means or col-0 intercept)
+  // and center y to eliminate catastrophic cancellation on constant / high-offset data.
+  let isCellMeans = true;
+  let hasInterceptCol0 = true;
+  for (let i = 0; i < N; i++) {
+    const rOff = i * p;
+    let rowSum = 0;
+    for (let j = 0; j < p; j++) rowSum += X.data[rOff + j]!;
+    if (Math.abs(rowSum - 1) > 1e-12) isCellMeans = false;
+    if (Math.abs(X.data[rOff]! - 1) > 1e-12) hasInterceptCol0 = false;
+    if (!isCellMeans && !hasInterceptCol0) break;
+  }
+
+  let yShift = 0;
+  const yWork = new Float64Array(N);
+  if (isCellMeans || hasInterceptCol0) {
+    const y0 = y[0]!;
+    let allEqual = true;
+    let deltaSum = 0;
+    for (let i = 0; i < N; i++) {
+      const yi = y[i]!;
+      if (yi !== y0) allEqual = false;
+      deltaSum += yi - y0;
+    }
+    yShift = allEqual ? y0 : y0 + deltaSum / N;
+    for (let i = 0; i < N; i++) yWork[i] = y[i]! - yShift;
+  } else {
+    for (let i = 0; i < N; i++) yWork[i] = y[i]!;
+  }
+
+  let yWorkMean = 0;
+  for (let i = 0; i < N; i++) yWorkMean += yWork[i]!;
+  yWorkMean /= N;
+  let ssTotalY = 0;
+  for (let i = 0; i < N; i++) {
+    const d = yWork[i]! - yWorkMean;
+    ssTotalY += d * d;
+  }
+
   // Group observations by random grouping factor
   const map = new Map<string, number[]>();
   for (let i = 0; i < N; i++) {
@@ -243,7 +325,7 @@ export function fitRemlRandomIntercept(
 
     for (let k = 0; k < m; k++) {
       const r = idx[k]!;
-      const yr = y[r]!;
+      const yr = yWork[r]!;
       const rOff = r * p;
       sy += yr;
       yty += yr * yr;
@@ -277,6 +359,7 @@ export function fitRemlRandomIntercept(
     nll: number;
     beta: Float64Array;
     sigma2E: number;
+    rtr: number;
     C: Matrix; // (X^T V^{-1} X)^{-1}
     valid: boolean;
     wasSingular: boolean;
@@ -316,6 +399,7 @@ export function fitRemlRandomIntercept(
         nll: 1e30,
         beta: new Float64Array(p),
         sigma2E: NaN,
+        rtr: NaN,
         C: matZeros(p, p),
         valid: false,
         wasSingular: true,
@@ -338,7 +422,7 @@ export function fitRemlRandomIntercept(
         const rOff = rowIdx * p;
         let pred = 0;
         for (let j = 0; j < p; j++) pred += X.data[rOff + j]! * beta[j]!;
-        const res = y[rowIdx]! - pred;
+        const res = yWork[rowIdx]! - pred;
         sRes += res;
         ssRes += res * res;
       }
@@ -351,7 +435,7 @@ export function fitRemlRandomIntercept(
       0.5 * (df * LN_2PI + logDetV + logDetXtViX + df * Math.log(sigma2E) + df);
 
     const C = choleskyInverse(chol.L);
-    return { nll, beta, sigma2E, C, valid: Number.isFinite(nll), wasSingular: chol.wasSingular };
+    return { nll, beta, sigma2E, rtr, C, valid: Number.isFinite(nll), wasSingular: chol.wasSingular };
   };
 
   // Multi-start grid over theta >= 0 to guarantee finding the global optimum
@@ -468,7 +552,7 @@ export function fitRemlRandomIntercept(
         const rOff = rowIdx * p;
         let pred = 0;
         for (let j = 0; j < p; j++) pred += X.data[rOff + j]! * ev.beta[j]!;
-        sRes += y[rowIdx]! - pred;
+        sRes += yWork[rowIdx]! - pred;
       }
       const scaledRes = sRes * invD;
       quadG0 += scaledRes * scaledRes;
@@ -505,10 +589,21 @@ export function fitRemlRandomIntercept(
   }
 
   const finalEval = evalProfile(bestTheta);
-  const singularBoundary = bestTheta < 1e-7;
-  const varE = finalEval.sigma2E;
+  const zeroResidual = ssTotalY === 0 || (Number.isFinite(finalEval.rtr) && finalEval.rtr <= 1e-24 * ssTotalY);
+  const singularBoundary = zeroResidual || bestTheta < 1e-7;
+  const varE = zeroResidual ? 0 : finalEval.sigma2E;
   const varU = singularBoundary ? 0 : bestTheta * varE;
   const thetaEff = singularBoundary ? 0 : bestTheta;
+
+  const betaCentered = finalEval.beta;
+  const beta = new Float64Array(betaCentered);
+  if (yShift !== 0) {
+    if (isCellMeans) {
+      for (let j = 0; j < p; j++) beta[j] = betaCentered[j]! + yShift;
+    } else if (hasInterceptCol0) {
+      beta[0] = betaCentered[0]! + yShift;
+    }
+  }
 
   const C = finalEval.C; // (X^T V^{-1} X)^{-1}
   const covBeta = matZeros(p, p);
@@ -626,17 +721,44 @@ export function fitRemlRandomIntercept(
   };
 
   const testLinearContrast = (
-    L: Matrix,
+    Lraw: Matrix,
   ): { f: number; dfNum: number; dfDen: number; pValue: number } => {
+    const L = orthonormalizeRows(Lraw);
     const q = L.rows;
     if (q === 0) return { f: NaN, dfNum: 0, dfDen: N - p, pValue: NaN };
 
-    const Lbeta = matVecMul(L, finalEval.beta);
+    // Use betaCentered whenever L annihilates the shift direction to avoid high-offset cancellation
+    let useCenteredBeta = false;
+    if (yShift !== 0 && (isCellMeans || hasInterceptCol0)) {
+      useCenteredBeta = true;
+      for (let i = 0; i < q; i++) {
+        let rowShiftDot = 0;
+        let rowAbsSum = 0;
+        for (let j = 0; j < p; j++) {
+          const lij = L.data[i * p + j]!;
+          rowAbsSum += Math.abs(lij);
+          if (isCellMeans || j === 0) rowShiftDot += lij;
+        }
+        if (Math.abs(rowShiftDot) > 1e-12 * Math.max(1, rowAbsSum)) {
+          useCenteredBeta = false;
+          break;
+        }
+      }
+    }
+    const Lbeta = matVecMul(L, useCenteredBeta ? betaCentered : beta);
+    let lBetaNormSq = 0;
+    for (let i = 0; i < q; i++) lBetaNormSq += Lbeta[i]! * Lbeta[i]!;
+    const effectZero = lBetaNormSq <= 1e-24 * ssTotalY;
+
     const LCLt = matMulABt(matMul(L, covBeta), L); // q x q
 
     if (q === 1) {
       const v = LCLt.data[0]!;
-      const f = v > 0 ? (Lbeta[0]! * Lbeta[0]!) / v : Lbeta[0] === 0 ? 0 : Infinity;
+      const f = effectZero
+        ? 0
+        : v > 0
+          ? (Lbeta[0]! * Lbeta[0]!) / v
+          : Infinity;
       const cVec = new Float64Array(p);
       for (let j = 0; j < p; j++) cVec[j] = L.data[j]!;
       const dfDen = satterthwaiteDf1D(cVec);
@@ -644,23 +766,31 @@ export function fitRemlRandomIntercept(
       return { f, dfNum: 1, dfDen, pValue };
     }
 
-    const cholLCL = choleskyWithJitter(LCLt);
-    let f = 0;
-    if (cholLCL) {
-      const sol = choleskySolve(cholLCL.L, Lbeta);
-      let qf = 0;
-      for (let i = 0; i < q; i++) qf += Lbeta[i]! * sol[i]!;
-      f = Math.max(0, qf / q);
+    let f: number;
+    if (effectZero) {
+      f = 0;
+    } else if (zeroResidual) {
+      f = Infinity;
     } else {
-      const invLCL = invertMatrix(LCLt);
-      const sol = matVecMul(invLCL, Lbeta);
-      let qf = 0;
-      for (let i = 0; i < q; i++) qf += Lbeta[i]! * sol[i]!;
-      f = Math.max(0, qf / q);
+      const cholLCL = choleskyWithJitter(LCLt);
+      if (cholLCL) {
+        const sol = choleskySolve(cholLCL.L, Lbeta);
+        let qf = 0;
+        for (let i = 0; i < q; i++) qf += Lbeta[i]! * sol[i]!;
+        f = Math.max(0, qf / q);
+      } else {
+        const invLCL = invertMatrix(LCLt);
+        const sol = matVecMul(invLCL, Lbeta);
+        let qf = 0;
+        for (let i = 0; i < q; i++) qf += Lbeta[i]! * sol[i]!;
+        f = Math.max(0, qf / q);
+      }
     }
 
     // Fai-Cornelius (1996) eigendecomposition of L * Cov(beta) * L^T
-    const eig = symmetricEigen(LCLt);
+    // Use unscaled C = (X^T V^{-1} X)^{-1} when zeroResidual so eigenmodes stay well-defined
+    const LCLtForEig = zeroResidual ? matMulABt(matMul(L, C), L) : LCLt;
+    const eig = symmetricEigen(LCLtForEig);
     const PtL = matMulAtB(eig.eigenvectors, L); // q x p
     let Esum = 0;
     let validModes = 0;
@@ -706,7 +836,7 @@ export function fitRemlRandomIntercept(
     remlLogLik,
     aic,
     bic,
-    beta: finalEval.beta,
+    beta,
     covBeta,
     satterthwaiteDf1D,
     testLinearContrast,
@@ -735,6 +865,7 @@ export function fitRemlOneWayRM(
   } = {},
 ): RemlMixedResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const dfMethod = options.dfMethod ?? 'satterthwaite';
   const factorName = options.factorName ?? 'Condition';
 
@@ -804,12 +935,9 @@ export function fitRemlOneWayRM(
 
   const fit = fitRemlRandomIntercept(y, X, subjs);
 
-  // Omnibus contrast L ((K - 1) x K): mu_j - mu_0 = 0 for j = 1..K-1
-  const L = matZeros(K - 1, K);
-  for (let j = 0; j < K - 1; j++) {
-    L.data[j * K] = -1;
-    L.data[j * K + (j + 1)] = 1;
-  }
+  // Orthonormal Helmert omnibus contrast L ((K - 1) x K) so Satterthwaite dfDen & pValue
+  // are strictly invariant to level ordering and input row permutations.
+  const L = remlOrthonormalHelmert(K);
   const omnibusRaw = fit.testLinearContrast(L);
   let omnibus = omnibusRaw;
   if (dfMethod === 'geisser_greenhouse' && K >= 3) {
@@ -846,6 +974,16 @@ export function fitRemlOneWayRM(
     omnibus = applyGgScaling(omnibusRaw, epsGG);
   }
 
+  let yMean1 = 0;
+  for (let i = 0; i < N; i++) yMean1 += y[i]! - y[0]!;
+  yMean1 = y[0]! + yMean1 / N;
+  let yVarScale1 = 0;
+  for (let i = 0; i < N; i++) {
+    const d = y[i]! - yMean1;
+    yVarScale1 += d * d;
+  }
+  yVarScale1 /= Math.max(1, N - 1);
+
   const totalVar = fit.varU + fit.varE;
   const varianceComponents: RemlMixedResult['varianceComponents'] = [
     {
@@ -860,7 +998,7 @@ export function fitRemlOneWayRM(
       variance: fit.varE,
       sd: Math.sqrt(fit.varE),
       percentOfTotal: totalVar > 0 ? (fit.varE / totalVar) * 100 : 0,
-      atBoundary: fit.varE <= 1e-12,
+      atBoundary: fit.varE <= 0 || fit.varE <= 1e-12 * Math.max(totalVar, yVarScale1),
     },
   ];
 
@@ -971,6 +1109,7 @@ export function fitRemlTwoWayRM(
   },
 ): RemlMixedResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const dfMethod = options.dfMethod ?? 'satterthwaite';
   const rowFactorName = options.rowFactorName ?? 'Row Factor';
   const colFactorName = options.colFactorName ?? 'Column Factor';
@@ -1076,35 +1215,25 @@ export function fitRemlTwoWayRM(
     };
   }
 
-  // Build exact Type III contrast matrices on cell means mu_{a, b}:
-  // Row main effect: marginal mean over cols (1/C) * sum_b (mu_{a,b} - mu_{0,b}) = 0
-  const LRow = matZeros(R - 1, P);
-  for (let a = 1; a < R; a++) {
-    for (let b = 0; b < C; b++) {
-      LRow.data[(a - 1) * P + a * C + b] = 1 / C;
-      LRow.data[(a - 1) * P + b] = -1 / C;
-    }
+  // Build exact orthonormal Type III Helmert contrast matrices on cell means mu_{a, b}
+  // so Satterthwaite dfDen & pValue are strictly invariant to row/column level permutation:
+  const CRHelm = remlOrthonormalHelmert(R);
+  const CCHelm = remlOrthonormalHelmert(C);
+  const uRHelm = matFrom2D([Array.from({ length: R }, () => 1 / Math.sqrt(R))]);
+  const uCHelm = matFrom2D([Array.from({ length: C }, () => 1 / Math.sqrt(C))]);
+  const LRow = remlKronecker(CRHelm, uCHelm);
+  const LCol = remlKronecker(uRHelm, CCHelm);
+  const LInt = remlKronecker(CRHelm, CCHelm);
+
+  let yMean2 = 0;
+  for (let i = 0; i < N; i++) yMean2 += y[i]! - y[0]!;
+  yMean2 = y[0]! + yMean2 / N;
+  let ySsTotal2 = 0;
+  for (let i = 0; i < N; i++) {
+    const d = y[i]! - yMean2;
+    ySsTotal2 += d * d;
   }
-  // Col main effect: marginal mean over rows (1/R) * sum_a (mu_{a,b} - mu_{a,0}) = 0
-  const LCol = matZeros(C - 1, P);
-  for (let b = 1; b < C; b++) {
-    for (let a = 0; a < R; a++) {
-      LCol.data[(b - 1) * P + a * C + b] = 1 / R;
-      LCol.data[(b - 1) * P + a * C] = -1 / R;
-    }
-  }
-  // Interaction: (mu_{a,b} - mu_{a,0} - mu_{0,b} + mu_{0,0}) = 0
-  const LInt = matZeros((R - 1) * (C - 1), P);
-  let intRow = 0;
-  for (let a = 1; a < R; a++) {
-    for (let b = 1; b < C; b++) {
-      LInt.data[intRow * P + a * C + b] = 1;
-      LInt.data[intRow * P + a * C] = -1;
-      LInt.data[intRow * P + b] = -1;
-      LInt.data[intRow * P] = 1;
-      intRow++;
-    }
-  }
+  const yVarScale2 = ySsTotal2 / Math.max(1, N - 1);
 
   if (options.design !== 'two_way_rm_both') {
     // 1 between-subject factor x 1 within-subject factor -> random subject intercept
@@ -1171,7 +1300,7 @@ export function fitRemlTwoWayRM(
         variance: fit.varE,
         sd: Math.sqrt(fit.varE),
         percentOfTotal: totalVar > 0 ? (fit.varE / totalVar) * 100 : 0,
-        atBoundary: fit.varE <= 1e-12,
+        atBoundary: fit.varE <= 0 || fit.varE <= 1e-12 * Math.max(totalVar, yVarScale2),
       },
     ];
 
@@ -1257,6 +1386,19 @@ export function fitRemlTwoWayRM(
     }
     list.push(i);
   }
+  // Center y for multi-component 2-way RM REML to avoid high-offset / constant-data drift
+  const y0Multi = y[0]!;
+  let allEqMulti = true;
+  for (let i = 1; i < N; i++) {
+    if (y[i] !== y0Multi) {
+      allEqMulti = false;
+      break;
+    }
+  }
+  const yShiftMulti = allEqMulti ? y0Multi : yMean2;
+  const yWorkMulti = new Float64Array(N);
+  for (let i = 0; i < N; i++) yWorkMulti[i] = y[i]! - yShiftMulti;
+
   const subjBlocks = Array.from(subjMap.values()).map((idxs) => {
     const m = idxs.length;
     const Xi = matZeros(m, P);
@@ -1265,7 +1407,7 @@ export function fitRemlTwoWayRM(
     const sameCol = matZeros(m, m);
     for (let u = 0; u < m; u++) {
       const idxU = idxs[u]!;
-      yi[u] = y[idxU]!;
+      yi[u] = yWorkMulti[idxU]!;
       for (let j = 0; j < P; j++) Xi.data[u * P + j] = X.data[idxU * P + j]!;
       for (let v = 0; v < m; v++) {
         const idxV = idxs[v]!;
@@ -1301,7 +1443,7 @@ export function fitRemlTwoWayRM(
         }
       }
       const ch = choleskyWithJitter(Vi);
-      if (!ch) return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, C: matZeros(P, P), valid: false };
+      if (!ch) return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, rtr: NaN, C: matZeros(P, P), valid: false };
       ViL[b] = ch.L;
       logDetV += choleskyLogDet(ch.L);
 
@@ -1317,7 +1459,7 @@ export function fitRemlTwoWayRM(
 
     const cholX = choleskyWithJitter(XtViX);
     if (!cholX || cholX.wasSingular) {
-      return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, C: matZeros(P, P), valid: false };
+      return { nll: 1e30, beta: new Float64Array(P), sigma2E: NaN, rtr: NaN, C: matZeros(P, P), valid: false };
     }
     const beta = choleskySolve(cholX.L, XtViy);
     const logDetX = choleskyLogDet(cholX.L);
@@ -1335,7 +1477,7 @@ export function fitRemlTwoWayRM(
     const df = N - P;
     const sigma2E = Math.max(1e-300, rtr / df);
     const nll = 0.5 * (df * LN_2PI + logDetV + logDetX + df * Math.log(sigma2E) + df);
-    return { nll, beta, sigma2E, C: choleskyInverse(cholX.L), valid: Number.isFinite(nll) };
+    return { nll, beta, sigma2E, rtr, C: choleskyInverse(cholX.L), valid: Number.isFinite(nll) };
   };
 
   // Multi-start bounded Nelder-Mead in log1p(theta) space
@@ -1382,11 +1524,16 @@ export function fitRemlTwoWayRM(
   ];
   const evalAtEff = evalMulti(thetaEff);
   const finalMulti = evalAtEff.valid ? evalAtEff : evalMulti(bestTh);
-  const varE = finalMulti.sigma2E;
-  const varS = thetaEff[0] * varE;
-  const varSR = thetaEff[1] * varE;
-  const varSC = thetaEff[2] * varE;
+  const zeroResMulti =
+    ySsTotal2 === 0 || (Number.isFinite(finalMulti.rtr) && finalMulti.rtr <= 1e-24 * ySsTotal2);
+  const varE = zeroResMulti ? 0 : finalMulti.sigma2E;
+  const varS = zeroResMulti ? 0 : thetaEff[0] * varE;
+  const varSR = zeroResMulti ? 0 : thetaEff[1] * varE;
+  const varSC = zeroResMulti ? 0 : thetaEff[2] * varE;
   const singularBoundary = varS === 0 || varSR === 0 || varSC === 0;
+  const betaMultiCentered = finalMulti.beta;
+  const betaMulti = new Float64Array(P);
+  for (let j = 0; j < P; j++) betaMulti[j] = betaMultiCentered[j]! + yShiftMulti;
 
   const Cmat = finalMulti.C; // (X^T V^{-1} X)^{-1}
   const covBeta = matZeros(P, P);
@@ -1540,17 +1687,21 @@ export function fitRemlTwoWayRM(
   };
 
   const testLinearContrastMulti = (
-    L: Matrix,
+    Lraw: Matrix,
   ): { f: number; dfNum: number; dfDen: number; pValue: number } => {
+    const L = orthonormalizeRows(Lraw);
     const q = L.rows;
     if (q === 0) return { f: NaN, dfNum: 0, dfDen: Math.max(1, N - P), pValue: NaN };
 
-    const Lb = matVecMul(L, finalMulti.beta);
+    const Lb = matVecMul(L, betaMultiCentered);
+    let lbNormSq = 0;
+    for (let i = 0; i < q; i++) lbNormSq += Lb[i]! * Lb[i]!;
+    const effectZero = lbNormSq <= 1e-24 * ySsTotal2;
     const LCL = matMulABt(matMul(L, covBeta), L);
 
     if (q === 1) {
       const v = LCL.data[0]!;
-      const f = v > 0 ? (Lb[0]! * Lb[0]!) / v : Lb[0] === 0 ? 0 : Infinity;
+      const f = effectZero ? 0 : v > 0 ? (Lb[0]! * Lb[0]!) / v : Infinity;
       const cVec = new Float64Array(P);
       for (let j = 0; j < P; j++) cVec[j] = L.data[j]!;
       const dfDen = satterthwaiteDf1DMulti(cVec);
@@ -1558,23 +1709,30 @@ export function fitRemlTwoWayRM(
       return { f, dfNum: 1, dfDen, pValue };
     }
 
-    const ch = choleskyWithJitter(LCL);
-    let f = 0;
-    if (ch) {
-      const sol = choleskySolve(ch.L, Lb);
-      let qf = 0;
-      for (let i = 0; i < q; i++) qf += Lb[i]! * sol[i]!;
-      f = Math.max(0, qf / q);
+    let f: number;
+    if (effectZero) {
+      f = 0;
+    } else if (zeroResMulti) {
+      f = Infinity;
     } else {
-      const invLCL = invertMatrix(LCL);
-      const sol = matVecMul(invLCL, Lb);
-      let qf = 0;
-      for (let i = 0; i < q; i++) qf += Lb[i]! * sol[i]!;
-      f = Math.max(0, qf / q);
+      const ch = choleskyWithJitter(LCL);
+      if (ch) {
+        const sol = choleskySolve(ch.L, Lb);
+        let qf = 0;
+        for (let i = 0; i < q; i++) qf += Lb[i]! * sol[i]!;
+        f = Math.max(0, qf / q);
+      } else {
+        const invLCL = invertMatrix(LCL);
+        const sol = matVecMul(invLCL, Lb);
+        let qf = 0;
+        for (let i = 0; i < q; i++) qf += Lb[i]! * sol[i]!;
+        f = Math.max(0, qf / q);
+      }
     }
 
     // Fai-Cornelius (1996) eigendecomposition of L * Cov(beta) * L^T
-    const eig = symmetricEigen(LCL);
+    const LCLForEig = zeroResMulti ? matMulABt(matMul(L, Cmat), L) : LCL;
+    const eig = symmetricEigen(LCLForEig);
     const PtL = matMulAtB(eig.eigenvectors, L);
     let Esum = 0;
     let validModes = 0;
@@ -1604,7 +1762,7 @@ export function fitRemlTwoWayRM(
     for (let i = 0; i < N; i++) {
       const sid = subjs[i]!;
       const cell = rowIdxArr[i]! * C + colIdxArr[i]!;
-      const resid = y[i]! - finalMulti.beta[cell]!;
+      const resid = y[i]! - betaMulti[cell]!;
       let cMapSub = subjCellSum.get(sid);
       if (!cMapSub) {
         cMapSub = new Map();
@@ -1669,14 +1827,14 @@ export function fitRemlTwoWayRM(
       variance: varE,
       sd: Math.sqrt(varE),
       percentOfTotal: totalVar > 0 ? (varE / totalVar) * 100 : 0,
-      atBoundary: varE <= 1e-12,
+      atBoundary: varE <= 0 || varE <= 1e-12 * Math.max(totalVar, yVarScale2),
     },
   ];
 
   const marginalMeans = buildTwoWayMarginalMeans(
     rowLevels,
     colLevels,
-    finalMulti.beta,
+    betaMulti,
     covBeta,
     satterthwaiteDf1DMulti,
     alpha,
@@ -1685,7 +1843,7 @@ export function fitRemlTwoWayRM(
     rowLevels,
     colLevels,
     cellCounts,
-    finalMulti.beta,
+    betaMulti,
     covBeta,
     varE,
     testInt.dfDen,

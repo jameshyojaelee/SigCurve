@@ -52,7 +52,15 @@ export const MAX_HANDOFF_ROWS = 5000;
 export const MAX_HANDOFF_COLS = 256;
 export const MAX_HANDOFF_ENCODED_BYTES = 128 * 1024; // 128 KB
 export const MAX_HANDOFF_DECODED_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const MAX_HANDOFF_COMPRESSION_RATIO = 50;
+export const MAX_HANDOFF_COMPRESSION_RATIO = 200;
+export const HANDOFF_RATIO_FLOOR_BYTES = 64 * 1024; // 64 KiB floor so small valid tokens are never rejected
+
+function computeHandoffRatioCap(
+  compressedByteLength: number,
+  maxRatio = MAX_HANDOFF_COMPRESSION_RATIO,
+): number {
+  return Math.max(HANDOFF_RATIO_FLOOR_BYTES, compressedByteLength * maxRatio);
+}
 
 const HANDOFF_NOTE_ID = 'note-suite-handoff';
 
@@ -300,7 +308,7 @@ function safeInflateWithGuards(
     throw new Error('Compressed handoff payload is empty');
   }
 
-  const ratioCap = compressed.byteLength * maxRatio;
+  const ratioCap = computeHandoffRatioCap(compressed.byteLength, maxRatio);
   const effectiveCap = Math.min(maxDecodedBytes, ratioCap);
 
   const chunks: Uint8Array[] = [];
@@ -349,34 +357,71 @@ function safeInflateWithGuards(
 
 /**
  * Validate and compress a `SuiteHandoffPayload` into a URL-safe `z1.<deflate+base64url>` token.
- * Enforces the 2 MiB raw JSON cap and 128 KB encoded token cap.
+ * Enforces the 2 MiB raw JSON cap, 128 KB encoded token cap, and decoder compression-ratio cap
+ * so `encodeSuiteHandoffHash` never emits a token that `decodeSuiteHandoffHash` would reject.
  */
 export function encodeSuiteHandoffHash(payload: SuiteHandoffPayload): string {
   const validated = SuiteHandoffPayloadSchema.parse(payload);
 
-  const encodeObject = (obj: SuiteHandoffPayload): { token: string; rawByteLen: number } => {
+  const encodeObject = (
+    obj: SuiteHandoffPayload,
+    level: 0 | 1 | 6 | 9 = 9,
+  ): { token: string; rawByteLen: number; compressedByteLen: number } => {
     const jsonBytes = strToU8(JSON.stringify(obj));
     if (jsonBytes.byteLength > MAX_HANDOFF_DECODED_BYTES) {
       throw new Error(
         `Handoff payload JSON (${jsonBytes.byteLength} bytes) exceeds ${MAX_HANDOFF_DECODED_BYTES} byte limit`,
       );
     }
-    const compressed = deflateSync(jsonBytes, { level: 9 });
+    const compressed = deflateSync(jsonBytes, { level });
     const token = `${SUITE_HANDOFF_HASH_PREFIX}${uint8ToBase64Url(compressed)}`;
-    return { token, rawByteLen: jsonBytes.byteLength };
+    return { token, rawByteLen: jsonBytes.byteLength, compressedByteLen: compressed.byteLength };
   };
 
-  let encoded = encodeObject(validated);
+  const fitsDecoderGuards = (res: { token: string; rawByteLen: number; compressedByteLen: number }) =>
+    res.token.length <= MAX_HANDOFF_ENCODED_BYTES &&
+    res.rawByteLen <= computeHandoffRatioCap(res.compressedByteLen);
 
-  // If optional pzfxXml pushes the URL hash over 128 KB, retry without pzfxXml while preserving structured tables.
-  if (encoded.token.length > MAX_HANDOFF_ENCODED_BYTES && validated.pzfxXml !== undefined) {
+  let encoded = encodeObject(validated, 9);
+
+  // If optional pzfxXml pushes the URL hash over 128 KB or exceeds the ratio guard, retry without pzfxXml.
+  if (!fitsDecoderGuards(encoded) && validated.pzfxXml !== undefined) {
     const { pzfxXml: _omitPzfx, ...compact } = validated;
-    encoded = encodeObject(compact);
+    encoded = encodeObject(compact, 9);
+  }
+
+  // If a highly repetitive valid payload still exceeds the compression ratio guard at level 9,
+  // try a lighter deflate level so the encoded token stays safely decodable within 128 KB.
+  if (
+    encoded.token.length <= MAX_HANDOFF_ENCODED_BYTES &&
+    encoded.rawByteLen > computeHandoffRatioCap(encoded.compressedByteLen)
+  ) {
+    const targetObj =
+      validated.pzfxXml !== undefined &&
+      encodeObject(validated, 9).rawByteLen > computeHandoffRatioCap(encodeObject(validated, 9).compressedByteLen)
+        ? (() => {
+            const { pzfxXml: _omit, ...rest } = validated;
+            return rest;
+          })()
+        : validated;
+    for (const lvl of [1, 0] as const) {
+      const candidate = encodeObject(targetObj, lvl);
+      if (fitsDecoderGuards(candidate)) {
+        encoded = candidate;
+        break;
+      }
+    }
   }
 
   if (encoded.token.length > MAX_HANDOFF_ENCODED_BYTES) {
     throw new Error(
       `Encoded handoff hash (${encoded.token.length} bytes) exceeds ${MAX_HANDOFF_ENCODED_BYTES} byte limit`,
+    );
+  }
+
+  if (encoded.rawByteLen > computeHandoffRatioCap(encoded.compressedByteLen)) {
+    throw new Error(
+      `Encoded handoff payload exceeds ${MAX_HANDOFF_COMPRESSION_RATIO}x compression ratio safety limit`,
     );
   }
 
@@ -1078,6 +1123,7 @@ function buildTwoPanelNatureLayout(studyTitle: string, plots: readonly PlotSpec[
 
 interface GeneratedTableBundle {
   sourceTableId: string;
+  sourceColumnId?: string;
   table: DataTable;
   analysis: AnalysisNode;
   plot: PlotSpec;
@@ -1089,21 +1135,60 @@ function buildIncomingBundles(
   biologicalMode: HandoffBiologicalMode,
   conditions: readonly string[],
   donors: readonly string[],
+  existingWorkspace?: SigCurveWorkspace,
 ): GeneratedTableBundle[] {
   const primaryIdx = selectPrimaryTableIndex(payload.tables);
   const usedTableIds = new Set<string>();
   const usedAnalysisIds = new Set<string>();
   const usedPlotIds = new Set<string>();
+  const bundles: GeneratedTableBundle[] = [];
 
-  return payload.tables.map((srcTbl, idx) => {
+  for (let idx = 0; idx < payload.tables.length; idx += 1) {
+    const srcTbl = payload.tables[idx]!;
     const slug = slugifyId(srcTbl.id, `table-${idx + 1}`);
+
+    if (biologicalMode === 'condition_grouped') {
+      // Preserve ALL population columns (primary first, followed by secondary columns)
+      const primaryCol = pickPrimaryPopulationColumn(srcTbl);
+      const orderedCols: SuiteHandoffColumn[] = [
+        primaryCol,
+        ...srcTbl.columns.filter((c) => c !== primaryCol),
+      ];
+      orderedCols.forEach((col, cIdx) => {
+        const suffix =
+          cIdx === 0 ? '' : `-${slugifyId(col.id || col.name, `col-${cIdx + 1}`)}`;
+        const tableId = makeUniqueId(`tbl-handoff-${slug}${suffix}`, usedTableIds);
+        const analysisId = makeUniqueId(`an-handoff-${slug}${suffix}`, usedAnalysisIds);
+        const plotId = makeUniqueId(`plot-handoff-${slug}${suffix}`, usedPlotIds);
+        const table = buildConditionPivotedColumnTable(
+          srcTbl,
+          tableId,
+          col,
+          lookup,
+          conditions,
+        );
+        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+        const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+        bundles.push({
+          sourceTableId: srcTbl.id,
+          sourceColumnId: col.id,
+          table,
+          analysis,
+          plot,
+        });
+      });
+      continue;
+    }
+
     const tableId = makeUniqueId(`tbl-handoff-${slug}`, usedTableIds);
     const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
     const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
 
     let table: DataTable;
+    let primaryColId: string | undefined;
     if (biologicalMode === 'superplot') {
       const primaryCol = pickPrimaryPopulationColumn(srcTbl);
+      primaryColId = primaryCol.id;
       if (idx === primaryIdx) {
         table = buildNestedTableForHandoff(
           srcTbl,
@@ -1122,29 +1207,185 @@ function buildIncomingBundles(
           conditions,
         );
       }
-    } else if (biologicalMode === 'condition_grouped') {
-      const primaryCol = pickPrimaryPopulationColumn(srcTbl);
-      table = buildConditionPivotedColumnTable(
-        srcTbl,
-        tableId,
-        primaryCol,
-        lookup,
-        conditions,
-      );
-    } else {
-      table = buildDirectColumnTable(srcTbl, tableId);
+
+      const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+      const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+      bundles.push({
+        sourceTableId: srcTbl.id,
+        sourceColumnId: primaryColId,
+        table,
+        analysis,
+        plot,
+      });
+
+      // On re-sync, also keep any pre-existing secondary population tables updated in place
+      if (existingWorkspace) {
+        for (const secCol of srcTbl.columns) {
+          if (secCol === primaryCol) continue;
+          const alreadyTracked = existingWorkspace.tables.some(
+            (t) =>
+              t.metadata?.handoffSourceTableId === srcTbl.id &&
+              t.metadata?.handoffColumnId === secCol.id,
+          );
+          if (!alreadyTracked) continue;
+          const colSlug = slugifyId(secCol.id || secCol.name, 'col');
+          const secTableId = makeUniqueId(`tbl-handoff-${slug}-${colSlug}`, usedTableIds);
+          const secAnId = makeUniqueId(`an-handoff-${slug}-${colSlug}`, usedAnalysisIds);
+          const secPlotId = makeUniqueId(`plot-handoff-${slug}-${colSlug}`, usedPlotIds);
+          const secTable = buildConditionPivotedColumnTable(
+            srcTbl,
+            secTableId,
+            secCol,
+            lookup,
+            conditions,
+          );
+          const secAnalysis = buildDefaultAnalysisForTable(secTable, secAnId, biologicalMode);
+          const secPlot = buildDefaultPlotForTable(secTable, secPlotId, secAnId, biologicalMode);
+          bundles.push({
+            sourceTableId: srcTbl.id,
+            sourceColumnId: secCol.id,
+            table: secTable,
+            analysis: secAnalysis,
+            plot: secPlot,
+          });
+        }
+      }
+      continue;
     }
 
+    table = buildDirectColumnTable(srcTbl, tableId);
     const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
     const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
-
-    return {
+    bundles.push({
       sourceTableId: srcTbl.id,
       table,
       analysis,
       plot,
-    };
-  });
+    });
+  }
+
+  return bundles;
+}
+
+/**
+ * Rebind or update analyses and plots referencing `mergedTable` after an in-place re-sync
+ * when the table archetype (e.g. `column` <-> `nested`), group count, or column IDs changed.
+ * Preserves all user plot customizations (palette, title, axes, brackets, annotations, styles).
+ */
+function rebindWorkspaceNodesForMergedTable(
+  ws: SigCurveWorkspace,
+  prevTable: DataTable,
+  mergedTable: DataTable,
+  biologicalMode: HandoffBiologicalMode,
+  defaultPlot: PlotSpec,
+): void {
+  const kindChanged = prevTable.kind !== mergedTable.kind;
+
+  // 1. Rebind analyses targeting mergedTable
+  for (let i = 0; i < ws.analyses.length; i += 1) {
+    const an = ws.analyses[i]!;
+    if (an.sourceId !== mergedTable.id) continue;
+
+    if (mergedTable.kind === 'nested') {
+      const nGroups = mergedTable.groups.length;
+      if (kindChanged || an.spec.kind !== 'nested_model') {
+        const rebuilt = buildDefaultAnalysisForTable(mergedTable, an.id, biologicalMode);
+        ws.analyses[i] = { ...an, name: rebuilt.name, spec: rebuilt.spec };
+      } else if (an.spec.kind === 'nested_model') {
+        if (nGroups === 2 && an.spec.method === 'nested_one_way_anova') {
+          const { postHoc: _omit, ...restSpec } = an.spec;
+          ws.analyses[i] = {
+            ...an,
+            spec: { ...restSpec, method: 'nested_t' },
+          };
+        } else if (nGroups >= 3 && an.spec.method === 'nested_t') {
+          ws.analyses[i] = {
+            ...an,
+            spec: {
+              ...an.spec,
+              method: 'nested_one_way_anova',
+              postHoc: an.spec.postHoc ?? { method: 'tukey', family: 'all_pairs', alpha: an.spec.alpha ?? 0.05 },
+            },
+          };
+        }
+      }
+      continue;
+    }
+
+    if (mergedTable.kind === 'column') {
+      const validColIds = new Set(mergedTable.columns.map((c) => c.id));
+      const nCols = mergedTable.columns.length;
+      if (kindChanged && an.spec.kind === 'nested_model') {
+        const rebuilt = buildDefaultAnalysisForTable(mergedTable, an.id, biologicalMode);
+        ws.analyses[i] = { ...an, name: rebuilt.name, spec: rebuilt.spec };
+      } else if (an.spec.kind === 'two_sample_test') {
+        const aValid = Boolean(an.spec.groupAId && validColIds.has(an.spec.groupAId));
+        const bValid = Boolean(an.spec.groupBId && validColIds.has(an.spec.groupBId));
+        if (nCols === 2) {
+          if (!aValid || !bValid || an.spec.groupAId === an.spec.groupBId) {
+            ws.analyses[i] = {
+              ...an,
+              spec: {
+                ...an.spec,
+                groupAId: mergedTable.columns[0]!.id,
+                groupBId: mergedTable.columns[1]!.id,
+              },
+            };
+          }
+        } else if (!aValid || !bValid || nCols < 2) {
+          const rebuilt = buildDefaultAnalysisForTable(mergedTable, an.id, biologicalMode);
+          ws.analyses[i] = { ...an, name: rebuilt.name, spec: rebuilt.spec };
+        }
+      } else if (an.spec.kind === 'one_way_anova') {
+        if (nCols < 3) {
+          const rebuilt = buildDefaultAnalysisForTable(mergedTable, an.id, biologicalMode);
+          ws.analyses[i] = { ...an, name: rebuilt.name, spec: rebuilt.spec };
+        } else {
+          let nextSpec = an.spec;
+          if (nextSpec.columnIds && nextSpec.columnIds.some((id) => !validColIds.has(id))) {
+            const filtered = nextSpec.columnIds.filter((id) => validColIds.has(id));
+            nextSpec = {
+              ...nextSpec,
+              columnIds: filtered.length >= 2 ? filtered : undefined,
+            };
+          }
+          if (nextSpec.postHoc?.controlGroupId && !validColIds.has(nextSpec.postHoc.controlGroupId)) {
+            nextSpec = {
+              ...nextSpec,
+              postHoc: { ...nextSpec.postHoc, controlGroupId: mergedTable.columns[0]!.id },
+            };
+          }
+          if (nextSpec !== an.spec) {
+            ws.analyses[i] = { ...an, spec: nextSpec };
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Rebind plots targeting mergedTable when archetype changed (preserving user styles!)
+  if (kindChanged) {
+    for (let i = 0; i < ws.plots.length; i += 1) {
+      const plot = ws.plots[i]!;
+      if (plot.sourceId !== mergedTable.id) continue;
+
+      if (mergedTable.kind === 'nested' && plot.kind !== 'superplot') {
+        ws.plots[i] = {
+          ...plot,
+          kind: 'superplot',
+          representation: 'superplot',
+          superplot: plot.superplot ?? defaultPlot.superplot,
+        };
+      } else if (mergedTable.kind === 'column' && plot.kind === 'superplot') {
+        const { superplot: _omit, ...restPlot } = plot;
+        ws.plots[i] = {
+          ...restPlot,
+          kind: 'column',
+          representation: 'points_mean_sd',
+        };
+      }
+    }
+  }
 }
 
 function buildHandoffMetadata(
@@ -1306,6 +1547,12 @@ export function importSuiteHandoffToWorkspace(
   const validated = SuiteHandoffPayloadSchema.parse(payload);
   const syncedAt = validated.sentAt || new Date().toISOString();
 
+  const existingMeta = getWorkspaceHandoffMeta(existingWorkspace);
+  const shouldUpdateInPlace =
+    existingWorkspace !== undefined &&
+    existingMeta !== null &&
+    existingMeta.handoffId === validated.handoffId;
+
   const lookup = buildAssignmentLookup(validated.conditionAssignments);
   const { mode: biologicalMode, conditions, donors } = detectBiologicalMode(validated, lookup);
   const bundles = buildIncomingBundles(
@@ -1314,13 +1561,8 @@ export function importSuiteHandoffToWorkspace(
     biologicalMode,
     conditions,
     donors,
+    shouldUpdateInPlace ? existingWorkspace : undefined,
   );
-
-  const existingMeta = getWorkspaceHandoffMeta(existingWorkspace);
-  const shouldUpdateInPlace =
-    existingWorkspace !== undefined &&
-    existingMeta !== null &&
-    existingMeta.handoffId === validated.handoffId;
 
   if (shouldUpdateInPlace) {
     const nextWs = cloneWorkspace(existingWorkspace);
@@ -1329,17 +1571,40 @@ export function importSuiteHandoffToWorkspace(
 
     let updatedTablesCount = 0;
     let addedTablesCount = 0;
+    const matchedIndices = new Set<number>();
 
     for (const bundle of bundles) {
-      const matchIdx = nextWs.tables.findIndex(
-        (t) =>
-          t.metadata?.handoffSourceTableId === bundle.sourceTableId ||
-          t.id === bundle.table.id,
-      );
+      let matchIdx = -1;
+      if (bundle.sourceColumnId !== undefined) {
+        matchIdx = nextWs.tables.findIndex(
+          (t, i) =>
+            !matchedIndices.has(i) &&
+            t.metadata?.handoffSourceTableId === bundle.sourceTableId &&
+            t.metadata?.handoffColumnId === bundle.sourceColumnId,
+        );
+      }
+      if (matchIdx < 0) {
+        matchIdx = nextWs.tables.findIndex(
+          (t, i) =>
+            !matchedIndices.has(i) &&
+            ((t.metadata?.handoffSourceTableId === bundle.sourceTableId &&
+              (t.metadata?.handoffColumnId === undefined || bundle.sourceColumnId === undefined)) ||
+              t.id === bundle.table.id),
+        );
+      }
 
       if (matchIdx >= 0) {
+        matchedIndices.add(matchIdx);
         const currentTable = nextWs.tables[matchIdx]!;
-        nextWs.tables[matchIdx] = mergeTableInPlace(currentTable, bundle.table);
+        const mergedTable = mergeTableInPlace(currentTable, bundle.table);
+        nextWs.tables[matchIdx] = mergedTable;
+        rebindWorkspaceNodesForMergedTable(
+          nextWs,
+          currentTable,
+          mergedTable,
+          biologicalMode,
+          bundle.plot,
+        );
         updatedTablesCount += 1;
       } else {
         // Brand-new table arrived on re-sync: append without altering existing plots/layouts

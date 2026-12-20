@@ -21,7 +21,7 @@ import {
 } from '@sigcurve/stat-data';
 import { STUDIO_FIXTURES } from '../store/fixtures';
 import { downloadWorkspaceExport, triggerFileDownload } from '../store/importers';
-import { useStudio } from '../store/workspaceStore';
+import { resolveStudioContextTargets, useStudio } from '../store/workspaceStore';
 import { setPendingElnTarget, type ElnTabId, type NotionSubTabId } from './modals/NotionModal';
 import { useToast } from './ToastStack';
 import { copyToClipboard, Icon, type IconName } from './UI';
@@ -125,11 +125,41 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  const contextTargets = useMemo(
+    () =>
+      resolveStudioContextTargets({
+        workspace: s.workspace,
+        section: s.section,
+        activeId: s.activeId,
+        activeTable: s.activeTable,
+        activeTransform: s.activeTransform,
+        activeAnalysis: s.activeAnalysis,
+        activePlot: s.activePlot,
+        activeLayout: s.activeLayout,
+        splitView: s.splitView,
+        splitTable: s.splitTable,
+        splitPlot: s.splitPlot,
+      }),
+    [
+      s.workspace,
+      s.section,
+      s.activeId,
+      s.activeTable,
+      s.activeTransform,
+      s.activeAnalysis,
+      s.activePlot,
+      s.activeLayout,
+      s.splitView,
+      s.splitTable,
+      s.splitPlot,
+    ],
+  );
+
   const applyPlotStyle = useCallback(
     (rep: ColumnRepresentation, label: string, errorBar?: ErrorBarStyle) => {
-      const targetPlot = s.activePlot ?? s.workspace.plots[0];
+      const targetPlot = contextTargets.plot;
       if (!targetPlot) {
-        const firstTbl = s.activeTable ?? s.workspace.tables[0];
+        const firstTbl = contextTargets.table;
         if (!firstTbl) {
           toast.warn('Create or import a data table first');
           return;
@@ -172,7 +202,7 @@ export function CommandPalette({
       s.setSelection('graphs', targetPlot.id);
       toast.success(`Plot style: ${label}`);
     },
-    [s, toast],
+    [s, toast, contextTargets],
   );
 
   const applyKaplanMeierStyle = useCallback(() => {
@@ -193,7 +223,7 @@ export function CommandPalette({
 
   const runQuickAnalysis = useCallback(
     (label: string, spec: AnalysisSpec, preferredKinds: readonly TableKind[]) => {
-      const targetTable = pickTableForKinds(s.workspace.tables, s.activeTable, preferredKinds);
+      const targetTable = pickTableForKinds(s.workspace.tables, contextTargets.table, preferredKinds);
       if (!targetTable) {
         s.setActiveModal('new-table');
         toast.warn('Create a data table to run an analysis');
@@ -201,7 +231,7 @@ export function CommandPalette({
       }
       s.addAnalysis(targetTable.id, label, spec);
     },
-    [s, toast],
+    [s, toast, contextTargets.table],
   );
 
   const applyJournalPreset = useCallback(
@@ -224,7 +254,7 @@ export function CommandPalette({
         return;
       }
 
-      const targetPlot = s.activePlot ?? s.workspace.plots[0];
+      const targetPlot = contextTargets.plot;
       if (targetPlot) {
         const nextHeight = Math.round(Math.min(preset.maxHeightMm, Math.max(54, preset.widthMm * 0.72)));
         s.updatePlot(
@@ -249,7 +279,7 @@ export function CommandPalette({
         widthMm: preset.widthMm,
       }));
     },
-    [s, toast],
+    [s, toast, contextTargets.plot],
   );
 
   const openElnTarget = useCallback(
@@ -261,10 +291,13 @@ export function CommandPalette({
   );
 
   const handleCopyAiContextPack = useCallback(() => {
-    const pack = buildAiSubscriptionContextPack(s.workspace, {
-      plotId: s.activePlot?.id,
-      tableId: s.activeTable?.id,
-    });
+    const pack = buildAiSubscriptionContextPack(
+      { ...s.workspace, computedSnapshot: s.snapshot },
+      {
+        plotId: contextTargets.linkedPlot?.id,
+        tableId: contextTargets.sourceId ?? contextTargets.table?.id,
+      },
+    );
     void copyToClipboard(pack.prompt).then((ok) => {
       if (ok) {
         toast.success('Copied AI Context Pack', 'Paste directly into Claude.ai, ChatGPT, or Gemini');
@@ -273,15 +306,18 @@ export function CommandPalette({
         toast.info('Opened Agent Hub to copy AI Context Pack');
       }
     });
-  }, [s, toast]);
+  }, [s, toast, contextTargets]);
 
   const handleExportReproBundle = useCallback(() => {
     try {
-      const bundle = exportReproducibleCodeBundle(s.workspace, {
-        plotId: s.activePlot?.id,
-        tableId: s.activeTable?.id,
-        analysisId: s.activeAnalysis?.id,
-      });
+      const bundle = exportReproducibleCodeBundle(
+        { ...s.workspace, computedSnapshot: s.snapshot },
+        {
+          plotId: contextTargets.linkedPlot?.id,
+          tableId: contextTargets.sourceId ?? contextTargets.table?.id,
+          analysisId: contextTargets.linkedAnalysis?.id,
+        },
+      );
       triggerFileDownload(bundle.filename, bundle.bytes, bundle.mimeType);
       toast.success(
         'Downloaded Reproducible .zip Bundle',
@@ -290,24 +326,20 @@ export function CommandPalette({
     } catch (err) {
       toast.error(`Repro bundle export failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [s.workspace, s.activePlot, s.activeTable, s.activeAnalysis, toast]);
+  }, [s.workspace, s.snapshot, contextTargets, toast]);
 
   const handleCloneActiveFamily = useCallback(() => {
-    const targetTable =
-      s.activeTable ??
-      s.splitTable ??
-      (s.activePlot ? s.workspace.tables.find((t) => t.id === s.activePlot?.sourceId) : undefined) ??
-      s.workspace.tables[0];
+    const targetTable = contextTargets.table;
     if (!targetTable) {
       s.setActiveModal('new-table');
       toast.warn('Create or import a data table first');
       return;
     }
     s.cloneFamilyTemplate(targetTable.id);
-  }, [s, toast]);
+  }, [s, toast, contextTargets.table]);
 
   const allCommands = useMemo<CommandItem[]>(() => {
-    const activePlot = s.activePlot ?? s.workspace.plots[0];
+    const activePlot = contextTargets.plot;
     const items: CommandItem[] = [
       // 1. Switch Workflow View
       {
@@ -340,13 +372,13 @@ export function CommandPalette({
         id: 'view-data',
         group: 'Switch Workflow View',
         label: 'Data Table',
-        subtitle: s.workspace.tables[0]?.name ?? 'Edit spreadsheet values & exclusions',
+        subtitle: contextTargets.table?.name ?? 'Edit spreadsheet values & exclusions',
         shortcut: '⌘1',
         icon: 'table',
         keywords: 'data grid table spreadsheet cells values exclusions',
         active: s.section === 'tables',
         run: () => {
-          const tbl = s.activeTable ?? s.workspace.tables[0];
+          const tbl = contextTargets.table;
           if (tbl) {
             s.setSelection('tables', tbl.id);
             toast.info(`Data Table · ${tbl.name}`);
@@ -359,13 +391,13 @@ export function CommandPalette({
         id: 'view-analyze',
         group: 'Switch Workflow View',
         label: 'Analysis Results',
-        subtitle: s.workspace.analyses[0]?.name ?? 'Statistical parameters, CIs & assumptions',
+        subtitle: contextTargets.analysis?.name ?? 'Statistical parameters, CIs & assumptions',
         shortcut: '⌘3',
         icon: 'analysis',
         keywords: 'analyze statistics results p-value ic50 anova diagnostics',
         active: s.section === 'analyses',
         run: () => {
-          const an = s.activeAnalysis ?? s.workspace.analyses[0];
+          const an = contextTargets.analysis;
           if (an) {
             s.setSelection('analyses', an.id);
             toast.info(`Analysis · ${an.name}`);
@@ -387,8 +419,8 @@ export function CommandPalette({
           if (activePlot) {
             s.setSelection('graphs', activePlot.id);
             toast.info(`Plot Canvas · ${activePlot.name}`);
-          } else if (s.workspace.tables[0]) {
-            s.addPlot(s.workspace.tables[0].id);
+          } else if (contextTargets.table) {
+            s.addPlot(contextTargets.table.id);
           } else {
             s.setActiveModal('new-table');
           }

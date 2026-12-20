@@ -513,7 +513,6 @@ function parseTapeStationSummaryXml(xmlText: string): {
     const generalAlert = ALERT_FLAG_RE.test(alert) || ALERT_FLAG_RE.test(obs);
     const isAlertFlagged =
       generalAlert ||
-      ALERT_FLAG_RE.test(concRaw) ||
       (integrity === null && integrityRaw !== '');
     // Decouple integrity-only missing RINe/DIN from wiping valid finite Concentration / Molarity
     const isConcFlagged =
@@ -610,7 +609,6 @@ function parseTapeStationSummaryCsv(
     const generalAlert = ALERT_FLAG_RE.test(alertText) || ALERT_FLAG_RE.test(observations);
     const isAlertFlagged =
       generalAlert ||
-      ALERT_FLAG_RE.test(concRaw) ||
       (intCol >= 0 && integrity === null && intRaw !== '');
     // Decouple missing RINe/DIN integrity alerts from wiping valid finite Concentration / Molarity cells
     const isConcFlagged =
@@ -679,6 +677,7 @@ function buildSummaryWorkspace(
 
   const intExclusions: CellExclusion[] = [];
   const concExclusions: CellExclusion[] = [];
+  const molExclusions: CellExclusion[] = [];
   let exCounter = 0;
 
   for (let i = 0; i < rows.length; i++) {
@@ -692,7 +691,7 @@ function buildSummaryWorkspace(
     concMap.get(grp)!.values.push(rec.isConcFlagged ? null : rec.conc);
     molMap.get(grp)!.values.push(rec.isMolarityFlagged ? null : rec.molarity);
 
-    if (rec.isAlertFlagged || rec.isConcFlagged) {
+    if (rec.isAlertFlagged || rec.isConcFlagged || rec.isMolarityFlagged) {
       exCounter++;
       const detail = rec.observations || rec.alertText || 'Degraded / Out of Range';
       const exclBase = {
@@ -709,8 +708,12 @@ function buildSummaryWorkspace(
       if (rec.isConcFlagged) {
         concExclusions.push({ id: `ts-conc-excl-${exCounter}`, ...exclBase });
       }
+      if (rec.isMolarityFlagged) {
+        molExclusions.push({ id: `ts-mol-excl-${exCounter}`, ...exclBase });
+      }
       warnings.push(`Excluded "${rec.sampleName}" (${rec.well}): ${detail}`);
-    } else if (rec.integrity !== null && rec.integrity < 7.0) {
+    }
+    if (!rec.isAlertFlagged && rec.integrity !== null && rec.integrity < 7.0) {
       warnings.push(
         `Low integrity warning — "${rec.sampleName}" (${rec.well}): ${metricLabel} = ${rec.integrity.toFixed(1)} (< 7.0 QC threshold).`,
       );
@@ -801,9 +804,7 @@ function buildSummaryWorkspace(
         const b = molMap.get(g)!;
         return { id: b.id, name: b.name, values: b.values };
       }),
-      exclusions: concExclusions
-        .filter((e) => keptMolColIds.has(e.cellRef.columnId))
-        .map((e, idx) => ({ ...e, id: `ts-mol-excl-${idx + 1}` })),
+      exclusions: molExclusions.filter((e) => keptMolColIds.has(e.cellRef.columnId)),
       metadata: { instrument: 'tapestation', units: molarityUnit },
     };
     ws.tables.push(molTable);
@@ -1026,6 +1027,21 @@ function buildTraceWorkspace(
     throw new Error('TapeStation electropherogram CSV contained no numeric Size/FU data points.');
   }
 
+  // Filter out completely empty trace lanes (0 finite readings) so descriptive stats never emit NaN
+  const nonEmptyTraces = seriesMeta
+    .map((meta, idx) => ({ meta, values: seriesValues[idx] }))
+    .filter((t) => t.values.some((v) => typeof v === 'number' && Number.isFinite(v)));
+  if (nonEmptyTraces.length === 0) {
+    throw new Error('TapeStation electropherogram CSV contained no finite fluorescence readings.');
+  }
+  const warnings: string[] = [];
+  const droppedEmptyCount = seriesMeta.length - nonEmptyTraces.length;
+  if (droppedEmptyCount > 0) {
+    warnings.push(
+      `Skipped ${droppedEmptyCount} empty TapeStation electropherogram lane(s) with no finite readings.`,
+    );
+  }
+
   const tableId = 'tbl-tapestation-trace';
   const traceTable: XYTable = {
     id: tableId,
@@ -1040,10 +1056,10 @@ function buildTraceWorkspace(
     yUnits: 'FU',
     subcolumnFormat: 'replicates',
     subcolumnCount: 1,
-    series: seriesMeta.map((m, idx) => ({
-      id: `ser-${idx + 1}-${slugifyInstrumentId(m.cleanName, `trace-${idx + 1}`)}`,
-      name: m.cleanName,
-      subcolumns: [seriesValues[idx]],
+    series: nonEmptyTraces.map((t, idx) => ({
+      id: `ser-${idx + 1}-${slugifyInstrumentId(t.meta.cleanName, `trace-${idx + 1}`)}`,
+      name: t.meta.cleanName,
+      subcolumns: [t.values],
       subcolumnLabels: ['FU'],
     })),
     exclusions: [],
@@ -1051,14 +1067,14 @@ function buildTraceWorkspace(
       instrument: 'tapestation',
       mode: 'electropherogram_trace',
       sizeUnit,
-      traceCount: seriesMeta.length,
+      traceCount: nonEmptyTraces.length,
     },
   };
 
   const ws = createEmptyWorkspace({
     id: 'ws-tapestation-trace',
     name: 'TapeStation Electropherogram Traces',
-    description: `Overlaid TapeStation electropherogram intensity profiles (${seriesMeta.length} trace(s), ${xValues.length} size points).`,
+    description: `Overlaid TapeStation electropherogram intensity profiles (${nonEmptyTraces.length} trace(s), ${xValues.length} size points).`,
     now,
   });
   ws.tables.push(traceTable);
@@ -1104,7 +1120,7 @@ function buildTraceWorkspace(
     actor: 'importer',
     action: 'import_instrument',
     targetId: tableId,
-    summary: `Imported TapeStation electropherogram CSV (${seriesMeta.length} traces, ${xValues.length} Size [${sizeUnit}] points)`,
+    summary: `Imported TapeStation electropherogram CSV (${nonEmptyTraces.length} traces, ${xValues.length} Size [${sizeUnit}] points)`,
   });
 
   const evalRes = evaluateWorkspace(ws, { now });
@@ -1115,12 +1131,12 @@ function buildTraceWorkspace(
     displayName: 'TapeStation CSV/XML',
     category: 'nucleic_acid_qc',
     recipeLabel: `TapeStation Electropherogram · Size (${sizeUnit}) vs FU`,
-    summary: `Parsed ${seriesMeta.length} electropherogram trace(s) across ${xValues.length} fragment size points (${sizeUnit}).`,
+    summary: `Parsed ${nonEmptyTraces.length} electropherogram trace(s) across ${xValues.length} fragment size points (${sizeUnit}).`,
     workspace: ws,
     primaryTableId: tableId,
     primaryPlotId: plotId,
     autoExcludedCount: 0,
-    warnings: [],
+    warnings,
   };
 }
 

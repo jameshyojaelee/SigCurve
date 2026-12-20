@@ -16,7 +16,10 @@
 
 import {
   countActiveExclusions,
+  getEffectiveCellValue,
   getEffectiveNumericValues,
+  getSummarySubcolumnLayout,
+  isSummarySubcolumnFormat,
   type AnalysisNode,
   type AnalysisResult,
   type AssumptionsAnalysisResult,
@@ -52,25 +55,72 @@ function getGroupSampleSizes(table: DataTable): number[] {
       return table.columns.map((c) => getEffectiveNumericValues(table, c.id, 0).length);
     case 'grouped': {
       const counts: number[] = [];
+      const isSummary = isSummarySubcolumnFormat(table);
+      const nRows = Math.max(
+        table.rowLabels.length,
+        ...table.groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
+      );
       for (const g of table.groups) {
-        let total = 0;
-        for (let sub = 0; sub < g.subcolumns.length; sub++) {
-          total += getEffectiveNumericValues(table, g.id, sub).length;
+        if (isSummary) {
+          const layout = getSummarySubcolumnLayout(table.subcolumnFormat, g.subcolumns.length);
+          for (let r = 0; r < nRows; r++) {
+            const meanVal = getEffectiveCellValue(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
+            const rawN =
+              g.subcolumns.length > layout.nIndex
+                ? getEffectiveCellValue(table, { columnId: g.id, subcolumnIndex: layout.nIndex, rowIndex: r })
+                : null;
+            if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) continue;
+            counts.push(typeof rawN === 'number' && rawN > 0 ? rawN : 1);
+          }
+        } else {
+          for (let r = 0; r < nRows; r++) {
+            let cellN = 0;
+            for (let sub = 0; sub < g.subcolumns.length; sub++) {
+              const v = getEffectiveCellValue(table, { columnId: g.id, subcolumnIndex: sub, rowIndex: r });
+              if (typeof v === 'number' && Number.isFinite(v)) cellN++;
+            }
+            if (cellN > 0) counts.push(cellN);
+          }
         }
-        counts.push(total);
       }
       return counts;
     }
     case 'nested':
       return table.groups.map((g) => g.replicates.length);
-    case 'xy':
-      return table.series.map((s) => {
-        let total = 0;
-        for (let sub = 0; sub < s.subcolumns.length; sub++) {
-          total += getEffectiveNumericValues(table, s.id, sub).length;
+    case 'xy': {
+      const counts: number[] = [];
+      const isSummary = isSummarySubcolumnFormat(table);
+      for (const s of table.series) {
+        if (isSummary) {
+          const layout = getSummarySubcolumnLayout(table.subcolumnFormat, s.subcolumns.length);
+          for (let r = 0; r < table.xValues.length; r++) {
+            const xVal = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+            if (typeof xVal !== 'number' || !Number.isFinite(xVal)) continue;
+            const meanVal = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
+            const rawN =
+              s.subcolumns.length > layout.nIndex
+                ? getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: layout.nIndex, rowIndex: r })
+                : null;
+            if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) continue;
+            counts.push(typeof rawN === 'number' && rawN > 0 ? rawN : 1);
+          }
+        } else {
+          let total = 0;
+          for (let r = 0; r < table.xValues.length; r++) {
+            const xVal = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+            if (typeof xVal !== 'number' || !Number.isFinite(xVal)) continue;
+            for (let sub = 0; sub < s.subcolumns.length; sub++) {
+              const v = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sub, rowIndex: r });
+              if (typeof v === 'number' && Number.isFinite(v)) total++;
+            }
+          }
+          counts.push(total);
         }
-        return total;
-      });
+      }
+      return counts;
+    }
     default:
       return [];
   }
@@ -201,12 +251,12 @@ function extractInlineGroupArrays(
           values: getEffectiveNumericValues(table, c.id, 0),
         }));
     case 'grouped':
+      if (isSummarySubcolumnFormat(table)) return [];
       return table.groups
         .filter((g) => !filter || filter.has(g.id))
         .map((g) => {
           const vals: number[] = [];
-          const maxSub = table.subcolumnFormat === 'replicates' ? g.subcolumns.length : Math.min(1, g.subcolumns.length);
-          for (let sub = 0; sub < maxSub; sub++) {
+          for (let sub = 0; sub < g.subcolumns.length; sub++) {
             vals.push(...getEffectiveNumericValues(table, g.id, sub));
           }
           return { groupId: g.id, groupName: g.name, values: vals };

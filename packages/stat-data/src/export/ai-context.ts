@@ -452,19 +452,20 @@ export function buildAiSubscriptionContextPack(
   workspace: SigCurveWorkspace,
   options: AiContextPackOptions = {},
 ): AiSubscriptionContextPack {
-  const expSummary = extractWorkspaceExperimentSummary(workspace);
+  const hasExplicitSelection = Boolean(options.plotId || options.tableId);
+  const expSummary = extractWorkspaceExperimentSummary(workspace, {
+    plotId: options.plotId,
+    tableId: options.tableId,
+  });
   const ws = expSummary.evaluatedWorkspace;
   const audit = auditStudyIntegrity(ws);
 
-  const activePlot =
-    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ?? ws.plots[0];
-  const activeTable =
-    (options.tableId ? ws.tables.find((t) => t.id === options.tableId) : undefined) ??
-    (activePlot
-      ? expSummary.resolvedTables[activePlot.sourceId] ??
-        ws.tables.find((t) => t.id === activePlot.sourceId)
-      : undefined) ??
-    ws.tables[0];
+  const activePlot = hasExplicitSelection
+    ? expSummary.selectedPlot
+    : (expSummary.selectedPlot ?? ws.plots[0]);
+  const activeTable = hasExplicitSelection
+    ? expSummary.selectedTable
+    : (expSummary.selectedTable ?? ws.tables[0]);
 
   const tablesSummary = ws.tables.map((t) => ({
     id: t.id,
@@ -967,6 +968,9 @@ export function applyAiPatchToWorkspace(
       }
 
       case 'run_fit': {
+        if (action.tableId && !next.tables.some((t) => t.id === action.tableId)) {
+          throw new Error(`Cannot run_fit: table "${action.tableId}" not found`);
+        }
         const targetTable =
           (action.tableId ? next.tables.find((t) => t.id === action.tableId) : undefined) ??
           next.tables.find((t) => t.kind === 'xy') ??
@@ -1002,7 +1006,11 @@ export function applyAiPatchToWorkspace(
             },
           };
         } else {
-          analysisId = `an-ai-fit-${action.equationId}`;
+          analysisId = `an-ai-fit-${targetTable.id}-${action.equationId}`;
+          let suffix = 2;
+          while (next.analyses.some((a) => a.id === analysisId)) {
+            analysisId = `an-ai-fit-${targetTable.id}-${action.equationId}-${suffix++}`;
+          }
           const newNode: AnalysisNode = {
             id: analysisId,
             name: `Nonlinear Fit (${action.equationId})`,

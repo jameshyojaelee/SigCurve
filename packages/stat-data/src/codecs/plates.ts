@@ -352,11 +352,17 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
       if (i >= rawLines.length) break;
 
       const headerCells = parseRfc4180(rawLines[i], delim)[0] ?? [];
-      // First cell is empty/blank corner, remaining are plate columns 1..12/24
-      const colLabels = headerCells
-        .slice(1)
-        .map((c) => c.trim())
-        .filter((c) => c.length > 0);
+      // Locate the first non-empty plate column header (handles leading blank indent columns)
+      const firstDataColIdx = headerCells.findIndex((c) => c.trim().length > 0);
+      const colDefs: Array<{ colIdx: number; label: string }> = [];
+      if (firstDataColIdx >= 0) {
+        for (let c = firstDataColIdx; c < headerCells.length; c++) {
+          const lbl = headerCells[c].trim();
+          if (lbl.length > 0) colDefs.push({ colIdx: c, label: lbl });
+        }
+      }
+      const colLabels = colDefs.map((d) => d.label);
+      const expectedRowColOffset = firstDataColIdx > 0 ? firstDataColIdx - 1 : 0;
       i++;
 
       const rowLabels: string[] = [];
@@ -367,13 +373,22 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
         const cur = rawLines[i];
         if (cur.trim() === '' || /^Read\s+\d+\s*:/i.test(cur.trim())) break;
         const cells = parseRfc4180(cur, delim)[0] ?? [];
-        const rLabel = (cells[0] ?? '').trim();
+        let rLabel = (cells[expectedRowColOffset] ?? '').trim();
+        if (!WELL_ROW_RE.test(rLabel) && expectedRowColOffset > 0) {
+          for (let rc = 0; rc < firstDataColIdx; rc++) {
+            const cand = (cells[rc] ?? '').trim();
+            if (WELL_ROW_RE.test(cand)) {
+              rLabel = cand;
+              break;
+            }
+          }
+        }
         if (!WELL_ROW_RE.test(rLabel)) break;
 
         rowLabels.push(rLabel);
         const rowVals: CellValue[] = [];
-        for (let c = 0; c < colLabels.length; c++) {
-          const rawTok = (cells[c + 1] ?? '').trim();
+        for (let c = 0; c < colDefs.length; c++) {
+          const rawTok = (cells[colDefs[c].colIdx] ?? '').trim();
           if (OVERFLOW_TOKEN_RE.test(rawTok)) {
             rowVals.push(null);
             const ov: PlateOverflowWell = {
@@ -639,10 +654,17 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
       if (i >= rawLines.length) break;
 
       const headerCells = parseRfc4180(rawLines[i], delim)[0] ?? [];
-      const colLabels = headerCells
-        .slice(1)
-        .map((c) => c.trim())
-        .filter((c) => /^\d{1,2}$/.test(c));
+      const firstNumColIdx = headerCells.findIndex((c) => /^\d{1,2}$/.test(c.trim()));
+      const colDefs: Array<{ colIdx: number; label: string }> = [];
+      if (firstNumColIdx >= 0) {
+        for (let c = firstNumColIdx; c < headerCells.length; c++) {
+          const lbl = headerCells[c].trim();
+          if (/^\d{1,2}$/.test(lbl)) colDefs.push({ colIdx: c, label: lbl });
+        }
+      }
+      const colLabels = colDefs.map((d) => d.label);
+      const expectedRowColOffset = firstNumColIdx > 0 ? firstNumColIdx - 1 : 0;
+      const lastDataColIdx = colDefs.length > 0 ? colDefs[colDefs.length - 1].colIdx : colLabels.length;
       if (colLabels.length >= 2) {
         i++;
         const readOrder: string[] = [];
@@ -668,7 +690,16 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
           }
 
           const cells = parseRfc4180(cur, delim)[0] ?? [];
-          const firstCell = (cells[0] ?? '').trim();
+          let firstCell = (cells[expectedRowColOffset] ?? '').trim();
+          if (!WELL_ROW_RE.test(firstCell) && firstCell === '' && expectedRowColOffset > 0) {
+            for (let rc = 0; rc < firstNumColIdx; rc++) {
+              const cand = (cells[rc] ?? '').trim();
+              if (cand !== '') {
+                firstCell = cand;
+                break;
+              }
+            }
+          }
           if (WELL_ROW_RE.test(firstCell)) {
             currentRowLabel = firstCell;
           } else if (firstCell !== '') {
@@ -680,12 +711,11 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
             continue;
           }
 
-          const labelCell = (cells[colLabels.length + 1] ?? '').trim();
+          const labelCell = (cells[lastDataColIdx + 1] ?? '').trim();
           const readName = labelCell || `Results Read ${reads.length + 1}`;
           // Check that this row actually carries at least one numeric or overflow token
-          const dataSlice = cells.slice(1, 1 + colLabels.length);
-          const hasAnySignal = dataSlice.some((tok) => {
-            const t = tok.trim();
+          const hasAnySignal = colDefs.some((d) => {
+            const t = (cells[d.colIdx] ?? '').trim();
             return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, decimalSep) !== null;
           });
           if (!hasAnySignal) {
@@ -702,8 +732,8 @@ export function parseBiotekGen5(text: string, options: { now?: string } = {}): P
 
           bucket.rowLabels.push(currentRowLabel);
           const rowVals: CellValue[] = [];
-          for (let c = 0; c < colLabels.length; c++) {
-            const rawTok = (cells[c + 1] ?? '').trim();
+          for (let c = 0; c < colDefs.length; c++) {
+            const rawTok = (cells[colDefs[c].colIdx] ?? '').trim();
             if (OVERFLOW_TOKEN_RE.test(rawTok)) {
               rowVals.push(null);
               const ov: PlateOverflowWell = {
@@ -921,23 +951,78 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
         continue;
       }
 
-      // PlateFormat: `\tTemperature(°C)\t1\t2\t3...` (or multi-wavelength `\t1\t2\t3\t\t1\t2\t3`)
+      // PlateFormat: `\tTemperature(°C)\t1\t2\t3...` (or dual/multi-wavelength `\t1\t2\t3\t\t1\t2\t3`)
       const isKinetic = plateMeta.some((tok) => /^Kinetic$/i.test(tok.trim()));
       const dataColStart = firstNumColIdx >= 0 ? firstNumColIdx : 1;
-      const colDefs: Array<{ colIdx: number; label: string; rawLabel: string }> = [];
-      const colLabelCounts = new Map<string, number>();
+
+      // Partition header columns into contiguous segments separated by empty tab columns
+      const rawSegments: Array<Array<{ colIdx: number; rawLabel: string }>> = [];
+      let curSeg: Array<{ colIdx: number; rawLabel: string }> = [];
       for (let c = dataColStart; c < hdrCols.length; c++) {
         const rawLbl = hdrCols[c].trim();
-        if (!rawLbl) continue;
-        const count = (colLabelCounts.get(rawLbl) ?? 0) + 1;
-        colLabelCounts.set(rawLbl, count);
-        colDefs.push({
-          colIdx: c,
-          rawLabel: rawLbl,
-          label: count === 1 ? rawLbl : `${rawLbl} (${count})`,
+        if (!rawLbl) {
+          if (curSeg.length > 0) {
+            rawSegments.push(curSeg);
+            curSeg = [];
+          }
+          continue;
+        }
+        curSeg.push({ colIdx: c, rawLabel: rawLbl });
+      }
+      if (curSeg.length > 0) rawSegments.push(curSeg);
+
+      const shouldSplitMultiWl =
+        rawSegments.length > 1 &&
+        wavelengths.length >= rawSegments.length &&
+        new Set(wavelengths.slice(0, rawSegments.length)).size === rawSegments.length;
+
+      const segmentDefs: Array<{
+        colDefs: Array<{ colIdx: number; label: string; rawLabel: string }>;
+        colLabels: string[];
+        wavelength?: string;
+      }> = [];
+
+      if (shouldSplitMultiWl) {
+        for (let s = 0; s < rawSegments.length; s++) {
+          const seg = rawSegments[s];
+          const segCounts = new Map<string, number>();
+          const segCols = seg.map((item) => {
+            const cnt = (segCounts.get(item.rawLabel) ?? 0) + 1;
+            segCounts.set(item.rawLabel, cnt);
+            return {
+              colIdx: item.colIdx,
+              rawLabel: item.rawLabel,
+              label: cnt === 1 ? item.rawLabel : `${item.rawLabel} (${cnt})`,
+            };
+          });
+          segmentDefs.push({
+            colDefs: segCols,
+            colLabels: segCols.map((d) => d.label),
+            wavelength: wavelengths[s] ?? wavelength,
+          });
+        }
+      } else {
+        const colDefs: Array<{ colIdx: number; label: string; rawLabel: string }> = [];
+        const colLabelCounts = new Map<string, number>();
+        for (const seg of rawSegments) {
+          for (const item of seg) {
+            const count = (colLabelCounts.get(item.rawLabel) ?? 0) + 1;
+            colLabelCounts.set(item.rawLabel, count);
+            colDefs.push({
+              colIdx: item.colIdx,
+              rawLabel: item.rawLabel,
+              label: count === 1 ? item.rawLabel : `${item.rawLabel} (${count})`,
+            });
+          }
+        }
+        segmentDefs.push({
+          colDefs,
+          colLabels: colDefs.map((d) => d.label),
+          wavelength,
         });
       }
-      const colLabels = colDefs.map((d) => d.label);
+
+      const allColDefs = segmentDefs.flatMap((s) => s.colDefs);
       i++;
 
       const isBlockBoundaryLine = (trimmedLine: string): boolean =>
@@ -949,7 +1034,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
         /^Reduced\b/i.test(trimmedLine);
 
       const isRepeatedColHeaderLine = (cells: readonly string[]): boolean => {
-        if (colDefs.length < 2) return false;
+        if (allColDefs.length < 2) return false;
         const nonEmptyAfterStart = cells
           .slice(dataColStart)
           .map((c) => c.trim())
@@ -957,7 +1042,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
         if (nonEmptyAfterStart.length < 2) return false;
         // Must be integer column indices matching the leading column header sequence (e.g. `1 2 ... 12`)
         const matchesHeaderSeq = nonEmptyAfterStart.every(
-          (tok, idx) => idx < colDefs.length && /^\d{1,2}$/.test(tok) && tok === colDefs[idx].rawLabel,
+          (tok, idx) => idx < allColDefs.length && /^\d{1,2}$/.test(tok) && tok === allColDefs[idx].rawLabel,
         );
         if (!matchesHeaderSeq) return false;
         // Ensure prefix columns before dataColStart don't look like a kinetic timestamp
@@ -983,29 +1068,39 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
 
       const SOFTMAX_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?$/;
       let rowLabels: string[] = [];
-      let matrix: CellValue[][] = [];
-      let overflowWells: PlateOverflowWell[] = [];
+      let segMatrices: CellValue[][][] = segmentDefs.map(() => []);
+      let segOverflows: PlateOverflowWell[][] = segmentDefs.map(() => []);
       let rowNum = 0;
       let currentReadName = plateName;
 
       const flushCurrentPlateRead = (): void => {
         if (rowLabels.length === 0) return;
-        if (overflowWells.length > 0) {
-          warnings.push(
-            `${currentReadName}: detected ${overflowWells.length} overflow well(s): ${overflowWells.map((w) => w.well).join(', ')}`,
-          );
+        for (let s = 0; s < segmentDefs.length; s++) {
+          const seg = segmentDefs[s];
+          const segReadName =
+            segmentDefs.length > 1
+              ? seg.wavelength
+                ? `${currentReadName} (${seg.wavelength})`
+                : `${currentReadName} #${s + 1}`
+              : currentReadName;
+          const ovs = segOverflows[s];
+          if (ovs.length > 0) {
+            warnings.push(
+              `${segReadName}: detected ${ovs.length} overflow well(s): ${ovs.map((w) => w.well).join(', ')}`,
+            );
+          }
+          reads.push({
+            name: segReadName,
+            wavelength: seg.wavelength,
+            rowLabels: [...rowLabels],
+            colLabels: seg.colLabels,
+            matrix: segMatrices[s],
+            overflowWells: ovs,
+          });
         }
-        reads.push({
-          name: currentReadName,
-          wavelength,
-          rowLabels,
-          colLabels,
-          matrix,
-          overflowWells,
-        });
         rowLabels = [];
-        matrix = [];
-        overflowWells = [];
+        segMatrices = segmentDefs.map(() => []);
+        segOverflows = segmentDefs.map(() => []);
         rowNum = 0;
       };
 
@@ -1060,7 +1155,7 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
         }
 
         // Stop cleanly if a non-data trailer row contains zero numeric or overflow tokens
-        const hasSignal = colDefs.some((d) => {
+        const hasSignal = allColDefs.some((d) => {
           const t = (cells[d.colIdx] ?? '').trim();
           return OVERFLOW_TOKEN_RE.test(t) || parseLocaleNumber(t, decimalSep) !== null;
         });
@@ -1077,25 +1172,34 @@ export function parseSoftMaxPro(text: string, options: { now?: string } = {}): P
 
         const rLabel = String.fromCharCode(65 + rowNum); // A, B, C...
         rowLabels.push(rLabel);
-        const rowVals: CellValue[] = [];
-        for (let c = 0; c < colDefs.length; c++) {
-          const rawTok = (cells[colDefs[c].colIdx] ?? '').trim();
-          if (OVERFLOW_TOKEN_RE.test(rawTok)) {
-            rowVals.push(null);
-            const ov: PlateOverflowWell = {
-              readName: currentReadName,
-              well: `${rLabel}${colLabels[c]}`,
-              rowLabel: rLabel,
-              colLabel: colLabels[c],
-              rawToken: rawTok,
-            };
-            overflowWells.push(ov);
-            allOverflows.push(ov);
-          } else {
-            rowVals.push(parseLocaleNumber(rawTok, decimalSep));
+        for (let s = 0; s < segmentDefs.length; s++) {
+          const seg = segmentDefs[s];
+          const segReadName =
+            segmentDefs.length > 1
+              ? seg.wavelength
+                ? `${currentReadName} (${seg.wavelength})`
+                : `${currentReadName} #${s + 1}`
+              : currentReadName;
+          const rowVals: CellValue[] = [];
+          for (let c = 0; c < seg.colDefs.length; c++) {
+            const rawTok = (cells[seg.colDefs[c].colIdx] ?? '').trim();
+            if (OVERFLOW_TOKEN_RE.test(rawTok)) {
+              rowVals.push(null);
+              const ov: PlateOverflowWell = {
+                readName: segReadName,
+                well: `${rLabel}${seg.colLabels[c]}`,
+                rowLabel: rLabel,
+                colLabel: seg.colLabels[c],
+                rawToken: rawTok,
+              };
+              segOverflows[s].push(ov);
+              allOverflows.push(ov);
+            } else {
+              rowVals.push(parseLocaleNumber(rawTok, decimalSep));
+            }
           }
+          segMatrices[s].push(rowVals);
         }
-        matrix.push(rowVals);
         rowNum++;
         i++;
       }
@@ -1209,37 +1313,103 @@ export function parseTecanMagellan(text: string, options: { now?: string } = {})
       continue;
     }
 
-    // Kinetic cycle block (`Cycle Nr.` / `Time [s]`)
-    if (/^Cycle\s+Nr/i.test(firstCell) || /^Time\s*\[/i.test(firstCell)) {
+    // Kinetic cycle block (`Cycle Nr.` / `Time [s]` / `Time (min)`)
+    if (/^Cycle\s+Nr/i.test(firstCell) || /^Time\s*[\[(]/i.test(firstCell)) {
       const header = cells.map((c) => c.trim());
+      let timeColIdx = /^Time\b/i.test(firstCell) ? 0 : -1;
+      let timeUnit: 's' | 'min' | 'h' = 's';
+      if (timeColIdx === 0) {
+        if (/[\[(]\s*min(?:s|utes?)?\s*[\])]/i.test(firstCell)) timeUnit = 'min';
+        else if (/[\[(]\s*(?:h|hr|hrs|hours?)\s*[\])]/i.test(firstCell)) timeUnit = 'h';
+      }
+      const wellCols: Array<{ colIdx: number; label: string }> = [];
+      for (let c = 1; c < header.length; c++) {
+        const h = header[c];
+        if (!h) continue;
+        if (/^Time\b/i.test(h)) {
+          timeColIdx = c;
+          if (/[\[(]\s*min(?:s|utes?)?\s*[\])]/i.test(h)) timeUnit = 'min';
+          else if (/[\[(]\s*(?:h|hr|hrs|hours?)\s*[\])]/i.test(h)) timeUnit = 'h';
+          continue;
+        }
+        if (/^Temp/i.test(h)) continue;
+        wellCols.push({ colIdx: c, label: h });
+      }
+      const xIdx = timeColIdx >= 0 ? timeColIdx : 0;
+      const readName = 'Tecan Kinetic Read';
       i++;
-      const xValues: CellValue[] = [];
-      const seriesMap = header.slice(1).map((h, idx) => ({
-        id: `well-${h.replace(/[^a-zA-Z0-9_-]/g, '_') || idx}`,
-        name: h || `Well ${idx + 1}`,
+      const rawX: number[] = [];
+      const seriesMap = wellCols.map((wc, idx) => ({
+        id: `well-${wc.label.replace(/[^a-zA-Z0-9_-]/g, '_') || idx}`,
+        name: wc.label || `Well ${idx + 1}`,
+        colIdx: wc.colIdx,
         subcolumns: [[]] as CellValue[][],
       }));
+      const exclusions: CellExclusion[] = [];
+      const kineticOverflows: PlateOverflowWell[] = [];
+      let exCounter = 0;
+
       while (i < rawLines.length && rawLines[i].trim() !== '') {
         const rCells = parseRfc4180(rawLines[i], delim)[0] ?? [];
-        const xVal = parseLocaleNumber(rCells[0], decimalSep);
+        const xVal = parseLocaleNumber(rCells[xIdx], decimalSep);
         if (xVal === null) break;
-        xValues.push(xVal);
+        const rowIdx = rawX.length;
+        rawX.push(xVal);
         for (let s = 0; s < seriesMap.length; s++) {
-          seriesMap[s].subcolumns[0].push(parseLocaleNumber(rCells[s + 1], decimalSep));
+          const rawTok = (rCells[seriesMap[s].colIdx] ?? '').trim();
+          if (OVERFLOW_TOKEN_RE.test(rawTok)) {
+            seriesMap[s].subcolumns[0].push(null);
+            const wm = WELL_COORD_RE.exec(seriesMap[s].name);
+            const ov: PlateOverflowWell = {
+              readName,
+              well: seriesMap[s].name,
+              rowLabel: wm ? wm[1].toUpperCase() : seriesMap[s].name,
+              colLabel: wm ? String(Number.parseInt(wm[2], 10)) : String(s + 1),
+              rawToken: rawTok,
+            };
+            kineticOverflows.push(ov);
+            allOverflows.push(ov);
+            exCounter++;
+            exclusions.push({
+              id: `tecan-kin-ovr-${tables.length + 1}-${exCounter}`,
+              cellRef: { columnId: seriesMap[s].id, subcolumnIndex: 0, rowIndex: rowIdx },
+              active: true,
+              source: 'manual',
+              ruleDetail: `${readName} ${ov.well}: ${rawTok}`,
+              reason: `Detector saturation (${rawTok}) flagged automatically in well ${ov.well}`,
+              timestamp: now,
+            });
+          } else {
+            seriesMap[s].subcolumns[0].push(parseLocaleNumber(rawTok, decimalSep));
+          }
         }
         i++;
       }
+
+      if (kineticOverflows.length > 0) {
+        warnings.push(
+          `${readName}: detected ${kineticOverflows.length} overflow reading(s): ${kineticOverflows.map((w) => w.well).join(', ')}`,
+        );
+      }
+
+      const maxX = rawX.length > 0 ? Math.max(...rawX) : 0;
+      let xTitle = timeColIdx >= 0 ? header[timeColIdx] : header[0];
+      const xValues: CellValue[] =
+        timeColIdx >= 0 && timeUnit === 's' && maxX >= 3600
+          ? ((xTitle = 'Time (h)'), rawX.map((v) => v / 3600))
+          : rawX;
+
       const xy: XYTable = {
         id: `tecan-kinetic-${tables.length + 1}`,
-        name: 'Tecan Kinetic Read',
+        name: readName,
         kind: 'xy',
-        xTitle: header[0],
+        xTitle,
         xFormat: 'numbers',
         xValues,
         subcolumnFormat: 'replicates',
         subcolumnCount: 1,
-        series: seriesMap,
-        exclusions: [],
+        series: seriesMap.map(({ id, name, subcolumns }) => ({ id, name, subcolumns })),
+        exclusions,
       };
       tables.push(xy);
       continue;
@@ -1332,11 +1502,16 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
       const row = parseRfc4180(rawLine, sectionDelim)[0] ?? [];
       const wellIdx = findColIdx(sectionHeaders, [/^Well$/i]);
       const posIdx = findColIdx(sectionHeaders, [/^Well Position$/i, /^Well$/i]);
+      const omitIdx = findColIdx(sectionHeaders, [/^Omit$/i]);
       const sampleIdx = findColIdx(sectionHeaders, [/^Sample Name$/i, /^Sample$/i]);
       const targetIdx = findColIdx(sectionHeaders, [/^Target Name$/i, /^Target$/i, /^Detector$/i]);
       const taskIdx = findColIdx(sectionHeaders, [/^Task$/i]);
       const repIdx = findColIdx(sectionHeaders, [/^Reporter$/i]);
-      const ctIdx = findColIdx(sectionHeaders, [/^C[rR]?[tTqQ]$/i, /^C[rR]?[tTqQ]\s*Value$/i]);
+      // Match Latin Ct/Cq/Crt as well as ABI Cyrillic Cт/CТ (C\u0442/C\u0422) and Greek Cτ/CΤ
+      const ctIdx = findColIdx(sectionHeaders, [
+        /^C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]$/i,
+        /^C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]\s*Value$/i,
+      ]);
 
       const well = wellIdx >= 0 ? (row[wellIdx] ?? '').trim() : '';
       const wellPosition = posIdx >= 0 ? (row[posIdx] ?? '').trim() : well;
@@ -1346,9 +1521,14 @@ export function parseQuantStudioQpcr(text: string): ParsedQuantStudioQpcr {
 
       const task = taskIdx >= 0 ? (row[taskIdx] ?? '').trim() : 'UNKNOWN';
       const reporter = repIdx >= 0 ? (row[repIdx] ?? '').trim() : undefined;
+      const omitStr = omitIdx >= 0 ? (row[omitIdx] ?? '').trim().toLowerCase() : '';
+      const isOmitted = omitStr === 'true' || omitStr === '1' || omitStr === 'yes';
       const rawCt = ctIdx >= 0 ? (row[ctIdx] ?? '').trim() : '';
-      const undetermined = /^undetermined$/i.test(rawCt) || rawCt === '';
-      const ct = undetermined ? null : parseLocaleNumber(rawCt, sectionDecSep);
+      const ct =
+        isOmitted || /^undetermined$/i.test(rawCt) || rawCt === ''
+          ? null
+          : parseLocaleNumber(rawCt, sectionDecSep);
+      const undetermined = ct === null;
 
       if (undetermined && wellPosition) undeterminedWells.push(wellPosition);
       if (sampleName) samplesSet.add(sampleName);
@@ -1728,10 +1908,10 @@ function findQuantStudioResultsSheet(
 
       const hasSample = trimmed.some((h) => /^Sample(?:\s*Name)?$/i.test(h));
       const hasTarget = trimmed.some((h) => /^Target(?:\s*Name)?$/i.test(h));
-      const hasCt = trimmed.some((h) => /^C[rR]?[tTqQ](?:\s*Value)?$/i.test(h));
+      const hasCt = trimmed.some((h) => /^C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4](?:\s*Value)?$/i.test(h));
       const hasWell = trimmed.some((h) => /^Well(?:\s*Position)?$/i.test(h));
       const hasQpcrCompanion = trimmed.some((h) =>
-        /^(?:Task|Reporter|Quencher|Quantity|C[rR]?[tTqQ]\s*(?:Mean|SD|Threshold)|Omit|Amp\s*Status)$/i.test(h),
+        /^(?:Task|Reporter|Quencher|Quantity|C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]\s*(?:Mean|SD|Threshold)|Omit|Amp\s*Status)$/i.test(h),
       );
       const hasAuxSheet = knownSheetNames.some((n) =>
         /^(?:amplification\s+data|sample\s+setup|multicomponent\s+data)$/i.test(n.trim()),
@@ -1814,7 +1994,10 @@ export function parseQuantStudioXlsx(bytes: Uint8Array): ParsedQuantStudioQpcr {
   const targetIdx = findColIdx([/^Target\s*Name$/i, /^Target$/i, /^Detector$/i]);
   const taskIdx = findColIdx([/^Task$/i]);
   const repIdx = findColIdx([/^Reporter$/i]);
-  const ctIdx = findColIdx([/^C[rR]?[tTqQ]$/i, /^C[rR]?[tTqQ]\s*Value$/i]);
+  const ctIdx = findColIdx([
+    /^C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]$/i,
+    /^C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]\s*Value$/i,
+  ]);
 
   const results: QuantStudioWellResult[] = [];
   const samplesSet = new Set<string>();
@@ -1907,7 +2090,7 @@ export function detectTecanXlsx(bytes: Uint8Array, filename?: string): XlsxInstr
         if (row[0] === '<>' && /^\d+$/.test(row[1] ?? '')) {
           hasCornerGrid = true;
         }
-        if (/^Cycle\s+Nr\.?$/i.test(row[0] ?? '') && row.some((c) => /^Time\s*\[/i.test(c) || WELL_COORD_RE.test(c))) {
+        if (/^Cycle\s+Nr\.?$/i.test(row[0] ?? '') && row.some((c) => /^Time\s*[\[(]/i.test(c) || WELL_COORD_RE.test(c))) {
           hasCycleTable = true;
         }
         if (row.some((c) => /^Well\s*positions?$/i.test(c))) {
@@ -2043,7 +2226,7 @@ export function parseTecanXlsx(
     }
     if (handledSheet) continue;
 
-    // Mode 2: i-control Kinetic Cycle Table (`Cycle Nr.` + `Time [s]` + `A1..H12`)
+    // Mode 2: i-control Kinetic Cycle Table (`Cycle Nr.` + `Time [s]`/`Time (min)` + `A1..H12`)
     for (let r = 0; r < Math.min(rows.length, 60); r++) {
       const hdr = (rows[r] ?? []).map(cellToTrimmedString);
       if (!/^Cycle\s+Nr\.?$/i.test(hdr[0] ?? '')) continue;
@@ -2055,8 +2238,8 @@ export function parseTecanXlsx(
         if (!h) continue;
         if (/^Time\b/i.test(h)) {
           timeColIdx = c;
-          if (/\[min\]/i.test(h)) timeUnit = 'min';
-          else if (/\[h/i.test(h)) timeUnit = 'h';
+          if (/[\[(]\s*min(?:s|utes?)?\s*[\])]/i.test(h)) timeUnit = 'min';
+          else if (/[\[(]\s*(?:h|hr|hrs|hours?)\s*[\])]/i.test(h)) timeUnit = 'h';
           continue;
         }
         if (/^Temp/i.test(h)) continue;
@@ -2067,6 +2250,10 @@ export function parseTecanXlsx(
       const xIdx = timeColIdx >= 0 ? timeColIdx : 0;
       const rawX: number[] = [];
       const colData: CellValue[][] = wellCols.map(() => []);
+      const kineticOverflowCells: Array<{ wellIdx: number; rowIdx: number; well: PlateOverflowWell }> = [];
+      const readName = sheetWavelength
+        ? `Tecan Kinetic (${sheetWavelength})`
+        : `Tecan Kinetic — ${sheet.name}`;
 
       for (let dr = r + 1; dr < rows.length; dr++) {
         const row = rows[dr] ?? [];
@@ -2075,9 +2262,26 @@ export function parseTecanXlsx(
           if (rawX.length > 0) break;
           continue;
         }
+        const rowIdx = rawX.length;
         rawX.push(xv);
         for (let w = 0; w < wellCols.length; w++) {
-          colData[w].push(cellToNumber(row[wellCols[w].colIdx]));
+          const cell = row[wellCols[w].colIdx];
+          const rawTok = cellToTrimmedString(cell);
+          if (OVERFLOW_TOKEN_RE.test(rawTok)) {
+            colData[w].push(null);
+            const wm = WELL_COORD_RE.exec(wellCols[w].label);
+            const ov: PlateOverflowWell = {
+              readName,
+              well: wellCols[w].label,
+              rowLabel: wm ? wm[1].toUpperCase() : wellCols[w].label,
+              colLabel: wm ? String(Number.parseInt(wm[2], 10)) : String(w + 1),
+              rawToken: rawTok,
+            };
+            kineticOverflowCells.push({ wellIdx: w, rowIdx, well: ov });
+            allOverflows.push(ov);
+          } else {
+            colData[w].push(cellToNumber(cell));
+          }
         }
       }
 
@@ -2091,9 +2295,9 @@ export function parseTecanXlsx(
           ? ((xTitle = 'Time (h)'), rawX.map((v) => v / 3600))
           : rawX;
 
-      // Filter out completely empty well columns
+      // Filter out completely empty well columns (retaining wells with finite values)
       const activeWells = wellCols
-        .map((wc, idx) => ({ ...wc, values: colData[idx] }))
+        .map((wc, idx) => ({ ...wc, origIdx: idx, values: colData[idx] }))
         .filter((w) => w.values.some((v) => v !== null));
       if (activeWells.length === 0) continue;
 
@@ -2102,41 +2306,89 @@ export function parseTecanXlsx(
       const allWellCoords = activeWells.every((w) => WELL_COORD_RE.test(w.label));
       let series: XYTable['series'];
       let subcolumnCount = 1;
+      const exclusions: CellExclusion[] = [];
+      let exCounter = 0;
 
       if (activeWells.length > 12 && allWellCoords) {
-        const rowBuckets = new Map<string, Array<{ label: string; values: CellValue[] }>>();
+        const rowBuckets = new Map<string, Array<{ origIdx: number; label: string; values: CellValue[] }>>();
         for (const w of activeWells) {
           const rowLetter = WELL_COORD_RE.exec(w.label)![1].toUpperCase();
           const list = rowBuckets.get(rowLetter) ?? [];
-          list.push({ label: w.label, values: w.values });
+          list.push({ origIdx: w.origIdx, label: w.label, values: w.values });
           rowBuckets.set(rowLetter, list);
         }
         const sortedRowKeys = [...rowBuckets.keys()].sort();
         subcolumnCount = Math.max(1, ...sortedRowKeys.map((k) => rowBuckets.get(k)!.length));
+        const wellToSeriesSub = new Map<number, { seriesId: string; subIdx: number }>();
         series = sortedRowKeys.map((rowLetter) => {
+          const sid = `row-${rowLetter.toLowerCase()}`;
           const members = rowBuckets.get(rowLetter)!;
+          members.forEach((m, sIdx) => wellToSeriesSub.set(m.origIdx, { seriesId: sid, subIdx: sIdx }));
           const subcolumns: CellValue[][] = Array.from({ length: subcolumnCount }, (_, sIdx) =>
             members[sIdx] ? members[sIdx].values : Array.from({ length: xValues.length }, () => null),
           );
           return {
-            id: `row-${rowLetter.toLowerCase()}`,
+            id: sid,
             name: `Row ${rowLetter}`,
             subcolumns,
           };
         });
+        for (const ovEntry of kineticOverflowCells) {
+          const mapped = wellToSeriesSub.get(ovEntry.wellIdx);
+          if (mapped) {
+            exCounter++;
+            exclusions.push({
+              id: `tecan-xlsx-kin-ovr-${tables.length + 1}-${exCounter}`,
+              cellRef: {
+                columnId: mapped.seriesId,
+                subcolumnIndex: mapped.subIdx,
+                rowIndex: ovEntry.rowIdx,
+              },
+              active: true,
+              source: 'manual',
+              ruleDetail: `${ovEntry.well.readName} ${ovEntry.well.well}: ${ovEntry.well.rawToken}`,
+              reason: `Detector saturation (${ovEntry.well.rawToken}) flagged automatically in well ${ovEntry.well.well}`,
+              timestamp: now,
+            });
+          }
+        }
       } else {
-        series = activeWells.map((w, idx) => ({
-          id: `well-${w.label.replace(/[^a-zA-Z0-9_-]/g, '_') || idx}`,
-          name: w.label,
-          subcolumns: [w.values],
-        }));
+        const wellToSeriesId = new Map<number, string>();
+        series = activeWells.map((w, idx) => {
+          const sid = `well-${w.label.replace(/[^a-zA-Z0-9_-]/g, '_') || idx}`;
+          wellToSeriesId.set(w.origIdx, sid);
+          return {
+            id: sid,
+            name: w.label,
+            subcolumns: [w.values],
+          };
+        });
+        for (const ovEntry of kineticOverflowCells) {
+          const sid = wellToSeriesId.get(ovEntry.wellIdx);
+          if (sid) {
+            exCounter++;
+            exclusions.push({
+              id: `tecan-xlsx-kin-ovr-${tables.length + 1}-${exCounter}`,
+              cellRef: { columnId: sid, subcolumnIndex: 0, rowIndex: ovEntry.rowIdx },
+              active: true,
+              source: 'manual',
+              ruleDetail: `${ovEntry.well.readName} ${ovEntry.well.well}: ${ovEntry.well.rawToken}`,
+              reason: `Detector saturation (${ovEntry.well.rawToken}) flagged automatically in well ${ovEntry.well.well}`,
+              timestamp: now,
+            });
+          }
+        }
+      }
+
+      if (kineticOverflowCells.length > 0) {
+        warnings.push(
+          `${readName}: detected ${kineticOverflowCells.length} overflow reading(s): ${kineticOverflowCells.map((o) => o.well.well).join(', ')}`,
+        );
       }
 
       const xy: XYTable = {
         id: `tecan-kinetic-${tables.length + 1}`,
-        name: sheetWavelength
-          ? `Tecan Kinetic (${sheetWavelength})`
-          : `Tecan Kinetic — ${sheet.name}`,
+        name: readName,
         kind: 'xy',
         xTitle,
         xFormat: 'numbers',
@@ -2144,7 +2396,7 @@ export function parseTecanXlsx(
         subcolumnFormat: 'replicates',
         subcolumnCount,
         series,
-        exclusions: [],
+        exclusions,
         metadata: {
           sheet: sheet.name,
           ...(sheetWavelength ? { wavelength: sheetWavelength } : {}),
@@ -2158,13 +2410,29 @@ export function parseTecanXlsx(
 
     // Mode 3: SparkControl / Magellan `<>` Plate Matrix blocks (1+ per sheet)
     let cycleInSheet = 0;
+    let skippedCyclesInSheet = 0;
     let r = 0;
     while (r < rows.length) {
       const cells = (rows[r] ?? []).map(cellToTrimmedString);
       if (cells[0] === '<>' && /^\d+$/.test(cells[1] ?? '')) {
-        cycleInSheet++;
         const colLabels = cells.slice(1).filter((c) => /^\d{1,2}$/.test(c));
         r++;
+        if (cycleInSheet >= 12) {
+          // Advance past truncated cycle matrix and count it for a clear warning
+          let hasRows = false;
+          while (r < rows.length) {
+            const rLabel = cellToTrimmedString((rows[r] ?? [])[0]);
+            if (!WELL_ROW_RE.test(rLabel)) break;
+            hasRows = true;
+            r++;
+          }
+          if (hasRows && colLabels.length > 0) {
+            skippedCyclesInSheet++;
+          }
+          continue;
+        }
+
+        cycleInSheet++;
         const rowLabels: string[] = [];
         const matrix: CellValue[][] = [];
         const overflowWells: PlateOverflowWell[] = [];
@@ -2215,12 +2483,17 @@ export function parseTecanXlsx(
           };
           reads.push(read);
           tables.push(plateReadToGroupedTable(read, `tecan-plate-${reads.length}`, now));
-          // Cap multi-cycle SparkControl matrices to first 12 reads to keep summary readable
-          if (cycleInSheet >= 12) break;
+        } else {
+          cycleInSheet--;
         }
         continue;
       }
       r++;
+    }
+    if (skippedCyclesInSheet > 0) {
+      warnings.push(
+        `Sheet "${sheet.name}": truncated ${skippedCyclesInSheet} additional SparkControl cycle(s) beyond the 12-cycle summary limit (${cycleInSheet + skippedCyclesInSheet} total cycles).`,
+      );
     }
   }
 

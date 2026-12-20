@@ -4,10 +4,8 @@ import {
   applyPlotPatch,
   auditStudyIntegrity,
   autoAnalyzeTable,
-  buildPlotScene,
   parseNaturalLanguageIntent,
   proposeFigureCritique,
-  type AnalysisResult,
   type AutoAnalyzeResult,
   type FigureCritiqueIssue,
   type IntegrityGrade,
@@ -27,7 +25,12 @@ import {
   type LocalAiCliInfo,
   type NotionProxyResponse,
 } from '../store/desktopBridge';
-import { useStudio, type ApplyAiPatchOutcome } from '../store/workspaceStore';
+import { buildResolvedPlotScene, resolvePlotLinkedResults } from '../store/plotScene';
+import {
+  resolveStudioContextTargets,
+  useStudio,
+  type ApplyAiPatchOutcome,
+} from '../store/workspaceStore';
 import { setPendingElnTarget, type ElnTabId } from './modals/NotionModal';
 import { copyToClipboard, fmtP, Icon } from './UI';
 
@@ -325,14 +328,44 @@ export function AssistantDrawer({
     [s.workspace, s.snapshot],
   );
 
-  // Target table for Auto-Analyze
+  const contextTargets = useMemo(
+    () =>
+      resolveStudioContextTargets({
+        workspace: s.workspace,
+        section: s.section,
+        activeId: s.activeId,
+        activeTable: s.activeTable,
+        activeTransform: s.activeTransform,
+        activeAnalysis: s.activeAnalysis,
+        activePlot: s.activePlot,
+        activeLayout: s.activeLayout,
+        splitView: s.splitView,
+        splitTable: s.splitTable,
+        splitPlot: s.splitPlot,
+      }),
+    [
+      s.workspace,
+      s.section,
+      s.activeId,
+      s.activeTable,
+      s.activeTransform,
+      s.activeAnalysis,
+      s.activePlot,
+      s.activeLayout,
+      s.splitView,
+      s.splitTable,
+      s.splitPlot,
+    ],
+  );
+
+  // Target table for Auto-Analyze (honors explicit selector, active section, and Split View)
   const targetTable = useMemo(() => {
     if (selectedTableId) {
       const found = s.workspace.tables.find((t) => t.id === selectedTableId);
       if (found) return found;
     }
-    return s.activeTable ?? s.workspace.tables[0];
-  }, [selectedTableId, s.activeTable, s.workspace.tables]);
+    return contextTargets.table;
+  }, [selectedTableId, contextTargets.table, s.workspace.tables]);
 
   // Reset cached auto-analyze result when switching table or workspace
   useEffect(() => {
@@ -355,24 +388,21 @@ export function AssistantDrawer({
     }
   }, [open, wsWithSnapshot]);
 
-  // Live Figure Critique on active/first plot
-  const targetPlot = s.activePlot ?? s.workspace.plots[0];
+  // Live Figure Critique on active / Split View / linked plot
+  const targetPlot = contextTargets.plot;
   const figureCritique = useMemo(() => {
     if (!open || !targetPlot) return null;
     try {
-      const tbl =
-        s.resolvedTables[targetPlot.sourceId] ??
-        s.workspace.tables.find((t) => t.id === targetPlot.sourceId);
-      if (!tbl) return null;
-      const linked: AnalysisResult[] = targetPlot.analysisIds
-        .map((id) => s.snapshot.results[id])
-        .filter((r): r is NonNullable<typeof r> => Boolean(r));
-      const scene = buildPlotScene(targetPlot, tbl, linked);
+      const linked = resolvePlotLinkedResults(targetPlot, s.workspace, s.snapshot);
+      const scene = buildResolvedPlotScene(targetPlot, s.workspace, s.snapshot, s.resolvedTables, {
+        mode: 'export',
+      });
+      if (!scene) return null;
       return proposeFigureCritique(targetPlot, scene, linked);
     } catch {
       return null;
     }
-  }, [open, targetPlot, s.resolvedTables, s.workspace.tables, s.snapshot.results]);
+  }, [open, targetPlot, s.workspace, s.resolvedTables, s.snapshot]);
 
   // Combine external agentFeed prop with local WS sync logs
   const activityFeed = useMemo<ReadonlyArray<AgentFeedEntry>>(() => {
@@ -389,9 +419,15 @@ export function AssistantDrawer({
   const subContextPack = useMemo(() => {
     if (!open || tab !== 'sub-ai') return null;
     try {
+      const packPlotId = selectedTableId
+        ? s.workspace.plots.find((p) => p.sourceId === targetTable?.id)?.id
+        : contextTargets.linkedPlot?.id;
+      const packTableId = selectedTableId
+        ? targetTable?.id
+        : (contextTargets.sourceId ?? targetTable?.id);
       return buildAiSubscriptionContextPack(wsWithSnapshot, {
-        plotId: targetPlot?.id,
-        tableId: targetTable?.id,
+        plotId: packPlotId,
+        tableId: packTableId,
         targetAssistant: subTarget,
         userGoal: subGoal.trim() || undefined,
       });
@@ -796,25 +832,50 @@ export function AssistantDrawer({
       return;
     }
 
-    let message = 'Applied safe Reviewer #2 fixes';
+    let nextWorkspace = s.workspace;
+    let totalFixes = 0;
+    const summaryParts: string[] = [];
+
+    if (safeStudyCount > 0) {
+      const outcome = applyAllSafeIntegrityFixes({
+        ...nextWorkspace,
+        computedSnapshot: s.snapshot,
+      });
+      nextWorkspace = outcome.workspace;
+      totalFixes += outcome.appliedFixIds.length;
+      if (outcome.appliedFixIds.length > 0) {
+        summaryParts.push(
+          `Integrity ${outcome.beforeScore} → ${outcome.afterScore} (${outcome.appliedFixIds.join(', ')})`,
+        );
+      }
+    }
+
+    if (figureCritique && critiqueCount > 0 && targetPlot) {
+      nextWorkspace = {
+        ...nextWorkspace,
+        plots: nextWorkspace.plots.map((p) =>
+          p.id === targetPlot.id ? figureCritique.applyCritiqueFixes(p) : p,
+        ),
+      };
+      totalFixes += critiqueCount;
+      const labels = figureCritique.issues
+        .map((issue) => issue.patchLabel)
+        .filter(Boolean)
+        .slice(0, 3);
+      summaryParts.push(
+        labels.length > 0
+          ? `Plot: ${labels.join(', ')}`
+          : `${critiqueCount} plot fix${critiqueCount === 1 ? '' : 'es'}`,
+      );
+    }
+
+    const message =
+      totalFixes > 0 && summaryParts.length > 0
+        ? `Fixed ${totalFixes} issue${totalFixes === 1 ? '' : 's'} · ${summaryParts.join(' · ')}`
+        : 'Applied safe Reviewer #2 fixes';
+
     s.commitWorkspace(
-      (prev) => {
-        let next = prev;
-        if (safeStudyCount > 0) {
-          const outcome = applyAllSafeIntegrityFixes({ ...next, computedSnapshot: s.snapshot });
-          next = outcome.workspace;
-          message = `Fixed ${outcome.appliedFixIds.length + critiqueCount} issue(s) · Integrity ${outcome.beforeScore} → ${outcome.afterScore}`;
-        }
-        if (figureCritique && critiqueCount > 0 && targetPlot) {
-          next = {
-            ...next,
-            plots: next.plots.map((p) =>
-              p.id === targetPlot.id ? figureCritique.applyCritiqueFixes(p) : p,
-            ),
-          };
-        }
-        return next;
-      },
+      () => nextWorkspace,
       {
         action: 'reviewer_fix_all_safe',
         summary: message,
@@ -835,7 +896,7 @@ export function AssistantDrawer({
       return;
     }
 
-    const activeOrFirstPlot = s.activePlot ?? s.workspace.plots[0];
+    const activeOrFirstPlot = targetPlot;
     const resolvedTableId = params.tableId ?? targetTable?.id ?? s.workspace.tables[0]?.id;
 
     switch (actionKind) {
@@ -1045,14 +1106,14 @@ export function AssistantDrawer({
         break;
       }
       case 'open_view': {
-        if (params.view === 'data' && s.workspace.tables[0]) {
-          s.setSelection('tables', s.workspace.tables[0].id);
-        } else if (params.view === 'analysis' && s.workspace.analyses[0]) {
-          s.setSelection('analyses', s.workspace.analyses[0].id);
-        } else if (params.view === 'plot' && s.workspace.plots[0]) {
-          s.setSelection('graphs', s.workspace.plots[0].id);
-        } else if (params.view === 'composer' && s.workspace.layouts[0]) {
-          s.setSelection('layouts', s.workspace.layouts[0].id);
+        if (params.view === 'data' && contextTargets.table) {
+          s.setSelection('tables', contextTargets.table.id);
+        } else if (params.view === 'analysis' && contextTargets.analysis) {
+          s.setSelection('analyses', contextTargets.analysis.id);
+        } else if (params.view === 'plot' && contextTargets.plot) {
+          s.setSelection('graphs', contextTargets.plot.id);
+        } else if (params.view === 'composer' && contextTargets.layout) {
+          s.setSelection('layouts', contextTargets.layout.id);
         }
         s.notify(`Switched to ${params.view ?? 'workspace'} view`);
         setLastExecuted(parsed.title);

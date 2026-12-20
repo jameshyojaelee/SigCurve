@@ -752,12 +752,41 @@ async fn handle_connection(
                             let raw = txt.to_string();
                             match serde_json::from_str::<serde_json::Value>(&raw) {
                                 Ok(parsed) => {
-                                    let event_type = parsed
-                                        .get("type")
+                                    // Strictly require a JSON object whose `"type"` field is a
+                                    // non-empty JSON string. Rejecting non-string `"type"` values
+                                    // (such as `["suite_handoff"]`) prevents type-confusion auth
+                                    // bypasses against downstream JS clients that coerce values.
+                                    let event_type = match parsed
+                                        .as_object()
+                                        .and_then(|obj| obj.get("type"))
                                         .and_then(|v| v.as_str())
-                                        .unwrap_or("unknown");
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(t) => t,
+                                        None => {
+                                            let err_msg = serde_json::json!({
+                                                "type": "error",
+                                                "status": "error",
+                                                "payload": {
+                                                    "message": "Invalid bridge message: missing or non-string 'type' field"
+                                                }
+                                            });
+                                            let send_res = tokio::time::timeout(
+                                                timeouts.write,
+                                                ws_sink.send(Message::Text(
+                                                    err_msg.to_string().into(),
+                                                )),
+                                            )
+                                            .await;
+                                            if !matches!(send_res, Ok(Ok(()))) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    };
 
-                                    if event_type == "suite_handoff" {
+                                    if event_type.eq_ignore_ascii_case("suite_handoff") {
                                         let provided_token =
                                             parsed.get("token").and_then(|v| v.as_str());
                                         let authorized = provided_token
@@ -1379,5 +1408,102 @@ mod tests {
             !runtime_path.exists(),
             "desktop-runtime.json must be cleaned up on shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_json_type_confusion_and_non_string_type_without_broadcasting() {
+        let focus_count = Arc::new(AtomicUsize::new(0));
+        let focus_count_cb = Arc::clone(&focus_count);
+
+        let token = generate_handoff_token();
+        let mut bridge = WsBridgeHandle::start_with_config(
+            0,
+            WsBridgeConfig {
+                max_clients: MAX_WS_CLIENTS,
+                handoff_token: token,
+                on_handoff_focus: Some(Arc::new(move || {
+                    focus_count_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+                runtime_file_path: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let url = bridge.status().url;
+        let mut webview_req = url.as_str().into_client_request().unwrap();
+        webview_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        let (mut webview_ws, _) = connect_async(webview_req).await.unwrap();
+        let (mut attacker_ws, _) = connect_async(url.as_str()).await.unwrap();
+
+        // Non-string `"type"` exploits (including array type confusion `["suite_handoff"]`)
+        // MUST be rejected with a structured error and NEVER broadcast.
+        let invalid_type_frames = [
+            r#"{"type":["suite_handoff"],"payload":{"protocol":"sigcurve-handoff-v1","handoffId":"pwn-1"}}"#,
+            r#"{"type":123,"payload":{}}"#,
+            r#"{"type":null,"payload":{}}"#,
+            r#"{"type":{"nested":"suite_handoff"},"payload":{}}"#,
+            r#"{"type":"","payload":{}}"#,
+            r#"{"type":"   ","payload":{}}"#,
+            r#"{"payload":{"missing":"type"}}"#,
+            r#"["suite_handoff"]"#,
+        ];
+
+        for frame in invalid_type_frames {
+            attacker_ws
+                .send(Message::Text(frame.into()))
+                .await
+                .unwrap();
+            let resp_raw = tokio::time::timeout(Duration::from_secs(2), attacker_ws.next())
+                .await
+                .expect("expected error reply for invalid type frame")
+                .expect("stream closed")
+                .expect("ws error");
+            let resp_json: serde_json::Value =
+                serde_json::from_str(resp_raw.into_text().unwrap().as_str()).unwrap();
+            assert_eq!(
+                resp_json["type"], "error",
+                "frame '{frame}' must be rejected with type=error, got {resp_json}"
+            );
+            assert_eq!(resp_json["status"], "error");
+        }
+
+        // Case/whitespace variants of `"suite_handoff"` without a valid token MUST fail auth
+        // and NEVER broadcast.
+        for sneaky_handoff in [
+            r#"{"type":" suite_handoff ","payload":{"handoffId":"ws-pad"}}"#,
+            r#"{"type":"SUITE_HANDOFF","payload":{"handoffId":"upper"}}"#,
+        ] {
+            attacker_ws
+                .send(Message::Text(sneaky_handoff.into()))
+                .await
+                .unwrap();
+            let resp_raw = tokio::time::timeout(Duration::from_secs(2), attacker_ws.next())
+                .await
+                .expect("expected unauthorized ack for sneaky handoff")
+                .expect("stream closed")
+                .expect("ws error");
+            let resp_json: serde_json::Value =
+                serde_json::from_str(resp_raw.into_text().unwrap().as_str()).unwrap();
+            assert_eq!(resp_json["type"], "suite_handoff_ack");
+            assert_eq!(resp_json["ok"], false);
+            assert_eq!(resp_json["error"], "unauthorized");
+        }
+
+        assert_eq!(
+            focus_count.load(Ordering::SeqCst),
+            0,
+            "focus callback must never run on rejected frames"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), webview_ws.next())
+                .await
+                .is_err(),
+            "rejected non-string/type-confused frames MUST NEVER be broadcast to webview"
+        );
+
+        bridge.shutdown();
     }
 }

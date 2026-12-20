@@ -162,6 +162,10 @@ export interface ElnExportOptions {
   notes?: string;
   /** Target plot ID (defaults to first plot in workspace). */
   plotId?: string;
+  /** Target table or transform ID (scopes summary, figure, scripts, and tables). */
+  tableId?: string;
+  /** Target analysis ID (scopes summary, methods, and scripts). */
+  analysisId?: string;
   /** Target multi-panel layout ID (overrides single plot when set). */
   layoutId?: string;
   /** Override manuscript Methods paragraph. */
@@ -349,6 +353,31 @@ function yamlQuote(val: string): string {
   return JSON.stringify(val);
 }
 
+function sanitizeSingleLine(raw: string): string {
+  return raw.replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
+}
+
+function sanitizeQuartoMarkdown(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    // Escape any fenced code block delimiter (3+ backticks or tildes anywhere, including blockquotes/lists)
+    .replace(/(`{3,}|~{3,})/g, (fence) =>
+      fence
+        .split('')
+        .map((ch) => `\\${ch}`)
+        .join(''),
+    )
+    // Neutralize inline executable Quarto/knitr code expressions (`{lang} ...` or `r ...`) without double-escaping fences
+    .replace(/(?<!\\)`(\{[a-zA-Z0-9_+-]+\}|r\s+)/g, '\\`$1');
+}
+
+function formatCiPercent(alpha: number | undefined): string {
+  const a = typeof alpha === 'number' && Number.isFinite(alpha) && alpha > 0 && alpha < 1 ? alpha : 0.05;
+  const pct = (1 - a) * 100;
+  const rounded = Math.round(pct * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
 function formatPValueDisplay(p: number | null): string {
   if (p === null || !Number.isFinite(p)) return 'N/A';
   if (p < 0.0001) return p.toExponential(2);
@@ -408,9 +437,14 @@ function resolvePrimaryScene(
   }
 
   const plot =
-    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ?? ws.plots[0];
+    summary.selectedPlot ??
+    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ??
+    ws.plots[0];
   if (plot) {
-    const tbl = summary.resolvedTables[plot.sourceId] ?? ws.tables.find((t) => t.id === plot.sourceId);
+    const tbl =
+      summary.resolvedTables[plot.sourceId] ??
+      (summary.selectedTable?.id === plot.sourceId ? summary.selectedTable : undefined) ??
+      ws.tables.find((t) => t.id === plot.sourceId);
     if (tbl) {
       const linkedResults: AnalysisResult[] = (
         plot.analysisIds.length > 0
@@ -488,14 +522,19 @@ function safeEjectScripts(ws: SigCurveWorkspace, options: ElnExportOptions): {
 } {
   let rScript = '# No data tables present in workspace to eject.\n';
   let pyScript = '# No data tables present in workspace to eject.\n';
+  const scriptOpts = {
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
+  };
   if (ws.tables.length > 0) {
     try {
-      rScript = ejectToRScript(ws, { plotId: options.plotId });
+      rScript = ejectToRScript(ws, scriptOpts);
     } catch {
       // keep fallback comment
     }
     try {
-      pyScript = ejectToPythonScript(ws, { plotId: options.plotId });
+      pyScript = ejectToPythonScript(ws, scriptOpts);
     } catch {
       // keep fallback comment
     }
@@ -511,11 +550,12 @@ function buildCleanElnHtmlBody(
   includeFullDocument = true,
 ): string {
   const ws = summary.evaluatedWorkspace;
-  const exEntries = ws.tables.flatMap((t) =>
+  const scopedTables = summary.scopedTables ?? ws.tables;
+  const exEntries = scopedTables.flatMap((t) =>
     t.exclusions.filter((e) => e.active).map((e) => ({ table: t.name, ex: e })),
   );
 
-  const tableRowsHtml = ws.tables
+  const tableRowsHtml = scopedTables
     .map(
       (t) =>
         `<tr><td>${escapeHtml(t.name)}</td><td><code>${escapeHtml(t.kind)}</code></td><td style="text-align:right">${countActiveExclusions(t)}</td></tr>`,
@@ -586,7 +626,7 @@ function buildCleanElnHtmlBody(
   </section>
 
   ${
-    ws.tables.length > 0
+    scopedTables.length > 0
       ? `<section class="sigcurve-tables">
     <h2>Data Tables</h2>
     <table>
@@ -665,10 +705,14 @@ export function exportObsidianBundle(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const includePng = options.includePng !== false;
   const assets = resolveFigureAssets(summary, options, includePng);
   const ws = summary.evaluatedWorkspace;
+  const scopedTables = summary.scopedTables ?? ws.tables;
 
   const noteSlug = slugifyFile(summary.title);
   const svgAssetName = `${noteSlug}-figure.svg`;
@@ -736,15 +780,15 @@ export function exportObsidianBundle(
 
   const lines: string[] = [
     ...yamlLines,
-    `# ${summary.title}`,
+    `# ${sanitizeSingleLine(summary.title)}`,
     '',
     '> [!summary] Headline Results',
-    `> - **Assay:** ${summary.assayType}`,
-    `> - **Headline Metric:** ${summary.headlineMetric}`,
+    `> - **Assay:** ${sanitizeSingleLine(summary.assayType)}`,
+    `> - **Headline Metric:** ${sanitizeSingleLine(summary.headlineMetric)}`,
     `> - **Primary p-value:** ${formatPValueDisplay(summary.primaryPValue)}`,
     `> - **Sample Size (n):** ${summary.sampleSize}`,
-    `> - **Integrity / Assumptions:** ${summary.integrityLabel}`,
-    `> - **Software:** ${summary.software}`,
+    `> - **Integrity / Assumptions:** ${sanitizeSingleLine(summary.integrityLabel)}`,
+    `> - **Software:** ${sanitizeSingleLine(summary.software)}`,
     '',
   ];
 
@@ -778,7 +822,7 @@ export function exportObsidianBundle(
     }
   }
 
-  const exEntries = ws.tables.flatMap((t) =>
+  const exEntries = scopedTables.flatMap((t) =>
     t.exclusions.filter((e) => e.active).map((e) => ({ table: t.name, ex: e })),
   );
   if (exEntries.length > 0) {
@@ -799,7 +843,7 @@ export function exportObsidianBundle(
   if (summary.diagnostics.length > 0) {
     lines.push('> [!warning] Methodological Guardrails');
     for (const d of summary.diagnostics) {
-      lines.push(`> - **[${d.severity.toUpperCase()}] ${d.title}:** ${d.message}`);
+      lines.push(`> - **[${d.severity.toUpperCase()}] ${sanitizeSingleLine(d.title)}:** ${sanitizeSingleLine(d.message)}`);
     }
     lines.push('');
   }
@@ -845,6 +889,9 @@ export function exportBenchlingEntry(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const assets = resolveFigureAssets(summary, options, false);
   const html = buildCleanElnHtmlBody(
@@ -922,6 +969,9 @@ export function exportElabFtwExperiment(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const assets = resolveFigureAssets(summary, options, false);
   const bodyHtml = buildCleanElnHtmlBody(
@@ -1009,6 +1059,9 @@ export function exportRoCrateElnArchive(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const ws = summary.evaluatedWorkspace;
   const assets = resolveFigureAssets(summary, options, true);
@@ -1185,6 +1238,9 @@ export function exportQuartoDocument(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const ws = summary.evaluatedWorkspace;
   const engine = options.quartoEngine ?? 'python';
@@ -1193,8 +1249,8 @@ export function exportQuartoDocument(
 
   const frontmatter: string[] = [
     '---',
-    `title: ${yamlQuote(summary.title)}`,
-    `author: ${yamlQuote(author)}`,
+    `title: ${yamlQuote(sanitizeSingleLine(summary.title))}`,
+    `author: ${yamlQuote(sanitizeSingleLine(author))}`,
     `date: ${yamlQuote(summary.dateIso)}`,
     'format:',
     '  html:',
@@ -1218,18 +1274,18 @@ export function exportQuartoDocument(
   const lines: string[] = [
     ...frontmatter,
     '::: {.callout-note title="SigCurve Executive Summary"}',
-    `- **Assay:** ${summary.assayType}`,
-    `- **Headline Metric:** ${summary.headlineMetric}`,
+    `- **Assay:** ${sanitizeSingleLine(summary.assayType)}`,
+    `- **Headline Metric:** ${sanitizeSingleLine(summary.headlineMetric)}`,
     `- **Primary p-value:** ${formatPValueDisplay(summary.primaryPValue)}`,
     `- **Sample Size (n):** ${summary.sampleSize} (${summary.activeExclusions} active exclusion${summary.activeExclusions === 1 ? '' : 's'})`,
-    `- **Integrity / Assumptions:** ${summary.integrityLabel}`,
-    `- **Software:** ${summary.software}`,
+    `- **Integrity / Assumptions:** ${sanitizeSingleLine(summary.integrityLabel)}`,
+    `- **Software:** ${sanitizeSingleLine(summary.software)}`,
     ':::',
     '',
   ];
 
   if (options.notes || ws.description) {
-    lines.push(options.notes ?? ws.description ?? '', '');
+    lines.push(sanitizeQuartoMarkdown(options.notes ?? ws.description ?? ''), '');
   }
 
   if (summary.analysisRows.length > 0) {
@@ -1252,7 +1308,13 @@ export function exportQuartoDocument(
     }
   }
 
-  const figCaption = options.latexCaption ?? ws.plots[0]?.title ?? summary.title;
+  const figCaption = sanitizeSingleLine(
+    options.latexCaption ??
+      summary.selectedPlot?.title ??
+      summary.selectedPlot?.name ??
+      ws.plots[0]?.title ??
+      summary.title,
+  );
 
   if (engine === 'python' || engine === 'both') {
     lines.push(
@@ -1350,10 +1412,14 @@ export function exportJupyterNotebook(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const ws = summary.evaluatedWorkspace;
   const { pyScript } = safeEjectScripts(ws, options);
-  const { dataStatsCode, figureCode } = splitPythonScriptForNotebook(pyScript, ws.tables[0]);
+  const targetTable = summary.selectedTable ?? ws.tables[0];
+  const { dataStatsCode, figureCode } = splitPythonScriptForNotebook(pyScript, targetTable);
 
   const headerMdLines: string[] = [
     `# ${summary.title}`,
@@ -1475,11 +1541,13 @@ const LATEX_SPECIAL_MAP: Record<string, string> = {
   '_': '\\_',
   '^': '\\textasciicircum{}',
   '~': '\\textasciitilde{}',
+  '<': '$<$',
+  '>': '$>$',
 };
 
 function escapeLatexText(raw: string): string {
-  // Single-pass escaping of LaTeX special chars so replacement braces (`\textbackslash{}`) are never re-escaped
-  const escaped = raw.replace(/[\\{}&%$#_^~]/g, (ch) => LATEX_SPECIAL_MAP[ch] ?? ch);
+  // Single-pass escaping of LaTeX special chars so replacement braces (`\textbackslash{}`) and `<`/`>` are never re-escaped
+  const escaped = raw.replace(/[\\{}&%$#_^~<>]/g, (ch) => LATEX_SPECIAL_MAP[ch] ?? ch);
   return escaped
     .replaceAll('±', '$\\pm$')
     .replaceAll('≤', '$\\le$')
@@ -1509,6 +1577,16 @@ function escapeLatexText(raw: string): string {
     .replaceAll('Ω', '$\\Omega$')
     .replaceAll('₁₀', '$_{10}$')
     .replaceAll('₅₀', '$_{50}$')
+    .replaceAll('₀', '$_0$')
+    .replaceAll('₁', '$_1$')
+    .replaceAll('₂', '$_2$')
+    .replaceAll('₃', '$_3$')
+    .replaceAll('₄', '$_4$')
+    .replaceAll('₅', '$_5$')
+    .replaceAll('₆', '$_6$')
+    .replaceAll('₇', '$_7$')
+    .replaceAll('₈', '$_8$')
+    .replaceAll('₉', '$_9$')
     .replaceAll('–', '--')
     .replaceAll('—', '---')
     .replaceAll('−', '$-$');
@@ -1519,27 +1597,40 @@ function sanitizeLatexLabel(raw: string, fallback: string): string {
   return clean || fallback;
 }
 
-function buildDetailedNonlinearLatexRows(results: Record<string, AnalysisResult>): string[] {
+function buildDetailedNonlinearLatexRows(
+  results: Record<string, AnalysisResult>,
+  allowedIds?: readonly string[],
+): { rows: string[]; ciLabel: string } {
   const rows: string[] = [];
-  for (const res of Object.values(results)) {
+  const alphas = new Set<string>();
+  const filter = allowedIds ? new Set(allowedIds) : null;
+  for (const [id, res] of Object.entries(results)) {
+    if (filter && !filter.has(id)) continue;
     if (res.kind !== 'nonlinear_regression') continue;
     const nl = res as NonlinearRegressionResult;
+    alphas.add(formatCiPercent(nl.alpha));
     for (const fit of nl.fits) {
       const paramStr = fit.parameters
         .map((p) => {
+          const valStr = Number.isFinite(p.value) ? p.value.toPrecision(4) : '---';
           const ci =
-            p.ciLower !== null && p.ciUpper !== null
+            p.ciLower !== null &&
+            p.ciUpper !== null &&
+            Number.isFinite(p.ciLower) &&
+            Number.isFinite(p.ciUpper)
               ? ` [${p.ciLower.toPrecision(3)}, ${p.ciUpper.toPrecision(3)}]`
               : '';
-          return `${p.name} = ${p.value.toPrecision(4)}${ci}`;
+          return `${p.name} = ${valStr}${ci}`;
         })
         .join('; ');
+      const r2Str = Number.isFinite(fit.rSquared) ? fit.rSquared.toFixed(4) : '---';
       rows.push(
-        `    ${escapeLatexText(fit.seriesName)} & ${escapeLatexText(nl.equationName)} & ${escapeLatexText(paramStr)} & ${fit.rSquared.toFixed(4)} \\\\`,
+        `    ${escapeLatexText(fit.seriesName)} & ${escapeLatexText(nl.equationName)} & ${escapeLatexText(paramStr)} & ${r2Str} \\\\`,
       );
     }
   }
-  return rows;
+  const ciLabel = alphas.size === 1 ? `${Array.from(alphas)[0]}\\%` : '95\\%';
+  return { rows, ciLabel };
 }
 
 /**
@@ -1556,11 +1647,16 @@ export function exportOverleafLatex(
     title: options.title,
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const ws = summary.evaluatedWorkspace;
   const slug = slugifyFile(summary.title);
   const plot =
-    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ?? ws.plots[0];
+    summary.selectedPlot ??
+    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ??
+    ws.plots[0];
   const widthMm = plot?.widthMm ?? 89;
   const figLabel = sanitizeLatexLabel(options.latexLabel ?? `fig:${slug}`, `fig:${slug}`);
   const tabLabel = sanitizeLatexLabel(`tab:${slug}`, 'tab:sigcurve');
@@ -1582,7 +1678,11 @@ export function exportOverleafLatex(
           `    ${escapeLatexText(summary.title)} & ${escapeLatexText(summary.assayType)} & ${escapeLatexText(summary.headlineMetric)} & ${escapeLatexText(formatPValueDisplay(summary.primaryPValue))} \\\\`,
         ];
 
-  const nlDetailRows = buildDetailedNonlinearLatexRows(ws.computedSnapshot?.results ?? {});
+  const isScoped = Boolean(options.plotId || options.tableId || options.analysisId);
+  const { rows: nlDetailRows, ciLabel: nlCiLabel } = buildDetailedNonlinearLatexRows(
+    ws.computedSnapshot?.results ?? {},
+    isScoped ? (summary.scopedAnalysisIds ?? []) : undefined,
+  );
 
   const tableLines: string[] = [
     '\\begin{table}[htbp]',
@@ -1604,11 +1704,11 @@ export function exportOverleafLatex(
       '',
       '\\begin{table}[htbp]',
       '  \\centering',
-      `  \\caption{Nonlinear regression parameter estimates with 95\\% confidence intervals (${escapeLatexText(summary.title)}).}`,
+      `  \\caption{Nonlinear regression parameter estimates with ${nlCiLabel} confidence intervals (${escapeLatexText(summary.title)}).}`,
       `  \\label{${tabLabel}-params}`,
       '  \\begin{tabular}{llp{6.5cm}r}',
       '    \\toprule',
-      '    Series & Model & Parameter Estimates (95\\% CI) & $R^2$ \\\\',
+      `    Series & Model & Parameter Estimates (${nlCiLabel} CI) & $R^2$ \\\\`,
       '    \\midrule',
       ...nlDetailRows,
       '    \\bottomrule',
@@ -1710,6 +1810,9 @@ export function exportElnPackage(
         title: options.title,
         methodsParagraph: options.methodsParagraph,
         createdAt: options.createdAt,
+        plotId: options.plotId,
+        tableId: options.tableId,
+        analysisId: options.analysisId,
       });
       const markdown = exportNotionMarkdown({
         workspace: summary.evaluatedWorkspace,
@@ -1718,6 +1821,9 @@ export function exportElnPackage(
         methodsParagraph: summary.methodsParagraph,
         embedUrl: options.embedUrl,
         createdAt: options.createdAt,
+        plotId: options.plotId,
+        tableId: options.tableId,
+        analysisId: options.analysisId,
       });
       const databaseRowPayload = buildNotionDatabaseRowPayload(summary.evaluatedWorkspace, {
         databaseId: options.notionDatabaseId,
@@ -1726,6 +1832,9 @@ export function exportElnPackage(
         methodsParagraph: summary.methodsParagraph,
         embedUrl: options.embedUrl,
         createdAt: options.createdAt,
+        plotId: options.plotId,
+        tableId: options.tableId,
+        analysisId: options.analysisId,
       });
       return {
         format: 'notion',

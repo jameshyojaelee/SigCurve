@@ -181,6 +181,9 @@ export function adjustBenjaminiKriegerYekutieli(
   pValues: ArrayLike<number>,
   q = 0.05,
 ): BkyFdrResult {
+  if (!Number.isFinite(q) || q <= 0 || q >= 1) {
+    throw new RangeError(`FDR threshold q must be a finite number in (0, 1) (got ${q})`);
+  }
   const n = pValues.length;
   const qValues = new Array<number>(n).fill(NaN);
   const discoveries = new Array<boolean>(n).fill(false);

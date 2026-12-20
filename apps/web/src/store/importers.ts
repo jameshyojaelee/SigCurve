@@ -17,8 +17,12 @@
 import {
   createDefaultPlotSpec,
   createEmptyWorkspace,
+  evaluateWorkspace,
+  type CellExclusion,
+  type CellValue,
   type ColumnTable,
   type DataTable,
+  type GroupedTable,
   type PlotKind,
   type SceneDocument,
   type SigCurveWorkspace,
@@ -47,6 +51,7 @@ import {
   SuiteHandoffPayloadSchema,
   writePrismArchive,
   writePzfx,
+  type InstrumentImportResult,
   type LivakDdCtOptions,
   type ParsedQuantStudioQpcr,
   type PlateOverflowWell,
@@ -407,16 +412,197 @@ export function previewImportFile(
   };
 }
 
+export function buildRawCtTableFromQpcr(
+  qpcr: ParsedQuantStudioQpcr,
+  fileName?: string,
+): GroupedTable {
+  const now = new Date().toISOString();
+  const expName =
+    qpcr.metadata['Experiment Name'] ||
+    (fileName ? fileName.replace(/\.[^.]+$/, '') : 'QuantStudio qPCR');
+
+  const samplesWithFiniteCt = qpcr.samples.filter((sample) =>
+    qpcr.results.some((r) => r.sampleName === sample && r.ct !== null && Number.isFinite(r.ct)),
+  );
+  const rawSamples = samplesWithFiniteCt.length > 0 ? samplesWithFiniteCt : qpcr.samples;
+  let maxRawRep = 1;
+  for (const t of qpcr.targets) {
+    for (const s of rawSamples) {
+      const cnt = qpcr.results.filter((r) => r.targetName === t && r.sampleName === s).length;
+      if (cnt > maxRawRep) maxRawRep = cnt;
+    }
+  }
+  const exclusions: CellExclusion[] = [];
+  let exIdx = 0;
+  return {
+    id: 'tbl-quantstudio-raw-ct',
+    name: `${expName} — Raw Ct`,
+    kind: 'grouped',
+    sourceFile: fileName,
+    rowFactorName: 'Target Gene',
+    columnFactorName: 'Sample',
+    yTitle: 'Ct',
+    rowLabels: [...qpcr.targets],
+    subcolumnFormat: 'replicates',
+    subcolumnCount: maxRawRep,
+    groups: rawSamples.map((sample, si) => {
+      const gid = `qs-raw-${si + 1}-${sample.toLowerCase().replace(/[^a-z0-9]+/g, '-') || `s-${si + 1}`}`;
+      const subcolumns: CellValue[][] = Array.from({ length: maxRawRep }, () => []);
+      for (let ti = 0; ti < qpcr.targets.length; ti++) {
+        const target = qpcr.targets[ti];
+        const rows = qpcr.results.filter((r) => r.targetName === target && r.sampleName === sample);
+        for (let rep = 0; rep < maxRawRep; rep++) {
+          const item = rows[rep];
+          subcolumns[rep].push(item ? item.ct : null);
+          if (item && item.undetermined) {
+            exIdx++;
+            exclusions.push({
+              id: `ex-qs-undet-${exIdx}`,
+              cellRef: { columnId: gid, subcolumnIndex: rep, rowIndex: ti },
+              active: true,
+              source: 'manual',
+              ruleDetail: `QuantStudio Undetermined well ${item.wellPosition} (${sample} / ${target})`,
+              reason: `Undetermined Ct flagged automatically in well ${item.wellPosition}`,
+              timestamp: now,
+            });
+          }
+        }
+      }
+      return { id: gid, name: sample, subcolumns };
+    }),
+    exclusions,
+  };
+}
+
 export function rebuildQpcrPreview(
   preview: DryRunImportPreview,
   options: LivakDdCtOptions,
+  config: { autoComputeDdCt?: boolean } = {},
 ): DryRunImportPreview {
   if (!preview.qpcr) return preview;
-  const ddct = computeLivakDdCt(preview.qpcr, options);
+  const autoCompute = config.autoComputeDdCt ?? true;
+  if (!autoCompute) {
+    const rawTable = buildRawCtTableFromQpcr(preview.qpcr, preview.fileName);
+    return {
+      ...preview,
+      workspace: undefined,
+      formatLabel: 'Thermo Fisher QuantStudio qPCR (Raw Ct)',
+      tables: [rawTable],
+      warnings: [],
+    };
+  }
+  const ddct = computeLivakDdCt(preview.qpcr, {
+    ...options,
+    excludeNtc: options.excludeNtc ?? true,
+  });
   return {
     ...preview,
+    workspace: undefined,
+    formatLabel: `Thermo Fisher QuantStudio qPCR (Livak ΔΔCt · Ref: ${options.referenceGene}, Cal: ${options.calibratorSample})`,
     tables: [...ddct.perTargetTables, ddct.groupedTable],
     warnings: ddct.warnings,
+  };
+}
+
+export function rebuildQpcrInstrumentResult(
+  base: InstrumentImportResult,
+  qpcr: ParsedQuantStudioQpcr,
+  options: LivakDdCtOptions,
+  autoComputeDdCt = true,
+  fileName?: string,
+): InstrumentImportResult {
+  const now = new Date().toISOString();
+  const rawCtTable = buildRawCtTableFromQpcr(qpcr, fileName);
+  const ws = createEmptyWorkspace({
+    id: base.workspace.id,
+    name: base.workspace.name,
+    description: autoComputeDdCt
+      ? `QuantStudio qPCR export with Livak ΔΔCt (ref: ${options.referenceGene}, calibrator: ${options.calibratorSample}, E=${(options.efficiency ?? 2.0).toFixed(2)}, mode=${options.outputMode ?? 'fold_change'}).`
+      : `QuantStudio qPCR export (Raw Ct, ΔΔCt normalization disabled).`,
+    now,
+  });
+
+  if (!autoComputeDdCt) {
+    const plot = createStarterPlotForTable(rawCtTable, 0);
+    ws.tables = [rawCtTable];
+    ws.plots = [plot];
+    const evaluated = evaluateWorkspace(ws, { generateMethods: true });
+    ws.computedSnapshot = evaluated.snapshot;
+    return {
+      ...base,
+      workspace: ws,
+      primaryTableId: rawCtTable.id,
+      primaryPlotId: plot.id,
+      warnings: [],
+      autoExcludedCount: rawCtTable.exclusions.filter((ex) => ex.active).length,
+      recipeLabel: 'Raw Ct (ΔΔCt disabled)',
+      summary: `${qpcr.targets.length} target(s) × ${rawCtTable.groups.length} sample(s) · Raw Ct`,
+    };
+  }
+
+  const ddct = computeLivakDdCt(qpcr, {
+    ...options,
+    excludeNtc: options.excludeNtc ?? true,
+  });
+
+  const nonEmptyPerTarget = ddct.perTargetTables
+    .map((tbl) => ({
+      ...tbl,
+      sourceFile: fileName,
+      columns: tbl.columns.filter((c) =>
+        c.values.some((v) => typeof v === 'number' && Number.isFinite(v)),
+      ),
+    }))
+    .filter((tbl) => tbl.columns.length > 0);
+
+  const nonEmptyGroupedGroups = ddct.groupedTable.groups.filter((g) =>
+    g.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+  );
+  const cleanedGrouped: GroupedTable = {
+    ...ddct.groupedTable,
+    sourceFile: fileName,
+    groups: nonEmptyGroupedGroups,
+  };
+
+  let primaryTable: DataTable;
+  if (nonEmptyPerTarget.length === 1) {
+    primaryTable = nonEmptyPerTarget[0];
+    ws.tables = [primaryTable, rawCtTable];
+  } else if (cleanedGrouped.groups.length > 0) {
+    primaryTable = cleanedGrouped;
+    ws.tables = [cleanedGrouped, ...nonEmptyPerTarget, rawCtTable];
+  } else {
+    primaryTable = rawCtTable;
+    ws.tables = [rawCtTable];
+  }
+
+  const primaryPlot = createStarterPlotForTable(primaryTable, 0);
+  ws.plots = [primaryPlot];
+  const evaluated = evaluateWorkspace(ws, { generateMethods: true });
+  ws.computedSnapshot = evaluated.snapshot;
+
+  const autoExcludedCount = ws.tables.reduce(
+    (sum, t) => sum + t.exclusions.filter((ex) => ex.active).length,
+    0,
+  );
+  const modeLabel =
+    options.outputMode === 'log2_fold_change'
+      ? 'Log₂ Fold Change'
+      : options.outputMode === 'delta_ct'
+        ? 'ΔCt'
+        : options.outputMode === 'delta_delta_ct'
+          ? 'ΔΔCt'
+          : '2⁻ΔΔCt Fold Change';
+
+  return {
+    ...base,
+    workspace: ws,
+    primaryTableId: primaryTable.id,
+    primaryPlotId: primaryPlot.id,
+    warnings: ddct.warnings,
+    autoExcludedCount,
+    recipeLabel: `Livak ${modeLabel} (Ref: ${options.referenceGene} · Cal: ${options.calibratorSample})`,
+    summary: `${modeLabel} · Ref ${options.referenceGene} · Calibrator ${options.calibratorSample} · E=${(options.efficiency ?? 2.0).toFixed(2)}`,
   };
 }
 

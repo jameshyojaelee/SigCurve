@@ -2033,9 +2033,13 @@ def py_reml_satterthwaite_df(
     q = L.shape[0]
     if q == 1:
         return df_1d(L[0])
-    LCL = L @ C @ L.T
+    # Orthonormalize the rows of L so Fai-Cornelius Satterthwaite df is strictly
+    # invariant to factor level ordering (matching lmerTest / Kuznetsova et al. 2017).
+    Q_orth, _ = np.linalg.qr(L.T, mode="reduced")
+    L_orth = Q_orth.T
+    LCL = L_orth @ C @ L_orth.T
     _, vecs = np.linalg.eigh(LCL)
-    PtL = vecs.T @ L
+    PtL = vecs.T @ L_orth
     nus = [df_1d(PtL[m]) for m in range(q)]
     if all(nu > 2.0 for nu in nus):
         esum = sum(nu / (nu - 2.0) for nu in nus)

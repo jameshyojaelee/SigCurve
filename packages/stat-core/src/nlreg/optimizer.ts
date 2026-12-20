@@ -14,10 +14,48 @@
  */
 
 import {
+  fCdf,
+  fQuantile,
+  fSf as fSurvival,
+  inverseRegularizedIncompleteBeta as inverseRegularizedBeta,
+  lnGamma,
+  normalCdf,
+  normalQuantile,
+  regularizedIncompleteBeta,
+  tQuantile as studentTQuantile,
+  tTwoSidedP as studentTTwoSidedP,
+} from '../math/index.js';
+import {
   EQUATION_CATALOG,
   type EquationDefinition,
   getEquation,
 } from './equations.js';
+
+export {
+  fCdf,
+  fQuantile,
+  fSurvival,
+  inverseRegularizedBeta,
+  normalCdf,
+  normalQuantile,
+  regularizedIncompleteBeta,
+  studentTQuantile,
+  studentTTwoSidedP,
+};
+
+function assertValidConfidenceLevel(confidenceLevel: number): void {
+  if (!Number.isFinite(confidenceLevel) || confidenceLevel <= 0 || confidenceLevel >= 1) {
+    throw new RangeError(
+      `confidenceLevel must be a finite number in (0, 1) (got ${confidenceLevel})`,
+    );
+  }
+}
+
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
 
 export type WeightingMode =
   | 'none'
@@ -299,250 +337,9 @@ export interface LinearAncovaComparison {
   readonly perDataset: readonly (SimpleLinearResult & { readonly id: string })[];
 }
 
-// ============================================================================
-// Self-contained high-precision special functions (used for F/t/Normal/Beta)
-// ============================================================================
-
-const LANCZOS_G = 7;
-const LANCZOS_COEFFS = [
-  0.99999999999980993,
-  676.5203681218851,
-  -1259.1392167224028,
-  771.32342877765313,
-  -176.61502916214059,
-  12.507343278686905,
-  -0.13857109526572012,
-  9.9843695780195716e-6,
-  1.5056327351493116e-7,
-];
-
-function lnGamma(z: number): number {
-  if (z <= 0) return Number.NaN;
-  if (z < 0.5) {
-    return Math.log(Math.PI / Math.sin(Math.PI * z)) - lnGamma(1 - z);
-  }
-  const zm1 = z - 1;
-  let x = LANCZOS_COEFFS[0]!;
-  for (let i = 1; i < LANCZOS_COEFFS.length; i++) {
-    x += LANCZOS_COEFFS[i]! / (zm1 + i);
-  }
-  const t = zm1 + LANCZOS_G + 0.5;
-  return 0.5 * Math.log(2 * Math.PI) + (zm1 + 0.5) * Math.log(t) - t + Math.log(x);
-}
-
-function lnBeta(a: number, b: number): number {
-  return lnGamma(a) + lnGamma(b) - lnGamma(a + b);
-}
-
-function betaContinuedFraction(a: number, b: number, x: number): number {
-  const maxIter = 200;
-  const eps = 3e-15;
-  const fpMin = 1e-300;
-  const qab = a + b;
-  const qap = a + 1;
-  const qam = a - 1;
-  let c = 1;
-  let d = 1 - (qab * x) / qap;
-  if (Math.abs(d) < fpMin) d = fpMin;
-  d = 1 / d;
-  let h = d;
-  for (let m = 1; m <= maxIter; m++) {
-    const m2 = 2 * m;
-    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
-    d = 1 + aa * d;
-    if (Math.abs(d) < fpMin) d = fpMin;
-    c = 1 + aa / c;
-    if (Math.abs(c) < fpMin) c = fpMin;
-    d = 1 / d;
-    h *= d * c;
-    aa = (-(a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
-    d = 1 + aa * d;
-    if (Math.abs(d) < fpMin) d = fpMin;
-    c = 1 + aa / c;
-    if (Math.abs(c) < fpMin) c = fpMin;
-    d = 1 / d;
-    const del = d * c;
-    h *= del;
-    if (Math.abs(del - 1) <= eps) break;
-  }
-  return h;
-}
-
-export function regularizedIncompleteBeta(x: number, a: number, b: number): number {
-  if (x <= 0) return 0;
-  if (x >= 1) return 1;
-  const bt = Math.exp(lnGamma(a + b) - lnGamma(a) - lnGamma(b) + a * Math.log(x) + b * Math.log(1 - x));
-  if (x < (a + 1) / (a + b + 2)) {
-    return (bt * betaContinuedFraction(a, b, x)) / a;
-  }
-  return 1 - (bt * betaContinuedFraction(b, a, 1 - x)) / b;
-}
-
-export function normalCdf(z: number): number {
-  // Abramowitz & Stegun / erf via Cody-like rational approx (error < 1.5e-15 via erfc)
-  return 0.5 * erfcLocal(-z * Math.SQRT1_2);
-}
-
-function erfcLocal(x: number): number {
-  // Rational Chebyshev approximation (Cody 1969), full IEEE-754 double accuracy
-  const y = Math.abs(x);
-  let res: number;
-  if (y <= 0.46875) {
-    const z = y * y;
-    const a = [
-      3.1611237438705656, 113.864154151050156, 377.485237685302021, 3209.37758913846947,
-      0.185777706184603153,
-    ];
-    const b = [
-      23.6012909523441209, 244.024637934444173, 1282.61652607737228, 2844.23683343917062,
-    ];
-    const num = ((((a[4]! * z + a[0]!) * z + a[1]!) * z + a[2]!) * z + a[3]!) * y;
-    const den = (((z + b[0]!) * z + b[1]!) * z + b[2]!) * z + b[3]!;
-    res = 1 - num / den;
-  } else if (y <= 4.0) {
-    const c = [
-      0.564188496988670089, 8.88314979438837594, 66.1191906371416295, 298.635138197400131,
-      881.95222124176909, 1712.04761263407058, 2051.07837782607147, 1230.33935479799725,
-      2.15311535474403846e-8,
-    ];
-    const d = [
-      15.7449261107098347, 117.693950891312496, 537.181101862009858, 1621.38957456669019,
-      3290.79923573345963, 4362.61909014324716, 3439.36767414372164, 1230.33935480374942,
-    ];
-    let num = c[8]! * y + c[0]!;
-    for (let i = 1; i <= 7; i++) num = num * y + c[i]!;
-    let den = y + d[0]!;
-    for (let i = 1; i <= 7; i++) den = den * y + d[i]!;
-    res = (Math.exp(-y * y) * num) / den;
-  } else if (y < 26.5) {
-    const z = 1 / (y * y);
-    const p = [
-      0.305326634961232344, 0.360344899949804439, 0.125781726111229246, 0.0160837851487422766,
-      6.58749161529837803e-4, 0.0163153871373020978,
-    ];
-    const q = [
-      2.56852019228982242, 1.87295284992346047, 0.527905102951428412, 0.0605183413124413191,
-      0.00233520497626869185,
-    ];
-    let num = p[5]! * z + p[0]!;
-    for (let i = 1; i <= 4; i++) num = num * z + p[i]!;
-    let den = z + q[0]!;
-    for (let i = 1; i <= 4; i++) den = den * z + q[i]!;
-    res = (Math.exp(-y * y) / y) * (0.5641895835477562869 - (z * num) / den);
-  } else {
-    res = 0;
-  }
-  return x < 0 ? 2 - res : res;
-}
-
-export function normalQuantile(p: number): number {
-  if (p <= 0) return -Infinity;
-  if (p >= 1) return Infinity;
-  if (p === 0.5) return 0;
-  // Acklam rational approximation + 1 Halley refinement step
-  const a = [
-    -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2,
-    -3.066479806614716e1, 2.506628277459239,
-  ];
-  const b = [
-    -5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1,
-    -1.328068155288572e1,
-  ];
-  const c = [
-    -7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734,
-    4.374664141464968, 2.938163982698783,
-  ];
-  const d = [
-    7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416,
-  ];
-  const pLow = 0.02425;
-  const pHigh = 1 - pLow;
-  let x: number;
-  if (p < pLow) {
-    const q = Math.sqrt(-2 * Math.log(p));
-    x =
-      (((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
-      ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1);
-  } else if (p <= pHigh) {
-    const q = p - 0.5;
-    const r = q * q;
-    x =
-      ((((((a[0]! * r + a[1]!) * r + a[2]!) * r + a[3]!) * r + a[4]!) * r + a[5]!) * q) /
-      (((((b[0]! * r + b[1]!) * r + b[2]!) * r + b[3]!) * r + b[4]!) * r + 1);
-  } else {
-    const q = Math.sqrt(-2 * Math.log(1 - p));
-    x =
-      -(((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
-      ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1);
-  }
-  const e = normalCdf(x) - p;
-  const u = e * Math.sqrt(2 * Math.PI) * Math.exp(0.5 * x * x);
-  return x - u / (1 + 0.5 * x * u);
-}
-
-export function fCdf(f: number, df1: number, df2: number): number {
-  if (f <= 0) return 0;
-  if (!Number.isFinite(f)) return 1;
-  const x = (df1 * f) / (df1 * f + df2);
-  return regularizedIncompleteBeta(x, 0.5 * df1, 0.5 * df2);
-}
-
-export function fSurvival(f: number, df1: number, df2: number): number {
-  if (f <= 0) return 1;
-  if (!Number.isFinite(f)) return 0;
-  const y = df2 / (df1 * f + df2);
-  return regularizedIncompleteBeta(y, 0.5 * df2, 0.5 * df1);
-}
-
-export function studentTTwoSidedP(t: number, df: number): number {
-  if (!(df > 0) || !Number.isFinite(t)) return Number.NaN;
-  const x = df / (df + t * t);
-  return regularizedIncompleteBeta(x, 0.5 * df, 0.5);
-}
-
-export function inverseRegularizedBeta(p: number, a: number, b: number): number {
-  if (p <= 0) return 0;
-  if (p >= 1) return 1;
-  // Bracketed Newton-Halley + bisection hybrid for guaranteed convergence to < 1e-13
-  let lo = 0;
-  let hi = 1;
-  let x = a / (a + b);
-  const logB = lnBeta(a, b);
-  for (let iter = 0; iter < 100; iter++) {
-    const fx = regularizedIncompleteBeta(x, a, b) - p;
-    if (Math.abs(fx) < 1e-14) return x;
-    if (fx < 0) lo = x;
-    else hi = x;
-    if (hi - lo < 1e-14 * Math.max(1, x)) return 0.5 * (lo + hi);
-    const pdf = Math.exp((a - 1) * Math.log(x) + (b - 1) * Math.log(1 - x) - logB);
-    let next = pdf > 1e-300 ? x - fx / pdf : 0.5 * (lo + hi);
-    if (!(next > lo && next < hi)) {
-      next = 0.5 * (lo + hi);
-    }
-    x = next;
-  }
-  return 0.5 * (lo + hi);
-}
-
-export function studentTQuantile(p: number, df: number): number {
-  if (!(df > 0)) return Number.NaN;
-  if (p <= 0) return -Infinity;
-  if (p >= 1) return Infinity;
-  if (p === 0.5) return 0;
-  if (df > 1e7) return normalQuantile(p);
-  const sign = p > 0.5 ? 1 : -1;
-  const tail2 = 2 * Math.min(p, 1 - p);
-  const x = inverseRegularizedBeta(tail2, 0.5 * df, 0.5);
-  return sign * Math.sqrt((df * (1 - x)) / Math.max(x, 1e-300));
-}
-
-export function fQuantile(p: number, df1: number, df2: number): number {
-  if (!(df1 > 0) || !(df2 > 0)) return Number.NaN;
-  if (p <= 0) return 0;
-  if (p >= 1) return Infinity;
-  const x = inverseRegularizedBeta(p, 0.5 * df1, 0.5 * df2);
-  return (df2 * x) / (df1 * Math.max(1 - x, 1e-300));
-}
+// Special functions (normalCdf, normalQuantile, fCdf, fSurvival, studentTTwoSidedP,
+// studentTQuantile, fQuantile, regularizedIncompleteBeta, inverseRegularizedBeta, lnGamma)
+// are imported from ../math/index.js (single authoritative NaN-safe source of truth).
 
 // ============================================================================
 // Column-Scaled Householder QR Linear Algebra Primitives (zero-dep Float64)
@@ -1529,15 +1326,32 @@ function applyRobustIRLS(
   maxIter: number,
   tolerance: number,
   outerIters = 20,
+  dataYScale = 0,
 ): { solution: RawLMSolution; finalWeights: Float64Array; robustScale: number } {
   const n = problem.nObs;
   let current = initialSol;
   const effWeights = new Float64Array(baseWeights);
-  let scale = Math.max(computeRSDR(current.residuals, problem.nFree, baseWeights), 1e-12);
+
+  const computeScaleFloor = (residuals: Float64Array): number => {
+    let maxWeightedRes = 0;
+    for (let i = 0; i < n; i++) {
+      const wr = Math.abs(residuals[i]! * Math.sqrt(Math.max(baseWeights[i]!, 0)));
+      if (Number.isFinite(wr) && wr > maxWeightedRes) maxWeightedRes = wr;
+    }
+    return Math.max(1e-300, Math.max(dataYScale, maxWeightedRes) * 1e-12);
+  };
+
+  let scale = Math.max(
+    computeRSDR(current.residuals, problem.nFree, baseWeights),
+    computeScaleFloor(current.residuals),
+  );
 
   for (let outer = 0; outer < outerIters; outer++) {
     const prevParams = new Float64Array(current.freeParams);
-    scale = Math.max(computeRSDR(current.residuals, problem.nFree, baseWeights), 1e-12);
+    scale = Math.max(
+      computeRSDR(current.residuals, problem.nFree, baseWeights),
+      computeScaleFloor(current.residuals),
+    );
 
     for (let i = 0; i < n; i++) {
       const rScaled = Math.abs(current.residuals[i]! * Math.sqrt(baseWeights[i]!)) / scale;
@@ -1638,8 +1452,20 @@ export function detectCurveOutliersROUT(
   // Sort ascending by pValue (largest |residual| first)
   scored.sort((a, b) => a.pValue - b.pValue);
 
-  // Motulsky & Brown (2006): apply BH FDR strictly within the top 30% largest residuals
-  const maxCandidates = Math.max(1, Math.floor(n * 0.3));
+  // Motulsky & Brown (2006): apply BH FDR within the top 30% largest residuals,
+  // extending across tied |residual| / tScore values so identical points receive identical flags
+  // invariant to input permutation.
+  let candidateLimit = Math.max(1, Math.floor(n * 0.3));
+  if (candidateLimit < n) {
+    const boundaryT = scored[candidateLimit - 1]!.tScore;
+    const tieTol = 1e-12 * boundaryT;
+    while (
+      candidateLimit < n &&
+      Math.abs(scored[candidateLimit]!.tScore - boundaryT) <= tieTol
+    ) {
+      candidateLimit++;
+    }
+  }
   let lastRejectedRank = -1;
   const qValues = new Array<number>(n).fill(1);
   let minQ = 1;
@@ -1649,10 +1475,20 @@ export function detectCurveOutliersROUT(
     qValues[rank - 1] = Math.min(1, minQ);
   }
 
-  for (let k = 0; k < maxCandidates; k++) {
+  for (let k = 0; k < candidateLimit; k++) {
     const alphaI = ((k + 1) / n) * qThreshold;
     if (scored[k]!.pValue <= alphaI) {
       lastRejectedRank = k;
+    }
+  }
+  if (lastRejectedRank >= 0) {
+    const cutoffT = scored[lastRejectedRank]!.tScore;
+    const tieTol = 1e-12 * cutoffT;
+    while (
+      lastRejectedRank + 1 < n &&
+      Math.abs(scored[lastRejectedRank + 1]!.tScore - cutoffT) <= tieTol
+    ) {
+      lastRejectedRank++;
     }
   }
 
@@ -1684,26 +1520,50 @@ function logChoose(n: number, k: number): number {
 
 /**
  * Exact Wald-Wolfowitz runs test on residuals ordered by X.
- * Tests whether residuals systematically depart from the model (too few runs).
+ * Replicates sharing identical X are grouped and averaged (per Prism / Motulsky & Ransnas)
+ * so the test is strictly invariant to input row permutations.
  */
 export function runsTest(x: ArrayLike<number>, residuals: ArrayLike<number>): RunsTestResult {
-  const pairs: Array<{ x: number; r: number }> = [];
+  const byX = new Map<number, number[]>();
   for (let i = 0; i < x.length; i++) {
     const xi = x[i]!;
     const ri = residuals[i]!;
-    if (Number.isFinite(xi) && Number.isFinite(ri) && ri !== 0) {
-      pairs.push({ x: xi, r: ri });
+    if (Number.isFinite(xi) && Number.isFinite(ri)) {
+      let bucket = byX.get(xi);
+      if (!bucket) {
+        bucket = [];
+        byX.set(xi, bucket);
+      }
+      bucket.push(ri);
     }
   }
-  pairs.sort((a, b) => a.x - b.x);
+  const uniqueXs = Array.from(byX.keys()).sort((a, b) => a - b);
 
   let nAbove = 0;
   let nBelow = 0;
   let nRuns = 0;
   let prevSign = 0;
 
-  for (const pt of pairs) {
-    const s = pt.r > 0 ? 1 : -1;
+  for (const xi of uniqueXs) {
+    const bucket = byX.get(xi)!;
+    let rEff: number;
+    if (bucket.length === 1) {
+      rEff = bucket[0]!;
+    } else {
+      // Sort before summing for strict floating-point permutation invariance
+      bucket.sort((a, b) => a - b);
+      let sum = 0;
+      let maxAbs = 0;
+      for (let k = 0; k < bucket.length; k++) {
+        const v = bucket[k]!;
+        sum += v;
+        const av = Math.abs(v);
+        if (av > maxAbs) maxAbs = av;
+      }
+      rEff = Math.abs(sum) <= 1e-14 * maxAbs * bucket.length ? 0 : sum / bucket.length;
+    }
+    if (rEff === 0) continue;
+    const s = rEff > 0 ? 1 : -1;
     if (s > 0) nAbove++;
     else nBelow++;
     if (s !== prevSign) {
@@ -1911,6 +1771,7 @@ export function fitNonlinear(
   const maxIterations = options.maxIterations ?? 1000;
   const tolerance = options.tolerance ?? 1e-12;
   const confidenceLevel = options.confidenceLevel ?? 0.95;
+  assertValidConfidenceLevel(confidenceLevel);
   const useDefaultBounds = options.useDefaultBounds ?? true;
   const multiStart = options.multiStart ?? true;
 
@@ -1921,6 +1782,12 @@ export function fitNonlinear(
     options.sd ? sds : undefined,
     options.nReplicates ? nReps : undefined,
   );
+  let maxWeightedAbsY = 0;
+  for (let i = 0; i < n; i++) {
+    const wy = Math.abs(ys[i]! * Math.sqrt(Math.max(baseWeights[i]!, 0)));
+    if (Number.isFinite(wy) && wy > maxWeightedAbsY) maxWeightedAbsY = wy;
+  }
+  const robustDataScaleFloor = Math.max(1e-300, maxWeightedAbsY * 1e-12);
 
   const pAll = eq.parameters.length;
   const constraints = options.constraints ?? {};
@@ -2066,7 +1933,16 @@ export function fitNonlinear(
       };
       const initEval = evaluateInitialSolution(prob, baseWeights, initFree);
       if (!initEval) continue;
-      const pre = applyRobustIRLS(prob, baseWeights, initEval, robustLoss, 45, 1e-7, 6);
+      const pre = applyRobustIRLS(
+        prob,
+        baseWeights,
+        initEval,
+        robustLoss,
+        45,
+        1e-7,
+        6,
+        maxWeightedAbsY,
+      );
       if (Number.isFinite(pre.solution.ssWeighted)) {
         robCandidates.push(pre);
       }
@@ -2081,7 +1957,7 @@ export function fitNonlinear(
           minRsdr = rsdr;
         }
       }
-      const sRef = Number.isFinite(minRsdr) ? minRsdr : 1e-12;
+      const sRef = Number.isFinite(minRsdr) ? minRsdr : robustDataScaleFloor;
       const scored = robCandidates
         .map((c) => ({
           cand: c,
@@ -2111,6 +1987,7 @@ export function fitNonlinear(
           maxIterations,
           tolerance,
           20,
+          maxWeightedAbsY,
         );
         const loss = computeRobustObjective(
           polished.solution.residuals,
@@ -2151,6 +2028,8 @@ export function fitNonlinear(
         robustLoss,
         maxIterations,
         tolerance,
+        20,
+        maxWeightedAbsY,
       );
       bestSol = robustRes.solution;
       finalWeights = robustRes.finalWeights;
@@ -2621,6 +2500,7 @@ export function fitGlobalNonlinear(
   const maxIterations = options.maxIterations ?? 600;
   const tolerance = options.tolerance ?? 1e-12;
   const confidenceLevel = options.confidenceLevel ?? 0.95;
+  assertValidConfidenceLevel(confidenceLevel);
   const useDefaultBounds = options.useDefaultBounds ?? true;
 
   // Clean datasets
@@ -2841,10 +2721,28 @@ export function fitGlobalNonlinear(
   let sol: RawLMSolution;
   let finalWeights: Float64Array = allWeights;
   if (robustLoss !== 'none' && nFree > 0) {
+    let globalMaxWeightedAbsY = 0;
+    let wCursor = 0;
+    for (let d = 0; d < m; d++) {
+      const ds = cleanDS[d]!;
+      for (let i = 0; i < ds.ys.length; i++) {
+        const wy = Math.abs(ds.ys[i]! * Math.sqrt(Math.max(allWeights[wCursor++]!, 0)));
+        if (Number.isFinite(wy) && wy > globalMaxWeightedAbsY) globalMaxWeightedAbsY = wy;
+      }
+    }
     const initEval =
       evaluateInitialSolution(problem, allWeights, initFree) ??
       runLevenbergMarquardt(problem, allWeights, maxIterations, tolerance);
-    const rob = applyRobustIRLS(problem, allWeights, initEval, robustLoss, maxIterations, tolerance);
+    const rob = applyRobustIRLS(
+      problem,
+      allWeights,
+      initEval,
+      robustLoss,
+      maxIterations,
+      tolerance,
+      20,
+      globalMaxWeightedAbsY,
+    );
     sol = rob.solution;
     finalWeights = rob.finalWeights;
   } else {
@@ -3156,6 +3054,7 @@ export function compareModelsFTest(
   altModel: { readonly name?: string; readonly ssWeighted: number; readonly df: number },
   alpha = 0.05,
 ): FTestComparisonResult {
+  assertValidAlpha(alpha);
   const nullName = nullModel.name ?? 'Null (simpler) model';
   const altName = altModel.name ?? 'Alternative (complex) model';
   const dfNum = nullModel.df - altModel.df;
@@ -3167,18 +3066,32 @@ export function compareModelsFTest(
     );
   }
 
-  const ssDiff = Math.max(0, nullModel.ssWeighted - altModel.ssWeighted);
-  const fStat =
-    altModel.ssWeighted > 0
-      ? (ssDiff / dfNum) / (altModel.ssWeighted / dfDen)
-      : ssDiff > 0
-        ? Infinity
-        : 0;
-  const pValue = fSurvival(fStat, dfNum, dfDen);
-  const preferredModel: 'null' | 'alternative' = pValue < alpha ? 'alternative' : 'null';
+  let fStat: number;
+  let pValue: number;
+  if (
+    !Number.isFinite(nullModel.ssWeighted) ||
+    !Number.isFinite(altModel.ssWeighted) ||
+    nullModel.ssWeighted < 0 ||
+    altModel.ssWeighted < 0
+  ) {
+    fStat = Number.NaN;
+    pValue = Number.NaN;
+  } else {
+    const ssDiff = Math.max(0, nullModel.ssWeighted - altModel.ssWeighted);
+    fStat =
+      altModel.ssWeighted > 0
+        ? (ssDiff / dfNum) / (altModel.ssWeighted / dfDen)
+        : ssDiff > 0
+          ? Infinity
+          : 0;
+    pValue = fSurvival(fStat, dfNum, dfDen);
+  }
+  const preferredModel: 'null' | 'alternative' =
+    Number.isFinite(pValue) && pValue < alpha ? 'alternative' : 'null';
 
-  const conclusion =
-    preferredModel === 'alternative'
+  const conclusion = !Number.isFinite(pValue)
+    ? `Model comparison between "${nullName}" and "${altName}" is indeterminate (F(${dfNum}, ${dfDen}) = ${fStat}, p = NaN).`
+    : preferredModel === 'alternative'
       ? `Reject simpler model "${nullName}" in favor of "${altName}" (F(${dfNum}, ${dfDen}) = ${fStat.toFixed(4)}, p = ${pValue.toExponential(3)} < ${alpha}).`
       : `Simpler model "${nullName}" is preferred (F(${dfNum}, ${dfDen}) = ${fStat.toFixed(4)}, p = ${pValue.toFixed(4)} >= ${alpha}).`;
 
@@ -3316,8 +3229,8 @@ function computeLocalPredictionWeight(
   const mode = fit.weighting;
   if (mode === 'none') return 1;
 
-  // Match computeObservationWeights' data-scaled floor for Y-weighted modes
-  let yFloor = 1e-12;
+  // Match computeObservationWeights' data-scaled floor for Y-weighted and X-weighted modes
+  let yFloor = 1e-300;
   if (mode === '1/Y' || mode === '1/Y^2' || mode === '1/Y2') {
     let maxAbsY = 0;
     for (let i = 0; i < fit.fittedY.length; i++) {
@@ -3330,7 +3243,25 @@ function computeLocalPredictionWeight(
       const ay = Math.abs(fit.fittedY[i]!);
       if (Number.isFinite(ay) && ay > zeroThresh && ay < minPosY) minPosY = ay;
     }
-    if (Number.isFinite(minPosY) && minPosY > 0) yFloor = minPosY;
+    if (Number.isFinite(minPosY) && minPosY > 0) {
+      yFloor = minPosY;
+    } else {
+      yFloor = Math.max(1e-300, Math.abs(yHat) * 1e-12);
+    }
+  }
+
+  let xFloor = 1e-300;
+  if (mode === '1/X' || mode === '1/X^2' || mode === '1/X2') {
+    let maxW = 0;
+    for (let i = 0; i < fit.weights.length; i++) {
+      const wi = fit.weights[i]!;
+      if (Number.isFinite(wi) && wi > maxW) maxW = wi;
+    }
+    if (maxW > 0) {
+      xFloor = mode === '1/X' ? 1 / maxW : 1 / Math.sqrt(maxW);
+    } else {
+      xFloor = Math.max(1e-300, Math.abs(x0) * 1e-12);
+    }
   }
 
   switch (mode) {
@@ -3342,10 +3273,10 @@ function computeLocalPredictionWeight(
       return 1 / (ay * ay);
     }
     case '1/X':
-      return 1 / Math.max(Math.abs(x0), 1e-12);
+      return 1 / Math.max(Math.abs(x0), xFloor);
     case '1/X^2':
     case '1/X2': {
-      const ax = Math.max(Math.abs(x0), 1e-12);
+      const ax = Math.max(Math.abs(x0), xFloor);
       return 1 / (ax * ax);
     }
     case '1/SD^2':
@@ -3530,8 +3461,11 @@ export function interpolateYFromX(
   dataXRange?: readonly [number, number],
   confidenceLevel = fit.confidenceLevel,
 ): InterpolatedPoint[] {
+  assertValidConfidenceLevel(confidenceLevel);
   const eq = resolveEquation(equationOrId);
   const tCrit = fit.df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, fit.df) : Infinity;
+  const xMin = dataXRange !== undefined ? Math.min(dataXRange[0], dataXRange[1]) : undefined;
+  const xMax = dataXRange !== undefined ? Math.max(dataXRange[0], dataXRange[1]) : undefined;
   const out: InterpolatedPoint[] = [];
 
   for (let i = 0; i < xUnknowns.length; i++) {
@@ -3540,7 +3474,7 @@ export function interpolateYFromX(
     const halfCI = Number.isFinite(seMean) && Number.isFinite(tCrit) ? tCrit * seMean : Infinity;
     const halfPI = Number.isFinite(sePred) && Number.isFinite(tCrit) ? tCrit * sePred : Infinity;
     const extrapolated =
-      dataXRange !== undefined ? x0 < dataXRange[0] || x0 > dataXRange[1] : false;
+      xMin !== undefined && xMax !== undefined ? x0 < xMin || x0 > xMax : false;
     out.push({
       input: x0,
       interpolated: yHat,
@@ -3566,6 +3500,7 @@ export function interpolateXFromY(
   dataXRange: readonly [number, number],
   confidenceLevel = fit.confidenceLevel,
 ): InterpolatedPoint[] {
+  assertValidConfidenceLevel(confidenceLevel);
   const eq = resolveEquation(equationOrId);
   const pAll = eq.parameters.length;
   const fullP = new Float64Array(pAll);
@@ -3575,7 +3510,8 @@ export function interpolateXFromY(
   }
   const tCrit = fit.df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, fit.df) : Infinity;
 
-  const [xMin, xMax] = dataXRange;
+  const xMin = Math.min(dataXRange[0], dataXRange[1]);
+  const xMax = Math.max(dataXRange[0], dataXRange[1]);
   const rawSpan = Math.abs(xMax - xMin);
   const xScale = Math.max(Math.abs(xMin), Math.abs(xMax), rawSpan, 1e-30);
   const span = rawSpan > 0 ? rawSpan : xScale;
@@ -3682,6 +3618,7 @@ export function fitSimpleLinearRegression(
   yInput: ArrayLike<number>,
   confidenceLevel = 0.95,
 ): SimpleLinearResult {
+  assertValidConfidenceLevel(confidenceLevel);
   const xs: number[] = [];
   const ys: number[] = [];
   for (let i = 0; i < xInput.length; i++) {
@@ -3717,21 +3654,46 @@ export function fitSimpleLinearRegression(
     sxy += dx * dy;
   }
 
-  const slope = sxx > 0 ? sxy / sxx : 0;
+  const df = n - 2;
+  if (sxx <= 0) {
+    const nanArr = xs.map(() => Number.NaN);
+    return {
+      slope: Number.NaN,
+      slopeSE: Number.NaN,
+      slopeCI: [Number.NaN, Number.NaN],
+      intercept: Number.NaN,
+      interceptSE: Number.NaN,
+      interceptCI: [Number.NaN, Number.NaN],
+      xIntercept: Number.NaN,
+      rSquared: Number.NaN,
+      r: Number.NaN,
+      syx: Number.NaN,
+      fStat: Number.NaN,
+      pValue: Number.NaN,
+      n,
+      df,
+      ssRes: Number.NaN,
+      ssTotal: syy,
+      fittedY: nanArr,
+      residuals: nanArr,
+      runsTest: runsTest(xs, nanArr),
+    };
+  }
+
+  const slope = sxy / sxx;
   const intercept = my - slope * mx;
   const fittedY = xs.map((xi) => my + slope * (xi - mx));
   const residuals = ys.map((yi, i) => (yi - my) - slope * (xs[i]! - mx));
   let ssRes = 0;
   for (const r of residuals) ssRes += r * r;
 
-  const df = n - 2;
   const syx = df > 0 ? Math.sqrt(ssRes / df) : Number.NaN;
-  const slopeSE = df > 0 && sxx > 0 ? syx / Math.sqrt(sxx) : Number.NaN;
+  const slopeSE = df > 0 ? syx / Math.sqrt(sxx) : Number.NaN;
   const interceptSE =
-    df > 0 && sxx > 0 ? syx * Math.sqrt(1 / n + (mx * mx) / sxx) : Number.NaN;
+    df > 0 ? syx * Math.sqrt(1 / n + (mx * mx) / sxx) : Number.NaN;
   const tCrit = df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, df) : Infinity;
 
-  const r = sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
+  const r = syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
   const rSquared = syy > 0 ? Math.max(0, 1 - ssRes / syy) : ssRes === 0 ? 1 : 0;
   const ssReg = Math.max(0, syy - ssRes);
   const fStat = df > 0 && ssRes > 0 ? ssReg / (ssRes / df) : ssReg > 0 ? Infinity : 0;
@@ -3770,6 +3732,7 @@ export function compareLinearSlopesAncova(
   datasets: readonly { readonly id: string; readonly x: ArrayLike<number>; readonly y: ArrayLike<number> }[],
   alpha = 0.05,
 ): LinearAncovaComparison {
+  assertValidAlpha(alpha);
   if (datasets.length < 2) {
     throw new Error('ANCOVA slope comparison requires at least 2 datasets');
   }
@@ -3784,6 +3747,7 @@ export function compareLinearSlopesAncova(
   let sumSxx = 0;
   let sumSxy = 0;
   let sumSyy = 0;
+  let hasDegenerateGroup = false;
 
   // Also collect per-group centered data and all points for grand single-line regression
   const allX: number[] = [];
@@ -3824,6 +3788,9 @@ export function compareLinearSlopesAncova(
       sxy += dx * dy;
       syy += dy * dy;
     }
+    if (sxx <= 0 || !Number.isFinite(perDataset[d]!.slope)) {
+      hasDegenerateGroup = true;
+    }
     sumSxx += sxx;
     sumSxy += sxy;
     sumSyy += syy;
@@ -3838,10 +3805,36 @@ export function compareLinearSlopesAncova(
     });
   }
 
+  const dfUnconstrained = totalN - 2 * k;
+  const dfPooledSlope = totalN - (k + 1);
+  const dfSlopeNum = k - 1;
+  const dfInterceptNum = k - 1;
+
+  if (hasDegenerateGroup || sumSxx <= 0) {
+    return {
+      slopeTest: {
+        fStat: Number.NaN,
+        dfNum: dfSlopeNum,
+        dfDen: dfUnconstrained,
+        pValue: Number.NaN,
+        slopesDiffer: false,
+      },
+      interceptTest: {
+        pooledSlope: Number.NaN,
+        fStat: Number.NaN,
+        dfNum: dfInterceptNum,
+        dfDen: dfPooledSlope,
+        pValue: Number.NaN,
+        interceptsDiffer: false,
+      },
+      perDataset,
+    };
+  }
+
   // Model 2 (pooled common slope, distinct intercepts):
   // Compute residual SS stably via explicit centered residuals and orthogonal sum of squares
   // to eliminate catastrophic cancellation near R^2 = 1.
-  const pooledSlope = sumSxx > 0 ? sumSxy / sumSxx : 0;
+  const pooledSlope = sumSxy / sumSxx;
   let ssPooledExplicit = 0;
   let ssSlopeDiff = 0;
   for (let d = 0; d < k; d++) {
@@ -3854,10 +3847,6 @@ export function compareLinearSlopesAncova(
     ssSlopeDiff += g.sxx * dSlope * dSlope;
   }
   const ssPooledSlope = Math.max(ssPooledExplicit, ssUnconstrained + ssSlopeDiff);
-
-  const dfUnconstrained = totalN - 2 * k;
-  const dfPooledSlope = totalN - (k + 1);
-  const dfSlopeNum = k - 1;
 
   // Model 1 (single common line for all datasets):
   const grandFit = fitSimpleLinearRegression(allX, allY);
@@ -3887,9 +3876,8 @@ export function compareLinearSlopesAncova(
         ? 0
         : fSurvival(fSlope, dfSlopeNum, dfUnconstrained)
       : Number.NaN;
-  const slopesDiffer = pSlope < alpha;
+  const slopesDiffer = Number.isFinite(pSlope) && pSlope < alpha;
 
-  const dfInterceptNum = k - 1;
   let fIntercept: number;
   if (dfPooledSlope <= 0) {
     fIntercept = Number.NaN;
@@ -3919,7 +3907,7 @@ export function compareLinearSlopesAncova(
       dfNum: dfInterceptNum,
       dfDen: dfPooledSlope,
       pValue: pIntercept,
-      interceptsDiffer: pIntercept < alpha,
+      interceptsDiffer: Number.isFinite(pIntercept) && pIntercept < alpha,
     },
     perDataset,
   };

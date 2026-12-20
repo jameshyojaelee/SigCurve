@@ -17,6 +17,8 @@
  * - Schema-driven `buildPlotScene(PlotSpec, DataTable, AnalysisResult[])` & `buildLayoutScene(LayoutSpec, Workspace)`
  */
 
+import { tQuantile } from '../math/index.js';
+import { resolveEquation, type EquationDefinition } from '../nlreg/index.js';
 import {
   DEFAULT_COLUMN_REPRESENTATION,
   getEffectiveCellValue,
@@ -281,10 +283,7 @@ function summarizeValues(values: readonly number[]): GroupDistSummary {
   for (const v of finite) ss += (v - mean) * (v - mean);
   const sd = n > 1 ? Math.sqrt(ss / (n - 1)) : 0;
   const sem = n > 1 ? sd / Math.sqrt(n) : 0;
-  // Approximate t_{0.975, n-1} for plotting error bars without circular dependency
-  const tCrit =
-    n <= 1 ? 0 : n === 2 ? 12.706 : n === 3 ? 4.303 : n === 4 ? 3.182 : n === 5 ? 2.776 :
-    n <= 7 ? 2.447 : n <= 10 ? 2.262 : n <= 15 ? 2.145 : n <= 25 ? 2.064 : n <= 40 ? 2.021 : 1.96;
+  const tCrit = n > 1 ? tQuantile(0.975, n - 1) : 0;
   const ci95 = sem * tCrit;
   const median = quantileSorted(sorted, 0.5);
   const q1 = quantileSorted(sorted, 0.25);
@@ -354,6 +353,213 @@ function computeGaussianKde(
 // Schema -> Scene Translation Helpers
 // ---------------------------------------------------------------------------
 
+function isLogScale(scale?: string): boolean {
+  return scale === 'log10' || scale === 'log2' || scale === 'ln';
+}
+
+function fmtCiPct(alpha: number): string {
+  const safeAlpha = Number.isFinite(alpha) && alpha > 0 && alpha < 1 ? alpha : 0.05;
+  const pct = (1 - safeAlpha) * 100;
+  const rounded = Math.round(pct * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : Number(pct.toPrecision(4)).toString();
+}
+
+function resolveEffectiveErrorMode(
+  representation: ColumnRepresentation,
+  errorMode: ErrorBarStyle,
+): ErrorBarStyle {
+  if (representation === 'points_mean_sem' || representation === 'bar_points_sem') {
+    return errorMode !== 'sd' ? errorMode : 'sem';
+  }
+  if (representation === 'points_median_iqr') {
+    return errorMode !== 'sd' ? errorMode : 'iqr';
+  }
+  // Honor spec.errorBar directly on default points_mean_sd, bar_points_sd, bar_only, etc.
+  return errorMode;
+}
+
+interface ResolvedInterval {
+  center: number;
+  low: number;
+  high: number;
+  isAsymmetric: boolean;
+  hasBar: boolean;
+}
+
+function resolveDistributionInterval(
+  s: GroupDistSummary,
+  representation: ColumnRepresentation,
+  effError: ErrorBarStyle,
+): ResolvedInterval {
+  if (s.n === 0) {
+    return { center: Number.NaN, low: Number.NaN, high: Number.NaN, isAsymmetric: false, hasBar: false };
+  }
+  if (effError === 'iqr') {
+    return {
+      center: s.median,
+      low: s.q1,
+      high: s.q3,
+      isAsymmetric: true,
+      hasBar: s.n > 1 && s.q3 > s.q1,
+    };
+  }
+  if (effError === 'range') {
+    return {
+      center: s.median,
+      low: s.min,
+      high: s.max,
+      isAsymmetric: true,
+      hasBar: s.n > 1 && s.max > s.min,
+    };
+  }
+  const center =
+    representation === 'points_median_iqr' || representation === 'violin_points'
+      ? s.median
+      : s.mean;
+  if (effError === 'none' || s.n <= 1) {
+    return { center, low: center, high: center, isAsymmetric: false, hasBar: false };
+  }
+  const halfErr =
+    effError === 'sem' ? s.sem : effError === 'ci95' ? s.ci95 : s.sd;
+  return {
+    center,
+    low: center - halfErr,
+    high: center + halfErr,
+    isAsymmetric: false,
+    hasBar: Number.isFinite(halfErr) && halfErr > 0,
+  };
+}
+
+/**
+ * Resolve center and [low, high] error bar endpoints for a pre-summarized cell
+ * (`mean_sd_n`, `mean_sem_n`, 3-subcolumn `mean_ci_n`, or 4-subcolumn asymmetric `mean_ci_n`).
+ *
+ * Canonical `mean_ci_n` contract:
+ * - 3-subcolumn: `[mean, halfwidth, n]`
+ * - 4-subcolumn: `[mean, ci_lower, ci_upper, n]` (exact asymmetric `[ci_lower, ci_upper]`)
+ */
+function resolvePreSummarizedInterval(
+  table: XYTable | GroupedTable,
+  columnId: string,
+  subcolCount: number,
+  rowIndex: number,
+  effError: ErrorBarStyle,
+): ResolvedInterval | null {
+  const mean = getEffectiveCellValue(table, { columnId, subcolumnIndex: 0, rowIndex });
+  if (typeof mean !== 'number' || !Number.isFinite(mean)) return null;
+  if (effError === 'none') {
+    return { center: mean, low: mean, high: mean, isAsymmetric: false, hasBar: false };
+  }
+
+  // 4-subcolumn mean_ci_n: [mean, ci_lower, ci_upper, n] -> exact asymmetric bounds
+  if (table.subcolumnFormat === 'mean_ci_n' && subcolCount >= 4) {
+    const loRaw = getEffectiveCellValue(table, { columnId, subcolumnIndex: 1, rowIndex });
+    const hiRaw = getEffectiveCellValue(table, { columnId, subcolumnIndex: 2, rowIndex });
+    const hasLo = typeof loRaw === 'number' && Number.isFinite(loRaw);
+    const hasHi = typeof hiRaw === 'number' && Number.isFinite(hiRaw);
+    if (hasLo && hasHi) {
+      const low = Math.min(loRaw, hiRaw);
+      const high = Math.max(loRaw, hiRaw);
+      return { center: mean, low, high, isAsymmetric: true, hasBar: high > low };
+    }
+    if (hasLo) {
+      const low = Math.min(loRaw, mean);
+      const high = Math.max(loRaw, mean);
+      return { center: mean, low, high, isAsymmetric: true, hasBar: high > low };
+    }
+    if (hasHi) {
+      const low = Math.min(hiRaw, mean);
+      const high = Math.max(hiRaw, mean);
+      return { center: mean, low, high, isAsymmetric: true, hasBar: high > low };
+    }
+    return { center: mean, low: mean, high: mean, isAsymmetric: false, hasBar: false };
+  }
+
+  // 3-subcolumn mean_sd_n / mean_sem_n / mean_ci_n: [mean, err, n]
+  const errRaw = getEffectiveCellValue(table, { columnId, subcolumnIndex: 1, rowIndex });
+  if (typeof errRaw !== 'number' || !Number.isFinite(errRaw) || errRaw <= 0) {
+    return { center: mean, low: mean, high: mean, isAsymmetric: false, hasBar: false };
+  }
+  const nRaw = getEffectiveCellValue(table, { columnId, subcolumnIndex: 2, rowIndex });
+  const n = typeof nRaw === 'number' && Number.isFinite(nRaw) && nRaw >= 2 ? nRaw : null;
+
+  let halfErr = errRaw;
+  if (n !== null && (effError === 'sd' || effError === 'sem' || effError === 'ci95')) {
+    const sqrtN = Math.sqrt(n);
+    const tCrit = tQuantile(0.975, n - 1);
+    let sd: number;
+    let sem: number;
+    let ci95: number;
+    if (table.subcolumnFormat === 'mean_sd_n') {
+      sd = errRaw;
+      sem = sd / sqrtN;
+      ci95 = sem * tCrit;
+    } else if (table.subcolumnFormat === 'mean_sem_n') {
+      sem = errRaw;
+      sd = sem * sqrtN;
+      ci95 = sem * tCrit;
+    } else {
+      ci95 = errRaw;
+      sem = tCrit > 0 ? ci95 / tCrit : ci95;
+      sd = sem * sqrtN;
+    }
+    halfErr = effError === 'sem' ? sem : effError === 'ci95' ? ci95 : sd;
+  }
+
+  return {
+    center: mean,
+    low: mean - halfErr,
+    high: mean + halfErr,
+    isAsymmetric: false,
+    hasBar: Number.isFinite(halfErr) && halfErr > 0,
+  };
+}
+
+/** Liang-Barsky parametric line clipping to a rectangular PlotBoxMm. */
+function clipLineSegmentToRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  box: PlotBoxMm,
+): [number, number, number, number] | null {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const xMin = box.x;
+  const xMax = box.x + box.width;
+  const yMin = box.y;
+  const yMax = box.y + box.height;
+  let t0 = 0;
+  let t1 = 1;
+  const p = [-dx, dx, -dy, dy];
+  const q = [x1 - xMin, xMax - x1, y1 - yMin, yMax - y1];
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(p[i]) < 1e-12) {
+      if (q[i] < 0) return null;
+    } else {
+      const t = q[i] / p[i];
+      if (p[i] < 0) {
+        if (t > t1) return null;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return null;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
+}
+
+function shiftAxisMapperY(axis: AxisMapper, dy: number): AxisMapper {
+  if (dy === 0) return axis;
+  return {
+    ...axis,
+    rangeStartMm: axis.rangeStartMm + dy,
+    rangeEndMm: axis.rangeEndMm + dy,
+    toMm: (v: number) => axis.toMm(v) + dy,
+  };
+}
+
 function toSceneAxisSpec(axis?: SchemaAxisSpec, fallbackLabel?: string): SceneAxisSpec {
   if (!axis) return { label: fallbackLabel };
   return {
@@ -361,6 +567,7 @@ function toSceneAxisSpec(axis?: SchemaAxisSpec, fallbackLabel?: string): SceneAx
     scale: axis.scale,
     min: axis.min ?? undefined,
     max: axis.max ?? undefined,
+    tickStep: axis.tickStep ?? undefined,
     showGrid: axis.showGrid,
     showMinorTicks: axis.showMinorTicks,
     tickFormat: axis.tickFormat,
@@ -617,6 +824,7 @@ function collectAutoBracketsFromAnalyses(
   id: string;
   groupAId: string;
   groupBId: string;
+  sliceLabel?: string;
   pValue?: number;
   label?: string;
   labelStyle: 'stars' | 'exact' | 'exact_p' | 'both';
@@ -628,6 +836,7 @@ function collectAutoBracketsFromAnalyses(
     id: string;
     groupAId: string;
     groupBId: string;
+    sliceLabel?: string;
     pValue?: number;
     label?: string;
     labelStyle: 'stars' | 'exact' | 'exact_p' | 'both';
@@ -655,6 +864,7 @@ function collectAutoBracketsFromAnalyses(
           id: ov?.id ?? cmp.id,
           groupAId: cmp.groupAId,
           groupBId: cmp.groupBId,
+          sliceLabel: ov?.sliceLabel ?? cmp.sliceLabel,
           pValue: ov?.pValue ?? cmp.adjustedPValue,
           label: mode === 'custom' ? ov?.customLabel : undefined,
           labelStyle: mode === 'custom' ? 'exact' : mode,
@@ -677,6 +887,7 @@ function collectAutoBracketsFromAnalyses(
           id: ov?.id ?? id,
           groupAId: two.groupAId,
           groupBId: two.groupBId,
+          sliceLabel: ov?.sliceLabel,
           pValue: ov?.pValue ?? two.pValue,
           label: mode === 'custom' ? ov?.customLabel : undefined,
           labelStyle: mode === 'custom' ? 'exact' : mode,
@@ -705,6 +916,7 @@ function collectAutoBracketsFromAnalyses(
       id: ov.id,
       groupAId: ov.groupAId,
       groupBId: ov.groupBId,
+      sliceLabel: ov.sliceLabel,
       pValue: ov.pValue,
       label: mode === 'custom' ? ov.customLabel : undefined,
       labelStyle: mode === 'custom' ? 'exact' : mode,
@@ -759,27 +971,79 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
     fill: typo.backgroundColor,
   });
 
-  // Collect domain bounds across data points and fitted curves
+  const isLogX = isLogScale(spec?.xAxis?.scale);
+  const isLogY = isLogScale(spec?.yAxis?.scale);
+
+  // Collect domain bounds across data points, error bars, and fitted curves
   const xVals: number[] = [];
   const yVals: number[] = [];
+  const pushX = (v: number) => {
+    if (!Number.isFinite(v)) return;
+    if (isLogX && v <= 0) return;
+    xVals.push(v);
+  };
+  const pushY = (v: number) => {
+    if (!Number.isFinite(v)) return;
+    if (isLogY && v <= 0) return;
+    yVals.push(v);
+  };
+
+  const getRowXErrorBounds = (r: number, xv: number): { low: number; high: number } | null => {
+    const errLoRaw = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 1, rowIndex: r });
+    const errHiRaw = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 2, rowIndex: r });
+    const hasLo = typeof errLoRaw === 'number' && Number.isFinite(errLoRaw) && errLoRaw >= 0;
+    const hasHi = typeof errHiRaw === 'number' && Number.isFinite(errHiRaw) && errHiRaw >= 0;
+    if (hasHi && (errHiRaw > 0 || (hasLo && errLoRaw > 0))) {
+      return { low: xv - (hasLo ? errLoRaw : 0), high: xv + errHiRaw };
+    }
+    if (hasLo && errLoRaw > 0) {
+      return { low: xv - errLoRaw, high: xv + errLoRaw };
+    }
+    return null;
+  };
 
   for (let r = 0; r < table.xValues.length; r++) {
     const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
     if (typeof xv === 'number' && Number.isFinite(xv)) {
-      xVals.push(xv);
+      pushX(xv);
+      if (errorMode !== 'none') {
+        const xErrBounds = getRowXErrorBounds(r, xv);
+        if (xErrBounds) {
+          pushX(xErrBounds.low);
+          pushX(xErrBounds.high);
+        }
+      }
       for (const s of table.series) {
         if (table.subcolumnFormat === 'replicates') {
+          const includedY: number[] = [];
           for (let sc = 0; sc < s.subcolumns.length; sc++) {
             const yv = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
-            if (typeof yv === 'number' && Number.isFinite(yv)) yVals.push(yv);
+            if (typeof yv === 'number' && Number.isFinite(yv)) {
+              pushY(yv);
+              includedY.push(yv);
+            }
+          }
+          if (includedY.length > 1 && errorMode !== 'none') {
+            const sum = summarizeValues(includedY);
+            if (errorMode === 'range') {
+              pushY(sum.min);
+              pushY(sum.max);
+            } else if (errorMode === 'iqr') {
+              pushY(sum.q1);
+              pushY(sum.q3);
+            } else {
+              const halfErr = errorMode === 'sem' ? sum.sem : errorMode === 'ci95' ? sum.ci95 : sum.sd;
+              pushY(sum.mean - halfErr);
+              pushY(sum.mean + halfErr);
+            }
           }
         } else {
-          const mean = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
-          const err = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
-          if (typeof mean === 'number' && Number.isFinite(mean)) {
-            yVals.push(mean);
-            if (typeof err === 'number' && Number.isFinite(err)) {
-              yVals.push(mean - err, mean + err);
+          const interval = resolvePreSummarizedInterval(table, s.id, s.subcolumns.length, r, errorMode);
+          if (interval) {
+            pushY(interval.center);
+            if (interval.hasBar) {
+              pushY(interval.low);
+              pushY(interval.high);
             }
           }
         }
@@ -790,27 +1054,26 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
   for (const nl of input.fits ?? []) {
     for (const fit of nl.fits) {
       for (const pt of fit.curvePoints) {
-        if (Number.isFinite(pt.x)) xVals.push(pt.x);
-        if (Number.isFinite(pt.y)) yVals.push(pt.y);
-        if (pt.ciLower !== undefined && Number.isFinite(pt.ciLower)) yVals.push(pt.ciLower);
-        if (pt.ciUpper !== undefined && Number.isFinite(pt.ciUpper)) yVals.push(pt.ciUpper);
+        pushX(pt.x);
+        pushY(pt.y);
+        if (pt.ciLower !== undefined) pushY(pt.ciLower);
+        if (pt.ciUpper !== undefined) pushY(pt.ciUpper);
       }
     }
   }
 
-  const xMin = xVals.length > 0 ? Math.min(...xVals) : 0;
+  const xMin = xVals.length > 0 ? Math.min(...xVals) : (isLogX ? 1 : 0);
   const xMax = xVals.length > 0 ? Math.max(...xVals) : 10;
-  const yMin = yVals.length > 0 ? Math.min(...yVals) : 0;
+  const yMin = yVals.length > 0 ? Math.min(...yVals) : (isLogY ? 1 : 0);
   const yMax = yVals.length > 0 ? Math.max(...yVals) : 100;
   const ySpan = Number.isFinite(yMax - yMin) ? yMax - yMin : 0;
   const xSpan = Number.isFinite(xMax - xMin) ? xMax - xMin : 0;
-  const yPad = Math.max(1e-6, ySpan * 0.08);
-  const xPad =
-    spec?.xAxis?.scale === 'log10' || spec?.xAxis?.scale === 'log2'
-      ? 0
-      : Math.max(1e-6, xSpan * 0.05);
-  const xMinPadded = xMin >= 0 ? Math.max(0, xMin - xPad) : xMin - xPad;
-  const yMinPadded = yMin >= 0 ? Math.max(0, yMin - yPad) : yMin - yPad;
+  const yPad = isLogY ? 0 : Math.max(1e-6, ySpan * 0.08);
+  const xPad = isLogX ? 0 : Math.max(1e-6, xSpan * 0.05);
+  const xMinPadded = isLogX ? xMin : (xMin >= 0 ? Math.max(0, xMin - xPad) : xMin - xPad);
+  const xMaxPadded = isLogX ? xMax : xMax + xPad;
+  const yMinPadded = isLogY ? yMin : (yMin >= 0 ? Math.max(0, yMin - yPad) : yMin - yPad);
+  const yMaxPadded = isLogY ? yMax : yMax + yPad;
 
   // Pre-build legend metadata so outside_right margins expand dynamically to prevent right clipping
   const legendItems: LegendItem[] = [];
@@ -864,8 +1127,8 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
   const xAxisSpec = toSceneAxisSpec(spec?.xAxis, table.xTitle ? (table.xUnits ? `${table.xTitle} (${table.xUnits})` : table.xTitle) : 'X');
   const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Y');
 
-  const xAxis = createAxisMapper(xMinPadded, xMax + xPad, box.x, box.x + box.width, xAxisSpec, 5);
-  const yAxis = createAxisMapper(yMinPadded, yMax + yPad, box.y + box.height, box.y, yAxisSpec, 5);
+  const xAxis = createAxisMapper(xMinPadded, xMaxPadded, box.x, box.x + box.width, xAxisSpec, 5);
+  const yAxis = createAxisMapper(yMinPadded, yMaxPadded, box.y + box.height, box.y, yAxisSpec, 5);
   doc.metadata = {
     ...doc.metadata,
     plotBoxMm: box,
@@ -908,10 +1171,82 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
     const hasConnectLine = !hasFit && Boolean(override?.lineStyle && override.lineStyle !== 'none');
     const tracePts: Array<{ x: number; y: number }> = [];
 
+    const drawXErrorBar = (pyMm: number, xErrBounds: { low: number; high: number } | null) => {
+      if (!xErrBounds || errorMode === 'none' || xErrBounds.high <= xErrBounds.low) return;
+      const truncatedLeft = isLogX && xErrBounds.low <= 0;
+      const effLeft = truncatedLeft ? xAxis.domainMin : xErrBounds.low;
+      const leftX = xAxis.toMm(effLeft);
+      const rightX = xAxis.toMm(xErrBounds.high);
+      const capH = Math.max(0.8, radiusMm * 1.15);
+      errorLayer.nodes.push(
+        {
+          kind: 'line',
+          x1: leftX,
+          y1: pyMm,
+          x2: rightX,
+          y2: pyMm,
+          stroke: color,
+          strokeWidth: 0.75 * PT_TO_MM,
+          clipId,
+          dataAttr: { role: 'x-error-bar', seriesId: s.id },
+        },
+        {
+          kind: 'line',
+          x1: rightX,
+          y1: pyMm - capH,
+          x2: rightX,
+          y2: pyMm + capH,
+          stroke: color,
+          strokeWidth: 0.75 * PT_TO_MM,
+          clipId,
+          dataAttr: { role: 'x-error-bar-cap', seriesId: s.id },
+        },
+      );
+      if (!truncatedLeft) {
+        errorLayer.nodes.push({
+          kind: 'line',
+          x1: leftX,
+          y1: pyMm - capH,
+          x2: leftX,
+          y2: pyMm + capH,
+          stroke: color,
+          strokeWidth: 0.75 * PT_TO_MM,
+          clipId,
+          dataAttr: { role: 'x-error-bar-cap', seriesId: s.id },
+        });
+      }
+    };
+
+    const drawYErrorBar = (pxMm: number, low: number, high: number) => {
+      if (!(high > low)) return;
+      const truncatedLow = isLogY && low <= 0;
+      const effLow = truncatedLow ? yAxis.domainMin : low;
+      const topY = yAxis.toMm(high);
+      const botY = yAxis.toMm(effLow);
+      const capW = Math.max(0.8, radiusMm * 1.15);
+      errorLayer.nodes.push(
+        { kind: 'line', x1: pxMm, y1: topY, x2: pxMm, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+        { kind: 'line', x1: pxMm - capW, y1: topY, x2: pxMm + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
+      );
+      if (!truncatedLow) {
+        errorLayer.nodes.push({
+          kind: 'line',
+          x1: pxMm - capW,
+          y1: botY,
+          x2: pxMm + capW,
+          y2: botY,
+          stroke: color,
+          strokeWidth: 0.75 * PT_TO_MM,
+          clipId,
+        });
+      }
+    };
+
     for (let r = 0; r < table.xValues.length; r++) {
       const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
       if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
       const px = xAxis.toMm(xv);
+      const xErrBounds = getRowXErrorBounds(r, xv);
 
       if (table.subcolumnFormat === 'replicates') {
         const includedY: number[] = [];
@@ -950,8 +1285,10 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
               : includedY.reduce((a, b) => a + b, 0) / includedY.length;
           if (hasConnectLine) tracePts.push({ x: xv, y: sumVal });
           for (const iy of includedY) {
+            const iyMm = yAxis.toMm(iy);
+            drawXErrorBar(iyMm, xErrBounds);
             pointsLayer.nodes.push(
-              createMarkerNode(shape, px, yAxis.toMm(iy), radiusMm, {
+              createMarkerNode(shape, px, iyMm, radiusMm, {
                 fill: color,
                 fillOpacity: override?.fillOpacity ?? 0.85,
                 stroke: '#FFFFFF',
@@ -980,16 +1317,8 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
           if (hasConnectLine) tracePts.push({ x: xv, y: centerY });
           const py = yAxis.toMm(centerY);
 
-          if (high > low) {
-            const topY = yAxis.toMm(high);
-            const botY = yAxis.toMm(low);
-            const capW = Math.max(0.8, radiusMm * 1.15);
-            errorLayer.nodes.push(
-              { kind: 'line', x1: px, y1: topY, x2: px, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-              { kind: 'line', x1: px - capW, y1: topY, x2: px + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-              { kind: 'line', x1: px - capW, y1: botY, x2: px + capW, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-            );
-          }
+          drawXErrorBar(py, xErrBounds);
+          drawYErrorBar(px, low, high);
 
           pointsLayer.nodes.push(
             createMarkerNode(shape, px, py, radiusMm, {
@@ -1003,21 +1332,14 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
           );
         }
       } else {
-        // Pre-summarized Mean / Error / N subcolumns
-        const mean = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
-        const err = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
-        if (typeof mean !== 'number' || !Number.isFinite(mean)) continue;
-        if (hasConnectLine) tracePts.push({ x: xv, y: mean });
-        const py = yAxis.toMm(mean);
-        if (typeof err === 'number' && Number.isFinite(err) && err > 0 && errorMode !== 'none') {
-          const topY = yAxis.toMm(mean + err);
-          const botY = yAxis.toMm(mean - err);
-          const capW = Math.max(0.8, radiusMm * 1.15);
-          errorLayer.nodes.push(
-            { kind: 'line', x1: px, y1: topY, x2: px, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-            { kind: 'line', x1: px - capW, y1: topY, x2: px + capW, y2: topY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-            { kind: 'line', x1: px - capW, y1: botY, x2: px + capW, y2: botY, stroke: color, strokeWidth: 0.75 * PT_TO_MM, clipId },
-          );
+        // Pre-summarized Mean / Error / N (or 4-subcolumn asymmetric Mean / CI Lo / CI Hi / N)
+        const interval = resolvePreSummarizedInterval(table, s.id, s.subcolumns.length, r, errorMode);
+        if (!interval) continue;
+        if (hasConnectLine) tracePts.push({ x: xv, y: interval.center });
+        const py = yAxis.toMm(interval.center);
+        drawXErrorBar(py, xErrBounds);
+        if (interval.hasBar) {
+          drawYErrorBar(px, interval.low, interval.high);
         }
         pointsLayer.nodes.push(
           createMarkerNode(shape, px, py, radiusMm, {
@@ -1060,6 +1382,15 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
 
   // Render nonlinear regression curves, 95% confidence bands & EC50/IC50 callout nodes
   for (const nl of input.fits ?? []) {
+    let resolvedEq: EquationDefinition | null = null;
+    try {
+      if (nl.equationId !== 'deming' && nl.equationId !== 'passing_bablok' && nl.equationId !== 'custom') {
+        resolvedEq = resolveEquation(nl.equationId);
+      }
+    } catch {
+      resolvedEq = null;
+    }
+
     for (let fi = 0; fi < nl.fits.length; fi++) {
       const fit = nl.fits[fi];
       if (fit.curvePoints.length < 2) continue;
@@ -1073,12 +1404,75 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
             ? [0.4, 0.7]
             : undefined;
 
+      // Build parameter vector for exact evaluation (used for log-X resampling and EC50 callout Y)
+      let pVec: number[] | null = null;
+      if (resolvedEq) {
+        const pMap = new Map(fit.parameters.map((p) => [p.name, p.value]));
+        const candidate = resolvedEq.parameters.map((ps) => pMap.get(ps.name) ?? ps.defaultFixedValue ?? Number.NaN);
+        if (candidate.every(Number.isFinite)) {
+          pVec = candidate;
+        }
+      }
+
+      // On log X axes, resample dense log-spaced curve points across the positive X domain so
+      // linear-concentration models (e.g., agonist_4pl/inhibitor_4pl) never skip 4+ log decades!
+      let activeCurvePoints: Array<{ x: number; y: number; ciLower?: number; ciUpper?: number }> = fit.curvePoints;
+      if (isLogX && resolvedEq && pVec) {
+        const posCurveXs = fit.curvePoints.map((p) => p.x).filter((x) => Number.isFinite(x) && x > 0);
+        const posDataXs = table.xValues.filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0);
+        const allPosXs = posCurveXs.length > 0 ? [...posCurveXs, ...posDataXs] : posDataXs;
+        if (allPosXs.length >= 2) {
+          const minPosX = Math.min(...allPosXs);
+          const maxPosX = Math.max(...allPosXs);
+          if (minPosX > 0 && maxPosX > minPosX) {
+            const lnMin = Math.log(minPosX);
+            const lnMax = Math.log(maxPosX);
+            const nGrid = 160;
+            const hasCi = fit.curvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined);
+            const ciSource = hasCi
+              ? fit.curvePoints
+                  .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y))
+                  .map((p) => ({
+                    lnX: Math.log(p.x),
+                    loOff: (p.ciLower ?? p.y) - p.y,
+                    hiOff: (p.ciUpper ?? p.y) - p.y,
+                  }))
+                  .sort((a, b) => a.lnX - b.lnX)
+              : [];
+
+            const resampled: Array<{ x: number; y: number; ciLower?: number; ciUpper?: number }> = [];
+            for (let g = 0; g < nGrid; g++) {
+              const lnX = lnMin + (g / (nGrid - 1)) * (lnMax - lnMin);
+              const gx = Math.exp(lnX);
+              const gy = resolvedEq.evaluate(gx, pVec);
+              if (!Number.isFinite(gy)) continue;
+              if (ciSource.length >= 2) {
+                let idx = 0;
+                while (idx < ciSource.length - 2 && ciSource[idx + 1]!.lnX < lnX) idx++;
+                const a = ciSource[idx]!;
+                const b = ciSource[idx + 1]!;
+                const denom = b.lnX - a.lnX;
+                const frac = denom > 1e-12 ? Math.max(0, Math.min(1, (lnX - a.lnX) / denom)) : 0;
+                const loOff = a.loOff + frac * (b.loOff - a.loOff);
+                const hiOff = a.hiOff + frac * (b.hiOff - a.hiOff);
+                resampled.push({ x: gx, y: gy, ciLower: gy + loOff, ciUpper: gy + hiOff });
+              } else {
+                resampled.push({ x: gx, y: gy });
+              }
+            }
+            if (resampled.length >= 2) {
+              activeCurvePoints = resampled;
+            }
+          }
+        }
+      }
+
       // Translucent 95% confidence band (14% opacity per VISUAL_DESIGN_SPEC §3)
-      if (showBands && fit.curvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined)) {
+      if (showBands && activeCurvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined)) {
         const upper: Array<[number, number]> = [];
         const lower: Array<[number, number]> = [];
-        for (const p of fit.curvePoints) {
-          if (!Number.isFinite(p.x)) continue;
+        for (const p of activeCurvePoints) {
+          if (!Number.isFinite(p.x) || (isLogX && p.x <= 0)) continue;
           const hi = p.ciUpper ?? p.y;
           const lo = p.ciLower ?? p.y;
           if (!Number.isFinite(hi) || !Number.isFinite(lo)) continue;
@@ -1100,8 +1494,8 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
 
       // Smooth curve polyline (round joins per VISUAL_DESIGN_SPEC §3)
       const curvePts: Array<[number, number]> = [];
-      for (const p of fit.curvePoints) {
-        if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      for (const p of activeCurvePoints) {
+        if (Number.isFinite(p.x) && Number.isFinite(p.y) && (!isLogX || p.x > 0)) {
           curvePts.push([xAxis.toMm(p.x), yAxis.toMm(p.y)]);
         }
       }
@@ -1133,8 +1527,34 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
         const botParam = fit.parameters.find((p) => p.name.toLowerCase() === 'bottom');
         if (ecParam && Number.isFinite(ecParam.value) && ecParam.ciStatus !== 'unbounded') {
           const ecX = ecParam.value;
-          const midYVal =
-            topParam && botParam ? (topParam.value + botParam.value) / 2 : (yMin + yMax) / 2;
+          // Evaluate exact Y on the fitted curve at EC50/IC50 (handles normalized 0-100 4PL/3PL cleanly!)
+          let midYVal: number | undefined;
+          if (resolvedEq && pVec) {
+            const evalY = resolvedEq.evaluate(ecX, pVec);
+            if (Number.isFinite(evalY)) midYVal = evalY;
+          }
+          if (midYVal === undefined && topParam && botParam) {
+            midYVal = (topParam.value + botParam.value) / 2;
+          }
+          if (midYVal === undefined && nl.equationId.includes('norm')) {
+            midYVal = 50;
+          }
+          if (midYVal === undefined) {
+            // Interpolate directly from curvePoints at ecX
+            for (let ci = 0; ci < activeCurvePoints.length - 1; ci++) {
+              const a = activeCurvePoints[ci]!;
+              const b = activeCurvePoints[ci + 1]!;
+              if ((a.x <= ecX && ecX <= b.x) || (b.x <= ecX && ecX <= a.x)) {
+                const denom = b.x - a.x;
+                const frac = Math.abs(denom) > 1e-18 ? (ecX - a.x) / denom : 0;
+                midYVal = a.y + frac * (b.y - a.y);
+                break;
+              }
+            }
+          }
+          if (midYVal === undefined) {
+            midYVal = (yMin + yMax) / 2;
+          }
           const exMm = xAxis.toMm(ecX);
           const eyMm = yAxis.toMm(midYVal);
           if (exMm >= box.x && exMm <= box.x + box.width && eyMm >= box.y && eyMm <= box.y + box.height) {
@@ -1222,7 +1642,14 @@ function renderDistributionGroup(
   yAxis: AxisMapper,
   box: PlotBoxMm,
   typo: TypographySpec,
-  meta: { groupId: string; groupLabel: string; showExcluded: boolean },
+  meta: {
+    groupId: string;
+    groupLabel: string;
+    showExcluded: boolean;
+    preSummarized?: ResolvedInterval | null;
+    precomputedKde?: Array<{ y: number; density: number }>;
+    clipId?: string;
+  },
 ): { topYMm: number; pointCoords: Array<{ x: number; y: number }> } {
   const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
   const errorLayer = getOrCreateLayer(doc, 'error-bars');
@@ -1231,43 +1658,93 @@ function renderDistributionGroup(
   const s = summarizeValues(values);
   let topYMm = box.y + box.height;
   const pointCoords: Array<{ x: number; y: number }> = [];
+  const isLogY = isLogScale(yAxis.scale);
 
   const baselineVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
   const baselineY = yAxis.toMm(baselineVal);
   const pointR = typo.markerRadiusMm;
   const swarmHalfW = Math.min(slotW * 0.18, 5.5);
 
-  const halfErrorFor = (mode: ErrorBarStyle): number => {
-    if (mode === 'none' || s.n <= 1) return 0;
-    if (mode === 'sem') return s.sem;
-    if (mode === 'ci95') return s.ci95;
-    if (mode === 'iqr') return s.iqr / 2;
-    if (mode === 'range') return (s.max - s.min) / 2;
-    return s.sd;
-  };
+  const effError = resolveEffectiveErrorMode(representation, errorMode);
+  const interval: ResolvedInterval =
+    meta.preSummarized !== undefined && meta.preSummarized !== null
+      ? meta.preSummarized
+      : resolveDistributionInterval(s, representation, effError);
+  const hasCenter = Number.isFinite(interval.center);
+  const isSummaryMode = meta.preSummarized !== undefined && meta.preSummarized !== null;
 
-  // Effective error mode based on representation shorthand
-  const effError: ErrorBarStyle =
-    representation === 'points_mean_sem' || representation === 'bar_points_sem'
-      ? 'sem'
-      : representation === 'points_median_iqr'
-        ? 'iqr'
-        : representation === 'points_mean_sd' || representation === 'bar_points_sd'
-          ? 'sd'
-          : errorMode;
+  const drawVerticalInterval = (
+    low: number,
+    high: number,
+    capHalfW: number,
+    oneSidedFromCenter?: { centerVal: number; outwardDirection: 'up' | 'down' },
+  ) => {
+    if (!(high > low)) return;
+    if (oneSidedFromCenter) {
+      const { centerVal, outwardDirection } = oneSidedFromCenter;
+      const targetVal = outwardDirection === 'down' ? low : high;
+      const truncatedTarget = isLogY && targetVal <= 0;
+      const effTarget = truncatedTarget ? yAxis.domainMin : targetVal;
+      const yCenter = yAxis.toMm(centerVal);
+      const yOut = yAxis.toMm(effTarget);
+      topYMm = Math.min(topYMm, yCenter, yOut);
+      errorLayer.nodes.push({
+        kind: 'line',
+        x1: centerX,
+        y1: yOut,
+        x2: centerX,
+        y2: yCenter,
+        stroke: typo.inkColor,
+        strokeWidth: 0.75 * PT_TO_MM,
+      });
+      if (!truncatedTarget) {
+        errorLayer.nodes.push({
+          kind: 'line',
+          x1: centerX - capHalfW,
+          y1: yOut,
+          x2: centerX + capHalfW,
+          y2: yOut,
+          stroke: typo.inkColor,
+          strokeWidth: 0.75 * PT_TO_MM,
+        });
+      }
+      return;
+    }
+
+    const truncatedLow = isLogY && low <= 0;
+    const effLow = truncatedLow ? yAxis.domainMin : low;
+    const yTop = yAxis.toMm(high);
+    const yBot = yAxis.toMm(effLow);
+    topYMm = Math.min(topYMm, yTop, yBot);
+    errorLayer.nodes.push(
+      { kind: 'line', x1: centerX, y1: yTop, x2: centerX, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+      { kind: 'line', x1: centerX - capHalfW, y1: yTop, x2: centerX + capHalfW, y2: yTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+    );
+    if (!truncatedLow) {
+      errorLayer.nodes.push({
+        kind: 'line',
+        x1: centerX - capHalfW,
+        y1: yBot,
+        x2: centerX + capHalfW,
+        y2: yBot,
+        stroke: typo.inkColor,
+        strokeWidth: 0.75 * PT_TO_MM,
+      });
+    }
+  };
 
   // 1. Bars (`bar_points_sd`, `bar_points_sem`, `bar_only`)
   if (
     (representation === 'bar_points_sd' ||
       representation === 'bar_points_sem' ||
       representation === 'bar_only') &&
-    s.n > 0
+    hasCenter
   ) {
     const barW = Math.min(slotW * 0.56, 12.0);
-    const meanY = yAxis.toMm(s.mean);
-    const rectTop = Math.min(meanY, baselineY);
-    const rectH = Math.abs(baselineY - meanY);
-    if (rectTop < topYMm) topYMm = rectTop;
+    const centerY = yAxis.toMm(interval.center);
+    const rectTop = Math.min(centerY, baselineY);
+    const rectH = Math.abs(baselineY - centerY);
+    topYMm = Math.min(topYMm, rectTop, centerY);
 
     bandLayer.nodes.push({
       kind: 'rect',
@@ -1282,25 +1759,25 @@ function renderDistributionGroup(
       dataAttr: { role: 'bar', groupId: meta.groupId },
     });
 
-    const err = halfErrorFor(effError);
-    if (err > 0) {
-      const eTop = yAxis.toMm(s.mean + err);
-      const eBot = yAxis.toMm(s.mean - err);
+    if (interval.hasBar) {
       const capW = Math.min(barW * 0.3, 2.2);
-      if (eTop < topYMm) topYMm = eTop;
-      errorLayer.nodes.push(
-        { kind: 'line', x1: centerX, y1: eTop, x2: centerX, y2: representation === 'bar_only' ? meanY : eBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-        { kind: 'line', x1: centerX - capW, y1: eTop, x2: centerX + capW, y2: eTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-      );
-      if (representation !== 'bar_only') {
-        errorLayer.nodes.push({ kind: 'line', x1: centerX - capW, y1: eBot, x2: centerX + capW, y2: eBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM });
+      if (representation === 'bar_only' && !interval.isAsymmetric) {
+        // Outward error bar: upward for positive bars, downward for negative bars (never inside the bar!)
+        const outwardDirection: 'up' | 'down' = interval.center < baselineVal ? 'down' : 'up';
+        drawVerticalInterval(interval.low, interval.high, capW, {
+          centerVal: interval.center,
+          outwardDirection,
+        });
+      } else {
+        // Full interval [low, high] for bar_points_* AND asymmetric iqr/range/4-subcol CI
+        drawVerticalInterval(interval.low, interval.high, capW);
       }
     }
   }
 
   // 2. Violin / Raincloud KDE density polygon
   if ((representation === 'violin_points' || representation === 'raincloud') && s.n >= 2) {
-    const kde = computeGaussianKde(values, 44);
+    const kde = meta.precomputedKde ?? computeGaussianKde(values, 44);
     if (kde.length >= 2) {
       const maxHalfW = Math.min(slotW * 0.36, 6.8);
       const pts: Array<[number, number]> = [];
@@ -1331,6 +1808,7 @@ function renderDistributionGroup(
         fillOpacity: 0.24,
         stroke: color,
         strokeWidth: 0.65 * PT_TO_MM,
+        clipId: meta.clipId,
         dataAttr: { role: representation === 'raincloud' ? 'raincloud-kde' : 'violin', groupId: meta.groupId },
       });
     }
@@ -1345,7 +1823,7 @@ function renderDistributionGroup(
     const yWhiskHi = yAxis.toMm(s.whiskerHigh);
     const yWhiskLo = yAxis.toMm(s.whiskerLow);
     const capW = boxW * 0.45;
-    if (yWhiskHi < topYMm) topYMm = yWhiskHi;
+    topYMm = Math.min(topYMm, yWhiskHi, yWhiskLo, yQ1, yQ3, yMed);
 
     errorLayer.nodes.push(
       { kind: 'line', x1: centerX, y1: yWhiskHi, x2: centerX, y2: yQ3, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
@@ -1375,15 +1853,15 @@ function renderDistributionGroup(
     );
   }
 
-  // 4. Default Mean ± SD / SEM / Median ± IQR crossbar + error stem behind points
+  // 4. Default Mean ± SD / SEM / CI95 / Median ± IQR / Range crossbar + error stem behind points
   if (
     (representation === 'points_mean_sd' ||
       representation === 'points_mean_sem' ||
       representation === 'points_median_iqr' ||
       representation === 'violin_points') &&
-    s.n > 0
+    hasCenter
   ) {
-    const centerVal = representation === 'points_median_iqr' || representation === 'violin_points' ? s.median : s.mean;
+    const centerVal = representation === 'violin_points' ? s.median : interval.center;
     const meanY = yAxis.toMm(centerVal);
     const meanHalfW = Math.min(slotW * 0.25, 5.0 * PT_TO_MM * 2); // 10 pt rule per VISUAL_DESIGN_SPEC §3
     const capHalfW = Math.min(meanHalfW * 0.6, 3.0 * PT_TO_MM); // 6 pt cap per VISUAL_DESIGN_SPEC §3
@@ -1401,32 +1879,13 @@ function renderDistributionGroup(
       dataAttr: { role: 'summary-center', groupId: meta.groupId },
     });
 
-    if (representation === 'points_median_iqr' && s.n > 1) {
-      const yQ3 = yAxis.toMm(s.q3);
-      const yQ1 = yAxis.toMm(s.q1);
-      if (yQ3 < topYMm) topYMm = yQ3;
-      errorLayer.nodes.push(
-        { kind: 'line', x1: centerX, y1: yQ3, x2: centerX, y2: yQ1, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-        { kind: 'line', x1: centerX - capHalfW, y1: yQ3, x2: centerX + capHalfW, y2: yQ3, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-        { kind: 'line', x1: centerX - capHalfW, y1: yQ1, x2: centerX + capHalfW, y2: yQ1, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-      );
-    } else if (representation !== 'violin_points') {
-      const err = halfErrorFor(effError);
-      if (err > 0) {
-        const yTop = yAxis.toMm(centerVal + err);
-        const yBot = yAxis.toMm(centerVal - err);
-        if (yTop < topYMm) topYMm = yTop;
-        errorLayer.nodes.push(
-          { kind: 'line', x1: centerX, y1: yTop, x2: centerX, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-          { kind: 'line', x1: centerX - capHalfW, y1: yTop, x2: centerX + capHalfW, y2: yTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-          { kind: 'line', x1: centerX - capHalfW, y1: yBot, x2: centerX + capHalfW, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-        );
-      }
+    if (representation !== 'violin_points' && interval.hasBar) {
+      drawVerticalInterval(interval.low, interval.high, capHalfW);
     }
   }
 
-  // 5. Individual Data Points (rendered for ALL styles except `bar_only`!)
-  if (representation !== 'bar_only') {
+  // 5. Individual Data Points (rendered for ALL styles except `bar_only` and pre-summarized bar cells!)
+  if (representation !== 'bar_only' && !(isSummaryMode && representation.startsWith('bar_'))) {
     const finite = values.filter(Number.isFinite);
     const yMms = finite.map((v) => yAxis.toMm(v));
     const offsets =
@@ -1503,9 +1962,15 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
     fill: typo.backgroundColor,
   });
 
-  // Extract active & excluded values per column
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
+  const isLogY = isLogScale(yAxisSpec.scale);
+  const effError = resolveEffectiveErrorMode(representation, errorMode);
+  const needsKde = representation === 'violin_points' || representation === 'raincloud';
+
+  // Extract active & excluded values (with row indices for exact matchedRows beeswarm pairing!)
   const groupData = table.columns.map((col, idx) => {
     const active: number[] = [];
+    const activeRowIndices: number[] = [];
     const excluded: number[] = [];
     for (let r = 0; r < col.values.length; r++) {
       const raw = col.values[r];
@@ -1514,29 +1979,53 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
         excluded.push(raw);
       } else {
         active.push(raw);
+        activeRowIndices.push(r);
       }
     }
     const ov = spec?.seriesStyles?.find((s) => s.seriesId === col.id);
+    const kde = needsKde && active.length >= 2 ? computeGaussianKde(active, 44) : undefined;
     return {
       id: col.id,
       label: ov?.label ?? col.name,
       values: active,
+      activeRowIndices,
       excluded,
+      kde,
       color: applyCvdHex(ov?.color ?? col.color ?? palette[idx % palette.length], spec?.cvdSimulation),
       shape: ov?.symbol ?? MARKER_SHAPES[idx % MARKER_SHAPES.length],
     };
   });
 
   const allVals: number[] = [];
+  const pushY = (v: number) => {
+    if (!Number.isFinite(v)) return;
+    if (isLogY && v <= 0) return;
+    allVals.push(v);
+  };
   for (const g of groupData) {
-    allVals.push(...g.values);
-    if (showExcluded) allVals.push(...g.excluded);
-    if (g.values.length > 1) {
+    for (const v of g.values) pushY(v);
+    if (showExcluded) {
+      for (const v of g.excluded) pushY(v);
+    }
+    if (g.values.length > 0) {
       const s = summarizeValues(g.values);
-      allVals.push(s.mean + s.sd, s.mean - s.sd);
+      const interval = resolveDistributionInterval(s, representation, effError);
+      pushY(interval.center);
+      if (interval.hasBar) {
+        if (representation === 'bar_only' && !interval.isAsymmetric) {
+          pushY(interval.center < 0 ? interval.low : interval.high);
+        } else {
+          pushY(interval.low);
+          pushY(interval.high);
+        }
+      }
+    }
+    if (g.kde && g.kde.length >= 2) {
+      pushY(g.kde[0]!.y);
+      pushY(g.kde[g.kde.length - 1]!.y);
     }
   }
-  const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const rawMin = allVals.length > 0 ? Math.min(...allVals) : (isLogY ? 1 : 0);
   const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
   const span = Number.isFinite(rawMax - rawMin) ? Math.max(1e-6, rawMax - rawMin) : 1;
 
@@ -1547,11 +2036,11 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
     spec?.defaultBracketLabelMode ?? 'exact_p',
   );
 
-  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
   const includeZero =
-    representation === 'bar_points_sd' ||
-    representation === 'bar_points_sem' ||
-    representation === 'bar_only';
+    !isLogY &&
+    (representation === 'bar_points_sd' ||
+      representation === 'bar_points_sem' ||
+      representation === 'bar_only');
 
   const colLegendItems: LegendItem[] = groupData.map((g) => ({
     label: g.label,
@@ -1618,14 +2107,35 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
     bracketTiers > 0
       ? span * (headroomFrac / Math.max(0.35, 1 - headroomFrac))
       : span * 0.08;
-  const yMinPadded =
-    rawMin >= 0
-      ? Math.max(0, rawMin - (includeZero ? 0 : span * 0.05))
-      : rawMin - (includeZero ? 0 : span * 0.05);
+  const isReversedY = Boolean(yAxisSpec.reverse);
+  let yMinIn: number;
+  let yMaxIn: number;
+  if (isLogY) {
+    yMinIn = rawMin;
+    if (bracketTiers > 0 && !isReversedY && rawMax > rawMin && rawMin > 0) {
+      const ratio = Math.max(10, rawMax / rawMin);
+      yMaxIn = rawMax * Math.pow(ratio, headroomFrac / Math.max(0.35, 1 - headroomFrac));
+    } else if (bracketTiers > 0 && isReversedY && rawMax > rawMin && rawMin > 0) {
+      const ratio = Math.max(10, rawMax / rawMin);
+      yMinIn = rawMin / Math.pow(ratio, headroomFrac / Math.max(0.35, 1 - headroomFrac));
+      yMaxIn = rawMax;
+    } else {
+      yMaxIn = rawMax;
+    }
+  } else if (isReversedY) {
+    yMinIn = rawMin - extraAboveMax;
+    yMaxIn = rawMax + (includeZero ? 0 : span * 0.05);
+  } else {
+    yMinIn =
+      rawMin >= 0
+        ? Math.max(0, rawMin - (includeZero ? 0 : span * 0.05))
+        : rawMin - (includeZero ? 0 : span * 0.05);
+    yMaxIn = rawMax + extraAboveMax;
+  }
 
   const yAxis = createAxisMapper(
-    yMinPadded,
-    rawMax + extraAboveMax,
+    yMinIn,
+    yMaxIn,
     box.y + box.height,
     box.y,
     { includeZero, ...yAxisSpec },
@@ -1654,14 +2164,16 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
   renderTitle(doc, spec?.title, box, typo);
   renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
 
+  const kdeClipId = needsKde ? registerPlotClip(doc, 'column-kde-clip', box) : undefined;
   const groupTopMap = new Map<string, number>();
   const groupXMap = new Map<string, number>();
+  const pointCoordByColRow: Array<Map<number, [number, number]>> = [];
 
   for (let i = 0; i < groupData.length; i++) {
     const g = groupData[i];
     const cx = xCats[i].xMm;
     groupXMap.set(g.id, cx);
-    const { topYMm } = renderDistributionGroup(
+    const { topYMm, pointCoords } = renderDistributionGroup(
       doc,
       cx,
       slotW,
@@ -1674,12 +2186,17 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       yAxis,
       box,
       typo,
-      { groupId: g.id, groupLabel: g.label, showExcluded },
+      { groupId: g.id, groupLabel: g.label, showExcluded, precomputedKde: g.kde, clipId: kdeClipId },
     );
     groupTopMap.set(g.id, topYMm);
+    const rowMap = new Map<number, [number, number]>();
+    for (let k = 0; k < pointCoords.length && k < g.activeRowIndices.length; k++) {
+      rowMap.set(g.activeRowIndices[k]!, [pointCoords[k]!.x, pointCoords[k]!.y]);
+    }
+    pointCoordByColRow.push(rowMap);
   }
 
-  // Paired before-after connecting lines (0.5 pt gray lines per VISUAL_DESIGN_SPEC §3)
+  // Paired before-after connecting lines connecting exact beeswarmed point coordinates (0.5 pt gray)
   if ((representation === 'before_after' || table.matchedRows) && groupData.length >= 2) {
     const fitLayer = getOrCreateLayer(doc, 'fit-curves');
     const maxRows = Math.max(...table.columns.map((c) => c.values.length));
@@ -1692,7 +2209,8 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
           rowIndex: r,
         });
         if (typeof v === 'number' && Number.isFinite(v)) {
-          pts.push([xCats[c].xMm, yAxis.toMm(v)]);
+          const exactPt = pointCoordByColRow[c]?.get(r);
+          pts.push(exactPt ?? [xCats[c].xMm, yAxis.toMm(v)]);
         }
       }
       if (pts.length >= 2) {
@@ -1710,6 +2228,7 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
   }
 
   // Collision-free significance brackets
+  let extraTopMm = 0;
   if (autoBracketList.length > 0) {
     const bracketInputs: SignificanceBracketInput[] = [];
     for (const b of autoBracketList) {
@@ -1738,11 +2257,12 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       });
     }
     const placed = layoutSignificanceBrackets(bracketInputs, { minTopYMm: box.y + 1.2 });
-    renderSignificanceBracketsToScene(doc, placed, typo);
+    extraTopMm = renderSignificanceBracketsToScene(doc, placed, typo);
   }
 
+  const shiftedBox: PlotBoxMm = extraTopMm > 0 ? { ...box, y: box.y + extraTopMm } : box;
   if (spec?.legend?.visible && groupData.length > 1) {
-    renderLegendToScene(doc, colLegendItems, box, typo, {
+    renderLegendToScene(doc, colLegendItems, shiftedBox, typo, {
       position: mapLegendPosition(spec.legend.position),
       overrideXMm: spec.legend.offsetMm?.x,
       overrideYMm: spec.legend.offsetMm?.y,
@@ -1751,7 +2271,7 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
     });
   }
 
-  renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
+  renderPlotAnnotations(doc, spec?.annotations, null, shiftAxisMapperY(yAxis, extraTopMm), typo);
   return doc;
 }
 
@@ -1798,19 +2318,34 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
 
   const nRows = table.rowLabels.length;
   const nCols = Math.max(1, table.groups.length);
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
+  const isLogY = isLogScale(yAxisSpec.scale);
+  const effError = resolveEffectiveErrorMode(representation, errorMode);
+  const needsKde = representation === 'violin_points' || representation === 'raincloud';
 
-  // Extract values for each (rowIdx, groupIdx) cell
+  // Extract values (and pre-summarized intervals + KDEs) for each (rowIdx, groupIdx) cell
   const cellValues: number[][][] = [];
   const cellExcluded: number[][][] = [];
+  const cellPreSummarized: Array<Array<ResolvedInterval | null>> = [];
+  const cellKdes: Array<Array<Array<{ y: number; density: number }> | undefined>> = [];
   const allVals: number[] = [];
+  const pushY = (v: number) => {
+    if (!Number.isFinite(v)) return;
+    if (isLogY && v <= 0) return;
+    allVals.push(v);
+  };
 
   for (let r = 0; r < nRows; r++) {
     cellValues[r] = [];
     cellExcluded[r] = [];
+    cellPreSummarized[r] = [];
+    cellKdes[r] = [];
     for (let g = 0; g < table.groups.length; g++) {
       const grp = table.groups[g];
       const vals: number[] = [];
       const ex: number[] = [];
+      let preSum: ResolvedInterval | null = null;
+
       if (table.subcolumnFormat === 'replicates') {
         for (let sc = 0; sc < grp.subcolumns.length; sc++) {
           const raw = grp.subcolumns[sc]?.[r];
@@ -1822,29 +2357,60 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
           }
         }
       } else {
-        const mean = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: 0, rowIndex: r });
-        const err = getEffectiveCellValue(table, { columnId: grp.id, subcolumnIndex: 1, rowIndex: r });
-        if (typeof mean === 'number' && Number.isFinite(mean)) {
-          vals.push(mean);
-          if (typeof err === 'number' && Number.isFinite(err)) {
-            allVals.push(mean - err, mean + err);
-          }
+        preSum = resolvePreSummarizedInterval(table, grp.id, grp.subcolumns.length, r, effError);
+        if (preSum) {
+          vals.push(preSum.center);
         }
       }
       cellValues[r][g] = vals;
       cellExcluded[r][g] = ex;
-      allVals.push(...vals);
-      if (showExcluded) allVals.push(...ex);
-      if (vals.length > 1) {
+      cellPreSummarized[r][g] = preSum;
+      for (const v of vals) pushY(v);
+      if (showExcluded) {
+        for (const v of ex) pushY(v);
+      }
+      if (preSum) {
+        pushY(preSum.center);
+        if (preSum.hasBar) {
+          if (representation === 'bar_only' && !preSum.isAsymmetric) {
+            pushY(preSum.center < 0 ? preSum.low : preSum.high);
+          } else {
+            pushY(preSum.low);
+            pushY(preSum.high);
+          }
+        }
+      } else if (vals.length > 0) {
         const s = summarizeValues(vals);
-        allVals.push(s.mean + s.sd, s.mean - s.sd);
+        const interval = resolveDistributionInterval(s, representation, effError);
+        pushY(interval.center);
+        if (interval.hasBar) {
+          if (representation === 'bar_only' && !interval.isAsymmetric) {
+            pushY(interval.center < 0 ? interval.low : interval.high);
+          } else {
+            pushY(interval.low);
+            pushY(interval.high);
+          }
+        }
+      }
+      const kde = needsKde && !preSum && vals.length >= 2 ? computeGaussianKde(vals, 44) : undefined;
+      cellKdes[r][g] = kde;
+      if (kde && kde.length >= 2) {
+        pushY(kde[0]!.y);
+        pushY(kde[kde.length - 1]!.y);
       }
     }
   }
 
-  const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const rawMin = allVals.length > 0 ? Math.min(...allVals) : (isLogY ? 1 : 0);
   const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
   const span = Number.isFinite(rawMax - rawMin) ? Math.max(1e-6, rawMax - rawMin) : 1;
+
+  const autoBracketList = collectAutoBracketsFromAnalyses(
+    input.analyses,
+    spec?.brackets,
+    spec?.autoBrackets !== false,
+    spec?.defaultBracketLabelMode ?? 'exact_p',
+  );
 
   const groupColors = table.groups.map((grp, gi) => {
     const ov = spec?.seriesStyles?.find((s) => s.seriesId === grp.id);
@@ -1865,11 +2431,11 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     spec?.legend?.visible !== false &&
     spec?.legend?.position === 'outside_right' &&
     groupedLegendItems.length > 0;
-  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, table.yTitle ? (table.yUnits ? `${table.yTitle} (${table.yUnits})` : table.yTitle) : 'Value');
   const includeZero =
-    representation === 'bar_points_sd' ||
-    representation === 'bar_points_sem' ||
-    representation === 'bar_only';
+    !isLogY &&
+    (representation === 'bar_points_sd' ||
+      representation === 'bar_points_sem' ||
+      representation === 'bar_only');
 
   const titleLayout = computeTitleLayout(spec?.title, widthMm, typo);
   const baseMarginLeft = yAxisSpec.label ? 15.5 : 11.5;
@@ -1900,14 +2466,98 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     height: Math.max(18, heightMm - marginTop - marginBottom),
   };
 
-  const yMinPadded =
-    rawMin >= 0
-      ? Math.max(0, rawMin - (includeZero ? 0 : span * 0.05))
-      : rawMin - (includeZero ? 0 : span * 0.05);
+  const rowSlotW = box.width / Math.max(1, nRows);
+  const xCats = table.rowLabels.map((label, r) => ({
+    label,
+    xMm: box.x + (r + 0.5) * rowSlotW,
+  }));
+  const subSlotW = (rowSlotW * 0.78) / nCols;
+
+  // Build cell X coordinate registry up front to size significance bracket headroom
+  const cellXMap = new Map<string, number>();
+  const rowLabelSet = new Set(table.rowLabels);
+  const rowCenterMap = new Map<string, number>();
+  for (let r = 0; r < nRows; r++) {
+    const rowLabel = table.rowLabels[r]!;
+    rowCenterMap.set(rowLabel, xCats[r]!.xMm);
+    const clusterLeft = xCats[r]!.xMm - (subSlotW * nCols) / 2;
+    for (let g = 0; g < table.groups.length; g++) {
+      const grp = table.groups[g]!;
+      const cx = clusterLeft + (g + 0.5) * subSlotW;
+      cellXMap.set(`${rowLabel}::${grp.id}`, cx);
+      cellXMap.set(`${rowLabel}::${grp.name}`, cx);
+    }
+  }
+  const resolveGroupedX = (endpointId: string, sliceLabel?: string): number | undefined => {
+    if (sliceLabel !== undefined) {
+      if (rowLabelSet.has(sliceLabel)) {
+        const hit = cellXMap.get(`${sliceLabel}::${endpointId}`);
+        if (hit !== undefined) return hit;
+      }
+      const byColSlice = cellXMap.get(`${endpointId}::${sliceLabel}`);
+      if (byColSlice !== undefined) return byColSlice;
+    }
+    const direct = cellXMap.get(endpointId);
+    if (direct !== undefined) return direct;
+    const byRow = rowCenterMap.get(endpointId);
+    if (byRow !== undefined) return byRow;
+    if (table.rowLabels.length > 0) {
+      const firstRowHit = cellXMap.get(`${table.rowLabels[0]}::${endpointId}`);
+      if (firstRowHit !== undefined) return firstRowHit;
+    }
+    return undefined;
+  };
+
+  const bracketSpans = autoBracketList
+    .map((b) => {
+      const x1 = resolveGroupedX(b.groupAId, b.sliceLabel);
+      const x2 = resolveGroupedX(b.groupBId, b.sliceLabel);
+      return x1 !== undefined && x2 !== undefined ? { left: Math.min(x1, x2), right: Math.max(x1, x2) } : null;
+    })
+    .filter((s): s is { left: number; right: number } => s !== null);
+  const bracketTiers = estimateBracketTierCount(bracketSpans);
+  const neededHeadroomMm =
+    bracketTiers > 0
+      ? 2.4 + Math.max(0, bracketTiers - 1) * 4.2 + typo.annotationSizePt * PT_TO_MM + 1.4
+      : 0;
+  const headroomFrac =
+    bracketTiers > 0
+      ? Math.min(0.56, Math.max(0.22, neededHeadroomMm / Math.max(14, box.height)))
+      : 0.14;
+  const extraAboveMax =
+    bracketTiers > 0
+      ? span * (headroomFrac / Math.max(0.35, 1 - headroomFrac))
+      : span * 0.16;
+
+  const isReversedY = Boolean(yAxisSpec.reverse);
+  let yMinIn: number;
+  let yMaxIn: number;
+  if (isLogY) {
+    yMinIn = rawMin;
+    if (bracketTiers > 0 && !isReversedY && rawMax > rawMin && rawMin > 0) {
+      const ratio = Math.max(10, rawMax / rawMin);
+      yMaxIn = rawMax * Math.pow(ratio, headroomFrac / Math.max(0.35, 1 - headroomFrac));
+    } else if (bracketTiers > 0 && isReversedY && rawMax > rawMin && rawMin > 0) {
+      const ratio = Math.max(10, rawMax / rawMin);
+      yMinIn = rawMin / Math.pow(ratio, headroomFrac / Math.max(0.35, 1 - headroomFrac));
+      yMaxIn = rawMax;
+    } else {
+      yMaxIn = rawMax;
+    }
+  } else if (isReversedY) {
+    yMinIn = rawMin - extraAboveMax;
+    yMaxIn = rawMax + (includeZero ? 0 : span * 0.05);
+  } else {
+    yMinIn =
+      rawMin >= 0
+        ? Math.max(0, rawMin - (includeZero ? 0 : span * 0.05))
+        : rawMin - (includeZero ? 0 : span * 0.05);
+    yMaxIn = rawMax + extraAboveMax;
+  }
 
   const yAxis = createAxisMapper(
-    yMinPadded,
-    rawMax + span * 0.16,
+    yMinIn,
+    yMaxIn,
     box.y + box.height,
     box.y,
     { includeZero, ...yAxisSpec },
@@ -1918,12 +2568,6 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     plotBoxMm: box,
     yDomain: { min: yAxis.domainMin, max: yAxis.domainMax, scale: yAxis.scale, reverse: yAxisSpec.reverse },
   };
-
-  const rowSlotW = box.width / Math.max(1, nRows);
-  const xCats = table.rowLabels.map((label, r) => ({
-    label,
-    xMm: box.x + (r + 0.5) * rowSlotW,
-  }));
 
   renderAxesToScene(
     doc,
@@ -1942,13 +2586,14 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
   renderTitle(doc, spec?.title, box, typo);
   renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
 
-  const subSlotW = (rowSlotW * 0.78) / nCols;
+  const kdeClipId = needsKde ? registerPlotClip(doc, 'grouped-kde-clip', box) : undefined;
+  const renderedCells: Array<{ xMm: number; topYMm: number }> = [];
   for (let r = 0; r < nRows; r++) {
     const clusterLeft = xCats[r].xMm - (subSlotW * nCols) / 2;
     for (let g = 0; g < table.groups.length; g++) {
       const grp = table.groups[g];
       const cx = clusterLeft + (g + 0.5) * subSlotW;
-      renderDistributionGroup(
+      const { topYMm } = renderDistributionGroup(
         doc,
         cx,
         subSlotW,
@@ -1961,13 +2606,57 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
         yAxis,
         box,
         typo,
-        { groupId: `${table.rowLabels[r]}::${grp.id}`, groupLabel: grp.name, showExcluded },
+        {
+          groupId: `${table.rowLabels[r]}::${grp.id}`,
+          groupLabel: grp.name,
+          showExcluded,
+          preSummarized: cellPreSummarized[r][g],
+          precomputedKde: cellKdes[r][g],
+          clipId: kdeClipId,
+        },
       );
+      renderedCells.push({ xMm: cx, topYMm });
     }
   }
 
+  // Collision-free significance brackets for grouped plots (2-way ANOVA / REML post-hoc & explicit overrides)
+  let extraTopMm = 0;
+  if (autoBracketList.length > 0) {
+    const bracketInputs: SignificanceBracketInput[] = [];
+    for (const b of autoBracketList) {
+      const x1 = resolveGroupedX(b.groupAId, b.sliceLabel);
+      const x2 = resolveGroupedX(b.groupBId, b.sliceLabel);
+      if (x1 === undefined || x2 === undefined || Math.abs(x2 - x1) < 1e-6) continue;
+      const loX = Math.min(x1, x2);
+      const hiX = Math.max(x1, x2);
+      let topY = box.y + box.height;
+      for (const cell of renderedCells) {
+        if (cell.xMm >= loX - subSlotW * 0.5 && cell.xMm <= hiX + subSlotW * 0.5) {
+          topY = Math.min(topY, cell.topYMm);
+        }
+      }
+      bracketInputs.push({
+        id: b.id,
+        x1Mm: x1,
+        x2Mm: x2,
+        dataTopYMm: topY,
+        pValue: b.pValue,
+        label: b.label,
+        labelStyle: b.labelStyle,
+        overrideYMm: b.overrideYMm,
+        overrideLabelOffsetXMm: b.overrideLabelOffsetXMm,
+        tipLengthMm: b.tipLengthMm,
+      });
+    }
+    if (bracketInputs.length > 0) {
+      const placed = layoutSignificanceBrackets(bracketInputs, { minTopYMm: box.y + 1.2 });
+      extraTopMm = renderSignificanceBracketsToScene(doc, placed, typo);
+    }
+  }
+
+  const shiftedBox: PlotBoxMm = extraTopMm > 0 ? { ...box, y: box.y + extraTopMm } : box;
   if (spec?.legend?.visible !== false && groupedLegendItems.length > 0) {
-    renderLegendToScene(doc, groupedLegendItems, box, typo, {
+    renderLegendToScene(doc, groupedLegendItems, shiftedBox, typo, {
       position: mapLegendPosition(spec?.legend?.position),
       overrideXMm: spec?.legend?.offsetMm?.x,
       overrideYMm: spec?.legend?.offsetMm?.y,
@@ -1976,7 +2665,7 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     });
   }
 
-  renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
+  renderPlotAnnotations(doc, spec?.annotations, null, shiftAxisMapperY(yAxis, extraTopMm), typo);
   return doc;
 }
 
@@ -2109,11 +2798,12 @@ export function buildRocPlotScene(input: RocPlotRenderInput): SceneDocument {
       });
     }
 
-    // Wrap long AUC / 95% CI onto 2 crisp lines so ROC legends never overflow narrow panels
+    // Wrap long AUC / CI onto 2 crisp lines so ROC legends never overflow narrow panels
+    const rocCiPct = fmtCiPct(input.result.alpha);
     const aucLine =
       box.width < 42
         ? `AUC = ${curve.auc.toFixed(3)} (CI ${curve.ciLower.toFixed(2)}–${curve.ciUpper.toFixed(2)})`
-        : `AUC = ${curve.auc.toFixed(3)} (95% CI ${curve.ciLower.toFixed(2)}–${curve.ciUpper.toFixed(2)})`;
+        : `AUC = ${curve.auc.toFixed(3)} (${rocCiPct}% CI ${curve.ciLower.toFixed(2)}–${curve.ciUpper.toFixed(2)})`;
     legendItems.push({
       label: `${curve.name}\n${aucLine}`,
       color,
@@ -2560,14 +3250,37 @@ export function buildPcaBiplotScene(input: PcaPlotRenderInput): SceneDocument {
   const curveLayer = getOrCreateLayer(doc, 'fit-curves');
   const pointsLayer = getOrCreateLayer(doc, 'data-points');
   const annLayer = getOrCreateLayer(doc, 'annotations');
+  const clipId = registerPlotClip(doc, 'pca-plot-clip', box);
 
-  // Zero crosshair lines
+  // Zero crosshair lines (strictly within plot box and clipped!)
   const ox = xAxis.toMm(0);
   const oy = yAxis.toMm(0);
-  gridLayer.nodes.push(
-    { kind: 'line', x1: ox, y1: box.y, x2: ox, y2: box.y + box.height, stroke: typo.gridColor, strokeWidth: 0.2, strokeDasharray: [1.0, 1.0] },
-    { kind: 'line', x1: box.x, y1: oy, x2: box.x + box.width, y2: oy, stroke: typo.gridColor, strokeWidth: 0.2, strokeDasharray: [1.0, 1.0] },
-  );
+  if (ox >= box.x - 0.1 && ox <= box.x + box.width + 0.1) {
+    gridLayer.nodes.push({
+      kind: 'line',
+      x1: ox,
+      y1: box.y,
+      x2: ox,
+      y2: box.y + box.height,
+      stroke: typo.gridColor,
+      strokeWidth: 0.2,
+      strokeDasharray: [1.0, 1.0],
+      clipId,
+    });
+  }
+  if (oy >= box.y - 0.1 && oy <= box.y + box.height + 0.1) {
+    gridLayer.nodes.push({
+      kind: 'line',
+      x1: box.x,
+      y1: oy,
+      x2: box.x + box.width,
+      y2: oy,
+      stroke: typo.gridColor,
+      strokeWidth: 0.2,
+      strokeDasharray: [1.0, 1.0],
+      clipId,
+    });
+  }
 
   // Sample score points grouped by sampleGroups
   const scorePts: Array<{ x: number; y: number }> = [];
@@ -2585,23 +3298,28 @@ export function buildPcaBiplotScene(input: PcaPlotRenderInput): SceneDocument {
         fillOpacity: 0.85,
         stroke: '#FFFFFF',
         strokeWidth: 0.16,
+        clipId,
         dataAttr: { role: 'pca-score', sample: res.sampleLabels[i] ?? String(i), group: grp },
       }),
     );
   }
 
-  // Variable loading vectors scaled nicely inside score box
-  const maxLoadX = Math.max(1e-6, ...res.loadings.map((l) => Math.abs(l[pcX] ?? 0)));
-  const maxLoadY = Math.max(1e-6, ...res.loadings.map((l) => Math.abs(l[pcY] ?? 0)));
-  const scaleX = (maxAbsX * 0.72) / maxLoadX;
-  const scaleY = (maxAbsY * 0.72) / maxLoadY;
+  // Variable loading vectors scaled isotropically in mm space to preserve exact geometric angles & relative lengths!
+  const maxLoadNorm = Math.max(
+    1e-6,
+    ...res.loadings.map((l) => Math.hypot(l[pcX] ?? 0, l[pcY] ?? 0)),
+  );
+  const availRadiusMm = Math.min(box.width, box.height) * 0.36;
+  const isoMmScale = availRadiusMm / maxLoadNorm;
+  const xDir = xAxis.rangeEndMm >= xAxis.rangeStartMm ? 1 : -1;
+  const yDir = yAxis.rangeEndMm <= yAxis.rangeStartMm ? -1 : 1;
 
   const loadingTips: Array<{ tx: number; ty: number; name: string }> = [];
   for (let v = 0; v < res.loadings.length; v++) {
-    const lx = (res.loadings[v][pcX] ?? 0) * scaleX;
-    const ly = (res.loadings[v][pcY] ?? 0) * scaleY;
-    const tx = xAxis.toMm(lx);
-    const ty = yAxis.toMm(ly);
+    const rawLx = res.loadings[v][pcX] ?? 0;
+    const rawLy = res.loadings[v][pcY] ?? 0;
+    const tx = ox + xDir * rawLx * isoMmScale;
+    const ty = oy + yDir * rawLy * isoMmScale;
     loadingTips.push({ tx, ty, name: res.variableNames[v] ?? `V${v + 1}` });
     curveLayer.nodes.push({
       kind: 'line',
@@ -2612,6 +3330,7 @@ export function buildPcaBiplotScene(input: PcaPlotRenderInput): SceneDocument {
       stroke: '#B91C1C',
       strokeWidth: 0.28,
       strokeOpacity: 0.8,
+      clipId,
       dataAttr: { role: 'pca-loading', variable: res.variableNames[v] ?? String(v) },
     });
   }
@@ -2866,10 +3585,29 @@ export function buildContingencyPlotScene(
     kind: 'rect', x: 0, y: 0, width: widthMm, height: heightMm, fill: typo.backgroundColor,
   });
 
-  const maxCount = Math.max(
-    1,
-    ...table.columns.flatMap((c) => c.counts.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))),
-  );
+  const yAxisSpec = toSceneAxisSpec(spec?.yAxis, 'Count');
+  const isLogY = isLogScale(yAxisSpec.scale);
+
+  // Respect non-destructive table.exclusions via getEffectiveCellValue
+  const effCounts: number[][] = [];
+  const allPosCounts: number[] = [];
+  let maxCount = 0;
+  for (let r = 0; r < table.rowLabels.length; r++) {
+    effCounts[r] = [];
+    for (let c = 0; c < table.columns.length; c++) {
+      const eff = getEffectiveCellValue(table, {
+        columnId: table.columns[c]!.id,
+        subcolumnIndex: 0,
+        rowIndex: r,
+      });
+      const val = typeof eff === 'number' && Number.isFinite(eff) && eff > 0 ? eff : 0;
+      effCounts[r]![c] = val;
+      if (val > maxCount) maxCount = val;
+      if (val > 0) allPosCounts.push(val);
+    }
+  }
+  if (maxCount <= 0) maxCount = 1;
+
   const contLegendItems: LegendItem[] = table.columns.map((c, i) => ({
     label: c.name,
     color: palette[i % palette.length],
@@ -2905,9 +3643,26 @@ export function buildContingencyPlotScene(
     width: Math.max(20, widthMm - marginLeft - marginRight),
     height: Math.max(18, heightMm - marginTop - marginBottom),
   };
-  doc.metadata = { ...doc.metadata, plotBoxMm: box };
 
-  const yAxis = createAxisMapper(0, maxCount * 1.15, box.y + box.height, box.y, { includeZero: true, min: 0 }, 5);
+  const yMinIn = isLogY ? (allPosCounts.length > 0 ? Math.min(...allPosCounts) : 1) : 0;
+  const yMaxIn = isLogY ? maxCount : maxCount * 1.15;
+  const yAxis = createAxisMapper(
+    yMinIn,
+    yMaxIn,
+    box.y + box.height,
+    box.y,
+    {
+      includeZero: !isLogY,
+      ...(isLogY ? {} : { min: 0 }),
+      ...yAxisSpec,
+    },
+    5,
+  );
+  doc.metadata = {
+    ...doc.metadata,
+    plotBoxMm: box,
+    yDomain: { min: yAxis.domainMin, max: yAxis.domainMax, scale: yAxis.scale, reverse: yAxisSpec.reverse },
+  };
   const rowSlotW = box.width / Math.max(1, table.rowLabels.length);
   const cats = table.rowLabels.map((label, r) => ({ label, xMm: box.x + (r + 0.5) * rowSlotW }));
 
@@ -2916,33 +3671,38 @@ export function buildContingencyPlotScene(
     box,
     null,
     yAxis,
-    { label: spec?.xAxis?.title || table.rowFactorName },
-    { label: spec?.yAxis?.title || 'Count' },
+    toSceneAxisSpec(spec?.xAxis, table.rowFactorName),
+    yAxisSpec,
     typo,
     { xCategories: cats, rotateXLabelsDeg: catLayout.rotateDeg, xTickFontSizePt: catLayout.tickFontSizePt },
   );
   renderTitle(doc, spec?.title, box, typo);
+  renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
 
   const dataLayer = getOrCreateLayer(doc, 'data-points');
   const nCols = Math.max(1, table.columns.length);
   const barW = Math.min((rowSlotW * 0.72) / nCols, 10.0);
-  const baseY = yAxis.toMm(0);
+  const baseVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
+  const baseY = yAxis.toMm(baseVal);
 
   for (let r = 0; r < table.rowLabels.length; r++) {
     const startX = cats[r].xMm - (barW * nCols) / 2;
     for (let c = 0; c < table.columns.length; c++) {
-      const val = table.columns[c].counts[r] ?? 0;
-      const topY = yAxis.toMm(val);
+      const val = effCounts[r]![c] ?? 0;
+      const topY = val <= 0 && isLogY ? baseY : yAxis.toMm(val);
+      const rectTop = Math.min(topY, baseY);
+      const rectH = Math.abs(baseY - topY);
       dataLayer.nodes.push({
         kind: 'rect',
         x: startX + c * barW + 0.2,
-        y: topY,
+        y: rectTop,
         width: Math.max(0.8, barW - 0.4),
-        height: Math.max(0, baseY - topY),
+        height: rectH,
         fill: palette[c % palette.length],
         fillOpacity: 0.85,
         stroke: typo.inkColor,
         strokeWidth: 0.16,
+        dataAttr: { role: 'contingency-bar', row: String(r), col: String(c) },
       });
     }
   }
@@ -2955,11 +3715,14 @@ export function buildContingencyPlotScene(
       typo,
       {
         position: mapLegendPosition(spec?.legend?.position),
+        overrideXMm: spec?.legend?.offsetMm?.x,
+        overrideYMm: spec?.legend?.offsetMm?.y,
         frame: spec?.legend?.frame ?? false,
         maxWidthMm: legendOutsideRight ? Math.max(12, marginRight - 3.0) : undefined,
       },
     );
   }
+  renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
   return doc;
 }
 
@@ -2981,13 +3744,25 @@ export function buildPartsOfWholeScene(
     kind: 'rect', x: 0, y: 0, width: widthMm, height: heightMm, fill: typo.backgroundColor,
   });
 
+  // Respect non-destructive table.exclusions across all PartsOfWhole addressing schemes ('slices', 'values', slice.id)
   const activeSlices = table.slices
-    .map((sl, i) => ({
-      id: sl.id,
-      label: sl.label,
-      value: typeof sl.value === 'number' && Number.isFinite(sl.value) && sl.value > 0 ? sl.value : 0,
-      color: applyCvdHex(sl.color ?? palette[i % palette.length], spec?.cvdSimulation),
-    }))
+    .map((sl, i) => {
+      const excluded =
+        isCellExcluded(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: i }) ||
+        isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: i }) ||
+        isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: 0 }) ||
+        isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: i });
+      const eff = excluded
+        ? null
+        : getEffectiveCellValue(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: i });
+      const val = typeof eff === 'number' && Number.isFinite(eff) && eff > 0 ? eff : 0;
+      return {
+        id: sl.id,
+        label: sl.label,
+        value: val,
+        color: applyCvdHex(sl.color ?? palette[i % palette.length], spec?.cvdSimulation),
+      };
+    })
     .filter((s) => s.value > 0);
   const total = activeSlices.reduce((a, b) => a + b.value, 0) || 1;
 
@@ -2996,23 +3771,25 @@ export function buildPartsOfWholeScene(
     color: s.color,
     swatch: 'square',
   }));
+  const showLegend = spec?.legend?.visible !== false && sliceLegendItems.length > 0;
   const titleText = spec?.title ?? table.name;
   const titleLayout = computeTitleLayout(titleText, widthMm, typo);
   const titleTopH = titleLayout.marginTopMm;
-  const rawLegW =
-    sliceLegendItems.length > 0
-      ? estimateLegendMetricsMm(sliceLegendItems, typo.legendSizePt).widthMm
-      : 0;
-  // Reserve right legend column and shrink donut outerR dynamically so legend never clips right
-  const maxLegendColW = Math.min(widthMm * 0.54, Math.max(16, rawLegW + 2.0));
-  const gapMm = 3.0;
+  const rawLegW = showLegend
+    ? estimateLegendMetricsMm(sliceLegendItems, typo.legendSizePt).widthMm
+    : 0;
+  // Reserve right legend column only when legend is visible; shrink donut outerR dynamically so legend never clips right
+  const maxLegendColW = showLegend ? Math.min(widthMm * 0.54, Math.max(16, rawLegW + 2.0)) : 0;
+  const gapMm = showLegend ? 3.0 : 0;
   const leftPadMm = 3.0;
-  const rightPadMm = 1.5;
+  const rightPadMm = showLegend ? 1.5 : 3.0;
   const availDonutW = Math.max(14, widthMm - leftPadMm - gapMm - maxLegendColW - rightPadMm);
   const availDonutH = Math.max(14, heightMm - titleTopH - 3.0);
   const outerR = Math.max(6.5, Math.min(availDonutW * 0.48, availDonutH * 0.46));
   const innerR = outerR * 0.48;
-  const cx = leftPadMm + outerR + Math.max(0, (availDonutW - outerR * 2) * 0.35);
+  const cx = showLegend
+    ? leftPadMm + outerR + Math.max(0, (availDonutW - outerR * 2) * 0.35)
+    : widthMm / 2;
   const cy = titleTopH + availDonutH / 2;
   const dataLayer = getOrCreateLayer(doc, 'data-points');
 
@@ -3044,19 +3821,26 @@ export function buildPartsOfWholeScene(
   }
 
   renderTitle(doc, titleText, { x: 4, y: 4, width: widthMm - 8, height: heightMm - 8 }, typo);
-  const legStartX = cx + outerR + gapMm;
-  const availLegW = Math.max(14, widthMm - legStartX - 1.2);
-  const legMetrics = estimateLegendMetricsMm(sliceLegendItems, typo.legendSizePt, {
-    maxWidthMm: availLegW,
-  });
-  const legY = Math.max(titleTopH, Math.min(heightMm - legMetrics.heightMm - 1.2, cy - legMetrics.heightMm / 2));
-  renderLegendToScene(
-    doc,
-    sliceLegendItems,
-    { x: legStartX, y: titleTopH, width: availLegW, height: availDonutH },
-    typo,
-    { overrideXMm: legStartX, overrideYMm: legY, frame: false, maxWidthMm: availLegW },
-  );
+  if (showLegend) {
+    const legStartX = cx + outerR + gapMm;
+    const availLegW = Math.max(14, widthMm - legStartX - 1.2);
+    const legMetrics = estimateLegendMetricsMm(sliceLegendItems, typo.legendSizePt, {
+      maxWidthMm: availLegW,
+    });
+    const legY = Math.max(titleTopH, Math.min(heightMm - legMetrics.heightMm - 1.2, cy - legMetrics.heightMm / 2));
+    renderLegendToScene(
+      doc,
+      sliceLegendItems,
+      { x: legStartX, y: titleTopH, width: availLegW, height: availDonutH },
+      typo,
+      {
+        overrideXMm: spec?.legend?.offsetMm?.x ?? legStartX,
+        overrideYMm: spec?.legend?.offsetMm?.y ?? legY,
+        frame: spec?.legend?.frame ?? false,
+        maxWidthMm: availLegW,
+      },
+    );
+  }
   return doc;
 }
 
@@ -3121,6 +3905,7 @@ export function buildQqPlotScene(
 
   const curveLayer = getOrCreateLayer(doc, 'fit-curves');
   const pointsLayer = getOrCreateLayer(doc, 'data-points');
+  const clipId = registerPlotClip(doc, 'qq-plot-clip', box);
 
   for (let i = 0; i < result.perGroup.length; i++) {
     const g = result.perGroup[i];
@@ -3128,16 +3913,24 @@ export function buildQqPlotScene(
     const obs = g.qqPoints.map((p) => p.observed);
     const s = summarizeValues(obs);
     if (s.n >= 2) {
-      curveLayer.nodes.push({
-        kind: 'line',
-        x1: xAxis.toMm(xAxis.domainMin),
-        y1: yAxis.toMm(s.mean + s.sd * xAxis.domainMin),
-        x2: xAxis.toMm(xAxis.domainMax),
-        y2: yAxis.toMm(s.mean + s.sd * xAxis.domainMax),
-        stroke: color,
-        strokeWidth: 0.28,
-        strokeDasharray: [1.2, 0.8],
-      });
+      const rawX1 = xAxis.toMm(xAxis.domainMin);
+      const rawY1 = yAxis.toMm(s.mean + s.sd * xAxis.domainMin);
+      const rawX2 = xAxis.toMm(xAxis.domainMax);
+      const rawY2 = yAxis.toMm(s.mean + s.sd * xAxis.domainMax);
+      const clipped = clipLineSegmentToRect(rawX1, rawY1, rawX2, rawY2, box);
+      if (clipped) {
+        curveLayer.nodes.push({
+          kind: 'line',
+          x1: clipped[0],
+          y1: clipped[1],
+          x2: clipped[2],
+          y2: clipped[3],
+          stroke: color,
+          strokeWidth: 0.28,
+          strokeDasharray: [1.2, 0.8],
+          clipId,
+        });
+      }
     }
     for (const pt of g.qqPoints) {
       pointsLayer.nodes.push({
@@ -3149,6 +3942,7 @@ export function buildQqPlotScene(
         fillOpacity: 0.82,
         stroke: '#FFFFFF',
         strokeWidth: 0.14,
+        clipId,
       });
     }
   }
@@ -3261,6 +4055,11 @@ export function buildPlotScene(
     );
     const groupIdx = new Map(nested.groups.map((g, idx) => [g.id, idx]));
 
+    const groupColors = nested.groups.map((grp, gi) => {
+      const ov = spec.seriesStyles?.find((s) => s.seriesId === grp.id);
+      return applyCvdHex(ov?.color ?? grp.color ?? palette[gi % palette.length], spec.cvdSimulation);
+    });
+
     return buildSuperPlotScene({
       title: spec.title,
       conditions,
@@ -3269,21 +4068,20 @@ export function buildPlotScene(
       yAxis: toSceneAxisSpec(spec.yAxis, nested.yTitle ? (nested.yUnits ? `${nested.yTitle} (${nested.yUnits})` : nested.yTitle) : undefined),
       xLabel: spec.xAxis.title || nested.groupFactorName,
       replicateColors: palette,
+      groupColors,
+      showTechDots: spec.superplot?.showTechDots ?? true,
+      colorBy: spec.superplot?.colorBy ?? 'batch',
       techDotOpacity: spec.superplot?.techDotOpacity ?? 0.3,
       techDotSizePt: spec.superplot?.techDotSizePt ?? 2.5,
       bioMeanSizePt: spec.superplot?.bioMeanSizePt ?? 6.0,
-      errorBar: spec.errorBar === 'sem' || spec.errorBar === 'ci95' || spec.errorBar === 'none' ? spec.errorBar : 'sd',
+      errorBar: spec.errorBar,
       connectPairedReplicates: spec.superplot?.showConnectingLines,
       showLegend: spec.legend.visible,
-      legendPosition:
-        spec.legend.position === 'outside_right'
-          ? 'right'
-          : spec.legend.position === 'outside_top'
-            ? 'top'
-            : spec.legend.position === 'top_left'
-              ? 'top-left'
-              : 'top-right',
+      legendPosition: mapLegendPosition(spec.legend.position),
       legendOverrideMm: spec.legend.offsetMm,
+      legendFrame: spec.legend.frame,
+      referenceLines: spec.referenceLines,
+      annotations: spec.annotations,
       brackets: autoBrackets
         .filter((b) => groupIdx.has(b.groupAId) && groupIdx.has(b.groupBId))
         .map((b) => ({
@@ -3322,6 +4120,7 @@ export function buildPlotScene(
         : [];
 
     const survOpts = spec.survival;
+    const survCiPct = survRes ? Math.round((1 - survRes.alpha) * 10000) / 100 : 95;
     return buildSurvivalPlotScene({
       title: spec.title,
       arms,
@@ -3336,12 +4135,15 @@ export function buildPlotScene(
       statCallout: survRes
         ? {
             logRankP: survOpts?.showLogRankP !== false ? survRes.comparison?.pValue : undefined,
+            comparisonTest: survRes.comparison?.test ?? survRes.comparisonTest,
+            ciLevelPercent: survCiPct,
             hazardRatio: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.hr : undefined,
             hrCiLow: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.ciLower : undefined,
             hrCiHigh: survOpts?.showHazardRatio !== false ? survRes.hazardRatio?.mantelHaenszel.ciUpper : undefined,
           }
         : undefined,
       palette,
+      showLegend: spec.legend.visible,
       legendPosition:
         spec.legend.position === 'bottom_left'
           ? 'bottom-left'
@@ -3351,6 +4153,7 @@ export function buildPlotScene(
               ? 'bottom-right'
               : 'top-right',
       legendOverrideMm: spec.legend.offsetMm,
+      legendFrame: spec.legend.frame,
       typography: typo,
     });
   }
@@ -3404,7 +4207,106 @@ export function buildPlotScene(
     return buildColumnPlotScene({ table, spec, analyses, typography: typo });
   }
 
-  // Fallback: coerce multiple_variables or nested numeric columns into a ColumnTable view
+  // Fallback: coerce nested tables into GroupedTable (when kind === 'grouped') or ColumnTable (for 'column', etc.)
+  if (table.kind === 'nested') {
+    const nested = table as NestedTable;
+    if (spec.kind === 'grouped') {
+      const batchLabels: string[] = [];
+      for (const grp of nested.groups) {
+        for (const rep of grp.replicates) {
+          const lbl = rep.batchId ?? rep.name;
+          if (!batchLabels.includes(lbl)) batchLabels.push(lbl);
+        }
+      }
+      const maxTech = Math.max(
+        1,
+        ...nested.groups.flatMap((g) => g.replicates.map((r) => r.values.length)),
+      );
+      const coercedGrouped: GroupedTable = {
+        id: nested.id,
+        name: nested.name,
+        kind: 'grouped',
+        yTitle: nested.yTitle,
+        yUnits: nested.yUnits,
+        rowFactorName: nested.bioReplicateLabel ?? 'Replicate',
+        columnFactorName: nested.groupFactorName,
+        rowLabels: batchLabels,
+        subcolumnFormat: 'replicates',
+        subcolumnCount: maxTech,
+        exclusions: [],
+        groups: nested.groups.map((grp) => {
+          const subcolumns: (number | null)[][] = Array.from({ length: maxTech }, () =>
+            new Array<number | null>(batchLabels.length).fill(null),
+          );
+          for (let rIdx = 0; rIdx < grp.replicates.length; rIdx++) {
+            const rep = grp.replicates[rIdx]!;
+            const rowPos = batchLabels.indexOf(rep.batchId ?? rep.name);
+            if (rowPos < 0) continue;
+            for (let t = 0; t < rep.values.length; t++) {
+              const v = rep.values[t];
+              const isExcl =
+                isCellExcluded(nested, { columnId: grp.id, subcolumnIndex: rIdx, rowIndex: t }) ||
+                isCellExcluded(nested, { columnId: rep.id, subcolumnIndex: 0, rowIndex: t });
+              if (!isExcl && typeof v === 'number' && Number.isFinite(v)) {
+                subcolumns[t]![rowPos] = v;
+              }
+            }
+          }
+          return {
+            id: grp.id,
+            name: grp.name,
+            color: grp.color,
+            subcolumns,
+          };
+        }),
+      };
+      return buildGroupedPlotScene({ table: coercedGrouped, spec, analyses, typography: typo });
+    }
+
+    const coercedExclusions: ColumnTable['exclusions'] = [];
+    const coercedCol: ColumnTable = {
+      id: nested.id,
+      name: nested.name,
+      kind: 'column',
+      yTitle: nested.yTitle,
+      yUnits: nested.yUnits,
+      exclusions: coercedExclusions,
+      columns: nested.groups.map((grp) => {
+        const values: (number | null)[] = [];
+        for (let rIdx = 0; rIdx < grp.replicates.length; rIdx++) {
+          const rep = grp.replicates[rIdx]!;
+          for (let t = 0; t < rep.values.length; t++) {
+            const v = rep.values[t];
+            if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+            const flatRow = values.length;
+            values.push(v);
+            const isExcl =
+              isCellExcluded(nested, { columnId: grp.id, subcolumnIndex: rIdx, rowIndex: t }) ||
+              isCellExcluded(nested, { columnId: rep.id, subcolumnIndex: 0, rowIndex: t });
+            if (isExcl) {
+              coercedExclusions.push({
+                id: `nested-ex-${grp.id}-${rIdx}-${t}`,
+                cellRef: { columnId: grp.id, subcolumnIndex: 0, rowIndex: flatRow },
+                active: true,
+                source: 'manual',
+                reason: 'Excluded in nested source table',
+                timestamp: '2026-01-01T00:00:00Z',
+              });
+            }
+          }
+        }
+        return {
+          id: grp.id,
+          name: grp.name,
+          color: grp.color,
+          values,
+        };
+      }),
+    };
+    return buildColumnPlotScene({ table: coercedCol, spec, analyses, typography: typo });
+  }
+
+  // Fallback: coerce multiple_variables numeric columns into a ColumnTable view
   if (table.kind === 'multiple_variables') {
     const numCols = table.columns.filter((c) => c.kind === 'numeric');
     const coerced: ColumnTable = {

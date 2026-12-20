@@ -8,11 +8,8 @@ import {
   type WheelEvent,
 } from 'react';
 import {
-  buildLayoutScene,
-  buildPlotScene,
   computePanelGrid,
   renderSceneToSvg,
-  type AnalysisResult,
   type CvdSimulationMode,
   type JournalPresetId,
   type LayoutPanel,
@@ -32,6 +29,7 @@ import {
   type SnapTarget,
 } from '../store/geometry';
 import { downloadSceneExport, triggerFileDownload } from '../store/importers';
+import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import { applyPlotStylePatch, extractPlotStyle, useStudio } from '../store/workspaceStore';
 import { Icon } from './UI';
 
@@ -248,41 +246,13 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
     setZoom((z) => Math.max(0.45, Math.min(2.2, Math.round((z + step) * 20) / 20)));
   };
 
-  // Build live panel SceneDocuments (honoring non-destructive CVD simulation preview!)
+  // Build live panel SceneDocuments (honoring non-destructive CVD simulation preview and auto-linked analyses!)
   const buildLayoutSceneWithCvd = useCallback(
-    (targetLayout: LayoutSpec, allowCvdPreview: boolean): SceneDocument => {
-      const preRendered = new Map<string, SceneDocument>();
-      for (const panel of targetLayout.panels) {
-        const plotSpec = s.workspace.plots.find((p) => p.id === panel.plotId);
-        if (!plotSpec) continue;
-        const tbl =
-          s.resolvedTables[plotSpec.sourceId] ??
-          s.workspace.tables.find((t) => t.id === plotSpec.sourceId);
-        if (!tbl) continue;
-        const linkedResults: AnalysisResult[] = [];
-        for (const aid of plotSpec.analysisIds) {
-          const res = s.snapshot.results[aid];
-          if (res) linkedResults.push(res);
-        }
-        const effectiveSpec = {
-          ...plotSpec,
-          widthMm: panel.widthMm,
-          heightMm: panel.heightMm,
-          cvdSimulation: allowCvdPreview
-            ? s.cvdPreview !== 'none'
-              ? s.cvdPreview
-              : plotSpec.cvdSimulation
-            : ('none' as const),
-        };
-        preRendered.set(panel.id, buildPlotScene(effectiveSpec, tbl, linkedResults));
-      }
-
-      return buildLayoutScene(
-        targetLayout,
-        { ...s.workspace, computedSnapshot: s.snapshot },
-        preRendered,
-      );
-    },
+    (targetLayout: LayoutSpec, allowCvdPreview: boolean): SceneDocument =>
+      buildResolvedLayoutScene(targetLayout, s.workspace, s.snapshot, s.resolvedTables, {
+        mode: allowCvdPreview ? 'preview' : 'export',
+        cvdPreview: allowCvdPreview ? s.cvdPreview : 'none',
+      }),
     [s.workspace, s.resolvedTables, s.snapshot, s.cvdPreview],
   );
 
@@ -317,21 +287,15 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
     if (!addMenuOpen) return new Map<string, string>();
     const map = new Map<string, string>();
     for (const plotSpec of s.workspace.plots) {
-      const tbl =
-        s.resolvedTables[plotSpec.sourceId] ??
-        s.workspace.tables.find((t) => t.id === plotSpec.sourceId);
-      if (!tbl) continue;
-      const linkedResults: AnalysisResult[] = [];
-      for (const aid of plotSpec.analysisIds) {
-        const res = s.snapshot.results[aid];
-        if (res) linkedResults.push(res);
-      }
       try {
-        const scene = buildPlotScene(
-          { ...plotSpec, widthMm: 86, heightMm: 60 },
-          tbl,
-          linkedResults,
+        const scene = buildResolvedPlotScene(
+          plotSpec,
+          s.workspace,
+          s.snapshot,
+          s.resolvedTables,
+          { widthMm: 86, heightMm: 60, mode: 'export' },
         );
+        if (!scene) continue;
         map.set(
           plotSpec.id,
           renderSceneToSvg(scene, {
@@ -345,7 +309,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
       }
     }
     return map;
-  }, [addMenuOpen, s.workspace.plots, s.workspace.tables, s.resolvedTables, s.snapshot.results]);
+  }, [addMenuOpen, s.workspace, s.resolvedTables, s.snapshot]);
 
   const applyJournalPreset = (presetId: JournalPresetId) => {
     const preset = JOURNAL_PRESETS[presetId];

@@ -8,7 +8,7 @@ import {
   type SubcolumnFormat,
   type TableKind,
 } from '@sigcurve/stat-core';
-import { useStudio } from '../../store/workspaceStore';
+import { resolveStudioContextTargets, useStudio } from '../../store/workspaceStore';
 import { Icon, Modal } from '../UI';
 
 type AnalysisGroupKey = 'compare' | 'curve' | 'survival_diag';
@@ -330,7 +330,25 @@ function AnalysisGlyph({ kind, active }: { kind: AnalysisPresetOption['glyph']; 
 
 export function AnalyzeDialog({ close }: { close: () => void }) {
   const s = useStudio();
-  const defaultSource = s.activeTransform?.id ?? s.activeTable?.id ?? s.workspace.tables[0]?.id ?? '';
+  const contextTargets = resolveStudioContextTargets({
+    workspace: s.workspace,
+    section: s.section,
+    activeId: s.activeId,
+    activeTable: s.activeTable,
+    activeTransform: s.activeTransform,
+    activeAnalysis: s.activeAnalysis,
+    activePlot: s.activePlot,
+    activeLayout: s.activeLayout,
+    splitView: s.splitView,
+    splitTable: s.splitTable,
+    splitPlot: s.splitPlot,
+  });
+  const defaultSource =
+    s.activeTransform?.id ??
+    s.activeTable?.id ??
+    contextTargets.sourceId ??
+    contextTargets.table?.id ??
+    '';
   const [sourceId, setSourceId] = useState(defaultSource);
 
   const selectedTable = useMemo(

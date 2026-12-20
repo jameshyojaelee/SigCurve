@@ -135,11 +135,19 @@ export interface PlotDelta {
   changedFields: string[];
 }
 
+export interface TableStructureDelta {
+  tableId: string;
+  tableName: string;
+  changedFields: string[];
+  details: string[];
+}
+
 export interface WorkspaceSemanticDiff {
   identical: boolean;
   metadataChanged: string[];
   tablesAdded: Array<{ id: string; name: string; kind: DataTable['kind'] }>;
   tablesRemoved: Array<{ id: string; name: string; kind: DataTable['kind'] }>;
+  tablesModified: TableStructureDelta[];
   cellChanges: CellChange[];
   exclusionChanges: ExclusionChange[];
   transformsChanged: Array<{ id: string; name: string; action: 'added' | 'removed' | 'modified' }>;
@@ -160,6 +168,8 @@ function extractFlatCells(table: DataTable): Map<string, { ref: CellRef; value: 
   switch (table.kind) {
     case 'xy':
       table.xValues.forEach((v, r) => put('__x__', 0, r, v));
+      table.xError?.forEach((v, r) => put('__x__', 1, r, v));
+      table.xErrorUpper?.forEach((v, r) => put('__x__', 2, r, v));
       for (const s of table.series) {
         s.subcolumns.forEach((sc, sci) => sc.forEach((v, r) => put(s.id, sci, r, v)));
       }
@@ -246,6 +256,140 @@ function summarizeResultDelta(before: AnalysisResult | undefined, after: Analysi
   return notes;
 }
 
+function extractTableStructureSignature(table: DataTable): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    kind: table.kind,
+    name: table.name,
+    rowTitles: table.rowTitles ?? null,
+  };
+
+  switch (table.kind) {
+    case 'xy':
+      return {
+        ...base,
+        xFormat: table.xFormat,
+        xTitle: table.xTitle ?? null,
+        xUnits: table.xUnits ?? null,
+        yTitle: table.yTitle ?? null,
+        yUnits: table.yUnits ?? null,
+        subcolumnFormat: table.subcolumnFormat,
+        subcolumnCount: table.subcolumnCount,
+        series: table.series.map((s) => ({
+          id: s.id,
+          name: s.name,
+          subcolumnLabels: s.subcolumnLabels ?? null,
+        })),
+      };
+    case 'column':
+      return {
+        ...base,
+        yTitle: table.yTitle ?? null,
+        yUnits: table.yUnits ?? null,
+        matchedRows: Boolean(table.matchedRows),
+        columns: table.columns.map((c) => ({ id: c.id, name: c.name })),
+      };
+    case 'grouped':
+      return {
+        ...base,
+        rowFactorName: table.rowFactorName ?? null,
+        columnFactorName: table.columnFactorName ?? null,
+        yTitle: table.yTitle ?? null,
+        yUnits: table.yUnits ?? null,
+        rowLabels: table.rowLabels,
+        subcolumnFormat: table.subcolumnFormat,
+        subcolumnCount: table.subcolumnCount,
+        repeatedMeasures: table.repeatedMeasures ?? null,
+        groups: table.groups.map((g) => ({
+          id: g.id,
+          name: g.name,
+          subcolumnLabels: g.subcolumnLabels ?? null,
+        })),
+      };
+    case 'nested':
+      return {
+        ...base,
+        yTitle: table.yTitle ?? null,
+        yUnits: table.yUnits ?? null,
+        groupFactorName: table.groupFactorName ?? null,
+        bioReplicateLabel: table.bioReplicateLabel ?? null,
+        groups: table.groups.map((g) => ({
+          id: g.id,
+          name: g.name,
+          replicates: g.replicates.map((r) => ({
+            id: r.id,
+            name: r.name,
+            batchId: r.batchId ?? null,
+          })),
+        })),
+      };
+    case 'contingency':
+      return {
+        ...base,
+        rowFactorName: table.rowFactorName ?? null,
+        columnFactorName: table.columnFactorName ?? null,
+        rowLabels: table.rowLabels,
+        columns: table.columns.map((c) => ({ id: c.id, name: c.name })),
+      };
+    case 'survival':
+      return {
+        ...base,
+        timeTitle: table.timeTitle ?? null,
+        timeUnits: table.timeUnits ?? null,
+        arms: table.arms.map((a) => ({ id: a.id, name: a.name })),
+      };
+    case 'parts_of_whole':
+      return {
+        ...base,
+        valueTitle: table.valueTitle ?? null,
+        valueUnits: table.valueUnits ?? null,
+        slices: table.slices.map((s) => ({ id: s.id, label: s.label })),
+      };
+    case 'multiple_variables':
+      return {
+        ...base,
+        columns: table.columns.map((c) => ({
+          id: c.id,
+          name: c.name,
+          kind: c.kind,
+          units: c.units ?? null,
+          levels: c.levels ?? null,
+        })),
+      };
+  }
+}
+
+function diffTableStructure(before: DataTable, after: DataTable): TableStructureDelta | null {
+  const bSig = extractTableStructureSignature(before);
+  const aSig = extractTableStructureSignature(after);
+  const keys = Array.from(new Set([...Object.keys(bSig), ...Object.keys(aSig)]));
+  const changedFields: string[] = [];
+  const details: string[] = [];
+
+  for (const key of keys) {
+    const bv = bSig[key] ?? null;
+    const av = aSig[key] ?? null;
+    if (JSON.stringify(canonicalizeJsonValue(bv)) !== JSON.stringify(canonicalizeJsonValue(av))) {
+      changedFields.push(key);
+      if (
+        (typeof bv === 'string' || typeof bv === 'boolean' || typeof bv === 'number' || bv === null) &&
+        (typeof av === 'string' || typeof av === 'boolean' || typeof av === 'number' || av === null)
+      ) {
+        details.push(`${key}: ${JSON.stringify(bv)} -> ${JSON.stringify(av)}`);
+      } else {
+        details.push(`${key} modified`);
+      }
+    }
+  }
+
+  if (changedFields.length === 0) return null;
+  return {
+    tableId: after.id,
+    tableName: after.name,
+    changedFields,
+    details,
+  };
+}
+
 /**
  * Compute a rich semantic diff between two `SigCurveWorkspace` revisions.
  */
@@ -259,6 +403,7 @@ export function diffWorkspaces(
 
   const tablesAdded: WorkspaceSemanticDiff['tablesAdded'] = [];
   const tablesRemoved: WorkspaceSemanticDiff['tablesRemoved'] = [];
+  const tablesModified: TableStructureDelta[] = [];
   const cellChanges: CellChange[] = [];
   const exclusionChanges: ExclusionChange[] = [];
 
@@ -270,6 +415,12 @@ export function diffWorkspaces(
     if (!bt) {
       tablesAdded.push({ id: at.id, name: at.name, kind: at.kind });
       continue;
+    }
+
+    // Diff structural table fields (name, formats, labels, column/series/group names, etc.)
+    const structDelta = diffTableStructure(bt, at);
+    if (structDelta) {
+      tablesModified.push(structDelta);
     }
 
     // Diff cell values
@@ -472,6 +623,11 @@ export function diffWorkspaces(
   if (metadataChanged.length > 0) summaryLines.push(`Metadata: ${metadataChanged.join('; ')}`);
   if (tablesAdded.length > 0) summaryLines.push(`Tables added: ${tablesAdded.map((t) => t.name).join(', ')}`);
   if (tablesRemoved.length > 0) summaryLines.push(`Tables removed: ${tablesRemoved.map((t) => t.name).join(', ')}`);
+  if (tablesModified.length > 0) {
+    summaryLines.push(
+      `Tables structurally modified: ${tablesModified.map((t) => `${t.tableName} (${t.changedFields.join(', ')})`).join('; ')}`,
+    );
+  }
   if (cellChanges.length > 0) summaryLines.push(`Data cells modified: ${cellChanges.length}`);
   if (exclusionChanges.length > 0) summaryLines.push(`Outlier exclusions changed: ${exclusionChanges.length}`);
   if (transformsChanged.length > 0) summaryLines.push(`Transforms changed: ${transformsChanged.length}`);
@@ -483,6 +639,7 @@ export function diffWorkspaces(
     metadataChanged.length === 0 &&
     tablesAdded.length === 0 &&
     tablesRemoved.length === 0 &&
+    tablesModified.length === 0 &&
     cellChanges.length === 0 &&
     exclusionChanges.length === 0 &&
     transformsChanged.length === 0 &&
@@ -495,6 +652,7 @@ export function diffWorkspaces(
     metadataChanged,
     tablesAdded,
     tablesRemoved,
+    tablesModified,
     cellChanges,
     exclusionChanges,
     transformsChanged,
@@ -510,6 +668,12 @@ export function formatWorkspaceDiffMarkdown(diff: WorkspaceSemanticDiff): string
   if (diff.identical) return 'No semantic differences.\n';
   const lines: string[] = ['# SigCurve Semantic Diff', ''];
   for (const s of diff.summaryLines) lines.push(`- ${s}`);
+  if (diff.tablesModified.length > 0) {
+    lines.push('', '## Table Structure Changes', '');
+    for (const t of diff.tablesModified) {
+      lines.push(`- **${t.tableName}**: ${t.details.join('; ')}`);
+    }
+  }
   if (diff.cellChanges.length > 0) {
     lines.push('', '## Cell Edits', '');
     for (const c of diff.cellChanges.slice(0, 50)) {

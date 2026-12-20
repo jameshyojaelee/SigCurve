@@ -104,6 +104,7 @@ export class SigCurveWsSyncClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        if (this.ws !== ws || this.disposed) return;
         this.hasConnectedOnce = true;
         this.backoffMs = 1500;
         this.callbacks.onStatusChange('connected');
@@ -112,15 +113,18 @@ export class SigCurveWsSyncClient {
       };
 
       ws.onmessage = (ev) => {
+        if (this.ws !== ws || this.disposed) return;
         if (typeof ev.data !== 'string') return;
         this.handleMessage(ev.data);
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws || this.disposed) return;
         // Silence noisy console errors when desktop/MCP bridge is not running
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws) return;
         this.ws = null;
         this.callbacks.onStatusChange('disconnected');
         if (!this.disposed && (this.autoReconnect || this.hasConnectedOnce)) {
@@ -155,7 +159,11 @@ export class SigCurveWsSyncClient {
       return;
     }
 
-    const type = String(parsed.type ?? 'message');
+    if (typeof parsed.type !== 'string' || parsed.type.length === 0) {
+      this.log('in', 'invalid_frame', 'Rejected bridge message with non-string type');
+      return;
+    }
+    const type = parsed.type;
     if (type === 'ack' || type === 'pong' || type === 'hello') {
       return;
     }
@@ -307,11 +315,29 @@ export class SigCurveWsSyncClient {
     return ok;
   }
 
+  private detachAndClose(ws: WebSocket): void {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    try {
+      ws.close();
+    } catch {
+      // Ignore errors when closing already-closed sockets
+    }
+  }
+
   reconnectNow(): void {
+    if (this.disposed) return;
     this.backoffMs = 1500;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
-      this.ws.close();
+      const prev = this.ws;
       this.ws = null;
+      this.detachAndClose(prev);
     }
     this.connect();
   }
@@ -323,8 +349,9 @@ export class SigCurveWsSyncClient {
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close();
+      const prev = this.ws;
       this.ws = null;
+      this.detachAndClose(prev);
     }
   }
 }

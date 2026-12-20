@@ -15,7 +15,14 @@ import {
   generateWorkspaceMethodsSection,
   getMethodSignatureForAnalysis,
 } from '../guardrails/index.js';
-import { tQuantile } from '../math/index.js';
+import {
+  fSf,
+  matZeros,
+  normalQuantile,
+  qrSolveLeastSquares,
+  tQuantile,
+  type Matrix,
+} from '../math/index.js';
 import {
   compareModels,
   compileCustomEquation,
@@ -33,11 +40,14 @@ import {
   type NlregWeightingMode,
 } from '../nlreg/index.js';
 import {
+  formatSignificanceStars,
   getEffectiveCellValue,
-  getEffectiveNumericValues,
+  getSummarySubcolumnLayout,
   isCellExcluded,
+  isSummarySubcolumnFormat,
   type AnalysisNode,
   type AnalysisResult,
+  type AnovaTableRow,
   type ColumnTable,
   type ComputedWorkspaceSnapshot,
   type ContingencyAnalysisSpec,
@@ -53,14 +63,22 @@ import {
   type NonlinearSeriesFitResult,
   type OneSampleTestSpec,
   type OneWayAnovaSpec,
+  type OutliersAnalysisResult,
+  type OutliersAnalysisSpec,
+  type OutliersGroupResult,
   type ParameterConstraint,
   type PcaAnalysisSpec,
+  type PostHocResult,
+  type PostHocSpec,
+  type RemlMixedResult,
   type RemlMixedSpec,
   type RocAnalysisSpec,
   type SigCurveWorkspace,
   type SurvivalAnalysisSpec,
   type SurvivalTable,
   type TwoSampleTestSpec,
+  type TwoWayAnovaEffect,
+  type TwoWayAnovaResult,
   type TwoWayAnovaSpec,
   type XYTable,
 } from '../schema/index.js';
@@ -71,6 +89,7 @@ import {
   fitRemlOneWayRM,
   fitRemlTwoWayRM,
   friedmanTest,
+  grubbsTest,
   kruskalWallis,
   mannWhitneyU,
   oneWayAnova,
@@ -79,13 +98,14 @@ import {
   rmOneWayAnova,
   rmTwoWayBothAnova,
   rmTwoWayMixedAnova,
+  routOutliers,
   runAssumptionsAnalysis,
   runContingencyAnalysis,
   runDescriptiveAnalysis,
   runOneSampleTTests,
   runOneSampleWilcoxon,
-  runOutliersAnalysis,
   runPcaAnalysis,
+  runPostHoc,
   runRocAnalysis,
   runSurvivalAnalysis,
   studentTTest,
@@ -93,6 +113,7 @@ import {
   welchOneWayAnova,
   welchTTest,
   wilcoxonSignedRank,
+  type GroupStatsInput,
   type NamedNumericGroup,
   type NamedVariableColumn,
   type NestedGroupInput,
@@ -166,19 +187,25 @@ function extractNamedNumericGroups(
         .map((g) => {
           const values: number[] = [];
           let excluded = 0;
+          let missing = 0;
           const maxSub = isSummary ? Math.min(1, g.subcolumns.length) : g.subcolumns.length;
           for (let sub = 0; sub < maxSub; sub++) {
             const sc = g.subcolumns[sub]!;
-            for (let r = 0; r < sc.length; r++) {
+            const len = Math.max(table.rowLabels.length, sc.length);
+            for (let r = 0; r < len; r++) {
+              const raw = sc[r];
               if (isCellExcluded(table, { columnId: g.id, subcolumnIndex: sub, rowIndex: r })) {
-                if (sc[r] !== null && sc[r] !== undefined) excluded++;
+                if (raw !== null && raw !== undefined) excluded++;
                 continue;
               }
-              const v = sc[r];
-              if (typeof v === 'number' && Number.isFinite(v)) values.push(v);
+              if (typeof raw === 'number' && Number.isFinite(raw)) {
+                values.push(raw);
+              } else {
+                missing++;
+              }
             }
           }
-          return { id: g.id, name: g.name, values, excluded };
+          return { id: g.id, name: g.name, values, excluded, missing };
         });
     }
 
@@ -188,22 +215,30 @@ function extractNamedNumericGroups(
         .map((g) => {
           const values: number[] = [];
           let excluded = 0;
+          let missing = 0;
           for (let repIdx = 0; repIdx < g.replicates.length; repIdx++) {
             const rep = g.replicates[repIdx]!;
             for (let r = 0; r < rep.values.length; r++) {
+              const raw = rep.values[r];
               const eff = getEffectiveCellValue(table, {
                 columnId: g.id,
                 subcolumnIndex: repIdx,
                 rowIndex: r,
               });
-              if (eff === null && rep.values[r] !== null && rep.values[r] !== undefined) {
-                excluded++;
+              if (eff === null) {
+                if (raw !== null && raw !== undefined && (typeof raw !== 'number' || Number.isFinite(raw))) {
+                  excluded++;
+                } else {
+                  missing++;
+                }
               } else if (typeof eff === 'number' && Number.isFinite(eff)) {
                 values.push(eff);
+              } else {
+                missing++;
               }
             }
           }
-          return { id: g.id, name: g.name, values, excluded };
+          return { id: g.id, name: g.name, values, excluded, missing };
         });
 
     case 'xy': {
@@ -213,10 +248,12 @@ function extractNamedNumericGroups(
         .map((s) => {
           const values: number[] = [];
           let excluded = 0;
+          let missing = 0;
           const maxSub = isSummary ? Math.min(1, s.subcolumns.length) : s.subcolumns.length;
           for (let sub = 0; sub < maxSub; sub++) {
             const sc = s.subcolumns[sub]!;
-            for (let r = 0; r < sc.length; r++) {
+            const len = Math.max(table.xValues.length, sc.length);
+            for (let r = 0; r < len; r++) {
               const raw = sc[r];
               const xExcluded = isCellExcluded(table, {
                 columnId: '__x__',
@@ -234,21 +271,77 @@ function extractNamedNumericGroups(
               }
               if (typeof raw === 'number' && Number.isFinite(raw)) {
                 values.push(raw);
+              } else {
+                missing++;
               }
             }
           }
-          return { id: s.id, name: s.name, values, excluded };
+          return { id: s.id, name: s.name, values, excluded, missing };
         });
     }
 
     case 'multiple_variables':
       return table.columns
         .filter((c) => c.kind === 'numeric' && (!filter || filter.has(c.id)))
-        .map((c) => ({
-          id: c.id,
-          name: c.name,
-          values: getEffectiveNumericValues(table, c.id, 0),
-        }));
+        .map((c) => {
+          const values: number[] = [];
+          let excluded = 0;
+          let missing = 0;
+          for (let r = 0; r < c.values.length; r++) {
+            const raw = c.values[r];
+            if (isCellExcluded(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r })) {
+              if (raw !== null && raw !== undefined) excluded++;
+              continue;
+            }
+            if (typeof raw === 'number' && Number.isFinite(raw)) {
+              values.push(raw);
+            } else {
+              missing++;
+            }
+          }
+          return { id: c.id, name: c.name, values, excluded, missing };
+        });
+
+    case 'parts_of_whole': {
+      const values: number[] = [];
+      let excluded = 0;
+      let missing = 0;
+      for (let r = 0; r < table.slices.length; r++) {
+        const slice = table.slices[r]!;
+        if (filter && !filter.has(slice.id) && !filter.has('values') && !filter.has('slices')) {
+          continue;
+        }
+        const eff = getEffectiveCellValue(table, {
+          columnId: 'values',
+          subcolumnIndex: 0,
+          rowIndex: r,
+        });
+        if (eff === null) {
+          if (
+            slice.value !== null &&
+            slice.value !== undefined &&
+            isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r })
+          ) {
+            excluded++;
+          } else {
+            missing++;
+          }
+        } else if (typeof eff === 'number' && Number.isFinite(eff)) {
+          values.push(eff);
+        } else {
+          missing++;
+        }
+      }
+      return [
+        {
+          id: 'values',
+          name: table.valueTitle || table.name || 'Values',
+          values,
+          excluded,
+          missing,
+        },
+      ];
+    }
 
     default:
       return [];
@@ -295,6 +388,114 @@ interface ExtractedXYSeriesData {
   readonly nExcluded: number;
 }
 
+interface SummaryCellStats {
+  readonly mean: number;
+  readonly sd: number;
+  readonly hasValidSd: boolean;
+  readonly sem: number;
+  readonly n: number;
+  readonly ciLower: number;
+  readonly ciUpper: number;
+}
+
+/**
+ * Extract canonical `(mean, sd, sem, n, ciLower, ciUpper)` from a single cell of a
+ * pre-summarized `XYTable` or `GroupedTable`, handling:
+ * - `mean_sd_n`: `[mean, sd, n]`
+ * - `mean_sem_n`: `[mean, sem, n]`
+ * - 3-subcolumn `mean_ci_n`: `[mean, halfwidth, n]`
+ * - 4-subcolumn `mean_ci_n`: `[mean, ci_lower, ci_upper, n]` (with nullable `n`)
+ *
+ * Returns `null` when the mean is missing/excluded or when explicit `n <= 0`.
+ */
+function extractSummaryCellStats(
+  table: XYTable | GroupedTable,
+  columnId: string,
+  subcolumnsLength: number,
+  rowIndex: number,
+  confidenceLevel = 0.95,
+): SummaryCellStats | null {
+  const meanVal = getEffectiveCellValue(table, { columnId, subcolumnIndex: 0, rowIndex });
+  if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) return null;
+
+  const layout = getSummarySubcolumnLayout(table.subcolumnFormat, subcolumnsLength);
+  const rawN =
+    subcolumnsLength > layout.nIndex
+      ? getEffectiveCellValue(table, { columnId, subcolumnIndex: layout.nIndex, rowIndex })
+      : null;
+
+  // Explicit N <= 0 means no valid observations for this summary row
+  if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) {
+    return null;
+  }
+  const n = typeof rawN === 'number' && rawN > 0 ? rawN : 1;
+
+  let sd = Number.NaN;
+  let ciLower = Number.NaN;
+  let ciUpper = Number.NaN;
+
+  if (layout.isFourColMeanCiN) {
+    const loVal = getEffectiveCellValue(table, { columnId, subcolumnIndex: 1, rowIndex });
+    const hiVal = getEffectiveCellValue(table, { columnId, subcolumnIndex: 2, rowIndex });
+    const lo = typeof loVal === 'number' && Number.isFinite(loVal) ? loVal : null;
+    const hi = typeof hiVal === 'number' && Number.isFinite(hiVal) ? hiVal : null;
+    if (lo !== null && hi !== null) {
+      ciLower = Math.min(lo, hi);
+      ciUpper = Math.max(lo, hi);
+      const halfwidth = (ciUpper - ciLower) / 2;
+      if (halfwidth >= 0) {
+        const crit =
+          n > 1
+            ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+            : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+        sd = (halfwidth / crit) * Math.sqrt(n);
+      }
+    }
+  } else {
+    const errVal = getEffectiveCellValue(table, { columnId, subcolumnIndex: 1, rowIndex });
+    const err = typeof errVal === 'number' && Number.isFinite(errVal) && errVal >= 0 ? errVal : null;
+    if (err !== null) {
+      if (table.subcolumnFormat === 'mean_sd_n') {
+        sd = err;
+      } else if (table.subcolumnFormat === 'mean_sem_n') {
+        sd = n > 1 ? err * Math.sqrt(n) : err;
+      } else if (table.subcolumnFormat === 'mean_ci_n') {
+        const crit =
+          n > 1
+            ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+            : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+        sd = (err / crit) * Math.sqrt(n);
+        ciLower = meanVal - err;
+        ciUpper = meanVal + err;
+      }
+    }
+  }
+
+  const hasValidSd = Number.isFinite(sd) && sd >= 0;
+  const effSd = hasValidSd ? sd : 0;
+  const sem = n > 0 ? effSd / Math.sqrt(n) : Number.NaN;
+  if (!Number.isFinite(ciLower) || !Number.isFinite(ciUpper)) {
+    if (n > 1 && hasValidSd) {
+      const tCrit = tQuantile(0.5 + 0.5 * confidenceLevel, n - 1);
+      ciLower = meanVal - tCrit * sem;
+      ciUpper = meanVal + tCrit * sem;
+    } else {
+      ciLower = Number.NaN;
+      ciUpper = Number.NaN;
+    }
+  }
+
+  return {
+    mean: meanVal,
+    sd: effSd,
+    hasValidSd,
+    sem,
+    n,
+    ciLower,
+    ciUpper,
+  };
+}
+
 function extractXYSeriesData(
   table: XYTable,
   seriesIds?: readonly string[],
@@ -312,7 +513,9 @@ function extractXYSeriesData(
     const subcolumnIndices: number[] = [];
     let nExcluded = 0;
 
-    const isSummary = table.subcolumnFormat !== 'replicates';
+    const isSummary = isSummarySubcolumnFormat(table);
+    const positiveRowSds: number[] = [];
+    const repRowSdSlots: Array<number | null> = [];
 
     for (let r = 0; r < table.xValues.length; r++) {
       const xEff = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
@@ -330,27 +533,17 @@ function extractXYSeriesData(
           if (rawMean !== null && rawMean !== undefined) nExcluded++;
           continue;
         }
-        const meanVal = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
-        if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
-
-        const errVal = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
-        const nVal = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 2, rowIndex: r });
-        const nRep = typeof nVal === 'number' && nVal >= 1 ? nVal : 1;
-        let sd = typeof errVal === 'number' && errVal > 0 ? errVal : 1;
-        if (table.subcolumnFormat === 'mean_sem_n' && nRep > 1) {
-          sd = sd * Math.sqrt(nRep);
-        } else if (table.subcolumnFormat === 'mean_ci_n' && nRep > 1) {
-          const tCrit = tQuantile(0.5 + 0.5 * confidenceLevel, nRep - 1);
-          sd = (sd / Math.max(tCrit, 1e-6)) * Math.sqrt(nRep);
-        }
+        const summary = extractSummaryCellStats(table, s.id, s.subcolumns.length, r, confidenceLevel);
+        if (!summary) continue;
 
         xs.push(xEff);
-        ys.push(meanVal);
-        sds.push(sd);
-        nReps.push(nRep);
+        ys.push(summary.mean);
+        sds.push(summary.hasValidSd && summary.sd > 0 ? summary.sd : 1);
+        nReps.push(summary.n);
         rowIndices.push(r);
         subcolumnIndices.push(0);
       } else {
+        const rowVals: Array<{ y: number; sub: number }> = [];
         for (let sub = 0; sub < s.subcolumns.length; sub++) {
           const rawY = s.subcolumns[sub]?.[r];
           if (isCellExcluded(table, { columnId: s.id, subcolumnIndex: sub, rowIndex: r })) {
@@ -359,13 +552,45 @@ function extractXYSeriesData(
           }
           const yEff = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sub, rowIndex: r });
           if (typeof yEff === 'number' && Number.isFinite(yEff)) {
-            xs.push(xEff);
-            ys.push(yEff);
-            rowIndices.push(r);
-            subcolumnIndices.push(sub);
+            rowVals.push({ y: yEff, sub });
           }
         }
+        if (rowVals.length === 0) continue;
+
+        let rowSd: number | null = null;
+        if (rowVals.length >= 2) {
+          let sum = 0;
+          for (const rv of rowVals) sum += rv.y;
+          const mean = sum / rowVals.length;
+          let ss = 0;
+          for (const rv of rowVals) {
+            const d = rv.y - mean;
+            ss += d * d;
+          }
+          const sdVal = Math.sqrt(ss / (rowVals.length - 1));
+          if (Number.isFinite(sdVal) && sdVal > 0) {
+            rowSd = sdVal;
+            positiveRowSds.push(sdVal);
+          }
+        }
+
+        for (const rv of rowVals) {
+          xs.push(xEff);
+          ys.push(rv.y);
+          rowIndices.push(r);
+          subcolumnIndices.push(rv.sub);
+          repRowSdSlots.push(rowSd);
+        }
       }
+    }
+
+    let replicateSds: number[] | undefined;
+    if (!isSummary && positiveRowSds.length > 0) {
+      const sorted = [...positiveRowSds].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const fallbackSd =
+        sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+      replicateSds = repRowSdSlots.map((sdVal) => (sdVal !== null ? sdVal : fallbackSd));
     }
 
     return {
@@ -373,7 +598,7 @@ function extractXYSeriesData(
       name: s.name,
       x: xs,
       y: ys,
-      ...(isSummary ? { sd: sds, nReplicates: nReps } : {}),
+      ...(isSummary ? { sd: sds, nReplicates: nReps } : replicateSds ? { sd: replicateSds } : {}),
       rowIndices,
       subcolumnIndices,
       nExcluded,
@@ -1255,13 +1480,613 @@ function evaluateOneWayAnovaSpec(table: DataTable, spec: OneWayAnovaSpec): Analy
   }
 }
 
+function contrSumRow(levelIdx: number, nLevels: number): Float64Array {
+  const row = new Float64Array(nLevels - 1);
+  if (levelIdx < nLevels - 1) {
+    row[levelIdx] = 1;
+  } else {
+    row.fill(-1);
+  }
+  return row;
+}
+
+function dropMatrixColumns(m: Matrix, dropCols: ReadonlySet<number>): Matrix {
+  const keepCols: number[] = [];
+  for (let c = 0; c < m.cols; c++) {
+    if (!dropCols.has(c)) keepCols.push(c);
+  }
+  const out = matZeros(m.rows, keepCols.length);
+  for (let r = 0; r < m.rows; r++) {
+    for (let j = 0; j < keepCols.length; j++) {
+      out.data[r * keepCols.length + j] = m.data[r * m.cols + keepCols[j]!]!;
+    }
+  }
+  return out;
+}
+
+function resolveTwoWayPostHocSpec(
+  spec: PostHocSpec | undefined,
+  colIds: readonly string[],
+  colIdToName: ReadonlyMap<string, string>,
+  rowLabels: readonly string[],
+): PostHocSpec | undefined {
+  if (!spec) return undefined;
+  const ctrl = spec.controlGroupId;
+  if (!ctrl) return spec;
+  if (colIds.includes(ctrl) || rowLabels.includes(ctrl)) return spec;
+  // Backwards-compatible fallback: if caller passed a unique group name instead of group id, resolve to id
+  const matchingIds: string[] = [];
+  for (const [id, name] of colIdToName.entries()) {
+    if (name === ctrl) matchingIds.push(id);
+  }
+  if (matchingIds.length === 1) {
+    return { ...spec, controlGroupId: matchingIds[0]! };
+  }
+  return spec;
+}
+
+function remapPostHocColNames(
+  postHoc: PostHocResult | undefined,
+  colIdToName: ReadonlyMap<string, string>,
+): PostHocResult | undefined {
+  if (!postHoc) return undefined;
+  const remapCellName = (id: string, fallbackName: string): string => {
+    const direct = colIdToName.get(id);
+    if (direct !== undefined) return direct;
+    const sep = id.indexOf('::');
+    if (sep >= 0) {
+      const rowPart = id.slice(0, sep);
+      const colPart = id.slice(sep + 2);
+      const mappedCol = colIdToName.get(colPart);
+      if (mappedCol !== undefined) return `${rowPart} / ${mappedCol}`;
+    }
+    return fallbackName;
+  };
+  return {
+    ...postHoc,
+    comparisons: postHoc.comparisons.map((c) => ({
+      ...c,
+      groupAName: remapCellName(c.groupAId, c.groupAName),
+      groupBName: remapCellName(c.groupBId, c.groupBName),
+      ...(c.sliceLabel !== undefined
+        ? { sliceLabel: colIdToName.get(c.sliceLabel) ?? c.sliceLabel }
+        : {}),
+    })),
+  };
+}
+
+function remapTwoWayResultColNames(
+  res: TwoWayAnovaResult,
+  colIdToName: ReadonlyMap<string, string>,
+): TwoWayAnovaResult {
+  return {
+    ...res,
+    cellSummaries: res.cellSummaries.map((cs) => {
+      const colName = colIdToName.get(cs.groupId) ?? cs.groupName;
+      return {
+        ...cs,
+        groupName: colName,
+        summary: {
+          ...cs.summary,
+          groupName: `${cs.rowLabel} / ${colName}`,
+        },
+      };
+    }),
+    ...(res.postHoc ? { postHoc: remapPostHocColNames(res.postHoc, colIdToName) } : {}),
+  };
+}
+
+function computeTwoWayPostHocFromCellStats(
+  cellStats: readonly (readonly (GroupStatsInput | null)[])[],
+  rowLabels: readonly string[],
+  colIds: readonly string[],
+  colIdToName: ReadonlyMap<string, string>,
+  spec: PostHocSpec,
+  alpha: number,
+  getErrorTerm: (family: PostHocSpec['family']) => { msError: number; dfError: number },
+): PostHocResult | undefined {
+  const family = spec.family ?? 'within_rows';
+  const effAlpha = spec.alpha ?? alpha;
+  const { msError, dfError } = getErrorTerm(family);
+  if (!(dfError > 0) || !Number.isFinite(msError)) return undefined;
+
+  const nA = rowLabels.length;
+  const nB = colIds.length;
+
+  if (family === 'within_rows') {
+    const allComps = [];
+    for (let a = 0; a < nA; a++) {
+      const rowGroups: GroupStatsInput[] = [];
+      for (let b = 0; b < nB; b++) {
+        const st = cellStats[a]?.[b];
+        if (st && st.n > 0) rowGroups.push(st);
+      }
+      if (rowGroups.length < 2) continue;
+      if (
+        spec.method === 'dunnett' &&
+        spec.controlGroupId &&
+        !rowGroups.some((g) => g.id === spec.controlGroupId)
+      ) {
+        continue;
+      }
+      const res = runPostHoc(
+        rowGroups,
+        {
+          ...spec,
+          family: spec.method === 'dunnett' ? 'vs_control' : 'all_pairs',
+          alpha: effAlpha,
+        },
+        { msError, dfError, sliceLabel: rowLabels[a]! },
+      );
+      allComps.push(...res.comparisons);
+    }
+    return {
+      method: spec.method,
+      family: 'within_rows',
+      alpha: effAlpha,
+      comparisons: allComps,
+    };
+  }
+
+  if (family === 'within_columns') {
+    const allComps = [];
+    for (let b = 0; b < nB; b++) {
+      const colGroups: GroupStatsInput[] = [];
+      for (let a = 0; a < nA; a++) {
+        const st = cellStats[a]?.[b];
+        if (st && st.n > 0) {
+          colGroups.push({
+            id: rowLabels[a]!,
+            name: rowLabels[a]!,
+            n: st.n,
+            mean: st.mean,
+            variance: st.variance,
+          });
+        }
+      }
+      if (colGroups.length < 2) continue;
+      if (
+        spec.method === 'dunnett' &&
+        spec.controlGroupId &&
+        !colGroups.some((g) => g.id === spec.controlGroupId)
+      ) {
+        continue;
+      }
+      const colName = colIdToName.get(colIds[b]!) ?? colIds[b]!;
+      const res = runPostHoc(
+        colGroups,
+        {
+          ...spec,
+          family: spec.method === 'dunnett' ? 'vs_control' : 'all_pairs',
+          alpha: effAlpha,
+        },
+        { msError, dfError, sliceLabel: colName },
+      );
+      allComps.push(...res.comparisons);
+    }
+    return {
+      method: spec.method,
+      family: 'within_columns',
+      alpha: effAlpha,
+      comparisons: allComps,
+    };
+  }
+
+  const allCells: GroupStatsInput[] = [];
+  for (let a = 0; a < nA; a++) {
+    for (let b = 0; b < nB; b++) {
+      const st = cellStats[a]?.[b];
+      if (st && st.n > 0) {
+        const colName = colIdToName.get(colIds[b]!) ?? colIds[b]!;
+        allCells.push({
+          id: `${rowLabels[a]!}::${colIds[b]!}`,
+          name: `${rowLabels[a]!} / ${colName}`,
+          n: st.n,
+          mean: st.mean,
+          variance: st.variance,
+        });
+      }
+    }
+  }
+  if (allCells.length < 2) {
+    return {
+      method: spec.method,
+      family,
+      alpha: effAlpha,
+      comparisons: [],
+    };
+  }
+  return runPostHoc(
+    allCells,
+    { ...spec, alpha: effAlpha },
+    { msError, dfError },
+  );
+}
+
+function satterthwaitePooledError(
+  terms: ReadonlyArray<{ ss: number; df: number; ms: number; weight?: number }>,
+): { msError: number; dfError: number } {
+  const valid = terms.filter((t) => t.df > 0 && Number.isFinite(t.ms) && t.ms >= 0);
+  if (valid.length === 0) return { msError: Number.NaN, dfError: 0 };
+  if (valid.length === 1) return { msError: valid[0]!.ms, dfError: valid[0]!.df };
+
+  // When all weights are provided (e.g., mixed ANOVA (MS_subj + (W-1)*MS_within) / W), use weighted linear combination
+  const hasWeights = valid.every((t) => t.weight !== undefined && t.weight > 0);
+  if (hasWeights) {
+    let wSum = 0;
+    let num = 0;
+    let den = 0;
+    for (const t of valid) {
+      const w = t.weight!;
+      wSum += w;
+      const wm = w * t.ms;
+      num += wm;
+      den += (wm * wm) / t.df;
+    }
+    const msError = wSum > 0 ? num / wSum : Number.NaN;
+    const dfError = den > 0 ? (num * num) / den : valid.reduce((a, t) => a + t.df, 0);
+    return { msError, dfError };
+  }
+
+  let ssTot = 0;
+  let dfTot = 0;
+  for (const t of valid) {
+    ssTot += t.ss;
+    dfTot += t.df;
+  }
+  return { msError: dfTot > 0 ? ssTot / dfTot : Number.NaN, dfError: dfTot };
+}
+
+/**
+ * Exact Type III (with Type II fallback on missing cells) 2-way ordinary ANOVA
+ * evaluated directly from cell summary statistics `(Mean, SD/SEM/CI, N)`.
+ */
+function evaluateSummaryTwoWayAnovaType3(
+  grpTable: GroupedTable,
+  spec: TwoWayAnovaSpec,
+): TwoWayAnovaResult {
+  const alpha = spec.alpha ?? 0.05;
+  const confidenceLevel = 1 - alpha;
+  const rowLabels = grpTable.rowLabels;
+  const colIds = grpTable.groups.map((g) => g.id);
+  const colIdToName = new Map(grpTable.groups.map((g) => [g.id, g.name]));
+  const rowFactorName = grpTable.rowFactorName ?? 'Row Factor';
+  const colFactorName = grpTable.columnFactorName ?? 'Column Factor';
+  const nA = rowLabels.length;
+  const nB = colIds.length;
+
+  const populatedCells: Array<{ ai: number; bi: number; stats: SummaryCellStats }> = [];
+  const cellStatsGrid: (GroupStatsInput | null)[][] = Array.from({ length: nA }, () =>
+    Array.from({ length: nB }, () => null),
+  );
+  const cellSummaries: TwoWayAnovaResult['cellSummaries'] = [];
+  let missingCells = 0;
+  let totalN = 0;
+  let ssRes = 0;
+
+  for (let a = 0; a < nA; a++) {
+    for (let b = 0; b < nB; b++) {
+      const g = grpTable.groups[b]!;
+      const st = extractSummaryCellStats(grpTable, g.id, g.subcolumns.length, a, confidenceLevel);
+      if (!st) {
+        missingCells++;
+        cellSummaries.push({
+          rowLabel: rowLabels[a]!,
+          groupId: g.id,
+          groupName: g.name,
+          summary: {
+            groupId: `${rowLabels[a]!}::${g.id}`,
+            groupName: `${rowLabels[a]!} / ${g.name}`,
+            n: 0,
+            missing: 1,
+            excluded: isCellExcluded(grpTable, { columnId: g.id, subcolumnIndex: 0, rowIndex: a }) ? 1 : 0,
+            mean: Number.NaN,
+            sd: Number.NaN,
+            sem: Number.NaN,
+            median: Number.NaN,
+            q1: Number.NaN,
+            q3: Number.NaN,
+            iqr: Number.NaN,
+            min: Number.NaN,
+            max: Number.NaN,
+            ciLower: Number.NaN,
+            ciUpper: Number.NaN,
+          },
+        });
+        continue;
+      }
+      populatedCells.push({ ai: a, bi: b, stats: st });
+      totalN += st.n;
+      if (st.n > 1) {
+        ssRes += (st.n - 1) * st.sd * st.sd;
+      }
+      cellStatsGrid[a]![b] = {
+        id: g.id,
+        name: g.name,
+        n: st.n,
+        mean: st.mean,
+        variance: st.sd * st.sd,
+      };
+      cellSummaries.push({
+        rowLabel: rowLabels[a]!,
+        groupId: g.id,
+        groupName: g.name,
+        summary: {
+          groupId: `${rowLabels[a]!}::${g.id}`,
+          groupName: `${rowLabels[a]!} / ${g.name}`,
+          n: st.n,
+          missing: 0,
+          excluded: 0,
+          mean: st.mean,
+          sd: st.sd,
+          sem: st.sem,
+          median: Number.NaN,
+          q1: Number.NaN,
+          q3: Number.NaN,
+          iqr: Number.NaN,
+          min: Number.NaN,
+          max: Number.NaN,
+          ciLower: st.ciLower,
+          ciUpper: st.ciUpper,
+        },
+      });
+    }
+  }
+
+  const dfAExpected = nA - 1;
+  const dfBExpected = nB - 1;
+  const dfABExpected = dfAExpected * dfBExpected;
+  const pCols = 1 + dfAExpected + dfBExpected + dfABExpected;
+  const K = populatedCells.length;
+
+  if (nA < 2 || nB < 2 || K < 2 || totalN <= 2) {
+    return {
+      kind: 'two_way_anova',
+      method: 'ordinary_type3',
+      alpha,
+      ssType: 'III',
+      table: [],
+      effects: [],
+      cellSummaries,
+    };
+  }
+
+  // Weighted cell-means design matrix Z = diag(sqrt(n_c)) * X_cell and w = sqrt(n_c) * mean_c
+  const Z = matZeros(K, pCols);
+  const wVec = new Float64Array(K);
+  const aStart = 1;
+  const bStart = 1 + dfAExpected;
+  const abStart = bStart + dfBExpected;
+  const colsA = new Set<number>();
+  const colsB = new Set<number>();
+  const colsAB = new Set<number>();
+  for (let i = 0; i < dfAExpected; i++) colsA.add(aStart + i);
+  for (let j = 0; j < dfBExpected; j++) colsB.add(bStart + j);
+  for (let k = 0; k < dfABExpected; k++) colsAB.add(abStart + k);
+
+  for (let k = 0; k < K; k++) {
+    const cell = populatedCells[k]!;
+    const wt = Math.sqrt(cell.stats.n);
+    wVec[k] = wt * cell.stats.mean;
+    const rowOff = k * pCols;
+    Z.data[rowOff] = wt;
+    const ca = contrSumRow(cell.ai, nA);
+    const cb = contrSumRow(cell.bi, nB);
+    for (let i = 0; i < dfAExpected; i++) Z.data[rowOff + aStart + i] = wt * ca[i]!;
+    for (let j = 0; j < dfBExpected; j++) Z.data[rowOff + bStart + j] = wt * cb[j]!;
+    let abIdx = 0;
+    for (let i = 0; i < dfAExpected; i++) {
+      for (let j = 0; j < dfBExpected; j++) {
+        Z.data[rowOff + abStart + abIdx] = wt * ca[i]! * cb[j]!;
+        abIdx++;
+      }
+    }
+  }
+
+  const fullFit = qrSolveLeastSquares(Z, wVec);
+  const dfRes = totalN - fullFit.rank;
+  if (dfRes < 1) {
+    return {
+      kind: 'two_way_anova',
+      method: 'ordinary_type3',
+      alpha,
+      ssType: 'III',
+      table: [],
+      effects: [],
+      cellSummaries,
+    };
+  }
+  const msRes = ssRes / dfRes;
+
+  const fitNoAB = qrSolveLeastSquares(dropMatrixColumns(Z, colsAB), wVec);
+  const dfAB = Math.max(0, fullFit.rank - fitNoAB.rank);
+  const ssAB = dfAB > 0 ? Math.max(0, fitNoAB.rss - fullFit.rss) : 0;
+  const msAB = dfAB > 0 ? ssAB / dfAB : Number.NaN;
+  const fAB = dfAB > 0 ? (msRes > 0 ? msAB / msRes : msAB === 0 ? 0 : Infinity) : Number.NaN;
+  const pAB =
+    dfAB > 0 && dfRes > 0
+      ? Number.isFinite(fAB)
+        ? fSf(fAB, dfAB, dfRes)
+        : fAB === Infinity
+          ? 0
+          : 1
+      : Number.NaN;
+
+  const isRankDeficient = fullFit.rank < pCols;
+
+  let dfA: number;
+  let ssA: number;
+  let dfB: number;
+  let ssB: number;
+
+  if (!isRankDeficient) {
+    const fitNoA = qrSolveLeastSquares(dropMatrixColumns(Z, colsA), wVec);
+    const fitNoB = qrSolveLeastSquares(dropMatrixColumns(Z, colsB), wVec);
+    dfA = Math.max(0, fullFit.rank - fitNoA.rank);
+    ssA = dfA > 0 ? Math.max(0, fitNoA.rss - fullFit.rss) : 0;
+    dfB = Math.max(0, fullFit.rank - fitNoB.rank);
+    ssB = dfB > 0 ? Math.max(0, fitNoB.rss - fullFit.rss) : 0;
+  } else {
+    const fitOnlyB = qrSolveLeastSquares(dropMatrixColumns(Z, new Set([...colsA, ...colsAB])), wVec);
+    const fitOnlyA = qrSolveLeastSquares(dropMatrixColumns(Z, new Set([...colsB, ...colsAB])), wVec);
+    dfA = Math.max(0, fitNoAB.rank - fitOnlyB.rank);
+    ssA = dfA > 0 ? Math.max(0, fitOnlyB.rss - fitNoAB.rss) : 0;
+    dfB = Math.max(0, fitNoAB.rank - fitOnlyA.rank);
+    ssB = dfB > 0 ? Math.max(0, fitOnlyA.rss - fitNoAB.rss) : 0;
+  }
+
+  const msA = dfA > 0 ? ssA / dfA : Number.NaN;
+  const fA = dfA > 0 ? (msRes > 0 ? msA / msRes : msA === 0 ? 0 : Infinity) : Number.NaN;
+  const pA =
+    dfA > 0 && dfRes > 0
+      ? Number.isFinite(fA)
+        ? fSf(fA, dfA, dfRes)
+        : fA === Infinity
+          ? 0
+          : 1
+      : Number.NaN;
+
+  const msB = dfB > 0 ? ssB / dfB : Number.NaN;
+  const fB = dfB > 0 ? (msRes > 0 ? msB / msRes : msB === 0 ? 0 : Infinity) : Number.NaN;
+  const pB =
+    dfB > 0 && dfRes > 0
+      ? Number.isFinite(fB)
+        ? fSf(fB, dfB, dfRes)
+        : fB === Infinity
+          ? 0
+          : 1
+      : Number.NaN;
+
+  const effects: TwoWayAnovaEffect[] = [
+    {
+      source: 'interaction',
+      label: `${rowFactorName} × ${colFactorName}`,
+      ss: ssAB,
+      df: dfAB,
+      ms: msAB,
+      f: fAB,
+      pValue: pAB,
+      partialEtaSquared: dfAB > 0 ? (ssAB + ssRes > 0 ? ssAB / (ssAB + ssRes) : 0) : Number.NaN,
+      significant: Number.isFinite(pAB) && pAB < alpha,
+      stars: formatSignificanceStars(pAB),
+    },
+    {
+      source: 'row_factor',
+      label: rowFactorName,
+      ss: ssA,
+      df: dfA,
+      ms: msA,
+      f: fA,
+      pValue: pA,
+      partialEtaSquared: dfA > 0 ? (ssA + ssRes > 0 ? ssA / (ssA + ssRes) : 0) : Number.NaN,
+      significant: Number.isFinite(pA) && pA < alpha,
+      stars: formatSignificanceStars(pA),
+    },
+    {
+      source: 'column_factor',
+      label: colFactorName,
+      ss: ssB,
+      df: dfB,
+      ms: msB,
+      f: fB,
+      pValue: pB,
+      partialEtaSquared: dfB > 0 ? (ssB + ssRes > 0 ? ssB / (ssB + ssRes) : 0) : Number.NaN,
+      significant: Number.isFinite(pB) && pB < alpha,
+      stars: formatSignificanceStars(pB),
+    },
+    {
+      source: 'residual',
+      label: 'Residual',
+      ss: ssRes,
+      df: dfRes,
+      ms: msRes,
+    },
+  ];
+
+  const table: AnovaTableRow[] = effects.map((e) => ({
+    source: e.label,
+    ss: e.ss,
+    df: e.df,
+    ms: e.ms,
+    f: e.f,
+    pValue: e.pValue,
+  }));
+
+  const resolvedPostHoc = resolveTwoWayPostHocSpec(spec.postHoc, colIds, colIdToName, rowLabels);
+  const postHoc = resolvedPostHoc
+    ? computeTwoWayPostHocFromCellStats(
+        cellStatsGrid,
+        rowLabels,
+        colIds,
+        colIdToName,
+        resolvedPostHoc,
+        alpha,
+        () => ({ msError: msRes, dfError: dfRes }),
+      )
+    : undefined;
+
+  return {
+    kind: 'two_way_anova',
+    method: 'ordinary_type3',
+    alpha,
+    ssType: 'III',
+    table,
+    effects,
+    cellSummaries,
+    ...(postHoc ? { postHoc } : {}),
+  };
+}
+
+function buildCellStatsFromAnovaResult(
+  res: TwoWayAnovaResult,
+  rowLabels: readonly string[],
+  colIds: readonly string[],
+  colIdToName: ReadonlyMap<string, string>,
+): (GroupStatsInput | null)[][] {
+  const nA = rowLabels.length;
+  const nB = colIds.length;
+  const rowIdx = new Map(rowLabels.map((lbl, i) => [lbl, i]));
+  const colIdx = new Map(colIds.map((id, i) => [id, i]));
+  const grid: (GroupStatsInput | null)[][] = Array.from({ length: nA }, () =>
+    Array.from({ length: nB }, () => null),
+  );
+  for (const cs of res.cellSummaries) {
+    const a = rowIdx.get(cs.rowLabel);
+    const b = colIdx.get(cs.groupId);
+    if (a === undefined || b === undefined || cs.summary.n <= 0) continue;
+    const sd = Number.isFinite(cs.summary.sd) ? cs.summary.sd : 0;
+    grid[a]![b] = {
+      id: cs.groupId,
+      name: colIdToName.get(cs.groupId) ?? cs.groupName,
+      n: cs.summary.n,
+      mean: cs.summary.mean,
+      variance: sd * sd,
+    };
+  }
+  return grid;
+}
+
 function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): AnalysisResult {
   if (table.kind !== 'grouped') {
     throw new Error(`2-way ANOVA requires a Grouped table (got "${table.kind}")`);
   }
   const grpTable = table as GroupedTable;
+  const isSummary = isSummarySubcolumnFormat(grpTable);
+
+  if (isSummary) {
+    if (spec.method !== 'ordinary_type3') {
+      throw new Error(
+        `2-way repeated-measures ANOVA (${spec.method}) requires replicate subcolumns (raw subject profiles), not pre-summarized "${grpTable.subcolumnFormat}" data.`,
+      );
+    }
+    return evaluateSummaryTwoWayAnovaType3(grpTable, spec);
+  }
+
+  const alpha = spec.alpha ?? 0.05;
   const rowLabels = grpTable.rowLabels;
-  const colNames = grpTable.groups.map((g) => g.name);
+  const colIds = grpTable.groups.map((g) => g.id);
+  const colIdToName = new Map(grpTable.groups.map((g) => [g.id, g.name]));
+  const resolvedPostHoc = resolveTwoWayPostHocSpec(spec.postHoc, colIds, colIdToName, rowLabels);
 
   if (spec.method === 'ordinary_type3') {
     const obs: TwoWayObservation[] = [];
@@ -1274,19 +2099,20 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
             rowIndex: r,
           });
           if (typeof v === 'number' && Number.isFinite(v)) {
-            obs.push({ y: v, row: rowLabels[r]!, col: g.name });
+            obs.push({ y: v, row: rowLabels[r]!, col: g.id });
           }
         }
       }
     }
-    return twoWayAnovaType3(obs, {
+    const rawRes = twoWayAnovaType3(obs, {
       alpha: spec.alpha,
       rowFactorName: grpTable.rowFactorName,
       colFactorName: grpTable.columnFactorName,
       rowLevels: rowLabels,
-      colLevels: colNames,
-      postHoc: spec.postHoc,
+      colLevels: colIds,
+      postHoc: resolvedPostHoc,
     });
+    return remapTwoWayResultColNames(rawRes, colIdToName);
   }
 
   if (spec.method === 'rm_row') {
@@ -1311,15 +2137,15 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
         if (ok) {
           subjects.push({
             subjectId: `${g.id}::S${sub + 1}`,
-            betweenGroup: g.name,
+            betweenGroup: g.id,
             withinValues: vals,
           });
         }
       }
     }
-    return rmTwoWayMixedAnova({
+    const rawRes = rmTwoWayMixedAnova({
       subjects,
-      betweenLevels: colNames,
+      betweenLevels: colIds,
       withinLevels: rowLabels,
       method: 'rm_row',
       betweenFactorName: grpTable.columnFactorName,
@@ -1327,6 +2153,37 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
       sphericityCorrection: spec.sphericityCorrection,
       alpha: spec.alpha,
     });
+    let postHoc: PostHocResult | undefined;
+    if (resolvedPostHoc && rawRes.effects.length > 0) {
+      const subjEff = rawRes.effects.find((e) => e.source === 'subject');
+      const residEff = rawRes.effects.find((e) => e.source === 'residual');
+      const W = Math.max(1, rowLabels.length);
+      const cellStats = buildCellStatsFromAnovaResult(rawRes, rowLabels, colIds, colIdToName);
+      postHoc = computeTwoWayPostHocFromCellStats(
+        cellStats,
+        rowLabels,
+        colIds,
+        colIdToName,
+        resolvedPostHoc,
+        alpha,
+        (family) => {
+          if (family === 'within_columns' && residEff) {
+            return { msError: residEff.ms, dfError: residEff.df };
+          }
+          if (subjEff && residEff) {
+            return satterthwaitePooledError([
+              { ss: subjEff.ss, df: subjEff.df, ms: subjEff.ms, weight: 1 },
+              { ss: residEff.ss, df: residEff.df, ms: residEff.ms, weight: Math.max(1, W - 1) },
+            ]);
+          }
+          return residEff ? { msError: residEff.ms, dfError: residEff.df } : { msError: Number.NaN, dfError: 0 };
+        },
+      );
+    }
+    return remapTwoWayResultColNames(
+      postHoc ? { ...rawRes, postHoc } : rawRes,
+      colIdToName,
+    );
   }
 
   if (spec.method === 'rm_column') {
@@ -1358,16 +2215,47 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
         }
       }
     }
-    return rmTwoWayMixedAnova({
+    const rawRes = rmTwoWayMixedAnova({
       subjects,
       betweenLevels: rowLabels,
-      withinLevels: colNames,
+      withinLevels: colIds,
       method: 'rm_column',
       betweenFactorName: grpTable.rowFactorName,
       withinFactorName: grpTable.columnFactorName,
       sphericityCorrection: spec.sphericityCorrection,
       alpha: spec.alpha,
     });
+    let postHoc: PostHocResult | undefined;
+    if (resolvedPostHoc && rawRes.effects.length > 0) {
+      const subjEff = rawRes.effects.find((e) => e.source === 'subject');
+      const residEff = rawRes.effects.find((e) => e.source === 'residual');
+      const W = Math.max(1, colIds.length);
+      const cellStats = buildCellStatsFromAnovaResult(rawRes, rowLabels, colIds, colIdToName);
+      postHoc = computeTwoWayPostHocFromCellStats(
+        cellStats,
+        rowLabels,
+        colIds,
+        colIdToName,
+        resolvedPostHoc,
+        alpha,
+        (family) => {
+          if (family === 'within_rows' && residEff) {
+            return { msError: residEff.ms, dfError: residEff.df };
+          }
+          if (subjEff && residEff) {
+            return satterthwaitePooledError([
+              { ss: subjEff.ss, df: subjEff.df, ms: subjEff.ms, weight: 1 },
+              { ss: residEff.ss, df: residEff.df, ms: residEff.ms, weight: Math.max(1, W - 1) },
+            ]);
+          }
+          return residEff ? { msError: residEff.ms, dfError: residEff.df } : { msError: Number.NaN, dfError: 0 };
+        },
+      );
+    }
+    return remapTwoWayResultColNames(
+      postHoc ? { ...rawRes, postHoc } : rawRes,
+      colIdToName,
+    );
   }
 
   // Doubly RM ('rm_both'): each subcolumn index is a subject across every (row, col) cell
@@ -1395,15 +2283,59 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
     }
     if (ok) subjects.push(tensor);
   }
-  return rmTwoWayBothAnova({
+  const rawRes = rmTwoWayBothAnova({
     subjects,
     rowLevels: rowLabels,
-    colLevels: colNames,
+    colLevels: colIds,
     rowFactorName: grpTable.rowFactorName,
     colFactorName: grpTable.columnFactorName,
     sphericityCorrection: spec.sphericityCorrection,
     alpha: spec.alpha,
   });
+  let postHoc: PostHocResult | undefined;
+  if (resolvedPostHoc && rawRes.effects.length > 0) {
+    // Table layout from rmTwoWayBothAnova: [inter, errInter, row, errRow, col, errCol, subj]
+    const errInter = rawRes.table[1];
+    const errRow = rawRes.table[3];
+    const errCol = rawRes.table[5];
+    const R = Math.max(1, rowLabels.length);
+    const C = Math.max(1, colIds.length);
+    const cellStats = buildCellStatsFromAnovaResult(rawRes, rowLabels, colIds, colIdToName);
+    postHoc = computeTwoWayPostHocFromCellStats(
+      cellStats,
+      rowLabels,
+      colIds,
+      colIdToName,
+      resolvedPostHoc,
+      alpha,
+      (family) => {
+        if (family === 'within_rows' && errCol && errInter) {
+          return satterthwaitePooledError([
+            { ss: errCol.ss, df: errCol.df, ms: errCol.ms, weight: 1 },
+            { ss: errInter.ss, df: errInter.df, ms: errInter.ms, weight: Math.max(1, R - 1) },
+          ]);
+        }
+        if (family === 'within_columns' && errRow && errInter) {
+          return satterthwaitePooledError([
+            { ss: errRow.ss, df: errRow.df, ms: errRow.ms, weight: 1 },
+            { ss: errInter.ss, df: errInter.df, ms: errInter.ms, weight: Math.max(1, C - 1) },
+          ]);
+        }
+        if (errRow && errCol && errInter) {
+          return satterthwaitePooledError([
+            { ss: errRow.ss, df: errRow.df, ms: errRow.ms },
+            { ss: errCol.ss, df: errCol.df, ms: errCol.ms },
+            { ss: errInter.ss, df: errInter.df, ms: errInter.ms },
+          ]);
+        }
+        return errInter ? { msError: errInter.ms, dfError: errInter.df } : { msError: Number.NaN, dfError: 0 };
+      },
+    );
+  }
+  return remapTwoWayResultColNames(
+    postHoc ? { ...rawRes, postHoc } : rawRes,
+    colIdToName,
+  );
 }
 
 function evaluateRemlMixedSpec(table: DataTable, spec: RemlMixedSpec): AnalysisResult {
@@ -1414,8 +2346,29 @@ function evaluateRemlMixedSpec(table: DataTable, spec: RemlMixedSpec): AnalysisR
     const colTable = table as ColumnTable;
     const obs: RemlOneWayObservation[] = [];
     const maxRows = Math.max(0, ...colTable.columns.map((c) => c.values.length));
+
+    // Disambiguate non-unique rowTitles by row index so distinct subjects never collapse
+    const titleCounts = new Map<string, number>();
     for (let r = 0; r < maxRows; r++) {
-      const subjId = colTable.rowTitles?.[r] || `Subj-${r + 1}`;
+      const rawTitle = colTable.rowTitles?.[r]?.trim();
+      if (rawTitle) {
+        titleCounts.set(rawTitle, (titleCounts.get(rawTitle) ?? 0) + 1);
+      }
+    }
+    const usedSubjectIds = new Set<string>();
+
+    for (let r = 0; r < maxRows; r++) {
+      const rawTitle = colTable.rowTitles?.[r]?.trim();
+      let subjId = rawTitle
+        ? (titleCounts.get(rawTitle) ?? 0) > 1
+          ? `${rawTitle} (#${r + 1})`
+          : rawTitle
+        : `Subj-${r + 1}`;
+      if (usedSubjectIds.has(subjId)) {
+        subjId = `${subjId} (#${r + 1})`;
+      }
+      usedSubjectIds.add(subjId);
+
       for (const c of colTable.columns) {
         const v = getEffectiveCellValue(colTable, { columnId: c.id, subcolumnIndex: 0, rowIndex: r });
         if (typeof v === 'number' && Number.isFinite(v)) {
@@ -1436,6 +2389,21 @@ function evaluateRemlMixedSpec(table: DataTable, spec: RemlMixedSpec): AnalysisR
     throw new Error(`2-way RM REML requires a Grouped table (got "${table.kind}")`);
   }
   const grpTable = table as GroupedTable;
+  if (isSummarySubcolumnFormat(grpTable)) {
+    throw new Error(
+      `REML mixed-effects (${spec.design}) requires replicate subcolumns (raw subject profiles), not pre-summarized "${grpTable.subcolumnFormat}" data.`,
+    );
+  }
+
+  const colIds = grpTable.groups.map((g) => g.id);
+  const colIdToName = new Map(grpTable.groups.map((g) => [g.id, g.name]));
+  const resolvedPostHoc = resolveTwoWayPostHocSpec(
+    spec.postHoc,
+    colIds,
+    colIdToName,
+    grpTable.rowLabels,
+  );
+
   const obs: RemlTwoWayObservation[] = [];
   for (let r = 0; r < grpTable.rowLabels.length; r++) {
     const rowLabel = grpTable.rowLabels[r]!;
@@ -1453,21 +2421,38 @@ function evaluateRemlMixedSpec(table: DataTable, spec: RemlMixedSpec): AnalysisR
               : spec.design === 'two_way_rm_column'
                 ? `${rowLabel}::S${sub + 1}`
                 : `S${sub + 1}`;
-          obs.push({ y: v, subject, row: rowLabel, col: g.name });
+          obs.push({ y: v, subject, row: rowLabel, col: g.id });
         }
       }
     }
   }
-  return fitRemlTwoWayRM(obs, {
+  const rawRes: RemlMixedResult = fitRemlTwoWayRM(obs, {
     design: spec.design,
     rowLevels: grpTable.rowLabels,
-    colLevels: grpTable.groups.map((g) => g.name),
+    colLevels: colIds,
     rowFactorName: grpTable.rowFactorName,
     colFactorName: grpTable.columnFactorName,
     dfMethod: spec.dfMethod,
     alpha: spec.alpha,
-    postHoc: spec.postHoc,
+    postHoc: resolvedPostHoc,
   });
+
+  return {
+    ...rawRes,
+    marginalMeans: rawRes.marginalMeans.map((mm) => {
+      const sep = mm.id.indexOf('::');
+      if (sep >= 0) {
+        const rowPart = mm.id.slice(0, sep);
+        const colPart = mm.id.slice(sep + 2);
+        const colName = colIdToName.get(colPart);
+        if (colName !== undefined) {
+          return { ...mm, label: `${rowPart} / ${colName}` };
+        }
+      }
+      return mm;
+    }),
+    ...(rawRes.postHoc ? { postHoc: remapPostHocColNames(rawRes.postHoc, colIdToName) } : {}),
+  };
 }
 
 function evaluateNestedSpec(
@@ -1506,15 +2491,32 @@ function evaluateContingencySpec(table: DataTable, spec: ContingencyAnalysisSpec
   }
   const ct = table as ContingencyTable;
   const nRows = Math.max(ct.rowLabels.length, ...ct.columns.map((c) => c.counts.length));
-  const matrix: number[][] = [];
+  const rawMatrix: number[][] = [];
   for (let r = 0; r < nRows; r++) {
     const row: number[] = [];
     for (const c of ct.columns) {
       const v = getEffectiveCellValue(ct, { columnId: c.id, subcolumnIndex: 0, rowIndex: r });
       row.push(typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
     }
-    matrix.push(row);
+    rawMatrix.push(row);
   }
+
+  // Drop all-zero (fully excluded/empty) rows and columns so chi-square avoids 0/0 NaN
+  // and effective 2x2 tables retain exact Fisher/Chi-square effectSizes.
+  const keptRows: number[] = [];
+  for (let r = 0; r < rawMatrix.length; r++) {
+    if (rawMatrix[r]!.some((v) => v > 0)) keptRows.push(r);
+  }
+  const nCols = ct.columns.length;
+  const keptCols: number[] = [];
+  for (let c = 0; c < nCols; c++) {
+    if (keptRows.some((r) => rawMatrix[r]![c]! > 0)) keptCols.push(c);
+  }
+  const matrix =
+    keptRows.length > 0 && keptCols.length > 0
+      ? keptRows.map((r) => keptCols.map((c) => rawMatrix[r]![c]!))
+      : rawMatrix;
+
   return runContingencyAnalysis(matrix, {
     method: spec.method,
     yatesCorrection: spec.yatesCorrection,
@@ -1647,33 +2649,130 @@ function extractAlignedNumericVariables(
   }
 
   if (table.kind === 'xy') {
-    const nRows = table.xValues.length;
+    const isSummary = isSummarySubcolumnFormat(table);
+    const nRows = Math.max(
+      table.xValues.length,
+      ...table.series.flatMap((s) => s.subcolumns.map((sc) => sc.length)),
+    );
+    const maxSub = isSummary
+      ? 1
+      : Math.max(1, ...table.series.map((s) => s.subcolumns.length));
     const variables: NamedVariableColumn[] = [];
+    const sampleLabels: string[] = [];
+
+    for (let r = 0; r < nRows; r++) {
+      const rowLabel = table.rowTitles?.[r] || `Row ${r + 1}`;
+      for (let sub = 0; sub < maxSub; sub++) {
+        sampleLabels.push(maxSub > 1 ? `${rowLabel} (Rep ${sub + 1})` : rowLabel);
+      }
+    }
+
     if (!filter || filter.has('__x__')) {
+      const xVals: (number | null)[] = [];
+      for (let r = 0; r < nRows; r++) {
+        const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+        const val = typeof xv === 'number' && Number.isFinite(xv) ? xv : null;
+        for (let sub = 0; sub < maxSub; sub++) {
+          xVals.push(val);
+        }
+      }
       variables.push({
         id: '__x__',
         name: table.xTitle || 'X',
-        values: Array.from({ length: nRows }, (_, r) => {
-          const v = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
-          return typeof v === 'number' && Number.isFinite(v) ? v : null;
-        }),
+        values: xVals,
       });
     }
+
     for (const s of table.series) {
       if (filter && !filter.has(s.id)) continue;
-      variables.push({
-        id: s.id,
-        name: s.name,
-        values: Array.from({ length: nRows }, (_, r) => {
-          const v = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
-          return typeof v === 'number' && Number.isFinite(v) ? v : null;
-        }),
-      });
+      const vals: (number | null)[] = [];
+      for (let r = 0; r < nRows; r++) {
+        const xExcluded = isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+        for (let sub = 0; sub < maxSub; sub++) {
+          if (xExcluded) {
+            vals.push(null);
+            continue;
+          }
+          if (isSummary) {
+            const st = extractSummaryCellStats(table, s.id, s.subcolumns.length, r);
+            vals.push(st ? st.mean : null);
+          } else {
+            const v = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sub, rowIndex: r });
+            vals.push(typeof v === 'number' && Number.isFinite(v) ? v : null);
+          }
+        }
+      }
+      variables.push({ id: s.id, name: s.name, values: vals });
     }
-    const sampleLabels = Array.from(
-      { length: nRows },
-      (_, r) => table.rowTitles?.[r] || `Row ${r + 1}`,
+    return { variables, sampleLabels };
+  }
+
+  if (table.kind === 'grouped') {
+    const isSummary = isSummarySubcolumnFormat(table);
+    const groups = table.groups.filter((g) => !filter || filter.has(g.id));
+    const nRows = Math.max(
+      table.rowLabels.length,
+      ...groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
     );
+    const maxSub = isSummary
+      ? 1
+      : Math.max(1, ...groups.map((g) => g.subcolumns.length));
+    const sampleLabels: string[] = [];
+    for (let r = 0; r < nRows; r++) {
+      const rowLabel = table.rowLabels[r] || table.rowTitles?.[r] || `Row ${r + 1}`;
+      for (let sub = 0; sub < maxSub; sub++) {
+        sampleLabels.push(maxSub > 1 ? `${rowLabel} (Rep ${sub + 1})` : rowLabel);
+      }
+    }
+    const variables: NamedVariableColumn[] = groups.map((g) => {
+      const values: (number | null)[] = [];
+      for (let r = 0; r < nRows; r++) {
+        for (let sub = 0; sub < maxSub; sub++) {
+          if (isSummary) {
+            const st = extractSummaryCellStats(table, g.id, g.subcolumns.length, r);
+            values.push(st ? st.mean : null);
+          } else {
+            const v = getEffectiveCellValue(table, { columnId: g.id, subcolumnIndex: sub, rowIndex: r });
+            values.push(typeof v === 'number' && Number.isFinite(v) ? v : null);
+          }
+        }
+      }
+      return { id: g.id, name: g.name, values };
+    });
+    return { variables, sampleLabels };
+  }
+
+  if (table.kind === 'nested') {
+    const groups = table.groups.filter((g) => !filter || filter.has(g.id));
+    const maxReps = Math.max(0, ...groups.map((g) => g.replicates.length));
+    const sampleLabels: string[] = [];
+    const perGroupVals: (number | null)[][] = groups.map(() => []);
+
+    for (let repIdx = 0; repIdx < maxReps; repIdx++) {
+      const maxRows = Math.max(0, ...groups.map((g) => g.replicates[repIdx]?.values.length ?? 0));
+      for (let r = 0; r < maxRows; r++) {
+        sampleLabels.push(`Rep ${repIdx + 1} / Row ${r + 1}`);
+        for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+          const g = groups[gIdx]!;
+          if (repIdx >= g.replicates.length) {
+            perGroupVals[gIdx]!.push(null);
+          } else {
+            const v = getEffectiveCellValue(table, {
+              columnId: g.id,
+              subcolumnIndex: repIdx,
+              rowIndex: r,
+            });
+            perGroupVals[gIdx]!.push(typeof v === 'number' && Number.isFinite(v) ? v : null);
+          }
+        }
+      }
+    }
+
+    const variables: NamedVariableColumn[] = groups.map((g, gIdx) => ({
+      id: g.id,
+      name: g.name,
+      values: perGroupVals[gIdx]!,
+    }));
     return { variables, sampleLabels };
   }
 
@@ -1682,6 +2781,202 @@ function extractAlignedNumericVariables(
   return {
     variables: fallback.map((g) => ({ id: g.id, name: g.name, values: g.values })),
     sampleLabels: Array.from({ length: maxLen }, (_, r) => `Sample ${r + 1}`),
+  };
+}
+
+interface CoordinateNumericEntry {
+  readonly value: number;
+  readonly rowIndex: number;
+  readonly subcolumnIndex: number;
+}
+
+interface CoordinateNumericGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly entries: CoordinateNumericEntry[];
+}
+
+function extractCoordinateNumericGroups(
+  table: DataTable,
+  columnIds?: readonly string[],
+): CoordinateNumericGroup[] {
+  const filter = columnIds && columnIds.length > 0 ? new Set(columnIds) : null;
+
+  switch (table.kind) {
+    case 'column':
+      return table.columns
+        .filter((c) => !filter || filter.has(c.id))
+        .map((c) => {
+          const entries: CoordinateNumericEntry[] = [];
+          for (let r = 0; r < c.values.length; r++) {
+            const eff = getEffectiveCellValue(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof eff === 'number' && Number.isFinite(eff)) {
+              entries.push({ value: eff, rowIndex: r, subcolumnIndex: 0 });
+            }
+          }
+          return { id: c.id, name: c.name, entries };
+        });
+
+    case 'multiple_variables':
+      return table.columns
+        .filter((c) => c.kind === 'numeric' && (!filter || filter.has(c.id)))
+        .map((c) => {
+          const entries: CoordinateNumericEntry[] = [];
+          for (let r = 0; r < c.values.length; r++) {
+            const eff = getEffectiveCellValue(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof eff === 'number' && Number.isFinite(eff)) {
+              entries.push({ value: eff, rowIndex: r, subcolumnIndex: 0 });
+            }
+          }
+          return { id: c.id, name: c.name, entries };
+        });
+
+    case 'grouped': {
+      const isSummary = isSummarySubcolumnFormat(table);
+      return table.groups
+        .filter((g) => !filter || filter.has(g.id))
+        .map((g) => {
+          const entries: CoordinateNumericEntry[] = [];
+          const maxSub = isSummary ? Math.min(1, g.subcolumns.length) : g.subcolumns.length;
+          for (let sub = 0; sub < maxSub; sub++) {
+            const sc = g.subcolumns[sub]!;
+            for (let r = 0; r < sc.length; r++) {
+              const eff = getEffectiveCellValue(table, { columnId: g.id, subcolumnIndex: sub, rowIndex: r });
+              if (typeof eff === 'number' && Number.isFinite(eff)) {
+                entries.push({ value: eff, rowIndex: r, subcolumnIndex: sub });
+              }
+            }
+          }
+          return { id: g.id, name: g.name, entries };
+        });
+    }
+
+    case 'xy': {
+      const isSummary = isSummarySubcolumnFormat(table);
+      return table.series
+        .filter((s) => !filter || filter.has(s.id))
+        .map((s) => {
+          const entries: CoordinateNumericEntry[] = [];
+          const maxSub = isSummary ? Math.min(1, s.subcolumns.length) : s.subcolumns.length;
+          for (let sub = 0; sub < maxSub; sub++) {
+            const sc = s.subcolumns[sub]!;
+            for (let r = 0; r < sc.length; r++) {
+              if (isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r })) {
+                continue;
+              }
+              const eff = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: sub, rowIndex: r });
+              if (typeof eff === 'number' && Number.isFinite(eff)) {
+                entries.push({ value: eff, rowIndex: r, subcolumnIndex: sub });
+              }
+            }
+          }
+          return { id: s.id, name: s.name, entries };
+        });
+    }
+
+    case 'nested':
+      return table.groups
+        .filter((g) => !filter || filter.has(g.id))
+        .map((g) => {
+          const entries: CoordinateNumericEntry[] = [];
+          for (let repIdx = 0; repIdx < g.replicates.length; repIdx++) {
+            const rep = g.replicates[repIdx]!;
+            for (let r = 0; r < rep.values.length; r++) {
+              const eff = getEffectiveCellValue(table, {
+                columnId: g.id,
+                subcolumnIndex: repIdx,
+                rowIndex: r,
+              });
+              if (typeof eff === 'number' && Number.isFinite(eff)) {
+                entries.push({ value: eff, rowIndex: r, subcolumnIndex: repIdx });
+              }
+            }
+          }
+          return { id: g.id, name: g.name, entries };
+        });
+
+    case 'parts_of_whole': {
+      const entries: CoordinateNumericEntry[] = [];
+      for (let r = 0; r < table.slices.length; r++) {
+        const slice = table.slices[r]!;
+        if (filter && !filter.has(slice.id) && !filter.has('values') && !filter.has('slices')) {
+          continue;
+        }
+        const eff = getEffectiveCellValue(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r });
+        if (typeof eff === 'number' && Number.isFinite(eff)) {
+          entries.push({ value: eff, rowIndex: r, subcolumnIndex: 0 });
+        }
+      }
+      return [{ id: 'values', name: table.valueTitle || table.name || 'Values', entries }];
+    }
+
+    default:
+      return [];
+  }
+}
+
+function evaluateOutliersSpec(
+  table: DataTable,
+  spec: OutliersAnalysisSpec,
+): OutliersAnalysisResult {
+  const method = spec.method;
+  const qPercent = spec.qPercent ?? 1.0;
+  const alpha = spec.alpha ?? 0.05;
+  const groups = extractCoordinateNumericGroups(table, spec.columnIds);
+
+  const perGroup: OutliersGroupResult[] = groups.map((g) => {
+    const arr = Float64Array.from(g.entries.map((e) => e.value));
+
+    if (method === 'rout') {
+      const res = routOutliers(arr, qPercent);
+      return {
+        groupId: g.id,
+        groupName: g.name,
+        n: arr.length,
+        robustMean: res.location,
+        rsdr: res.rsdr,
+        detected: res.points.map((pt) => {
+          const coord = g.entries[pt.index]!;
+          return {
+            rowIndex: coord.rowIndex,
+            subcolumnIndex: coord.subcolumnIndex,
+            value: pt.value,
+            score: pt.tScore,
+            pValue: pt.pValue,
+            qValue: pt.qValue,
+            flagged: pt.flagged,
+          };
+        }),
+      };
+    }
+
+    const res = grubbsTest(arr, alpha);
+    const detected: OutliersGroupResult['detected'] = [];
+    if (res.outlierIndex >= 0) {
+      const coord = g.entries[res.outlierIndex]!;
+      detected.push({
+        rowIndex: coord.rowIndex,
+        subcolumnIndex: coord.subcolumnIndex,
+        value: res.outlierValue,
+        score: res.g,
+        pValue: res.pValue,
+        flagged: res.isOutlier,
+      });
+    }
+    return {
+      groupId: g.id,
+      groupName: g.name,
+      n: arr.length,
+      detected,
+    };
+  });
+
+  return {
+    kind: 'outliers',
+    method,
+    qPercent: method === 'rout' ? qPercent : undefined,
+    alpha: method === 'grubbs' ? alpha : undefined,
+    perGroup,
   };
 }
 
@@ -1743,15 +3038,9 @@ export function evaluateAnalysisNode(
       });
       break;
 
-    case 'outliers': {
-      const groups = extractNamedNumericGroups(sourceTable, spec.columnIds);
-      result = runOutliersAnalysis(groups, {
-        method: spec.method,
-        qPercent: spec.qPercent,
-        alpha: spec.alpha,
-      });
+    case 'outliers':
+      result = evaluateOutliersSpec(sourceTable, spec);
       break;
-    }
 
     case 'one_sample_test':
       result = evaluateOneSampleSpec(sourceTable, spec);

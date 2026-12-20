@@ -66,6 +66,17 @@ function tPValue(t: number, df: number, tail: TailDirection): number {
   return tCdf(t, df);
 }
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
+export interface RatioPairedTTestResult extends TwoSampleTestResult {
+  warning?: string;
+  droppedNonPositivePairs?: number;
+}
+
 /**
  * Computes Student's t confidence interval for the requested tail direction.
  */
@@ -76,6 +87,7 @@ function tConfInt(
   alpha: number,
   tail: TailDirection,
 ): [number, number] {
+  assertValidAlpha(alpha);
   if (!Number.isFinite(estimate) || !Number.isFinite(se) || df <= 0) {
     return [NaN, NaN];
   }
@@ -208,6 +220,7 @@ export function oneSampleTTest(
   const x = cleanFinite(values);
   const n = x.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupId = options.groupId ?? 'group-1';
   const groupName = options.groupName ?? groupId;
@@ -225,7 +238,7 @@ export function oneSampleTTest(
       ciUpper: NaN,
       statistic: NaN,
       statisticName: 't',
-      df: n - 1,
+      df: Math.max(0, n - 1),
       pValue: NaN,
       effectSize: {},
       significant: false,
@@ -295,6 +308,7 @@ export function studentTTest(
   const nA = xa.length;
   const nB = xb.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupAId = options.groupAId ?? 'group-a';
   const groupAName = options.groupAName ?? groupAId;
@@ -326,7 +340,7 @@ export function studentTTest(
       ciUpper: NaN,
       statistic: NaN,
       statisticName: 't',
-      df,
+      df: Math.max(0, df),
       pValue: NaN,
       significant: false,
       stars: 'ns',
@@ -406,6 +420,7 @@ export function welchTTest(
   const nA = xa.length;
   const nB = xb.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupAId = options.groupAId ?? 'group-a';
   const groupAName = options.groupAName ?? groupAId;
@@ -523,6 +538,7 @@ export function pairedTTest(
   const { aClean, bClean } = extractFinitePairs(a, b);
   const n = aClean.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupAId = options.groupAId ?? 'group-a';
   const groupAName = options.groupAName ?? groupAId;
@@ -553,7 +569,7 @@ export function pairedTTest(
       ciUpper: NaN,
       statistic: NaN,
       statisticName: 't',
-      df: n - 1,
+      df: Math.max(0, n - 1),
       pValue: NaN,
       significant: false,
       stars: 'ns',
@@ -627,9 +643,10 @@ export function ratioPairedTTest(
   a: ArrayLike<number | null | undefined>,
   b: ArrayLike<number | null | undefined>,
   options: TTestOptions = {},
-): TwoSampleTestResult {
+): RatioPairedTTestResult {
   const { aClean, bClean } = extractFinitePairs(a, b);
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupAId = options.groupAId ?? 'group-a';
   const groupAName = options.groupAName ?? groupAId;
@@ -638,15 +655,25 @@ export function ratioPairedTTest(
 
   const logA: number[] = [];
   const logB: number[] = [];
+  let droppedNonPositivePairs = 0;
   for (let i = 0; i < aClean.length; i++) {
     const va = aClean[i]!;
     const vb = bClean[i]!;
     if (va > 0 && vb > 0) {
       logA.push(Math.log(va));
       logB.push(Math.log(vb));
+    } else {
+      droppedNonPositivePairs++;
     }
   }
   const n = logA.length;
+  const droppedMeta =
+    droppedNonPositivePairs > 0
+      ? {
+          droppedNonPositivePairs,
+          warning: `Dropped ${droppedNonPositivePairs} pair(s) with non-positive value(s) (ratio paired t-test requires strictly positive observations).`,
+        }
+      : {};
 
   if (n < 2) {
     return {
@@ -669,11 +696,12 @@ export function ratioPairedTTest(
       ciUpper: NaN,
       statistic: NaN,
       statisticName: 't',
-      df: n - 1,
+      df: Math.max(0, n - 1),
       pValue: NaN,
       significant: false,
       stars: 'ns',
       effectSize: {},
+      ...droppedMeta,
     };
   }
 
@@ -740,6 +768,7 @@ export function ratioPairedTTest(
       geometricCiLower,
       geometricCiUpper,
     },
+    ...droppedMeta,
   };
 }
 
@@ -752,6 +781,7 @@ export function runOneSampleTTests(
   options: { alpha?: number; tail?: TailDirection } = {},
 ): OneSampleTestResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   return {
     kind: 'one_sample_test',

@@ -70,14 +70,17 @@ function formatSubcolumnFormatPill(fmt: SubcolumnFormat): string {
   }
 }
 
-function defaultSummarySubcolumnLabels(fmt: SubcolumnFormat): string[] | null {
+function defaultSummarySubcolumnLabels(
+  fmt: SubcolumnFormat,
+  subcolumnCount?: number,
+): string[] | null {
   switch (fmt) {
     case 'mean_sd_n':
       return ['Mean', 'SD', 'N'];
     case 'mean_sem_n':
       return ['Mean', 'SEM', 'N'];
     case 'mean_ci_n':
-      return ['Mean', 'Lo', 'Hi'];
+      return subcolumnCount === 4 ? ['Mean', 'CI Lo', 'CI Hi', 'N'] : ['Mean', '±CI', 'N'];
     default:
       return null;
   }
@@ -134,6 +137,8 @@ export interface GridGroupSpan {
   key: string;
   groupId: string;
   title: string;
+  /** Raw editable title without appended units suffix (e.g. XY X title without "(M)"). */
+  editDraft?: string;
   span: number;
   editable: boolean;
 }
@@ -154,8 +159,16 @@ export function buildGridColumns(table: DataTable): {
         ...table.series.flatMap((s) => s.subcolumns.map((sc) => sc.length)),
         1,
       );
+      const rawXTitle = table.xTitle || 'X';
       const xTitle = table.xTitle ? (table.xUnits ? `${table.xTitle} (${table.xUnits})` : table.xTitle) : 'X';
-      groups.push({ key: 'grp-x', groupId: '__x__', title: xTitle, span: 1, editable: true });
+      groups.push({
+        key: 'grp-x',
+        groupId: '__x__',
+        title: xTitle,
+        editDraft: rawXTitle,
+        span: 1,
+        editable: true,
+      });
       columns.push({
         key: 'col-__x__-0',
         groupId: '__x__',
@@ -167,10 +180,17 @@ export function buildGridColumns(table: DataTable): {
         isText: false,
         excludable: true,
       });
-      const subDefaultLabels = defaultSummarySubcolumnLabels(table.subcolumnFormat);
       const isSummary = table.subcolumnFormat !== 'replicates';
       for (const s of table.series) {
-        const scCount = isSummary ? 3 : Math.max(1, s.subcolumns.length);
+        const scCount =
+          table.subcolumnFormat === 'mean_ci_n'
+            ? table.subcolumnCount === 4 || s.subcolumns.length >= 4
+              ? 4
+              : 3
+            : isSummary
+              ? 3
+              : Math.max(1, s.subcolumns.length);
+        const subDefaultLabels = defaultSummarySubcolumnLabels(table.subcolumnFormat, scCount);
         groups.push({ key: `grp-${s.id}`, groupId: s.id, title: s.name, span: scCount, editable: true });
         for (let sc = 0; sc < scCount; sc++) {
           columns.push({
@@ -235,10 +255,17 @@ export function buildGridColumns(table: DataTable): {
         isRowTitle: true,
         excludable: false,
       });
-      const groupedSummaryLabels = defaultSummarySubcolumnLabels(table.subcolumnFormat);
       const groupedIsSummary = table.subcolumnFormat !== 'replicates';
       for (const g of table.groups) {
-        const scCount = groupedIsSummary ? 3 : Math.max(1, g.subcolumns.length);
+        const scCount =
+          table.subcolumnFormat === 'mean_ci_n'
+            ? table.subcolumnCount === 4 || g.subcolumns.length >= 4
+              ? 4
+              : 3
+            : groupedIsSummary
+              ? 3
+              : Math.max(1, g.subcolumns.length);
+        const groupedSummaryLabels = defaultSummarySubcolumnLabels(table.subcolumnFormat, scCount);
         groups.push({ key: `grp-${g.id}`, groupId: g.id, title: g.name, span: scCount, editable: true });
         for (let sc = 0; sc < scCount; sc++) {
           columns.push({
@@ -455,7 +482,7 @@ function parseFormulaOrNumber(raw: string): { ok: true; value: number | null } |
       return { ok: false };
     }
   }
-  const normalized = /^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(trimmed)
+  const normalized = /^[+-]?\d{1,3}(,\d{3})+(\.\d+)?([eE][+-]?\d+)?$/.test(trimmed)
     ? trimmed.replace(/,/g, '')
     : trimmed;
   const n = Number(normalized);
@@ -463,13 +490,36 @@ function parseFormulaOrNumber(raw: string): { ok: true; value: number | null } |
   return { ok: false };
 }
 
+const THOUSANDS_NUM_TOKEN_RE = /^\s*[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$/;
+const SINGLE_NUM_OR_THOUSANDS_RE =
+  /^\s*[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:[eE][+-]?\d+)?\s*$/;
+
 /**
  * RFC 4180-aware clipboard matrix parser:
- * - Preserves quoted numbers like `"1,234.5"` as a single cell
+ * - Preserves thousands-formatted numbers like `1,234.5` or `"1,234.5"` without splitting across columns
+ * - Preserves quoted fields in TSV and CSV (including leading whitespace before opening quotes)
  * - Strips trailing blank clipboard lines so pasting never wipes rows below
  */
-function parseClipboardMatrix(rawText: string): string[][] {
+export function parseClipboardMatrix(rawText: string): string[][] {
   const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // If no tabs exist and every non-empty line is a single unquoted number (with at least one
+  // thousands-grouped value like "1,234.5"), treat as a 1-column numeric paste rather than CSV.
+  if (!normalized.includes('\t') && !normalized.includes('"')) {
+    const rawLines = normalized.split('\n');
+    while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
+      rawLines.pop();
+    }
+    const nonEmpty = rawLines.filter((l) => l.trim() !== '');
+    if (
+      nonEmpty.length > 0 &&
+      nonEmpty.some((l) => THOUSANDS_NUM_TOKEN_RE.test(l)) &&
+      nonEmpty.every((l) => SINGLE_NUM_OR_THOUSANDS_RE.test(l))
+    ) {
+      return rawLines.map((l) => [l.trim()]);
+    }
+  }
+
   const delimiter = normalized.includes('\t') ? '\t' : ',';
   const rows: string[][] = [];
   let row: string[] = [];
@@ -489,7 +539,8 @@ function parseClipboardMatrix(rawText: string): string[][] {
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field.length === 0) {
+    } else if (ch === '"' && field.trim().length === 0) {
+      field = '';
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(field);
@@ -629,7 +680,7 @@ function expandTableForPasteCols(table: DataTable, neededTotalCols: number, curr
   return next;
 }
 
-function setRawCellValue(
+export function setRawCellValue(
   table: DataTable,
   col: GridColumnDescriptor,
   rowIndex: number,
@@ -698,9 +749,11 @@ function setRawCellValue(
           ...table,
           series: table.series.map((s) => {
             if (s.id !== col.columnId) return s;
-            const subs = s.subcolumns.map((sc, i) => {
-              if (i !== col.subcolumnIndex) return sc;
-              const next = padNull(sc, rowIndex, null);
+            const targetLen = Math.max(s.subcolumns.length, col.subcolumnIndex + 1);
+            const subs = Array.from({ length: targetLen }, (_, i) => {
+              const existing = s.subcolumns[i] ?? [];
+              if (i !== col.subcolumnIndex) return existing;
+              const next = padNull(existing, rowIndex, null);
               next[rowIndex] = numVal;
               return next;
             });
@@ -730,9 +783,11 @@ function setRawCellValue(
           ...table,
           groups: table.groups.map((g) => {
             if (g.id !== col.columnId) return g;
-            const subs = g.subcolumns.map((sc, i) => {
-              if (i !== col.subcolumnIndex) return sc;
-              const next = padNull(sc, rowIndex, null);
+            const targetLen = Math.max(g.subcolumns.length, col.subcolumnIndex + 1);
+            const subs = Array.from({ length: targetLen }, (_, i) => {
+              const existing = g.subcolumns[i] ?? [];
+              if (i !== col.subcolumnIndex) return existing;
+              const next = padNull(existing, rowIndex, null);
               next[rowIndex] = numVal;
               return next;
             });
@@ -818,6 +873,80 @@ function setRawCellValue(
   }
 }
 
+/**
+ * Removes the last replicate subcolumn from each series/group/nested group (down to 1)
+ * and cleans up any exclusions whose `(columnId, subcolumnIndex)` or removed nested replicate ID
+ * is now out of bounds — including on unbalanced tables where groups have different replicate counts.
+ */
+export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
+  if (t.kind === 'xy' && t.subcolumnFormat === 'replicates') {
+    const curMax = Math.max(1, ...t.series.map((ser) => ser.subcolumns.length));
+    if (curMax <= 1) return t;
+    const nextSeries = t.series.map((ser) => {
+      if (ser.subcolumns.length <= 1) return ser;
+      const subs = ser.subcolumns.slice(0, -1);
+      return {
+        ...ser,
+        subcolumns: subs,
+        subcolumnLabels: ser.subcolumnLabels?.slice(0, subs.length),
+      };
+    });
+    const newLenBySeries = new Map(nextSeries.map((ser) => [ser.id, ser.subcolumns.length]));
+    return {
+      ...t,
+      subcolumnCount: Math.max(1, ...nextSeries.map((ser) => ser.subcolumns.length)),
+      series: nextSeries,
+      exclusions: t.exclusions.filter((ex) => {
+        if (ex.cellRef.columnId === '__x__') return true;
+        const maxSub = newLenBySeries.get(ex.cellRef.columnId);
+        return maxSub !== undefined && ex.cellRef.subcolumnIndex < maxSub;
+      }),
+    };
+  }
+  if (t.kind === 'grouped' && t.subcolumnFormat === 'replicates') {
+    const curMax = Math.max(1, ...t.groups.map((g) => g.subcolumns.length));
+    if (curMax <= 1) return t;
+    const nextGroups = t.groups.map((g) => {
+      if (g.subcolumns.length <= 1) return g;
+      const subs = g.subcolumns.slice(0, -1);
+      return {
+        ...g,
+        subcolumns: subs,
+        subcolumnLabels: g.subcolumnLabels?.slice(0, subs.length),
+      };
+    });
+    const newLenByGroup = new Map(nextGroups.map((g) => [g.id, g.subcolumns.length]));
+    return {
+      ...t,
+      subcolumnCount: Math.max(1, ...nextGroups.map((g) => g.subcolumns.length)),
+      groups: nextGroups,
+      exclusions: t.exclusions.filter((ex) => {
+        const maxSub = newLenByGroup.get(ex.cellRef.columnId);
+        return maxSub !== undefined && ex.cellRef.subcolumnIndex < maxSub;
+      }),
+    };
+  }
+  if (t.kind === 'nested') {
+    const curMax = Math.max(1, ...t.groups.map((g) => g.replicates.length));
+    if (curMax <= 1) return t;
+    const nextGroups = t.groups.map((g) =>
+      g.replicates.length > 1 ? { ...g, replicates: g.replicates.slice(0, -1) } : g,
+    );
+    const newLenByGroup = new Map(nextGroups.map((g) => [g.id, g.replicates.length]));
+    const validRepIds = new Set(nextGroups.flatMap((g) => g.replicates.map((r) => r.id)));
+    return {
+      ...t,
+      groups: nextGroups,
+      exclusions: t.exclusions.filter((ex) => {
+        const maxSub = newLenByGroup.get(ex.cellRef.columnId);
+        if (maxSub !== undefined) return ex.cellRef.subcolumnIndex < maxSub;
+        return validRepIds.has(ex.cellRef.columnId);
+      }),
+    };
+  }
+  return t;
+}
+
 function clampPopoverPosition(x: number, y: number, width: number, height: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
   const margin = 12;
@@ -871,6 +1000,7 @@ export function DataGrid({
   useEffect(() => {
     setSelectionAnchor(null);
     setEditingHeader(null);
+    setParseErrors({});
   }, [table.id]);
 
   useEffect(() => {
@@ -1067,13 +1197,30 @@ export function DataGrid({
       return;
     }
     let nextTable = table;
+    const clearedKeys: string[] = [];
     for (let r = selectionBounds.minRow; r <= selectionBounds.maxRow; r++) {
       for (let c = selectionBounds.minCol; c <= selectionBounds.maxCol; c++) {
         const col = columns[c];
         if (!col) continue;
         const res = setRawCellValue(nextTable, col, r, '');
-        if (!res.parseError) nextTable = res.table;
+        if (!res.parseError) {
+          nextTable = res.table;
+          clearedKeys.push(`${r}:${c}`);
+        }
       }
+    }
+    if (clearedKeys.length > 0) {
+      setParseErrors((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const k of clearedKeys) {
+          if (k in copy) {
+            delete copy[k];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
     }
     s.updateTable(
       table.id,
@@ -1217,14 +1364,43 @@ export function DataGrid({
       const targetColumns = buildGridColumns(nextTable).columns;
 
       let badCount = 0;
+      const clearedErrorKeys: string[] = [];
+      const addedErrorEntries: Array<[string, string]> = [];
       for (let rOff = 0; rOff < matrix.length; rOff++) {
         for (let cOff = 0; cOff < matrix[rOff].length; cOff++) {
-          const targetCol = targetColumns[safeCol + cOff];
+          const targetColIdx = safeCol + cOff;
+          const targetRowIdx = safeRow + rOff;
+          const targetCol = targetColumns[targetColIdx];
           if (!targetCol) continue;
-          const res = setRawCellValue(nextTable, targetCol, safeRow + rOff, matrix[rOff][cOff]);
-          if (res.parseError) badCount++;
-          else nextTable = res.table;
+          const cellKey = `${targetRowIdx}:${targetColIdx}`;
+          const res = setRawCellValue(nextTable, targetCol, targetRowIdx, matrix[rOff][cOff]);
+          if (res.parseError) {
+            badCount++;
+            addedErrorEntries.push([cellKey, matrix[rOff][cOff]]);
+          } else {
+            nextTable = res.table;
+            clearedErrorKeys.push(cellKey);
+          }
         }
+      }
+      if (clearedErrorKeys.length > 0 || addedErrorEntries.length > 0) {
+        setParseErrors((prev) => {
+          const copy = { ...prev };
+          let changed = false;
+          for (const k of clearedErrorKeys) {
+            if (k in copy) {
+              delete copy[k];
+              changed = true;
+            }
+          }
+          for (const [k, rawVal] of addedErrorEntries) {
+            if (copy[k] !== rawVal) {
+              copy[k] = rawVal;
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
       }
       const addedCols = Math.max(0, targetColumns.length - columns.length);
       s.updateTable(
@@ -1584,6 +1760,7 @@ export function DataGrid({
       },
       'Added replicate subcolumn',
     );
+    setParseErrors({});
     s.notify(table.kind === 'nested' ? 'Added biological replicate / donor' : 'Added replicate subcolumn');
   };
 
@@ -1591,61 +1768,10 @@ export function DataGrid({
     if (readOnly || !supportsReplicateSubcols || currentReplicateCount <= 1) return;
     s.updateTable(
       table.id,
-      (t) => {
-        if (t.kind === 'xy' && t.subcolumnFormat === 'replicates') {
-          const curMax = Math.max(1, ...t.series.map((ser) => ser.subcolumns.length));
-          if (curMax <= 1) return t;
-          const removedIdx = curMax - 1;
-          return {
-            ...t,
-            subcolumnCount: removedIdx,
-            series: t.series.map((ser) => {
-              if (ser.subcolumns.length <= 1) return ser;
-              const subs = ser.subcolumns.slice(0, -1);
-              return {
-                ...ser,
-                subcolumns: subs,
-                subcolumnLabels: ser.subcolumnLabels?.slice(0, subs.length),
-              };
-            }),
-            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
-          };
-        }
-        if (t.kind === 'grouped' && t.subcolumnFormat === 'replicates') {
-          const curMax = Math.max(1, ...t.groups.map((g) => g.subcolumns.length));
-          if (curMax <= 1) return t;
-          const removedIdx = curMax - 1;
-          return {
-            ...t,
-            subcolumnCount: removedIdx,
-            groups: t.groups.map((g) => {
-              if (g.subcolumns.length <= 1) return g;
-              const subs = g.subcolumns.slice(0, -1);
-              return {
-                ...g,
-                subcolumns: subs,
-                subcolumnLabels: g.subcolumnLabels?.slice(0, subs.length),
-              };
-            }),
-            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
-          };
-        }
-        if (t.kind === 'nested') {
-          const curMax = Math.max(1, ...t.groups.map((g) => g.replicates.length));
-          if (curMax <= 1) return t;
-          const removedIdx = curMax - 1;
-          return {
-            ...t,
-            groups: t.groups.map((g) =>
-              g.replicates.length > 1 ? { ...g, replicates: g.replicates.slice(0, -1) } : g,
-            ),
-            exclusions: t.exclusions.filter((ex) => ex.cellRef.subcolumnIndex < removedIdx),
-          };
-        }
-        return t;
-      },
+      (t) => removeLastSubcolumnReplicateFromTable(t),
       'Removed replicate subcolumn',
     );
+    setParseErrors({});
     s.notify(table.kind === 'nested' ? 'Removed last donor subcolumn' : 'Removed last replicate subcolumn');
   };
 
@@ -1739,6 +1865,19 @@ export function DataGrid({
       },
       `Deleted row R${rowIdx + 1}`,
     );
+    setParseErrors((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      const next: Record<string, string> = {};
+      for (const [key, val] of entries) {
+        const [rStr, cStr] = key.split(':');
+        const r = Number(rStr);
+        if (!Number.isInteger(r) || r === rowIdx) continue;
+        const nextR = r > rowIdx ? r - 1 : r;
+        next[`${nextR}:${cStr}`] = val;
+      }
+      return next;
+    });
     setSelected((prev) => ({ row: Math.max(0, Math.min(prev.row, rowCount - 2)), col: prev.col }));
     setSelectionAnchor(null);
     s.notify(`Deleted row R${rowIdx + 1}`);
@@ -1803,6 +1942,7 @@ export function DataGrid({
       },
       `Deleted column/group "${label ?? columnId}"`,
     );
+    setParseErrors({});
     setSelectionAnchor(null);
     s.notify(`Deleted "${label ?? columnId}" — ⌘Z to undo`);
   };
@@ -1875,6 +2015,7 @@ export function DataGrid({
       );
       setSubcolMenuPos(null);
       setMoreMenuPos(null);
+      setParseErrors({});
       s.notify(`Subcolumn format set to ${nextLabel}`);
     },
     [readOnly, s, table.id, table.kind],
@@ -2289,7 +2430,7 @@ export function DataGrid({
                             key: g.key,
                             columnId: g.groupId,
                             level: 'group',
-                            draft: g.title,
+                            draft: g.editDraft ?? g.title,
                           });
                         }}
                       >

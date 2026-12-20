@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
-  buildLayoutScene,
-  buildPlotScene,
   compileCustomEquation,
   getEquation,
   listEquations,
@@ -27,6 +25,7 @@ import {
   SCIENTIFIC_PALETTES,
 } from '@sigcurve/stat-data';
 import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
+import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import {
   useStudio,
   type InspectorSectionId,
@@ -771,14 +770,32 @@ function PlotInspector({
   scrollRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const s = useStudio();
-  const [activeTab, setActiveTab] = useState<PlotInspectorTab>('style');
+  const [activeTab, setActiveTab] = useState<PlotInspectorTab>(() => {
+    if (
+      s.focusedInspectorSection &&
+      s.selectedElement &&
+      selectedKindToSection(s.selectedElement.kind) === s.focusedInspectorSection
+    ) {
+      return sectionToPlotTab(s.focusedInspectorSection);
+    }
+    return 'style';
+  });
+  const mountedWithFocusRef = useRef<boolean>(
+    Boolean(
+      s.focusedInspectorSection &&
+        s.selectedElement &&
+        selectedKindToSection(s.selectedElement.kind) === s.focusedInspectorSection,
+    ),
+  );
   const prevFocusedRef = useRef<InspectorSectionId | null>(s.focusedInspectorSection);
   const prevSelectedRef = useRef<SelectedCanvasElement | null>(s.selectedElement);
 
-  // Auto-switch to the exact tab & scroll section into view on double-click / focus
+  // Auto-switch to the exact tab & scroll section into view on double-click / focus (including Split View mount!)
   useEffect(() => {
     const focusChanged = s.focusedInspectorSection !== prevFocusedRef.current;
     const selChanged = s.selectedElement !== prevSelectedRef.current;
+    const initialMountFocus = mountedWithFocusRef.current;
+    mountedWithFocusRef.current = false;
     prevFocusedRef.current = s.focusedInspectorSection;
     prevSelectedRef.current = s.selectedElement;
 
@@ -791,7 +808,7 @@ function PlotInspector({
       selectedKindToSection(s.selectedElement.kind) === targetSec &&
       Boolean(s.inspectorOpenMap[`plot:${targetSec}`]);
 
-    if (focusChanged || repeatedSameFocus) {
+    if (initialMountFocus || focusChanged || repeatedSameFocus) {
       const nextTab = sectionToPlotTab(targetSec);
       setActiveTab(nextTab);
       if (typeof window !== 'undefined') {
@@ -831,18 +848,10 @@ function PlotInspector({
     s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
   const seriesEntries = extractSeriesEntries(sourceTable);
 
-  const buildCurrentScene = () => {
-    if (!sourceTable) return null;
-    const results = plot.analysisIds
-      .map((id) => s.snapshot.results[id])
-      .filter((r): r is NonNullable<typeof r> => Boolean(r));
-    // Never leak CVD preview colors into exported figures
-    const exportSpec: PlotSpec =
-      plot.cvdSimulation && plot.cvdSimulation !== 'none'
-        ? { ...plot, cvdSimulation: 'none' }
-        : plot;
-    return buildPlotScene(exportSpec, sourceTable, results);
-  };
+  const buildCurrentScene = () =>
+    buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
+      mode: 'export',
+    });
 
   const handleExport = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
     const doc = buildCurrentScene();
@@ -2723,13 +2732,8 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
       : layout.panels[0];
 
   const exportLayout = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
-    const cleanPlots = s.workspace.plots.map((p) =>
-      p.cvdSimulation && p.cvdSimulation !== 'none' ? { ...p, cvdSimulation: 'none' as const } : p,
-    );
-    const doc = buildLayoutScene(layout, {
-      ...s.workspace,
-      plots: cleanPlots,
-      computedSnapshot: s.snapshot,
+    const doc = buildResolvedLayoutScene(layout, s.workspace, s.snapshot, s.resolvedTables, {
+      mode: 'export',
     });
     downloadSceneExport(doc, layout.name, fmt);
     s.notify(`Exported Multi-Panel ${fmt.toUpperCase()}`);

@@ -9,7 +9,6 @@ import {
   type PointerEvent,
 } from 'react';
 import {
-  buildPlotScene,
   renderSceneToSvg,
   type AnalysisResult,
   type ColumnRepresentation,
@@ -27,7 +26,16 @@ import {
   type SnapTarget,
 } from '../store/geometry';
 import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
-import { useStudio, type InspectorSectionId } from '../store/workspaceStore';
+import {
+  buildResolvedPlotScene,
+  resolvePlotLinkedResults,
+  resolvePlotSourceTable,
+} from '../store/plotScene';
+import {
+  useStudio,
+  type InspectorSectionId,
+  type SelectedCanvasElement,
+} from '../store/workspaceStore';
 import { fmtNum, Icon } from './UI';
 
 const BASE_PX_PER_MM = 3.7795275591; // 96 CSS px / 25.4 mm
@@ -759,8 +767,7 @@ export function PlotCanvas({
     setGuides({ xMm: null, yMm: null });
   }, []);
 
-  const sourceTable =
-    s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
+  const sourceTable = resolvePlotSourceTable(plot, s.workspace, s.resolvedTables);
 
   const isColumnLike =
     plot.kind === 'column' ||
@@ -770,35 +777,22 @@ export function PlotCanvas({
     sourceTable?.kind === 'grouped' ||
     sourceTable?.kind === 'nested';
 
-  const linkedResults = useMemo<AnalysisResult[]>(() => {
-    const out: AnalysisResult[] = [];
-    for (const id of plot.analysisIds) {
-      const res = s.snapshot.results[id];
-      if (res) out.push(res);
-    }
-    // Also auto-attach analyses matching the same source if none explicitly linked
-    if (out.length === 0) {
-      for (const an of s.workspace.analyses) {
-        if (an.sourceId === plot.sourceId && s.snapshot.results[an.id]) {
-          out.push(s.snapshot.results[an.id]);
-        }
-      }
-    }
-    return out;
-  }, [plot.analysisIds, plot.sourceId, s.snapshot.results, s.workspace.analyses]);
+  const linkedResults = useMemo<AnalysisResult[]>(
+    () => resolvePlotLinkedResults(plot, s.workspace, s.snapshot),
+    [plot, s.workspace, s.snapshot],
+  );
 
   const effectiveCvd: CvdSimulationMode =
     s.cvdPreview !== 'none' ? s.cvdPreview : (plot.cvdSimulation ?? 'none');
 
-  const effectiveSpec = useMemo<PlotSpec>(
-    () => (effectiveCvd !== plot.cvdSimulation ? { ...plot, cvdSimulation: effectiveCvd } : plot),
-    [plot, effectiveCvd],
+  const scene = useMemo<SceneDocument | null>(
+    () =>
+      buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
+        mode: 'preview',
+        cvdPreview: s.cvdPreview,
+      }),
+    [plot, s.workspace, s.snapshot, s.resolvedTables, s.cvdPreview],
   );
-
-  const scene = useMemo<SceneDocument | null>(() => {
-    if (!sourceTable) return null;
-    return buildPlotScene(effectiveSpec, sourceTable, linkedResults);
-  }, [effectiveSpec, sourceTable, linkedResults]);
 
   const svgMarkup = useMemo(() => {
     if (!scene) return '';
@@ -957,36 +951,37 @@ export function PlotCanvas({
 
     const { role, layerId, el } = findRole();
     let focus: InspectorSectionId = 'representation';
+    let nextSelected: SelectedCanvasElement | null = null;
 
     if (role === 'plot-title') {
-      s.setSelectedElement({ kind: 'title' });
+      nextSelected = { kind: 'title' };
       focus = 'title';
     } else if (role === 'axis-x-title') {
-      s.setSelectedElement({ kind: 'axis_x' });
+      nextSelected = { kind: 'axis_x' };
       focus = 'x_axis';
     } else if (role === 'axis-y-title') {
-      s.setSelectedElement({ kind: 'axis_y' });
+      nextSelected = { kind: 'axis_y' };
       focus = 'y_axis';
     } else if (role === 'fit-curve' || role === 'ec50-node' || role === 'confidence-band') {
-      s.setSelectedElement({ kind: 'curve', id: el?.getAttribute('data-seriesId') ?? undefined });
+      nextSelected = { kind: 'curve', id: el?.getAttribute('data-seriesId') ?? undefined };
       focus = 'curve';
     } else if (role === 'significance-bracket') {
-      s.setSelectedElement({
+      nextSelected = {
         kind: 'bracket',
         id: el?.getAttribute('data-bracketId') ?? undefined,
-      });
+      };
       focus = 'brackets';
     } else if (role === 'legend') {
-      s.setSelectedElement({ kind: 'legend' });
+      nextSelected = { kind: 'legend' };
       focus = 'legend';
     } else if (role === 'annotation' || role === 'annotation-leader' || role === 'reference-line') {
-      s.setSelectedElement({
+      nextSelected = {
         kind: role === 'reference-line' ? 'refline' : 'annotation',
         id: el?.getAttribute('data-annotationId') ?? el?.getAttribute('id') ?? undefined,
-      });
+      };
       focus = 'annotations';
     } else if (layerId === 'layer-error-bars' || role === 'summary-center') {
-      s.setSelectedElement({ kind: 'error_bar' });
+      nextSelected = { kind: 'error_bar' };
       focus = 'error_bars';
     } else if (layerId === 'layer-axes') {
       // Distinguish left Y axis vs bottom X axis by click coordinates
@@ -995,10 +990,10 @@ export function PlotCanvas({
         const xMm = (e.clientX - rect.left) / pxPerMm;
         const yMm = (e.clientY - rect.top) / pxPerMm;
         if (Math.abs(xMm - plotBox.x) < Math.abs(yMm - (plotBox.y + plotBox.height))) {
-          s.setSelectedElement({ kind: 'axis_y' });
+          nextSelected = { kind: 'axis_y' };
           focus = 'y_axis';
         } else {
-          s.setSelectedElement({ kind: 'axis_x' });
+          nextSelected = { kind: 'axis_x' };
           focus = 'x_axis';
         }
       } else {
@@ -1012,17 +1007,20 @@ export function PlotCanvas({
       role === 'bio-replicate-mean' ||
       role === 'technical-point'
     ) {
-      s.setSelectedElement({
+      nextSelected = {
         kind: 'series',
         id: el?.getAttribute('data-seriesId') ?? el?.getAttribute('data-groupId') ?? undefined,
-      });
+      };
       focus = 'representation';
     }
 
-    if (s.section !== 'graphs') {
-      s.setSelection('graphs', plot.id);
+    if (s.section !== 'graphs' || s.activeId !== plot.id) {
+      s.setSelection('graphs', plot.id, { preserveSelectedElement: true });
     }
-    s.focusInspectorSection(focus);
+    if (nextSelected) {
+      s.setSelectedElement(nextSelected);
+    }
+    s.focusInspectorSection(focus, 'graphs');
   };
 
   // Synchronous drag state update (prevents sub-frame drop race) with rAF-throttled visual preview flush
@@ -1676,13 +1674,10 @@ export function PlotCanvas({
   };
 
   const handleExportFormat = (item: (typeof EXPORT_ITEMS)[number]) => {
-    if (!sourceTable) return;
-    // ALWAYS export with true publication palette (cvdSimulation: 'none') so CVD preview never leaks
-    const exportSpec: PlotSpec =
-      plot.cvdSimulation && plot.cvdSimulation !== 'none'
-        ? { ...plot, cvdSimulation: 'none' }
-        : plot;
-    const exportDoc = buildPlotScene(exportSpec, sourceTable, linkedResults);
+    const exportDoc = buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
+      mode: 'export',
+    });
+    if (!exportDoc) return;
     downloadSceneExport(exportDoc, plot.name, item.format);
     s.notify(item.toast);
     setExportMenuOpen(false);

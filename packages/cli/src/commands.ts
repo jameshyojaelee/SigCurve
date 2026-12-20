@@ -17,24 +17,34 @@ import {
   formatSelfTestCertificateMarkdown,
   generateWorkspaceMethodsSection,
   getEffectiveCellValue,
+  getSummarySubcolumnLayout,
+  isSummarySubcolumnFormat,
   listAlgorithmRegistry,
+  normalQuantile,
   runScientificSelfTest,
   shapiroWilk,
+  tQuantile,
   welchTTest,
   type AnalysisNode,
   type AnalysisSpec,
   type AutoAnalyzeOptions,
   type ConfidenceIntervalMethod,
+  type DataTable,
   type EquationId,
   type JournalPresetId,
   type MethodSignature,
   type NonlinearRegressionSpec,
+  type PlotSpec,
   type PostHocMethod,
+  type PostHocSpec,
   type RobustLossMode,
   type ScientificSelfTestReport,
   type SigCurveWorkspace,
   type TableKind,
+  type TransformNode,
+  type TransformStep,
   type WeightingMode,
+  type XYTable,
 } from '@sigcurve/stat-core';
 import {
   autoDetectTidyMapping,
@@ -160,6 +170,49 @@ const VALUE_FLAGS = new Set([
   'certificate',
 ]);
 
+const BOOLEAN_FLAGS = new Set([
+  'help',
+  'version',
+  'json',
+  'sync',
+  'quiet',
+  'nonparametric',
+  'apply',
+  'fix',
+  'no-cache',
+  'no-workspace',
+  'parity',
+  'no-attachments',
+  'dry-run',
+  'plots',
+]);
+
+const VALID_FIGURE_FORMATS = new Set(['svg', 'pdf', 'eps', 'png', 'tiff']);
+const VALID_POSTHOC_METHODS = new Set<PostHocMethod>([
+  'tukey',
+  'dunnett',
+  'sidak',
+  'holm_sidak',
+  'bonferroni',
+  'games_howell',
+  'dunnett_t3',
+  'dunn',
+  'bh_fdr',
+  'bky_fdr',
+]);
+const VALID_WEIGHTING_MODES: Readonly<Record<string, WeightingMode>> = {
+  none: 'none',
+  '1/y': '1/Y',
+  '1/y2': '1/Y2',
+  '1/y^2': '1/Y2',
+  '1/x': '1/X',
+  '1/x2': '1/X2',
+  '1/x^2': '1/X2',
+  '1/sd2': '1/SD2',
+  '1/sd^2': '1/SD2',
+};
+const VALID_ROBUST_MODES = new Set<RobustLossMode>(['none', 'lorentzian', 'huber', 'tukey']);
+
 export interface ParsedCliArgs {
   command: string;
   positionals: string[];
@@ -176,7 +229,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const flags: Record<string, string | boolean> = {};
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const arg = argv[i]!;
     if (arg === '--') {
       positionals.push(...argv.slice(i + 1));
       break;
@@ -193,14 +246,31 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       const body = arg.slice(2);
       const eq = body.indexOf('=');
       if (eq > 0) {
-        flags[body.slice(0, eq)] = body.slice(eq + 1);
+        const key = body.slice(0, eq);
+        const val = body.slice(eq + 1);
+        if (VALUE_FLAGS.has(key)) {
+          flags[key] = val;
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          const lower = val.trim().toLowerCase();
+          if (lower === 'true' || lower === '1') {
+            flags[key] = true;
+          } else if (lower === 'false' || lower === '0') {
+            flags[key] = false;
+          } else {
+            throw new CliError(`Invalid boolean value for --${key}: "${val}"`, EXIT_USAGE);
+          }
+        } else {
+          throw new CliError(`Unknown flag "--${key}"`, EXIT_USAGE);
+        }
       } else if (VALUE_FLAGS.has(body)) {
-        if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        if (i + 1 >= argv.length || argv[i + 1]!.startsWith('--')) {
           throw new CliError(`Missing value for --${body}`, EXIT_USAGE);
         }
-        flags[body] = argv[++i];
-      } else {
+        flags[body] = argv[++i]!;
+      } else if (BOOLEAN_FLAGS.has(body)) {
         flags[body] = true;
+      } else {
+        throw new CliError(`Unknown flag "--${body}"`, EXIT_USAGE);
       }
       continue;
     }
@@ -240,6 +310,725 @@ function flagNum(flags: Record<string, string | boolean>, key: string): number |
     throw new CliError(`Invalid numeric value for --${key}: "${s}"`, EXIT_USAGE);
   }
   return n;
+}
+
+function parseAlphaFlag(flags: Record<string, string | boolean>, defaultAlpha = 0.05): number {
+  const alpha = flagNum(flags, 'alpha');
+  if (alpha === undefined) return defaultAlpha;
+  if (!(alpha > 0 && alpha < 1)) {
+    throw new CliError(
+      `Invalid --alpha value "${alpha}". Expected a number strictly between 0 and 1.`,
+      EXIT_USAGE,
+    );
+  }
+  return alpha;
+}
+
+function parseDpiFlag(flags: Record<string, string | boolean>, defaultDpi = 300): number {
+  const dpi = flagNum(flags, 'dpi');
+  if (dpi === undefined) return defaultDpi;
+  if (!Number.isFinite(dpi) || dpi < 36 || dpi > 2400) {
+    throw new CliError(
+      `Invalid --dpi value "${dpi}". Expected a finite number between 36 and 2400.`,
+      EXIT_USAGE,
+    );
+  }
+  return dpi;
+}
+
+function parseFigureFormat(
+  explicitFmt: string | undefined,
+  outPath: string | undefined,
+): 'svg' | 'pdf' | 'eps' | 'png' | 'tiff' {
+  if (explicitFmt !== undefined) {
+    const norm = explicitFmt.trim().toLowerCase();
+    if (!VALID_FIGURE_FORMATS.has(norm)) {
+      throw new CliError(
+        `Unsupported --format "${explicitFmt}". Expected one of: svg, pdf, eps, png, tiff`,
+        EXIT_USAGE,
+      );
+    }
+    return norm as 'svg' | 'pdf' | 'eps' | 'png' | 'tiff';
+  }
+  const lowerOut = (outPath ?? '').toLowerCase();
+  if (lowerOut.endsWith('.pdf')) return 'pdf';
+  if (lowerOut.endsWith('.eps')) return 'eps';
+  if (lowerOut.endsWith('.png')) return 'png';
+  if (lowerOut.endsWith('.tif') || lowerOut.endsWith('.tiff')) return 'tiff';
+  return 'svg';
+}
+
+function parseCiMethodFlag(raw: string | undefined): ConfidenceIntervalMethod {
+  if (raw === undefined) return 'profile_likelihood';
+  const norm = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (norm === 'profile' || norm === 'profile_likelihood') return 'profile_likelihood';
+  if (norm === 'asymptotic') return 'asymptotic';
+  throw new CliError(
+    `Unsupported --ci value "${raw}". Expected "profile", "profile_likelihood", or "asymptotic"`,
+    EXIT_USAGE,
+  );
+}
+
+function parseWeightingFlag(raw: string | undefined): WeightingMode | undefined {
+  if (raw === undefined) return undefined;
+  const mapped = VALID_WEIGHTING_MODES[raw.trim().toLowerCase()];
+  if (!mapped) {
+    throw new CliError(
+      `Unsupported --weighting value "${raw}". Expected one of: none, 1/Y, 1/Y2, 1/X, 1/X2, 1/SD2`,
+      EXIT_USAGE,
+    );
+  }
+  return mapped;
+}
+
+function parseRobustFlag(raw: string | undefined): RobustLossMode | undefined {
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase() as RobustLossMode;
+  if (!VALID_ROBUST_MODES.has(norm)) {
+    throw new CliError(
+      `Unsupported --robust value "${raw}". Expected one of: none, lorentzian, huber, tukey`,
+      EXIT_USAGE,
+    );
+  }
+  return norm;
+}
+
+function parseCompareMethodFlag(raw: string | undefined): 'extra_ss_f' | 'aicc' | undefined {
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (norm === 'extra_ss_f' || norm === 'aicc') return norm;
+  throw new CliError(
+    `Unsupported --method value "${raw}". Expected "extra_ss_f" or "aicc"`,
+    EXIT_USAGE,
+  );
+}
+
+function parsePostHocFlag(raw: string | undefined): PostHocMethod | undefined {
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase().replace(/-/g, '_') as PostHocMethod;
+  if (!VALID_POSTHOC_METHODS.has(norm)) {
+    throw new CliError(
+      `Unsupported --posthoc value "${raw}". Expected one of: ${Array.from(VALID_POSTHOC_METHODS).join(', ')}`,
+      EXIT_USAGE,
+    );
+  }
+  return norm;
+}
+
+function normalizeEquationId(raw: string): EquationId {
+  if (raw === '4pl') return 'log_inhibitor_4pl';
+  if (raw === '5pl') return 'asymmetric_5pl';
+  if (raw === '3pl') return 'log_inhibitor_3pl';
+  if (raw === 'mm') return 'michaelis_menten';
+  return raw as EquationId;
+}
+
+function resolveTableRefOrThrow(
+  workspace: SigCurveWorkspace,
+  rawRef: string,
+  resolvedTables?: Readonly<Record<string, DataTable>>,
+): { id: string; table: DataTable; isTransform: boolean } {
+  const byTableId = workspace.tables.find((t) => t.id === rawRef);
+  if (byTableId) {
+    return { id: byTableId.id, table: resolvedTables?.[byTableId.id] ?? byTableId, isTransform: false };
+  }
+  const byTransformId = workspace.transforms.find((tr) => tr.id === rawRef);
+  if (byTransformId) {
+    const derived = resolvedTables?.[byTransformId.id];
+    if (derived) return { id: byTransformId.id, table: derived, isTransform: true };
+  }
+  const byTableName = workspace.tables.find((t) => t.name === rawRef);
+  if (byTableName) {
+    return {
+      id: byTableName.id,
+      table: resolvedTables?.[byTableName.id] ?? byTableName,
+      isTransform: false,
+    };
+  }
+  const byTransformName = workspace.transforms.find((tr) => tr.name === rawRef);
+  if (byTransformName) {
+    const derived = resolvedTables?.[byTransformName.id];
+    if (derived) return { id: byTransformName.id, table: derived, isTransform: true };
+  }
+  throw new CliError(`Table "${rawRef}" not found in workspace`, EXIT_USAGE);
+}
+
+function resolvePlotRefOrThrow(workspace: SigCurveWorkspace, plotId: string): PlotSpec {
+  const plot = workspace.plots.find((p) => p.id === plotId);
+  if (!plot) {
+    throw new CliError(`Plot "${plotId}" not found in workspace`, EXIT_USAGE);
+  }
+  return plot;
+}
+
+function resolveLayoutRefOrThrow(workspace: SigCurveWorkspace, layoutId: string): void {
+  const layout = workspace.layouts.find((l) => l.id === layoutId);
+  if (!layout) {
+    throw new CliError(`Layout "${layoutId}" not found in workspace`, EXIT_USAGE);
+  }
+}
+
+function resolveAnalysisRefOrThrow(workspace: SigCurveWorkspace, analysisId: string): AnalysisNode {
+  const analysis = workspace.analyses.find((a) => a.id === analysisId);
+  if (!analysis) {
+    throw new CliError(`Analysis "${analysisId}" not found in workspace`, EXIT_USAGE);
+  }
+  return analysis;
+}
+
+function isDerivedFromSource(
+  workspace: SigCurveWorkspace,
+  sourceId: string,
+  targetId: string,
+): boolean {
+  let current: string | undefined = sourceId;
+  const visited = new Set<string>();
+  while (current) {
+    if (current === targetId) return true;
+    if (visited.has(current)) return false;
+    visited.add(current);
+    const tr = workspace.transforms.find((t) => t.id === current);
+    current = tr?.sourceId;
+  }
+  return false;
+}
+
+function extractEffectiveXySeriesForCompare(
+  table: XYTable,
+  confidenceLevel: number,
+): {
+  x: number[];
+  y: number[];
+  sd?: number[];
+  nReplicates?: number[];
+} {
+  const ser = table.series[0];
+  if (!ser) {
+    throw new CliError('compare requires an XY table with at least one Y series', EXIT_ERROR);
+  }
+
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const sds: number[] = [];
+  const nReps: number[] = [];
+  const isSummary = isSummarySubcolumnFormat(table);
+  const positiveRowSds: number[] = [];
+  const repRowSdSlots: Array<number | null> = [];
+
+  for (let r = 0; r < table.xValues.length; r++) {
+    const xEff = getEffectiveCellValue(table, {
+      columnId: '__x__',
+      subcolumnIndex: 0,
+      rowIndex: r,
+    });
+    if (typeof xEff !== 'number' || !Number.isFinite(xEff)) continue;
+
+    if (isSummary) {
+      const meanVal = getEffectiveCellValue(table, {
+        columnId: ser.id,
+        subcolumnIndex: 0,
+        rowIndex: r,
+      });
+      if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
+
+      const layout = getSummarySubcolumnLayout(table.subcolumnFormat, ser.subcolumns.length);
+      const rawN =
+        ser.subcolumns.length > layout.nIndex
+          ? getEffectiveCellValue(table, {
+              columnId: ser.id,
+              subcolumnIndex: layout.nIndex,
+              rowIndex: r,
+            })
+          : null;
+      if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) {
+        continue;
+      }
+      const n = typeof rawN === 'number' && rawN > 0 ? rawN : 1;
+
+      let sd = Number.NaN;
+      if (layout.isFourColMeanCiN) {
+        const loVal = getEffectiveCellValue(table, {
+          columnId: ser.id,
+          subcolumnIndex: 1,
+          rowIndex: r,
+        });
+        const hiVal = getEffectiveCellValue(table, {
+          columnId: ser.id,
+          subcolumnIndex: 2,
+          rowIndex: r,
+        });
+        const lo = typeof loVal === 'number' && Number.isFinite(loVal) ? loVal : null;
+        const hi = typeof hiVal === 'number' && Number.isFinite(hiVal) ? hiVal : null;
+        if (lo !== null && hi !== null) {
+          const halfwidth = (Math.max(lo, hi) - Math.min(lo, hi)) / 2;
+          if (halfwidth >= 0) {
+            const crit =
+              n > 1
+                ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+                : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+            sd = (halfwidth / crit) * Math.sqrt(n);
+          }
+        }
+      } else {
+        const errVal = getEffectiveCellValue(table, {
+          columnId: ser.id,
+          subcolumnIndex: 1,
+          rowIndex: r,
+        });
+        const err =
+          typeof errVal === 'number' && Number.isFinite(errVal) && errVal >= 0 ? errVal : null;
+        if (err !== null) {
+          if (table.subcolumnFormat === 'mean_sd_n') {
+            sd = err;
+          } else if (table.subcolumnFormat === 'mean_sem_n') {
+            sd = n > 1 ? err * Math.sqrt(n) : err;
+          } else if (table.subcolumnFormat === 'mean_ci_n') {
+            const crit =
+              n > 1
+                ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+                : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+            sd = (err / crit) * Math.sqrt(n);
+          }
+        }
+      }
+
+      xs.push(xEff);
+      ys.push(meanVal);
+      sds.push(Number.isFinite(sd) && sd > 0 ? sd : 1);
+      nReps.push(n);
+    } else {
+      const rowVals: number[] = [];
+      for (let sc = 0; sc < ser.subcolumns.length; sc++) {
+        const yEff = getEffectiveCellValue(table, {
+          columnId: ser.id,
+          subcolumnIndex: sc,
+          rowIndex: r,
+        });
+        if (typeof yEff === 'number' && Number.isFinite(yEff)) {
+          rowVals.push(yEff);
+        }
+      }
+      if (rowVals.length === 0) continue;
+
+      let rowSd: number | null = null;
+      if (rowVals.length >= 2) {
+        let sum = 0;
+        for (const v of rowVals) sum += v;
+        const mean = sum / rowVals.length;
+        let ss = 0;
+        for (const v of rowVals) {
+          const d = v - mean;
+          ss += d * d;
+        }
+        const sdVal = Math.sqrt(ss / (rowVals.length - 1));
+        if (Number.isFinite(sdVal) && sdVal > 0) {
+          rowSd = sdVal;
+          positiveRowSds.push(sdVal);
+        }
+      }
+
+      for (const yEff of rowVals) {
+        xs.push(xEff);
+        ys.push(yEff);
+        repRowSdSlots.push(rowSd);
+      }
+    }
+  }
+
+  if (xs.length < 2) {
+    throw new CliError(
+      'compare requires at least 2 valid non-excluded XY data points',
+      EXIT_ERROR,
+    );
+  }
+
+  if (isSummary) {
+    return { x: xs, y: ys, sd: sds, nReplicates: nReps };
+  }
+
+  if (positiveRowSds.length > 0) {
+    const sorted = [...positiveRowSds].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const fallbackSd =
+      sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+    return {
+      x: xs,
+      y: ys,
+      sd: repRowSdSlots.map((sdVal) => (sdVal !== null ? sdVal : fallbackSd)),
+    };
+  }
+
+  return { x: xs, y: ys };
+}
+
+function listTableColumnDescriptors(table: DataTable): Array<{ id: string; name: string }> {
+  switch (table.kind) {
+    case 'column':
+      return table.columns.map((c) => ({ id: c.id, name: c.name }));
+    case 'xy':
+      return table.series.map((s) => ({ id: s.id, name: s.name }));
+    case 'grouped':
+      return table.groups.map((g) => ({ id: g.id, name: g.name }));
+    case 'nested':
+      return table.groups.map((g) => ({ id: g.id, name: g.name }));
+    case 'contingency':
+      return table.columns.map((c) => ({ id: c.id, name: c.name }));
+    case 'survival':
+      return table.arms.map((a) => ({ id: a.id, name: a.name }));
+    case 'parts_of_whole':
+      return table.slices.map((s) => ({ id: s.id, name: s.label }));
+    case 'multiple_variables':
+      return table.columns.map((c) => ({ id: c.id, name: c.name }));
+  }
+}
+
+function buildColumnIdRemap(
+  templateTable: DataTable | undefined,
+  inputTable: DataTable,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!templateTable) return map;
+
+  const tplCols = listTableColumnDescriptors(templateTable);
+  const inCols = listTableColumnDescriptors(inputTable);
+  const inById = new Map(inCols.map((c) => [c.id, c]));
+  const claimedInIds = new Set<string>();
+
+  // 1. Exact ID match
+  for (const tc of tplCols) {
+    if (inById.has(tc.id)) {
+      map.set(tc.id, tc.id);
+      claimedInIds.add(tc.id);
+    }
+  }
+
+  // 2. Exact name match (then case-insensitive trimmed name match)
+  for (const tc of tplCols) {
+    if (map.has(tc.id)) continue;
+    const exactName = inCols.find((ic) => !claimedInIds.has(ic.id) && ic.name === tc.name);
+    if (exactName) {
+      map.set(tc.id, exactName.id);
+      claimedInIds.add(exactName.id);
+      continue;
+    }
+    const normName = tc.name.trim().toLowerCase();
+    const ciName = inCols.find(
+      (ic) => !claimedInIds.has(ic.id) && ic.name.trim().toLowerCase() === normName,
+    );
+    if (ciName) {
+      map.set(tc.id, ciName.id);
+      claimedInIds.add(ciName.id);
+    }
+  }
+
+  // 3. Positional fallback for remaining unmapped columns
+  const unclaimedInCols = inCols.filter((ic) => !claimedInIds.has(ic.id));
+  let unclaimedCursor = 0;
+  for (let idx = 0; idx < tplCols.length; idx++) {
+    const tc = tplCols[idx]!;
+    if (map.has(tc.id)) continue;
+    const positional = inCols[idx];
+    if (positional && !claimedInIds.has(positional.id)) {
+      map.set(tc.id, positional.id);
+      claimedInIds.add(positional.id);
+    } else if (unclaimedCursor < unclaimedInCols.length) {
+      const next = unclaimedInCols[unclaimedCursor++]!;
+      map.set(tc.id, next.id);
+      claimedInIds.add(next.id);
+    }
+  }
+
+  return map;
+}
+
+function remapIdIfMapped(id: string | undefined, colMap: ReadonlyMap<string, string>): string | undefined {
+  if (id === undefined) return undefined;
+  if (id === '__x__') return '__x__';
+  return colMap.get(id) ?? id;
+}
+
+function remapIdList(
+  ids: readonly string[] | undefined,
+  colMap: ReadonlyMap<string, string>,
+): string[] | undefined {
+  if (!ids || ids.length === 0) return undefined;
+  const mapped: string[] = [];
+  for (const id of ids) {
+    if (id === '__x__') {
+      mapped.push(id);
+    } else if (colMap.has(id)) {
+      mapped.push(colMap.get(id)!);
+    }
+  }
+  return mapped.length > 0 ? mapped : undefined;
+}
+
+function remapPostHocSpec(
+  postHoc: PostHocSpec | undefined,
+  colMap: ReadonlyMap<string, string>,
+): PostHocSpec | undefined {
+  if (!postHoc) return undefined;
+  const controlGroupId =
+    postHoc.controlGroupId !== undefined ? colMap.get(postHoc.controlGroupId) : undefined;
+  const selectedPairs = postHoc.selectedPairs
+    ?.map(([a, b]): [string, string] | null => {
+      const ma = colMap.get(a);
+      const mb = colMap.get(b);
+      return ma && mb ? [ma, mb] : null;
+    })
+    .filter((p): p is [string, string] => p !== null);
+
+  return {
+    ...postHoc,
+    ...(postHoc.controlGroupId !== undefined
+      ? controlGroupId
+        ? { controlGroupId }
+        : { controlGroupId: undefined }
+      : {}),
+    ...(postHoc.selectedPairs !== undefined
+      ? selectedPairs && selectedPairs.length > 0
+        ? { selectedPairs }
+        : { selectedPairs: undefined }
+      : {}),
+  };
+}
+
+function remapTransformStepColumns(
+  step: TransformStep,
+  colMap: ReadonlyMap<string, string>,
+): TransformStep {
+  if (colMap.size === 0) return step;
+  switch (step.kind) {
+    case 'log10':
+    case 'ln':
+      return {
+        ...step,
+        ...(step.columnIds ? { columnIds: remapIdList(step.columnIds, colMap) } : {}),
+      };
+    case 'normalize_0_100':
+      return {
+        ...step,
+        ...(step.columnIds ? { columnIds: remapIdList(step.columnIds, colMap) } : {}),
+        ...(step.zeroColumnId ? { zeroColumnId: remapIdIfMapped(step.zeroColumnId, colMap) } : {}),
+        ...(step.hundredColumnId
+          ? { hundredColumnId: remapIdIfMapped(step.hundredColumnId, colMap) }
+          : {}),
+      };
+    case 'baseline_subtract':
+      return {
+        ...step,
+        ...(step.columnIds ? { columnIds: remapIdList(step.columnIds, colMap) } : {}),
+        ...(step.baselineColumnId
+          ? { baselineColumnId: remapIdIfMapped(step.baselineColumnId, colMap) }
+          : {}),
+      };
+    case 'fold_change':
+      return {
+        ...step,
+        ...(step.columnIds ? { columnIds: remapIdList(step.columnIds, colMap) } : {}),
+        ...(step.controlColumnId
+          ? { controlColumnId: remapIdIfMapped(step.controlColumnId, colMap) }
+          : {}),
+      };
+    case 'ddCt':
+      return {
+        ...step,
+        ...(step.referenceGeneColumnId
+          ? { referenceGeneColumnId: remapIdIfMapped(step.referenceGeneColumnId, colMap) }
+          : {}),
+        ...(step.calibratorColumnId
+          ? { calibratorColumnId: remapIdIfMapped(step.calibratorColumnId, colMap) }
+          : {}),
+      };
+    case 'formula_col':
+      return {
+        ...step,
+        ...(step.targetColumnId
+          ? { targetColumnId: remapIdIfMapped(step.targetColumnId, colMap) }
+          : {}),
+        ...(step.variables
+          ? {
+              variables: Object.fromEntries(
+                Object.entries(step.variables).map(([k, v]) => [k, colMap.get(v) ?? v]),
+              ),
+            }
+          : {}),
+      };
+    default:
+      return step;
+  }
+}
+
+function remapAnalysisSpecColumns(
+  spec: AnalysisSpec,
+  colMap: ReadonlyMap<string, string>,
+): AnalysisSpec {
+  if (colMap.size === 0) return spec;
+  switch (spec.kind) {
+    case 'descriptive':
+    case 'assumptions':
+    case 'outliers':
+    case 'one_sample_test':
+    case 'correlation':
+      return {
+        ...spec,
+        ...(spec.columnIds ? { columnIds: remapIdList(spec.columnIds, colMap) } : {}),
+      };
+    case 'two_sample_test':
+      return {
+        ...spec,
+        ...(spec.groupAId !== undefined
+          ? { groupAId: remapIdIfMapped(spec.groupAId, colMap) }
+          : {}),
+        ...(spec.groupBId !== undefined
+          ? { groupBId: remapIdIfMapped(spec.groupBId, colMap) }
+          : {}),
+      };
+    case 'one_way_anova':
+      return {
+        ...spec,
+        ...(spec.columnIds ? { columnIds: remapIdList(spec.columnIds, colMap) } : {}),
+        ...(spec.postHoc ? { postHoc: remapPostHocSpec(spec.postHoc, colMap) } : {}),
+      };
+    case 'two_way_anova':
+    case 'reml_mixed':
+    case 'nested_model':
+      return {
+        ...spec,
+        ...(spec.postHoc ? { postHoc: remapPostHocSpec(spec.postHoc, colMap) } : {}),
+      };
+    case 'roc':
+      return {
+        ...spec,
+        ...(spec.controlColumnId !== undefined
+          ? { controlColumnId: remapIdIfMapped(spec.controlColumnId, colMap) }
+          : {}),
+        ...(spec.caseColumnId !== undefined
+          ? { caseColumnId: remapIdIfMapped(spec.caseColumnId, colMap) }
+          : {}),
+        ...(spec.curves
+          ? {
+              curves: spec.curves.map((c) => ({
+                ...c,
+                controlColumnId: colMap.get(c.controlColumnId) ?? c.controlColumnId,
+                caseColumnId: colMap.get(c.caseColumnId) ?? c.caseColumnId,
+              })),
+            }
+          : {}),
+      };
+    case 'pca':
+      return {
+        ...spec,
+        ...(spec.columnIds ? { columnIds: remapIdList(spec.columnIds, colMap) } : {}),
+        ...(spec.groupColumnId !== undefined
+          ? { groupColumnId: remapIdIfMapped(spec.groupColumnId, colMap) }
+          : {}),
+      };
+    case 'nonlinear_regression':
+      return {
+        ...spec,
+        ...(spec.seriesIds ? { seriesIds: remapIdList(spec.seriesIds, colMap) } : {}),
+      };
+    default:
+      return spec;
+  }
+}
+
+function remapPlotColumns(plot: PlotSpec, colMap: ReadonlyMap<string, string>): PlotSpec {
+  if (colMap.size === 0) return plot;
+  return {
+    ...plot,
+    seriesStyles: plot.seriesStyles.map((st) => ({
+      ...st,
+      seriesId: colMap.get(st.seriesId) ?? st.seriesId,
+    })),
+    brackets: plot.brackets.map((br) => ({
+      ...br,
+      groupAId: colMap.get(br.groupAId) ?? br.groupAId,
+      groupBId: colMap.get(br.groupBId) ?? br.groupBId,
+    })),
+  };
+}
+
+function sanitizeStemSegment(segment: string): string {
+  const cleaned = segment.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'item';
+}
+
+function disambiguateBatchStems(inputPaths: readonly string[]): string[] {
+  const rawStems = inputPaths.map((p) => path.basename(p, path.extname(p)));
+  const lowerCounts = new Map<string, number>();
+  for (const s of rawStems) {
+    const key = s.toLowerCase();
+    lowerCounts.set(key, (lowerCounts.get(key) ?? 0) + 1);
+  }
+
+  const resolvedParents = inputPaths.map((p) => {
+    const abs = path.resolve(p);
+    const dir = path.dirname(abs);
+    return dir
+      .split(path.sep)
+      .filter((seg) => seg.length > 0 && !seg.endsWith(':'))
+      .reverse();
+  });
+
+  const usedLower = new Set<string>();
+  const finalStems: string[] = [];
+
+  for (let i = 0; i < inputPaths.length; i++) {
+    const rawStem = rawStems[i]!;
+    if ((lowerCounts.get(rawStem.toLowerCase()) ?? 0) <= 1 && !usedLower.has(rawStem.toLowerCase())) {
+      usedLower.add(rawStem.toLowerCase());
+      finalStems.push(rawStem);
+      continue;
+    }
+
+    const parents = resolvedParents[i]!;
+    let chosen: string | null = null;
+    for (let depth = 1; depth <= parents.length; depth++) {
+      const prefix = parents
+        .slice(0, depth)
+        .reverse()
+        .map(sanitizeStemSegment)
+        .join('__');
+      const candidate = `${prefix}__${rawStem}`;
+      const sameCandidateCount = inputPaths.reduce((acc, _p, j) => {
+        if (rawStems[j]!.toLowerCase() !== rawStem.toLowerCase()) return acc;
+        const otherPrefix = resolvedParents[j]!
+          .slice(0, depth)
+          .reverse()
+          .map(sanitizeStemSegment)
+          .join('__');
+        return acc + (`${otherPrefix}__${rawStems[j]!}`.toLowerCase() === candidate.toLowerCase() ? 1 : 0);
+      }, 0);
+      if (sameCandidateCount === 1 && !usedLower.has(candidate.toLowerCase())) {
+        chosen = candidate;
+        break;
+      }
+    }
+
+    if (!chosen) {
+      const extTag = sanitizeStemSegment(path.extname(inputPaths[i]!).replace(/^\./, ''));
+      const baseCandidate =
+        parents.length > 0
+          ? `${sanitizeStemSegment(parents[0]!)}__${rawStem}${extTag ? `_${extTag}` : ''}`
+          : `${rawStem}${extTag ? `_${extTag}` : ''}`;
+      if (!usedLower.has(baseCandidate.toLowerCase())) {
+        chosen = baseCandidate;
+      } else {
+        let suffix = 2;
+        while (usedLower.has(`${baseCandidate}_${suffix}`.toLowerCase())) {
+          suffix++;
+        }
+        chosen = `${baseCandidate}_${suffix}`;
+      }
+    }
+
+    usedLower.add(chosen.toLowerCase());
+    finalStems.push(chosen);
+  }
+
+  return finalStems;
 }
 
 function loadInputWorkspace(
@@ -283,8 +1072,8 @@ function buildAnalysisSpecFromFlag(
   table: SigCurveWorkspace['tables'][number],
   flags: Record<string, string | boolean>,
 ): AnalysisSpec {
-  const alpha = flagNum(flags, 'alpha') ?? 0.05;
-  const postHocMethod = flagStr(flags, 'posthoc') as PostHocMethod | undefined;
+  const alpha = parseAlphaFlag(flags, 0.05);
+  const postHocMethod = parsePostHocFlag(flagStr(flags, 'posthoc'));
   const postHoc = postHocMethod ? { method: postHocMethod, alpha } : undefined;
   const norm = testName.trim().toLowerCase().replace(/-/g, '_');
 
@@ -301,6 +1090,8 @@ function buildAnalysisSpecFromFlag(
       return { kind: 'outliers', method: 'grubbs', alpha };
     case 'one_sample_t':
       return { kind: 'one_sample_test', method: 'one_sample_t', hypotheticalMean: 0, alpha };
+    case 'one_sample_wilcoxon':
+      return { kind: 'one_sample_test', method: 'wilcoxon_signed_rank', hypotheticalMean: 0, alpha };
     case 'student_t':
     case 't_test':
     case 'ttest':
@@ -322,16 +1113,67 @@ function buildAnalysisSpecFromFlag(
       return { kind: 'one_way_anova', method: 'ordinary', alpha, ...(postHoc ? { postHoc } : {}) };
     case 'welch_anova':
       return { kind: 'one_way_anova', method: 'welch', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'brown_forsythe':
+    case 'brown_forsythe_anova':
+      return {
+        kind: 'one_way_anova',
+        method: 'brown_forsythe',
+        alpha,
+        ...(postHoc ? { postHoc } : {}),
+      };
+    case 'rm_one_way':
+    case 'rm_anova':
+    case 'rm_one_way_anova':
+      return {
+        kind: 'one_way_anova',
+        method: 'rm_one_way',
+        alpha,
+        ...(postHoc ? { postHoc } : {}),
+      };
     case 'kruskal':
     case 'kruskal_wallis':
       return { kind: 'one_way_anova', method: 'kruskal_wallis', alpha, ...(postHoc ? { postHoc } : {}) };
     case 'friedman':
       return { kind: 'one_way_anova', method: 'friedman', alpha, ...(postHoc ? { postHoc } : {}) };
     case 'two_way_anova':
+    case 'two_way_ordinary':
       return { kind: 'two_way_anova', method: 'ordinary_type3', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'two_way_rm_row':
+      return { kind: 'two_way_anova', method: 'rm_row', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'two_way_rm_column':
+    case 'two_way_rm_col':
+      return { kind: 'two_way_anova', method: 'rm_column', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'two_way_rm_both':
+      return { kind: 'two_way_anova', method: 'rm_both', alpha, ...(postHoc ? { postHoc } : {}) };
     case 'reml':
-    case 'reml_mixed':
+    case 'reml_mixed': {
+      if (table.kind === 'column') {
+        return { kind: 'reml_mixed', design: 'one_way_rm', alpha, ...(postHoc ? { postHoc } : {}) };
+      }
+      if (table.kind === 'grouped') {
+        const rm = table.repeatedMeasures;
+        const design =
+          rm?.rowFactor && rm?.columnFactor
+            ? 'two_way_rm_both'
+            : rm?.columnFactor && !rm?.rowFactor
+              ? 'two_way_rm_column'
+              : 'two_way_rm_row';
+        return { kind: 'reml_mixed', design, alpha, ...(postHoc ? { postHoc } : {}) };
+      }
+      throw new CliError(
+        `REML mixed-effects analysis requires a "column" or "grouped" table (got "${table.kind}")`,
+        EXIT_USAGE,
+      );
+    }
+    case 'reml_one_way_rm':
+      return { kind: 'reml_mixed', design: 'one_way_rm', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'reml_two_way_rm_row':
       return { kind: 'reml_mixed', design: 'two_way_rm_row', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'reml_two_way_rm_column':
+    case 'reml_two_way_rm_col':
+      return { kind: 'reml_mixed', design: 'two_way_rm_column', alpha, ...(postHoc ? { postHoc } : {}) };
+    case 'reml_two_way_rm_both':
+      return { kind: 'reml_mixed', design: 'two_way_rm_both', alpha, ...(postHoc ? { postHoc } : {}) };
     case 'nested_t':
       return { kind: 'nested_model', method: 'nested_t', alpha };
     case 'nested_anova':
@@ -343,11 +1185,20 @@ function buildAnalysisSpecFromFlag(
       return { kind: 'contingency', method: 'fisher_exact', ciMethod: 'baptista_pike', alpha };
     case 'chi_square':
       return { kind: 'contingency', method: 'chi_square', alpha };
+    case 'chi_square_trend':
+    case 'cochran_armitage':
+      return { kind: 'contingency', method: 'chi_square_trend', alpha };
     case 'survival':
     case 'km':
     case 'kaplan_meier':
     case 'log_rank':
       return { kind: 'survival', comparisonTest: 'log_rank', ciType: 'log_log', alpha };
+    case 'gehan_breslow_wilcoxon':
+    case 'gbw':
+    case 'breslow':
+      return { kind: 'survival', comparisonTest: 'gehan_breslow_wilcoxon', ciType: 'log_log', alpha };
+    case 'log_rank_trend':
+      return { kind: 'survival', comparisonTest: 'log_rank_trend', ciType: 'log_log', alpha };
     case 'roc':
       return { kind: 'roc', seMethod: 'delong', alpha };
     case 'correlation':
@@ -360,9 +1211,6 @@ function buildAnalysisSpecFromFlag(
     case 'pca':
       return { kind: 'pca', standardize: true };
     default:
-      if (table.kind === 'survival') return { kind: 'survival', comparisonTest: 'log_rank', alpha };
-      if (table.kind === 'nested') return { kind: 'nested_model', method: 'nested_one_way_anova', alpha };
-      if (table.kind === 'grouped') return { kind: 'two_way_anova', method: 'ordinary_type3', alpha };
       throw new CliError(`Unsupported --test specification "${testName}"`, EXIT_USAGE);
   }
 }
@@ -377,7 +1225,47 @@ function renderFigureBytes(
     dpi: number;
   },
 ): { bytes: Uint8Array | string; widthMm: number; heightMm: number; targetId: string } {
-  const { scene, targetId } = buildSceneForWorkspace(workspace, {
+  if (!VALID_FIGURE_FORMATS.has(options.format)) {
+    throw new CliError(
+      `Unsupported --format "${options.format}". Expected one of: svg, pdf, eps, png, tiff`,
+      EXIT_USAGE,
+    );
+  }
+  if (!Number.isFinite(options.dpi) || options.dpi < 36 || options.dpi > 2400) {
+    throw new CliError(
+      `Invalid --dpi value "${options.dpi}". Expected a finite number between 36 and 2400.`,
+      EXIT_USAGE,
+    );
+  }
+
+  if (options.layoutId !== undefined) {
+    resolveLayoutRefOrThrow(workspace, options.layoutId);
+  }
+  if (options.plotId !== undefined) {
+    resolvePlotRefOrThrow(workspace, options.plotId);
+  }
+
+  // Always re-evaluate fresh instead of trusting a potentially stale computedSnapshot
+  const freshEval = evaluateWorkspace(workspace);
+  const freshWorkspace: SigCurveWorkspace = {
+    ...workspace,
+    computedSnapshot: freshEval.snapshot,
+  };
+
+  if (options.layoutId === undefined) {
+    const targetPlot =
+      options.plotId !== undefined
+        ? freshWorkspace.plots.find((p) => p.id === options.plotId)
+        : freshWorkspace.plots[0];
+    if (targetPlot && !freshEval.resolvedTables[targetPlot.sourceId]) {
+      throw new CliError(
+        `Source table "${targetPlot.sourceId}" not found for plot "${targetPlot.id}"`,
+        EXIT_ERROR,
+      );
+    }
+  }
+
+  const { scene, targetId } = buildSceneForWorkspace(freshWorkspace, {
     plotId: options.plotId,
     layoutId: options.layoutId,
     journalPreset: options.journalPreset,
@@ -400,6 +1288,11 @@ function renderFigureBytes(
     case 'tiff':
       bytes = exportSceneToTiff(scene, { dpi: options.dpi });
       break;
+    default:
+      throw new CliError(
+        `Unsupported --format "${String(options.format)}". Expected one of: svg, pdf, eps, png, tiff`,
+        EXIT_USAGE,
+      );
   }
 
   return { bytes, widthMm: scene.widthMm, heightMm: scene.heightMm, targetId };
@@ -516,13 +1409,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'auto': {
       const { workspace, sourceLabel, detectedFormat, instrument } = loadInputWorkspace(parsed);
-      const tableId = flagStr(parsed.flags, 'table') ?? instrument?.primaryTableId ?? workspace.tables[0]?.id;
+      const explicitTableFlag = flagStr(parsed.flags, 'table');
+      const tableId = explicitTableFlag
+        ? resolveTableRefOrThrow(workspace, explicitTableFlag).id
+        : (instrument?.primaryTableId ?? workspace.tables[0]?.id);
       if (!tableId) {
         throw new CliError('Workspace contains no tables to auto-analyze', EXIT_ERROR);
       }
 
       const autoOpts: AutoAnalyzeOptions = {
-        ...(flagNum(parsed.flags, 'alpha') !== undefined ? { alpha: flagNum(parsed.flags, 'alpha') } : {}),
+        ...(flagStr(parsed.flags, 'alpha') !== undefined ? { alpha: parseAlphaFlag(parsed.flags) } : {}),
         ...(parsed.flags.nonparametric ? { preferNonparametric: true } : {}),
         ...(flagStr(parsed.flags, 'intent')
           ? { intent: flagStr(parsed.flags, 'intent') as AutoAnalyzeOptions['intent'] }
@@ -661,36 +1557,124 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'analyze': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const tableId = flagStr(parsed.flags, 'table') ?? workspace.tables[0]?.id;
-      const table = workspace.tables.find((t) => t.id === tableId);
-      if (!table) throw new CliError('Workspace contains no matching table to analyze', EXIT_ERROR);
-
+      const preEval = evaluateWorkspace(workspace);
+      const tableFlag = flagStr(parsed.flags, 'table');
+      const analysisFlag = flagStr(parsed.flags, 'analysis');
       const testFlag = flagStr(parsed.flags, 'test');
+
+      const explicitTable = tableFlag
+        ? resolveTableRefOrThrow(workspace, tableFlag, preEval.resolvedTables)
+        : undefined;
+      const explicitAnalysis = analysisFlag
+        ? resolveAnalysisRefOrThrow(workspace, analysisFlag)
+        : undefined;
+
+      let targetSourceId: string;
+      let table: DataTable;
       let analysisNode: AnalysisNode;
+
       if (testFlag) {
+        if (explicitTable) {
+          targetSourceId = explicitTable.id;
+          table = explicitTable.table;
+        } else if (explicitAnalysis) {
+          const resolved = resolveTableRefOrThrow(
+            workspace,
+            explicitAnalysis.sourceId,
+            preEval.resolvedTables,
+          );
+          targetSourceId = resolved.id;
+          table = resolved.table;
+        } else {
+          const first = workspace.tables[0];
+          if (!first) {
+            throw new CliError('Workspace contains no matching table to analyze', EXIT_ERROR);
+          }
+          targetSourceId = first.id;
+          table = preEval.resolvedTables[first.id] ?? first;
+        }
         analysisNode = {
           id: `cli-an-${testFlag}`,
           name: `CLI Analysis (${testFlag})`,
-          sourceId: table.id,
+          sourceId: targetSourceId,
           enabled: true,
           spec: buildAnalysisSpecFromFlag(testFlag, table, parsed.flags),
         };
         workspace.analyses.push(analysisNode);
+      } else if (explicitAnalysis) {
+        if (
+          explicitTable &&
+          explicitAnalysis.sourceId !== explicitTable.id &&
+          !isDerivedFromSource(workspace, explicitAnalysis.sourceId, explicitTable.id)
+        ) {
+          throw new CliError(
+            `Analysis "${explicitAnalysis.id}" targets "${explicitAnalysis.sourceId}", not requested table "${explicitTable.id}"`,
+            EXIT_USAGE,
+          );
+        }
+        analysisNode = explicitAnalysis;
+        const resolved = resolveTableRefOrThrow(
+          workspace,
+          analysisNode.sourceId,
+          preEval.resolvedTables,
+        );
+        targetSourceId = explicitTable ? explicitTable.id : resolved.id;
+        table = resolved.table;
+      } else if (explicitTable) {
+        targetSourceId = explicitTable.id;
+        table = explicitTable.table;
+        const matchingAnalysis =
+          workspace.analyses.find((a) => a.enabled && a.sourceId === explicitTable.id) ??
+          workspace.analyses.find((a) => a.sourceId === explicitTable.id) ??
+          workspace.analyses.find(
+            (a) => a.enabled && isDerivedFromSource(workspace, a.sourceId, explicitTable.id),
+          ) ??
+          workspace.analyses.find((a) =>
+            isDerivedFromSource(workspace, a.sourceId, explicitTable.id),
+          );
+        if (matchingAnalysis) {
+          analysisNode = matchingAnalysis;
+          const resolved = preEval.resolvedTables[analysisNode.sourceId];
+          if (resolved) table = resolved;
+        } else {
+          analysisNode = {
+            id: `cli-an-descriptive-${explicitTable.id}`,
+            name: 'Descriptive Statistics',
+            sourceId: explicitTable.id,
+            enabled: true,
+            spec: { kind: 'descriptive', alpha: parseAlphaFlag(parsed.flags, 0.05) },
+          };
+          workspace.analyses.push(analysisNode);
+        }
       } else if (workspace.analyses.length > 0) {
-        analysisNode = workspace.analyses[0]!;
+        analysisNode =
+          workspace.analyses.find((a) => a.enabled) ?? workspace.analyses[0]!;
+        const resolved = preEval.resolvedTables[analysisNode.sourceId] ?? workspace.tables[0];
+        if (!resolved) {
+          throw new CliError('Workspace contains no matching table to analyze', EXIT_ERROR);
+        }
+        targetSourceId = analysisNode.sourceId;
+        table = resolved;
       } else {
+        const first = workspace.tables[0];
+        if (!first) {
+          throw new CliError('Workspace contains no matching table to analyze', EXIT_ERROR);
+        }
+        targetSourceId = first.id;
+        table = preEval.resolvedTables[first.id] ?? first;
         analysisNode = {
           id: 'cli-an-descriptive',
           name: 'Descriptive Statistics',
-          sourceId: table.id,
+          sourceId: first.id,
           enabled: true,
-          spec: { kind: 'descriptive', alpha: flagNum(parsed.flags, 'alpha') ?? 0.05 },
+          spec: { kind: 'descriptive', alpha: parseAlphaFlag(parsed.flags, 0.05) },
         };
         workspace.analyses.push(analysisNode);
       }
 
       const evalRes = evaluateWorkspace(workspace);
-      const result = evalRes.snapshot.results[analysisNode.id] ?? evaluateAnalysisNode(analysisNode, table);
+      const result =
+        evalRes.snapshot.results[analysisNode.id] ?? evaluateAnalysisNode(analysisNode, table);
       const methods = generateWorkspaceMethodsSection(
         workspace,
         { ...evalRes.snapshot.results, [analysisNode.id]: result },
@@ -706,7 +1690,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const out = {
         source: sourceLabel,
-        tableId: table.id,
+        tableId: targetSourceId,
         analysisId: analysisNode.id,
         kind: result.kind,
         result,
@@ -719,44 +1703,45 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'fit': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const tableId = flagStr(parsed.flags, 'table') ?? workspace.tables.find((t) => t.kind === 'xy')?.id ?? workspace.tables[0]?.id;
-      const table = workspace.tables.find((t) => t.id === tableId);
-      if (!table) throw new CliError('No table available for curve fitting', EXIT_ERROR);
+      const preEval = evaluateWorkspace(workspace);
+      const tableFlag = flagStr(parsed.flags, 'table');
+      let targetSourceId: string;
+      let table: DataTable;
+      if (tableFlag) {
+        const resolved = resolveTableRefOrThrow(workspace, tableFlag, preEval.resolvedTables);
+        targetSourceId = resolved.id;
+        table = resolved.table;
+      } else {
+        const defaultTable =
+          workspace.tables.find((t) => t.kind === 'xy') ?? workspace.tables[0];
+        if (!defaultTable) {
+          throw new CliError('No table available for curve fitting', EXIT_ERROR);
+        }
+        targetSourceId = defaultTable.id;
+        table = preEval.resolvedTables[defaultTable.id] ?? defaultTable;
+      }
 
       const rawModel = flagStr(parsed.flags, 'model') ?? 'log_inhibitor_4pl';
-      const equationId = (
-        rawModel === '4pl'
-          ? 'log_inhibitor_4pl'
-          : rawModel === '5pl'
-            ? 'asymmetric_5pl'
-            : rawModel === '3pl'
-              ? 'log_inhibitor_3pl'
-              : rawModel === 'mm'
-                ? 'michaelis_menten'
-                : rawModel
-      ) as EquationId;
-      const ciArg = flagStr(parsed.flags, 'ci');
-      const ciMethod: ConfidenceIntervalMethod =
-        ciArg === 'asymptotic' ? 'asymptotic' : 'profile_likelihood';
+      const equationId = normalizeEquationId(rawModel);
+      const ciMethod = parseCiMethodFlag(flagStr(parsed.flags, 'ci'));
+      const weighting = parseWeightingFlag(flagStr(parsed.flags, 'weighting'));
+      const robustLoss = parseRobustFlag(flagStr(parsed.flags, 'robust'));
+      const alpha = parseAlphaFlag(parsed.flags, 0.05);
       const routQ = flagNum(parsed.flags, 'rout');
 
       const spec: NonlinearRegressionSpec = {
         kind: 'nonlinear_regression',
         equationId,
         ciMethod,
-        alpha: flagNum(parsed.flags, 'alpha') ?? 0.05,
-        ...(flagStr(parsed.flags, 'weighting')
-          ? { weighting: flagStr(parsed.flags, 'weighting') as WeightingMode }
-          : {}),
-        ...(flagStr(parsed.flags, 'robust')
-          ? { robustLoss: flagStr(parsed.flags, 'robust') as RobustLossMode }
-          : {}),
+        alpha,
+        ...(weighting ? { weighting } : {}),
+        ...(robustLoss ? { robustLoss } : {}),
         ...(routQ !== undefined ? { routQPercent: routQ } : {}),
       };
       const node: AnalysisNode = {
         id: `cli-fit-${equationId}`,
         name: `Fit (${equationId})`,
-        sourceId: table.id,
+        sourceId: targetSourceId,
         spec,
         enabled: true,
       };
@@ -773,7 +1758,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const out = {
         source: sourceLabel,
-        tableId: table.id,
+        tableId: targetSourceId,
         equationId,
         ciMethod,
         result,
@@ -785,28 +1770,46 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'compare': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const table = workspace.tables.find((t) => t.kind === 'xy');
-      if (!table || table.kind !== 'xy' || table.series.length === 0) {
-        throw new CliError('compare requires an XY table with at least one Y series', EXIT_ERROR);
+      const preEval = evaluateWorkspace(workspace);
+      const tableFlag = flagStr(parsed.flags, 'table');
+      let targetSourceId: string;
+      let resolvedTable: DataTable | undefined;
+      if (tableFlag) {
+        const resolved = resolveTableRefOrThrow(workspace, tableFlag, preEval.resolvedTables);
+        targetSourceId = resolved.id;
+        resolvedTable = resolved.table;
+      } else {
+        const firstXy = workspace.tables.find((t) => t.kind === 'xy');
+        targetSourceId = firstXy?.id ?? '';
+        resolvedTable = firstXy ? (preEval.resolvedTables[firstXy.id] ?? firstXy) : undefined;
       }
-      const nullEq = (flagStr(parsed.flags, 'null') ?? 'log_inhibitor_3pl') as EquationId;
-      const altEq = (flagStr(parsed.flags, 'alt') ?? 'log_inhibitor_4pl') as EquationId;
-      const ser = table.series[0]!;
-      const xs: number[] = [];
-      const ys: number[] = [];
-      for (let r = 0; r < table.xValues.length; r++) {
-        const x = table.xValues[r];
-        if (typeof x !== 'number' || !Number.isFinite(x)) continue;
-        for (let sc = 0; sc < ser.subcolumns.length; sc++) {
-          const y = ser.subcolumns[sc]?.[r];
-          if (typeof y === 'number' && Number.isFinite(y)) {
-            xs.push(x);
-            ys.push(y);
-          }
-        }
+      if (!resolvedTable || resolvedTable.kind !== 'xy' || resolvedTable.series.length === 0) {
+        throw new CliError(
+          `compare requires an XY table with at least one Y series${resolvedTable ? ` (got "${resolvedTable.kind}")` : ''}`,
+          EXIT_ERROR,
+        );
       }
-      const fitNull = fitNonlinear(xs, ys, nullEq);
-      const fitAlt = fitNonlinear(xs, ys, altEq);
+
+      const nullEq = normalizeEquationId(flagStr(parsed.flags, 'null') ?? 'log_inhibitor_3pl');
+      const altEq = normalizeEquationId(flagStr(parsed.flags, 'alt') ?? 'log_inhibitor_4pl');
+      const alpha = parseAlphaFlag(parsed.flags, 0.05);
+      const method = parseCompareMethodFlag(flagStr(parsed.flags, 'method'));
+      const weighting = parseWeightingFlag(flagStr(parsed.flags, 'weighting'));
+      const robustLoss = parseRobustFlag(flagStr(parsed.flags, 'robust'));
+      const routQ = flagNum(parsed.flags, 'rout');
+
+      const extracted = extractEffectiveXySeriesForCompare(resolvedTable, 1 - alpha);
+      const fitOpts = {
+        confidenceLevel: 1 - alpha,
+        ...(extracted.sd ? { sd: extracted.sd } : {}),
+        ...(extracted.nReplicates ? { nReplicates: extracted.nReplicates } : {}),
+        ...(weighting ? { weighting } : {}),
+        ...(robustLoss ? { robustLoss } : {}),
+        ...(routQ !== undefined ? { routQ: routQ / 100 } : {}),
+      };
+
+      const fitNull = fitNonlinear(extracted.x, extracted.y, nullEq, fitOpts);
+      const fitAlt = fitNonlinear(extracted.x, extracted.y, altEq, fitOpts);
       const cmp = compareModels({
         nullModel: {
           id: nullEq,
@@ -824,10 +1827,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ssWeighted: fitAlt.ssWeighted,
           df: fitAlt.df,
         },
-        method: flagStr(parsed.flags, 'method') as 'extra_ss_f' | 'aicc' | undefined,
-        alpha: flagNum(parsed.flags, 'alpha') ?? 0.05,
+        method,
+        alpha,
       });
-      const out = { source: sourceLabel, nullModel: nullEq, altModel: altEq, comparison: cmp };
+      const out = {
+        source: sourceLabel,
+        tableId: targetSourceId,
+        nullModel: nullEq,
+        altModel: altEq,
+        comparison: cmp,
+      };
       emit(out, cmp.summary);
       return EXIT_OK;
     }
@@ -835,21 +1844,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     case 'plot': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
       const outPath = flagStr(parsed.flags, 'out');
-      const explicitFmt = flagStr(parsed.flags, 'format')?.toLowerCase();
-      const lowerOut = (outPath ?? '').toLowerCase();
-      const format = (
-        explicitFmt ??
-        (lowerOut.endsWith('.pdf')
-          ? 'pdf'
-          : lowerOut.endsWith('.eps')
-            ? 'eps'
-            : lowerOut.endsWith('.png')
-              ? 'png'
-              : lowerOut.endsWith('.tif') || lowerOut.endsWith('.tiff')
-                ? 'tiff'
-                : 'svg')
-      ) as 'svg' | 'pdf' | 'eps' | 'png' | 'tiff';
-      const dpi = flagNum(parsed.flags, 'dpi') ?? 300;
+      const format = parseFigureFormat(flagStr(parsed.flags, 'format'), outPath);
+      const dpi = parseDpiFlag(parsed.flags, 300);
       const rendered = renderFigureBytes(workspace, {
         plotId: flagStr(parsed.flags, 'plot'),
         layoutId: flagStr(parsed.flags, 'layout'),
@@ -907,16 +1903,37 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const templateLoaded = loadWorkspaceFromPath(templatePath);
       const templateWs = templateLoaded.workspace;
+      const explicitTemplateTableFlag = flagStr(parsed.flags, 'table');
+      const templatePrimaryTable = explicitTemplateTableFlag
+        ? resolveTableRefOrThrow(templateWs, explicitTemplateTableFlag).table
+        : templateWs.tables[0];
+      if (!templatePrimaryTable) {
+        throw new CliError('Batch template workspace contains no tables', EXIT_ERROR);
+      }
+      const explicitBatchPlotId = flagStr(parsed.flags, 'plot');
+      const explicitBatchLayoutId = flagStr(parsed.flags, 'layout');
+      if (explicitBatchPlotId !== undefined) {
+        resolvePlotRefOrThrow(templateWs, explicitBatchPlotId);
+      }
+      if (explicitBatchLayoutId !== undefined) {
+        resolveLayoutRefOrThrow(templateWs, explicitBatchLayoutId);
+      }
+
+      const figFormat = parseFigureFormat(flagStr(parsed.flags, 'format') ?? 'svg', undefined);
+      const dpi = parseDpiFlag(parsed.flags, 300);
+      const explicitTableKind = flagStr(parsed.flags, 'table-kind') as TableKind | undefined;
+      const inferredTableKind: TableKind | undefined =
+        explicitTableKind ??
+        (templatePrimaryTable.kind === 'xy' ||
+        templatePrimaryTable.kind === 'column' ||
+        templatePrimaryTable.kind === 'multiple_variables'
+          ? templatePrimaryTable.kind
+          : undefined);
+
       const outDir = path.resolve(flagStr(parsed.flags, 'out') ?? './sigcurve-batch-out');
       fs.mkdirSync(outDir, { recursive: true });
-      const figFormat = (flagStr(parsed.flags, 'format')?.toLowerCase() ?? 'svg') as
-        | 'svg'
-        | 'pdf'
-        | 'eps'
-        | 'png'
-        | 'tiff';
-      const dpi = flagNum(parsed.flags, 'dpi') ?? 300;
 
+      const disambiguatedStems = disambiguateBatchStems(inputs);
       const items: Array<{
         input: string;
         workspaceOut: string;
@@ -925,30 +1942,119 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         diagnostics: number;
       }> = [];
 
-      for (const inputPath of inputs) {
-        const loaded = loadWorkspaceFromPath(inputPath);
+      for (let i = 0; i < inputs.length; i++) {
+        const inputPath = inputs[i]!;
+        const stem = disambiguatedStems[i]!;
+        const loaded = loadWorkspaceFromPath(inputPath, { tableKind: inferredTableKind });
         const primaryTable = loaded.workspace.tables[0];
         if (!primaryTable) {
           throw new CliError(`Batch input "${inputPath}" contains no tables`, EXIT_ERROR);
         }
-        const templatePrimaryId = templateWs.tables[0]?.id;
+
+        // Map template tables to loaded input tables (primary table + any secondary matches by ID/name)
+        const tableIdMap = new Map<string, string>();
+        const colRemapByOldSourceId = new Map<string, Map<string, string>>();
+        const claimedInputIds = new Set<string>([primaryTable.id]);
+        tableIdMap.set(templatePrimaryTable.id, primaryTable.id);
+        colRemapByOldSourceId.set(
+          templatePrimaryTable.id,
+          buildColumnIdRemap(templatePrimaryTable, primaryTable),
+        );
+
+        for (const tplTbl of templateWs.tables) {
+          if (tplTbl.id === templatePrimaryTable.id) continue;
+          const matched =
+            loaded.workspace.tables.find((t) => !claimedInputIds.has(t.id) && t.id === tplTbl.id) ??
+            loaded.workspace.tables.find(
+              (t) => !claimedInputIds.has(t.id) && t.name === tplTbl.name,
+            );
+          if (matched) {
+            claimedInputIds.add(matched.id);
+            tableIdMap.set(tplTbl.id, matched.id);
+            colRemapByOldSourceId.set(tplTbl.id, buildColumnIdRemap(tplTbl, matched));
+          }
+        }
+
+        // Remap & prune transforms whose upstream source no longer exists
+        const keptTransforms: TransformNode[] = [];
+        const keptTransformIds = new Set<string>();
+        const remainingTransforms = [...templateWs.transforms];
+        let madeProgress = true;
+        while (madeProgress) {
+          madeProgress = false;
+          for (let ti = 0; ti < remainingTransforms.length; ti++) {
+            const tr = remainingTransforms[ti]!;
+            const sourceMapped = tableIdMap.has(tr.sourceId);
+            const sourceIsKeptTr = keptTransformIds.has(tr.sourceId);
+            if (!sourceMapped && !sourceIsKeptTr) continue;
+            const colMap = colRemapByOldSourceId.get(tr.sourceId) ?? new Map<string, string>();
+            const remappedSourceId = tableIdMap.get(tr.sourceId) ?? tr.sourceId;
+            keptTransforms.push({
+              ...tr,
+              sourceId: remappedSourceId,
+              steps: tr.steps.map((step) => remapTransformStepColumns(step, colMap)),
+            });
+            keptTransformIds.add(tr.id);
+            colRemapByOldSourceId.set(tr.id, colMap);
+            remainingTransforms.splice(ti, 1);
+            ti--;
+            madeProgress = true;
+          }
+        }
+
+        // Remap & prune analyses whose sourceId no longer exists
+        const keptAnalyses: AnalysisNode[] = [];
+        const keptAnalysisIds = new Set<string>();
+        for (const an of templateWs.analyses) {
+          if (!tableIdMap.has(an.sourceId) && !keptTransformIds.has(an.sourceId)) continue;
+          const colMap = colRemapByOldSourceId.get(an.sourceId) ?? new Map<string, string>();
+          const remappedSourceId = tableIdMap.get(an.sourceId) ?? an.sourceId;
+          keptAnalyses.push({
+            ...an,
+            sourceId: remappedSourceId,
+            spec: remapAnalysisSpecColumns(an.spec, colMap),
+          });
+          keptAnalysisIds.add(an.id);
+        }
+
+        // Remap & prune plots whose sourceId no longer exists
+        const keptPlots: PlotSpec[] = [];
+        const keptPlotIds = new Set<string>();
+        for (const pl of templateWs.plots) {
+          if (!tableIdMap.has(pl.sourceId) && !keptTransformIds.has(pl.sourceId)) continue;
+          const colMap = colRemapByOldSourceId.get(pl.sourceId) ?? new Map<string, string>();
+          const remappedSourceId = tableIdMap.get(pl.sourceId) ?? pl.sourceId;
+          keptPlots.push(
+            remapPlotColumns(
+              {
+                ...pl,
+                sourceId: remappedSourceId,
+                analysisIds: pl.analysisIds.filter((aid) => keptAnalysisIds.has(aid)),
+              },
+              colMap,
+            ),
+          );
+          keptPlotIds.add(pl.id);
+        }
+
+        // Prune dangling layout panels referencing dropped plots
+        const keptLayouts = templateWs.layouts
+          .map((lay) => ({
+            ...lay,
+            panels: lay.panels.filter((panel) => keptPlotIds.has(panel.plotId)),
+          }))
+          .filter((lay) => lay.panels.length > 0);
+
         const remappedWs: SigCurveWorkspace = {
           ...templateWs,
-          id: `batch-${path.basename(inputPath, path.extname(inputPath))}`,
+          id: `batch-${stem}`,
           name: `${templateWs.name} — ${path.basename(inputPath)}`,
           tables: loaded.workspace.tables,
-          transforms: templateWs.transforms.map((tr) => ({
-            ...tr,
-            sourceId: tr.sourceId === templatePrimaryId ? primaryTable.id : tr.sourceId,
-          })),
-          analyses: templateWs.analyses.map((an) => ({
-            ...an,
-            sourceId: an.sourceId === templatePrimaryId ? primaryTable.id : an.sourceId,
-          })),
-          plots: templateWs.plots.map((pl) => ({
-            ...pl,
-            sourceId: pl.sourceId === templatePrimaryId ? primaryTable.id : pl.sourceId,
-          })),
+          transforms: keptTransforms,
+          analyses: keptAnalyses,
+          plots: keptPlots,
+          layouts: keptLayouts,
+          computedSnapshot: undefined,
         };
         const evalRes = evaluateWorkspace(remappedWs);
         const evaluatedWs: SigCurveWorkspace = {
@@ -956,12 +2062,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           computedSnapshot: evalRes.snapshot,
         };
 
-        const stem = path.basename(inputPath, path.extname(inputPath));
         const wsOut = path.join(outDir, `${stem}.sigcurve.json`);
         saveWorkspaceToPath(evaluatedWs, wsOut, { format: 'sigcurve' });
 
         const figOut = path.join(outDir, `${stem}.${figFormat}`);
-        const rendered = renderFigureBytes(evaluatedWs, { format: figFormat, dpi });
+        const rendered = renderFigureBytes(evaluatedWs, {
+          plotId:
+            explicitBatchPlotId && keptPlotIds.has(explicitBatchPlotId)
+              ? explicitBatchPlotId
+              : undefined,
+          layoutId:
+            explicitBatchLayoutId && keptLayouts.some((l) => l.id === explicitBatchLayoutId)
+              ? explicitBatchLayoutId
+              : undefined,
+          format: figFormat,
+          dpi,
+        });
         writeFileAtomicSafe(figOut, rendered.bytes);
 
         items.push({
@@ -988,6 +2104,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         tableKind: flagStr(parsed.flags, 'table-kind') as TableKind | undefined,
         adapterId: flagStr(parsed.flags, 'instrument') as InstrumentId | undefined,
       });
+      const tableFlag = flagStr(parsed.flags, 'table');
+      const resolvedTableId = tableFlag
+        ? resolveTableRefOrThrow(loaded.workspace, tableFlag).id
+        : undefined;
       const absOut = path.resolve(outPath);
       const saved = saveWorkspaceToPath(loaded.workspace, absOut, {
         format: flagStr(parsed.flags, 'format') as
@@ -998,7 +2118,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           | 'csv'
           | 'tsv'
           | undefined,
-        tableId: flagStr(parsed.flags, 'table'),
+        tableId: resolvedTableId,
         stripComputedSnapshot: Boolean(parsed.flags['no-cache']),
       });
       const out = {
@@ -1027,13 +2147,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (lang !== 'r' && lang !== 'python' && lang !== 'py') {
         throw new CliError(`--lang must be "r" or "python", got "${lang}"`, EXIT_USAGE);
       }
+      const evalRes = evaluateWorkspace(workspace);
+      const evaluatedWs: SigCurveWorkspace = { ...workspace, computedSnapshot: evalRes.snapshot };
+      const tableFlag = flagStr(parsed.flags, 'table');
+      const analysisFlag = flagStr(parsed.flags, 'analysis');
+      const plotFlag = flagStr(parsed.flags, 'plot');
       const opts = {
-        tableId: flagStr(parsed.flags, 'table'),
-        analysisId: flagStr(parsed.flags, 'analysis'),
-        plotId: flagStr(parsed.flags, 'plot'),
+        tableId: tableFlag
+          ? resolveTableRefOrThrow(evaluatedWs, tableFlag, evalRes.resolvedTables).id
+          : undefined,
+        analysisId: analysisFlag
+          ? resolveAnalysisRefOrThrow(evaluatedWs, analysisFlag).id
+          : undefined,
+        plotId: plotFlag ? resolvePlotRefOrThrow(evaluatedWs, plotFlag).id : undefined,
       };
       const code =
-        lang === 'r' ? ejectToRScript(workspace, opts) : ejectToPythonScript(workspace, opts);
+        lang === 'r' ? ejectToRScript(evaluatedWs, opts) : ejectToPythonScript(evaluatedWs, opts);
       const outPath = flagStr(parsed.flags, 'out');
       if (outPath) {
         const absOut = path.resolve(outPath);
@@ -1050,11 +2179,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'bundle': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const bundle = exportReproducibleCodeBundle(workspace, {
-        tableId: flagStr(parsed.flags, 'table'),
-        analysisId: flagStr(parsed.flags, 'analysis'),
-        plotId: flagStr(parsed.flags, 'plot'),
-        layoutId: flagStr(parsed.flags, 'layout'),
+      const evalRes = evaluateWorkspace(workspace);
+      const evaluatedWs: SigCurveWorkspace = { ...workspace, computedSnapshot: evalRes.snapshot };
+      const tableFlag = flagStr(parsed.flags, 'table');
+      const analysisFlag = flagStr(parsed.flags, 'analysis');
+      const plotFlag = flagStr(parsed.flags, 'plot');
+      const layoutFlag = flagStr(parsed.flags, 'layout');
+      if (layoutFlag !== undefined) resolveLayoutRefOrThrow(evaluatedWs, layoutFlag);
+      const bundle = exportReproducibleCodeBundle(evaluatedWs, {
+        tableId: tableFlag
+          ? resolveTableRefOrThrow(evaluatedWs, tableFlag, evalRes.resolvedTables).id
+          : undefined,
+        analysisId: analysisFlag
+          ? resolveAnalysisRefOrThrow(evaluatedWs, analysisFlag).id
+          : undefined,
+        plotId: plotFlag ? resolvePlotRefOrThrow(evaluatedWs, plotFlag).id : undefined,
+        layoutId: layoutFlag,
         title: flagStr(parsed.flags, 'title'),
         author: flagStr(parsed.flags, 'author'),
         includeWorkspaceJson: !parsed.flags['no-workspace'],
@@ -1223,11 +2363,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     case 'ai-context': {
       const { workspace, sourceLabel } = loadInputWorkspace(parsed);
-      const pack = buildAiSubscriptionContextPack(workspace, {
+      const evalRes = evaluateWorkspace(workspace);
+      const evaluatedWs: SigCurveWorkspace = { ...workspace, computedSnapshot: evalRes.snapshot };
+      const tableFlag = flagStr(parsed.flags, 'table');
+      const plotFlag = flagStr(parsed.flags, 'plot');
+      const pack = buildAiSubscriptionContextPack(evaluatedWs, {
         userGoal: flagStr(parsed.flags, 'goal'),
         targetAssistant: flagStr(parsed.flags, 'assistant'),
-        tableId: flagStr(parsed.flags, 'table'),
-        plotId: flagStr(parsed.flags, 'plot'),
+        tableId: tableFlag
+          ? resolveTableRefOrThrow(evaluatedWs, tableFlag, evalRes.resolvedTables).id
+          : undefined,
+        plotId: plotFlag ? resolvePlotRefOrThrow(evaluatedWs, plotFlag).id : undefined,
       });
 
       const outPath = flagStr(parsed.flags, 'out');
@@ -1378,6 +2524,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const evalRes = evaluateWorkspace(workspace);
       const evaluatedWs: SigCurveWorkspace = { ...workspace, computedSnapshot: evalRes.snapshot };
+      const elnPlotFlag = flagStr(parsed.flags, 'plot');
+      const elnLayoutFlag = flagStr(parsed.flags, 'layout');
+      const elnTableFlag = flagStr(parsed.flags, 'table');
+      if (elnPlotFlag !== undefined) resolvePlotRefOrThrow(evaluatedWs, elnPlotFlag);
+      if (elnLayoutFlag !== undefined) resolveLayoutRefOrThrow(evaluatedWs, elnLayoutFlag);
+      if (elnTableFlag !== undefined) {
+        resolveTableRefOrThrow(evaluatedWs, elnTableFlag, evalRes.resolvedTables);
+      }
+      const elnDpi =
+        flagStr(parsed.flags, 'dpi') !== undefined ? parseDpiFlag(parsed.flags) : undefined;
       const methods = generateWorkspaceMethodsSection(
         evaluatedWs,
         evalRes.snapshot.results,
@@ -1389,13 +2545,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         title: flagStr(parsed.flags, 'title'),
         notes: flagStr(parsed.flags, 'notes'),
         author: flagStr(parsed.flags, 'author'),
-        plotId: flagStr(parsed.flags, 'plot'),
-        layoutId: flagStr(parsed.flags, 'layout'),
+        plotId: elnPlotFlag,
+        layoutId: elnLayoutFlag,
         methodsParagraph: methods.fullText,
         quartoEngine: flagStr(parsed.flags, 'engine') as 'r' | 'python' | 'both' | undefined,
         embedUrl: flagStr(parsed.flags, 'embed-url'),
         notionDatabaseId: flagStr(parsed.flags, 'database'),
-        pngDpi: flagNum(parsed.flags, 'dpi'),
+        pngDpi: elnDpi,
       };
 
       const pkg = exportElnPackage(evaluatedWs, inferredFormat as ElnFormat, elnOpts);
@@ -1599,7 +2755,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       if (action === 'publish-db') {
-        const databaseId = flagStr(parsed.flags, 'database');
+        const databaseId = flagStr(parsed.flags, 'database')?.trim();
         if (!databaseId) {
           throw new CliError(
             'Usage: sigcurve notion publish-db <file> --database <id> [--plots] [--dry-run] [--json]',
@@ -1665,9 +2821,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       // notion publish
-      const parentPageId = flagStr(parsed.flags, 'parent-page');
-      const databaseId = flagStr(parsed.flags, 'database');
-      const appendToPageId = flagStr(parsed.flags, 'append-page');
+      const parentPageId = flagStr(parsed.flags, 'parent-page')?.trim() || undefined;
+      const databaseId = flagStr(parsed.flags, 'database')?.trim() || undefined;
+      const appendToPageId = flagStr(parsed.flags, 'append-page')?.trim() || undefined;
+      const notionTargets = [parentPageId, databaseId, appendToPageId].filter(
+        (v): v is string => typeof v === 'string' && v.length > 0,
+      );
+      if (notionTargets.length !== 1) {
+        throw new CliError(
+          'Specify exactly one Notion target: --parent-page <id>, --database <id>, or --append-page <id>',
+          EXIT_USAGE,
+        );
+      }
       if (parsed.flags['dry-run']) {
         const md = exportNotionMarkdown(reportInput);
         emit(

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { buildLayoutScene, buildPlotScene } from '@sigcurve/stat-core';
 import { STUDIO_FIXTURES, STUDIO_FIXTURE_CATEGORIES } from '../store/fixtures';
 import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
-import { useStudio, type FontPreset } from '../store/workspaceStore';
+import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
+import { resolveStudioContextTargets, useStudio, type FontPreset } from '../store/workspaceStore';
 import { Icon, SigCurveLogoMark, type IconName } from './UI';
 
 export interface TopToolbarProps {
@@ -99,28 +99,42 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     '--seg-count': WORKFLOW_STEPS.length,
   } as CSSProperties;
 
+  const contextTargets = resolveStudioContextTargets({
+    workspace: s.workspace,
+    section: s.section,
+    activeId: s.activeId,
+    activeTable: s.activeTable,
+    activeTransform: s.activeTransform,
+    activeAnalysis: s.activeAnalysis,
+    activePlot: s.activePlot,
+    activeLayout: s.activeLayout,
+    splitView: s.splitView,
+    splitTable: s.splitTable,
+    splitPlot: s.splitPlot,
+  });
+
   const handleWorkflowStep = (step: WorkflowStepId) => {
     setOpenMenu(null);
     if (step === 'data') {
-      const tbl = s.activeTable ?? s.workspace.tables[0];
+      const tbl = contextTargets.table;
       if (tbl) s.setSelection('tables', tbl.id);
       else s.setActiveModal('new-table');
       return;
     }
     if (step === 'analyze') {
-      const an = s.activeAnalysis ?? s.workspace.analyses[0];
+      const an = contextTargets.analysis;
       if (an) s.setSelection('analyses', an.id);
       else s.setActiveModal('analyze');
       return;
     }
     if (step === 'plot') {
-      const plot = s.activePlot ?? s.workspace.plots[0];
+      const plot = contextTargets.plot;
       if (plot) s.setSelection('graphs', plot.id);
-      else if (s.workspace.tables[0]) s.addPlot(s.workspace.tables[0].id);
+      else if (contextTargets.table) s.addPlot(contextTargets.table.id);
       else s.setActiveModal('new-table');
       return;
     }
-    const layout = s.activeLayout ?? s.workspace.layouts[0];
+    const layout = contextTargets.layout;
     if (layout) s.setSelection('layouts', layout.id);
     else s.addLayout();
   };
@@ -139,23 +153,20 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
       return {
         label: s.activeLayout.name,
         build: () =>
-          buildLayoutScene(s.activeLayout!, {
-            ...s.workspace,
-            plots: s.workspace.plots.map((p) => ({ ...p, cvdSimulation: 'none' as const })),
-            computedSnapshot: s.snapshot,
+          buildResolvedLayoutScene(s.activeLayout!, s.workspace, s.snapshot, s.resolvedTables, {
+            mode: 'export',
           }),
       };
     }
-    const plot = s.activePlot ?? s.workspace.plots[0];
+    const plot = contextTargets.plot;
     if (plot) {
-      const table = s.resolvedTables[plot.sourceId] ?? s.workspace.tables[0];
-      if (table) {
-        const linked = plot.analysisIds
-          .map((id) => s.snapshot.results[id])
-          .filter((r): r is NonNullable<typeof r> => Boolean(r));
+      const scene = buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
+        mode: 'export',
+      });
+      if (scene) {
         return {
           label: plot.name,
-          build: () => buildPlotScene({ ...plot, cvdSimulation: 'none' }, table, linked),
+          build: () => scene,
         };
       }
     }
@@ -199,7 +210,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
   };
 
   const hasFigureTarget = Boolean(
-    (s.section === 'layouts' && s.activeLayout) || s.activePlot || s.workspace.plots[0],
+    (s.section === 'layouts' && s.activeLayout) || contextTargets.plot,
   );
 
   return (

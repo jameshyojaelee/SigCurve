@@ -1363,11 +1363,19 @@ export function getMethodSignatureForAnalysis(
 
     case 'reml_mixed': {
       const base = cloneSignature(ALGORITHM_REGISTRY.reml_mixed_effects);
+      const dfMethod =
+        (result?.kind === 'reml_mixed' ? result.dfMethod : undefined) ??
+        spec.dfMethod ??
+        'satterthwaite';
       if (spec.design === 'two_way_rm_both') {
         base.variant =
           'Doubly RM 2-way profiled REML (Subject + Subject×Row + Subject×Col) via block-diagonal Cholesky & multi-start bounded Nelder-Mead with subject-level bounded denominator df';
       } else {
-        base.variant = `Profiled REML random-intercept mixed model (${spec.design}) via Sherman-Morrison O(N) block algebra, exact analytical score-root polish, and Fai-Cornelius (1996) Satterthwaite denominator df`;
+        const dfDesc =
+          dfMethod === 'geisser_greenhouse'
+            ? 'Geisser-Greenhouse degrees of freedom'
+            : 'Fai-Cornelius (1996) Satterthwaite denominator df';
+        base.variant = `Profiled REML random-intercept mixed model (${spec.design}) via Sherman-Morrison O(N) block algebra, exact analytical score-root polish, and ${dfDesc}`;
       }
       const postHocMethod =
         (result?.kind === 'reml_mixed' ? result.postHoc?.method : undefined) ??
@@ -1432,16 +1440,21 @@ export function getMethodSignatureForAnalysis(
       const resS = result?.kind === 'survival' ? result : undefined;
       const compTest = resS?.comparisonTest ?? spec.comparisonTest ?? 'log_rank';
       const ciType = spec.ciType ?? 'log_log';
+      const effAlpha = resS?.alpha ?? spec.alpha ?? 0.05;
+      const ciPctNum = Math.round((1 - effAlpha) * 10000) / 100;
+      const ciPct = Number.isInteger(ciPctNum) ? String(ciPctNum) : Number(((1 - effAlpha) * 100).toPrecision(4)).toString();
       const singleArm = resS ? resS.curves.length < 2 : false;
       if (singleArm) {
         const km = cloneSignature(ALGORITHM_REGISTRY.kaplan_meier);
         if (ciType === 'asymptotic') {
           km.variant = km.variant.replace(
             'asymmetric log-log 95% confidence bands (default; optional linear Greenwood)',
-            'linear asymptotic Greenwood 95% confidence bands (ciType = "asymptotic")',
+            `linear asymptotic Greenwood ${ciPct}% confidence bands (ciType = "asymptotic")`,
           );
           km.rEquivalent =
             'survival::survfit(survival::Surv(time, status) ~ 1, conf.type = "plain")';
+        } else if (ciPct !== '95') {
+          km.variant = km.variant.replace('95% confidence bands', `${ciPct}% confidence bands`);
         }
         return km;
       }
@@ -1450,39 +1463,53 @@ export function getMethodSignatureForAnalysis(
           ? ALGORITHM_REGISTRY.gehan_breslow
           : ALGORITHM_REGISTRY.log_rank,
       );
-      base.variant = `Kaplan-Meier (Greenwood SE, ${ciType === 'log_log' ? 'asymmetric log-log' : 'linear Greenwood'} 95% CI, Brookmeyer-Crowley median CI) + ${base.variant}`;
+      const compDesc = (
+        compTest === 'log_rank_trend'
+          ? 'Log-rank test for trend (weighted linear scores across ordered arms, df = 1)'
+          : base.variant
+      ).replace(/95%/g, `${ciPct}%`);
+      base.variant = `Kaplan-Meier (Greenwood SE, ${ciType === 'log_log' ? 'asymmetric log-log' : 'linear Greenwood'} ${ciPct}% CI, Brookmeyer-Crowley median CI) + ${compDesc}`;
       return base;
     }
 
     case 'roc': {
       const base = cloneSignature(ALGORITHM_REGISTRY.roc_delong);
-      const seMethod =
-        (result?.kind === 'roc' ? result.seMethod : undefined) ?? spec.seMethod ?? 'delong';
+      const resR = result?.kind === 'roc' ? result : undefined;
+      const seMethod = resR?.seMethod ?? spec.seMethod ?? 'delong';
+      const effAlpha = resR?.alpha ?? spec.alpha ?? 0.05;
+      const ciPctNum = Math.round((1 - effAlpha) * 10000) / 100;
+      const ciPct = Number.isInteger(ciPctNum) ? String(ciPctNum) : Number(((1 - effAlpha) * 100).toPrecision(4)).toString();
       if (seMethod === 'hanley_mcneil') {
         base.displayName = 'ROC Curve Analysis (Hanley-McNeil SE)';
         base.variant =
-          'Exact trapezoidal AUC (= U/(mn)), Hanley & McNeil (1982) parametric SE, Wilson 95% CIs for sensitivity/specificity, Youden J cutoff, tie-corrected Mann-Whitney null p-value';
+          `Exact trapezoidal AUC (= U/(mn)), Hanley & McNeil (1982) parametric SE, Wilson ${ciPct}% CIs for sensitivity/specificity, Youden J cutoff, tie-corrected Mann-Whitney null p-value`;
         base.citation =
           'Hanley & McNeil (1982), Radiology 143(1):29-36; DeLong et al. (1988), Biometrics 44(3):837-845';
         base.prismParityStatus = 'exact';
         base.prismParityNote =
           'Hanley-McNeil SE matches classic GraphPad Prism ROC SE (with Wilson sensitivity/specificity CIs).';
+      } else if (ciPct !== '95') {
+        base.variant = base.variant.replace(/95%/g, `${ciPct}%`);
       }
       return base;
     }
 
     case 'correlation': {
       const base = cloneSignature(ALGORITHM_REGISTRY.pearson_spearman_kendall);
+      const resCorr = result?.kind === 'correlation' ? result : undefined;
+      const effAlpha = resCorr?.alpha ?? spec.alpha ?? 0.05;
+      const ciPctNum = Math.round((1 - effAlpha) * 10000) / 100;
+      const ciPct = Number.isInteger(ciPctNum) ? String(ciPctNum) : Number(((1 - effAlpha) * 100).toPrecision(4)).toString();
       const fdrSuffix = spec.fdrAdjust !== false ? ' with BH-FDR matrix q-values' : '';
       if (spec.method === 'pearson') {
         base.displayName = 'Pearson Product-Moment Correlation (r)';
-        base.variant = `Pearson r, exact Student-t p-value (df = n - 2), Fisher-z 95% CI${fdrSuffix}`;
+        base.variant = `Pearson r, exact Student-t p-value (df = n - 2), Fisher-z ${ciPct}% CI${fdrSuffix}`;
         base.rEquivalent = 'stats::cor.test(x, y, method = "pearson")';
         base.pythonEquivalent = 'scipy.stats.pearsonr(x, y)';
         base.prismParityStatus = 'exact';
       } else if (spec.method === 'spearman') {
         base.displayName = 'Spearman Rank Correlation (ρ)';
-        base.variant = `Spearman midrank ρ, Student-t p-value (df = n - 2), Bonett-Wright/Fieller CI${fdrSuffix}`;
+        base.variant = `Spearman midrank ρ, Student-t p-value (df = n - 2), Bonett-Wright/Fieller ${ciPct}% CI${fdrSuffix}`;
         base.rEquivalent = 'stats::cor.test(x, y, method = "spearman", exact = FALSE)';
         base.pythonEquivalent = 'scipy.stats.spearmanr(x, y)';
       } else {

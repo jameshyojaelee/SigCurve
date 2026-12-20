@@ -193,6 +193,11 @@ export function computeProfileLikelihoodCIs(
 ): ProfileLikelihoodCIResult {
   const eq = resolveEquation(equationOrId);
   const confidenceLevel = options.confidenceLevel ?? fit.confidenceLevel ?? 0.95;
+  if (!Number.isFinite(confidenceLevel) || confidenceLevel <= 0 || confidenceLevel >= 1) {
+    throw new RangeError(
+      `confidenceLevel must be a finite number in (0, 1) (got ${confidenceLevel})`,
+    );
+  }
   const alpha = 1 - confidenceLevel;
   const df = fit.df;
   const ssMin = fit.ssWeighted;

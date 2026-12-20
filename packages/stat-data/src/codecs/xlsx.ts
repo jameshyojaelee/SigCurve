@@ -191,31 +191,79 @@ function extractSharedStringText(si: XmlElement): string {
 }
 
 const MAX_WORKSHEET_XML_DEPTH = 128;
+const EXCEL_ERROR_TOKEN_RE =
+  /^#(?:DIV\/0!|N\/A|VALUE!|REF!|NAME\?|NUM!|NULL!|SPILL!|CALC!|FIELD!|CONNECT!|BLOCKED!|UNKNOWN!|GETTING_DATA)$/i;
 
-function resolveWorkbookSheetDefs(
+function getZipEntryCaseInsensitive(
   entries: Record<string, Uint8Array>,
-): Array<{ name: string; path: string }> {
-  // Parse workbook relationships (rId -> worksheet target path)
+  targetPath: string,
+): Uint8Array | undefined {
+  if (entries[targetPath]) return entries[targetPath];
+  const lower = targetPath.toLowerCase();
+  for (const [k, v] of Object.entries(entries)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+function parseWorkbookRelationships(entries: Record<string, Uint8Array>): {
+  relMap: Map<string, string>;
+  sharedStringsPath?: string;
+} {
   const relMap = new Map<string, string>();
-  if (entries['xl/_rels/workbook.xml.rels']) {
-    const relRoot = parseXml(strFromU8(entries['xl/_rels/workbook.xml.rels']));
+  let sharedStringsPath: string | undefined;
+  const relBytes = getZipEntryCaseInsensitive(entries, 'xl/_rels/workbook.xml.rels');
+  if (relBytes) {
+    const relRoot = parseXml(strFromU8(relBytes));
     for (const rel of findChildren(relRoot, 'Relationship')) {
-      if (rel.attrs.Id && rel.attrs.Target) {
-        relMap.set(rel.attrs.Id, normalizeZipPath('xl', rel.attrs.Target));
+      const id = rel.attrs.Id;
+      const target = rel.attrs.Target;
+      const type = (rel.attrs.Type ?? '').toLowerCase();
+      if (target) {
+        const resolved = normalizeZipPath('xl', target);
+        if (id) {
+          relMap.set(id, resolved);
+        }
+        if (type.endsWith('/sharedstrings') || type.includes('sharedstrings')) {
+          sharedStringsPath = resolved;
+        }
       }
     }
   }
+  return { relMap, sharedStringsPath };
+}
+
+function resolveWorkbookSheetDefs(
+  entries: Record<string, Uint8Array>,
+  preParsedRelMap?: Map<string, string>,
+): Array<{ name: string; path: string }> {
+  // Parse workbook relationships (rId -> worksheet target path)
+  const relMap = preParsedRelMap ?? parseWorkbookRelationships(entries).relMap;
 
   // Parse workbook.xml for sheet names & order
   const sheetDefs: Array<{ name: string; path: string }> = [];
-  if (entries['xl/workbook.xml']) {
-    const wbRoot = parseXml(strFromU8(entries['xl/workbook.xml']));
+  const wbBytes = getZipEntryCaseInsensitive(entries, 'xl/workbook.xml');
+  if (wbBytes) {
+    const wbRoot = parseXml(strFromU8(wbBytes));
     const sheetsEl = findChild(wbRoot, 'sheets');
     if (sheetsEl) {
       let idx = 1;
       for (const sh of findChildren(sheetsEl, 'sheet')) {
         const name = sh.attrs.name || `Sheet${idx}`;
-        const rId = sh.attrs['r:id'] ?? sh.attrs.id ?? '';
+        // Match r:id, id, or any XML-namespace-prefixed *:id attribute (e.g., ns1:id)
+        let rId = sh.attrs['r:id'] ?? sh.attrs.id ?? '';
+        if (!rId || !relMap.has(rId)) {
+          for (const [attrKey, attrVal] of Object.entries(sh.attrs)) {
+            if ((attrKey === 'id' || attrKey.endsWith(':id')) && relMap.has(attrVal)) {
+              rId = attrVal;
+              break;
+            }
+          }
+          if (!rId) {
+            rId =
+              Object.entries(sh.attrs).find(([attrKey]) => attrKey.endsWith(':id'))?.[1] ?? '';
+          }
+        }
         const target = relMap.get(rId) ?? `xl/worksheets/sheet${idx}.xml`;
         sheetDefs.push({ name, path: target });
         idx++;
@@ -330,7 +378,12 @@ function parseWorksheetSheetData(
       return hasValueTag ? cellValueBuf : '';
     }
     if (cellType === 'b') {
-      return hasValueTag ? cellValueBuf.trim() === '1' : false;
+      if (!hasValueTag) return null;
+      const norm = cellValueBuf.trim().toLowerCase();
+      if (norm === '') return null;
+      if (norm === '1' || norm === 'true') return true;
+      if (norm === '0' || norm === 'false') return false;
+      return null;
     }
     const raw = hasValueTag ? cellValueBuf.trim() : '';
     if (raw === '') return null;
@@ -566,18 +619,22 @@ export function readXlsxWorkbook(
 ): XlsxWorkbook {
   const entries = safeUnzipXlsx(bytes, options.maxUncompressedBytes);
 
-  // 1. Resolve sheet names & paths first so we can skip parsing sharedStrings if 0 sheets match
-  const sheetDefs = resolveWorkbookSheetDefs(entries);
+  // 1. Parse workbook relationships & resolve sheet names/paths first so we can skip sharedStrings if 0 sheets match
+  const { relMap, sharedStringsPath } = parseWorkbookRelationships(entries);
+  const sheetDefs = resolveWorkbookSheetDefs(entries, relMap);
   const selectedDefs = sheetDefs.filter((def, idx) => !shouldSkipSheet(def.name, idx, options));
 
   if (selectedDefs.length === 0) {
     return { sheets: [] };
   }
 
-  // 2. Parse optional sharedStrings.xml
+  // 2. Parse optional sharedStrings.xml using relationship target (with case-insensitive fallback)
   const sharedStrings: string[] = [];
-  if (entries['xl/sharedStrings.xml']) {
-    const sstRoot = parseXml(strFromU8(entries['xl/sharedStrings.xml']));
+  const sstBytes =
+    (sharedStringsPath ? getZipEntryCaseInsensitive(entries, sharedStringsPath) : undefined) ??
+    getZipEntryCaseInsensitive(entries, 'xl/sharedStrings.xml');
+  if (sstBytes) {
+    const sstRoot = parseXml(strFromU8(sstBytes));
     for (const si of findChildren(sstRoot, 'si')) {
       sharedStrings.push(extractSharedStringText(si));
     }
@@ -586,7 +643,7 @@ export function readXlsxWorkbook(
   // 3. Stream-parse each selected worksheet `<sheetData>` cleanly without building huge DOM trees
   const sheets: XlsxSheet[] = [];
   for (const def of selectedDefs) {
-    const rawSheet = entries[def.path];
+    const rawSheet = getZipEntryCaseInsensitive(entries, def.path);
     if (!rawSheet) continue;
     const rows = parseWorksheetSheetData(
       strFromU8(rawSheet),
@@ -901,42 +958,82 @@ export function importXlsxToWorkspace(
   for (let si = 0; si < wb.sheets.length; si++) {
     const sheet = wb.sheets[si];
     if (sheet.rows.length === 0) continue;
-    const headerRow = sheet.rows[0].map((v, i) => (v !== null && String(v).trim() !== '' ? String(v) : `Col ${i + 1}`));
-    const dataRows = sheet.rows.slice(1);
-    const nCols = headerRow.length;
 
-    // Inspect each column to see if numeric or string/gene IDs
-    const colIsNumeric = Array.from({ length: nCols }, (_, c) => {
+    // Skip leading empty rows before locating the header row
+    const firstNonEmptyRowIdx = sheet.rows.findIndex((row) =>
+      row.some((v) => v !== null && v !== undefined && String(v).trim() !== ''),
+    );
+    if (firstNonEmptyRowIdx === -1) continue;
+
+    const rawHeaderRow = sheet.rows[firstNonEmptyRowIdx];
+    const dataRows = sheet.rows.slice(firstNonEmptyRowIdx + 1);
+    const totalCols = Math.max(rawHeaderRow.length, ...dataRows.map((r) => r.length));
+
+    // Ignore completely blank spacer columns (empty header AND all-empty data)
+    const activeColIndices: number[] = [];
+    for (let c = 0; c < totalCols; c++) {
+      const hdr = rawHeaderRow[c];
+      const hasHeader = hdr !== null && hdr !== undefined && String(hdr).trim() !== '';
+      const hasData = dataRows.some((r) => {
+        const v = r[c];
+        return v !== null && v !== undefined && String(v).trim() !== '';
+      });
+      if (hasHeader || hasData) {
+        activeColIndices.push(c);
+      }
+    }
+    if (activeColIndices.length === 0) continue;
+
+    const headerRow = activeColIndices.map((c, idx) => {
+      const v = rawHeaderRow[c];
+      return v !== null && v !== undefined && String(v).trim() !== '' ? String(v) : `Col ${idx + 1}`;
+    });
+    const nCols = activeColIndices.length;
+
+    // Inspect each column to see if numeric or string/gene IDs, ignoring blank columns & Excel error tokens
+    const colStats = activeColIndices.map((c) => {
       let numCount = 0;
-      let nonEmpty = 0;
+      let nonEmptyNonError = 0;
       for (const r of dataRows) {
         const v = r[c];
         if (v === null || v === undefined || v === '') continue;
-        nonEmpty++;
+        if (typeof v === 'string' && EXCEL_ERROR_TOKEN_RE.test(v.trim())) continue;
+        nonEmptyNonError++;
         if (typeof v === 'number' && Number.isFinite(v)) numCount++;
       }
-      return nonEmpty > 0 && numCount === nonEmpty;
+      return { numCount, nonEmptyNonError };
     });
 
-    const hasStringDataCol = colIsNumeric.some((isNum) => !isNum);
+    const colIsNumeric = colStats.map(
+      ({ numCount, nonEmptyNonError }) => nonEmptyNonError === 0 || numCount === nonEmptyNonError,
+    );
+    const hasStringDataCol = colStats.some(
+      ({ numCount, nonEmptyNonError }) => nonEmptyNonError > 0 && numCount < nonEmptyNonError,
+    );
     const targetKind: TableKind =
       options.tableKind ?? (hasStringDataCol ? 'multiple_variables' : 'column');
 
     if (targetKind === 'xy' && nCols >= 2) {
+      const xCol = activeColIndices[0];
       const xy: XYTable = {
         id: `xlsx-tbl-${si + 1}`,
         name: sheet.name,
         kind: 'xy',
         xTitle: headerRow[0],
         xFormat: 'numbers',
-        xValues: dataRows.map((r) => (typeof r[0] === 'number' ? r[0] : null)),
+        xValues: dataRows.map((r) => (typeof r[xCol] === 'number' && Number.isFinite(r[xCol]) ? (r[xCol] as number) : null)),
         subcolumnFormat: 'replicates',
         subcolumnCount: 1,
-        series: headerRow.slice(1).map((h, idx) => ({
-          id: `ser-${idx}`,
-          name: h,
-          subcolumns: [dataRows.map((r) => (typeof r[idx + 1] === 'number' ? (r[idx + 1] as number) : null))],
-        })),
+        series: headerRow.slice(1).map((h, idx) => {
+          const c = activeColIndices[idx + 1];
+          return {
+            id: `ser-${idx}`,
+            name: h,
+            subcolumns: [
+              dataRows.map((r) => (typeof r[c] === 'number' && Number.isFinite(r[c]) ? (r[c] as number) : null)),
+            ],
+          };
+        }),
         exclusions: [],
       };
       ws.tables.push(xy);
@@ -945,17 +1042,22 @@ export function importXlsxToWorkspace(
         id: `xlsx-tbl-${si + 1}`,
         name: sheet.name,
         kind: 'multiple_variables',
-        columns: headerRow.map((h, c) => ({
-          id: `var-${c}`,
-          name: h,
-          kind: colIsNumeric[c] ? 'numeric' : 'categorical',
-          values: dataRows.map((r) => {
-            const v = r[c];
-            if (v === null || v === undefined) return null;
-            if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-            return v;
-          }),
-        })),
+        columns: headerRow.map((h, idx) => {
+          const c = activeColIndices[idx];
+          const isNum = colIsNumeric[idx];
+          return {
+            id: `var-${idx}`,
+            name: h,
+            kind: isNum ? 'numeric' : 'categorical',
+            values: dataRows.map((r) => {
+              const v = r[c];
+              if (v === null || v === undefined) return null;
+              if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+              if (isNum && typeof v === 'string' && EXCEL_ERROR_TOKEN_RE.test(v.trim())) return null;
+              return v;
+            }),
+          };
+        }),
         exclusions: [],
       };
       ws.tables.push(mv);
@@ -964,11 +1066,16 @@ export function importXlsxToWorkspace(
         id: `xlsx-tbl-${si + 1}`,
         name: sheet.name,
         kind: 'column',
-        columns: headerRow.map((h, c) => ({
-          id: `col-${c}`,
-          name: h,
-          values: dataRows.map((r) => (typeof r[c] === 'number' ? (r[c] as number) : null)),
-        })),
+        columns: headerRow.map((h, idx) => {
+          const c = activeColIndices[idx];
+          return {
+            id: `col-${idx}`,
+            name: h,
+            values: dataRows.map((r) =>
+              typeof r[c] === 'number' && Number.isFinite(r[c]) ? (r[c] as number) : null,
+            ),
+          };
+        }),
         exclusions: [],
       };
       ws.tables.push(colTable);

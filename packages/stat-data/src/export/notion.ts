@@ -28,17 +28,20 @@ import {
   countActiveExclusions,
   getEffectiveCellValue,
   safeParseWorkspace,
+  type AnalysisNode,
   type AnalysisResult,
   type ColumnTable,
   type DataTable,
   type GuardrailDiagnostic,
   type MultiVarColumn,
   type MultipleVariablesTable,
+  type PlotSpec,
   type SigCurveWorkspace,
   type XYTable,
 } from '@sigcurve/stat-core/schema';
 import { ejectToRScript } from './eject-r.js';
 import { ejectToPythonScript } from './eject-python.js';
+import { resolveScriptSource } from './script-source.js';
 
 export const NOTION_API_VERSION = '2022-06-28';
 export const MAX_NOTION_EMBED_PAYLOAD_BYTES = 32 * 1024; // 32 KB safe URL cap
@@ -56,6 +59,9 @@ export interface NotionReportInput {
   methodsParagraph?: string;
   embedUrl?: string;
   createdAt?: string;
+  plotId?: string;
+  tableId?: string;
+  analysisId?: string;
 }
 
 export interface NotionBlock {
@@ -118,6 +124,16 @@ export interface WorkspaceExperimentSummary {
   diagnostics: readonly GuardrailDiagnostic[];
   evaluatedWorkspace: SigCurveWorkspace;
   resolvedTables: Record<string, DataTable>;
+  /** Resolved target table (including TransformNode derived tables) when scoped or available. */
+  selectedTable?: DataTable;
+  /** Resolved target plot when scoped or available. */
+  selectedPlot?: PlotSpec;
+  /** Resolved primary analysis when scoped or available. */
+  selectedAnalysis?: AnalysisNode;
+  /** Scoped table list (single target table when explicitly scoped, otherwise all workspace tables). */
+  scopedTables?: readonly DataTable[];
+  /** Scoped analysis IDs (target-linked analyses when explicitly scoped, otherwise all enabled analyses). */
+  scopedAnalysisIds?: readonly string[];
 }
 
 export interface NotionDatabaseRowOptions {
@@ -129,6 +145,9 @@ export interface NotionDatabaseRowOptions {
   embedUrl?: string;
   createdAt?: string;
   software?: string;
+  plotId?: string;
+  tableId?: string;
+  analysisId?: string;
   /** Override the Notion database title column name. Default: `'Name'`. */
   titlePropertyName?: string;
   /** Include collapsible R & Python reproducible code toggle blocks. Default: `true`. */
@@ -804,16 +823,24 @@ function summarizeAnalysisRows(workspace: SigCurveWorkspace): WorkspaceAnalysisS
       case 'nonlinear_regression': {
         const f0 = res.fits[0];
         const paramsStr = f0
-          ? f0.parameters.map((p) => `${p.name}=${p.value.toPrecision(4)}`).join(', ')
+          ? f0.parameters
+              .map((p) => `${p.name}=${Number.isFinite(p.value) ? p.value.toPrecision(4) : '—'}`)
+              .join(', ')
           : '';
         const pVal =
           res.modelComparison?.pValue ??
           (f0?.runsTest && Number.isFinite(f0.runsTest.pValue) ? f0.runsTest.pValue : null);
+        const r2Part = f0 && Number.isFinite(f0.rSquared) ? `R² = ${f0.rSquared.toFixed(4)}` : '';
+        const headline = f0
+          ? r2Part
+            ? `${r2Part} (${paramsStr})`
+            : paramsStr || res.equationName
+          : res.equationName;
         rows.push({
           analysisId: an.id,
           analysis: an.name,
           kind: res.equationName,
-          headline: f0 ? `R² = ${f0.rSquared.toFixed(4)} (${paramsStr})` : res.equationName,
+          headline,
           pValue: pVal !== undefined && pVal !== null && Number.isFinite(pVal) ? pVal : null,
           latex: res.equationFormula,
         });
@@ -949,6 +976,9 @@ export function extractWorkspaceExperimentSummary(
     methodsParagraph?: string;
     createdAt?: string;
     software?: string;
+    plotId?: string;
+    tableId?: string;
+    analysisId?: string;
   } = {},
 ): WorkspaceExperimentSummary {
   let evaluatedWorkspace = workspace;
@@ -957,23 +987,82 @@ export function extractWorkspaceExperimentSummary(
     resolvedTables[t.id] = t;
   }
 
-  if (workspace.computedSnapshot) {
-    for (const [id, tbl] of Object.entries(workspace.computedSnapshot.derivedTables ?? {})) {
-      resolvedTables[id] = tbl;
-    }
-  } else if (workspace.analyses.length > 0 || workspace.transforms.length > 0) {
+  // Always re-evaluate fresh rather than trusting a potentially stale computedSnapshot
+  if (workspace.analyses.length > 0 || workspace.transforms.length > 0) {
     try {
-      const evaluated = evaluateWorkspace(workspace, { generateMethods: true });
+      const freshInput: SigCurveWorkspace = { ...workspace, computedSnapshot: undefined };
+      const evaluated = evaluateWorkspace(freshInput, { generateMethods: true });
       evaluatedWorkspace = { ...workspace, computedSnapshot: evaluated.snapshot };
       resolvedTables = { ...evaluated.resolvedTables };
     } catch {
-      // Keep original workspace if evaluation encounters incomplete data
+      if (workspace.computedSnapshot) {
+        for (const [id, tbl] of Object.entries(workspace.computedSnapshot.derivedTables ?? {})) {
+          resolvedTables[id] = tbl;
+        }
+      }
+    }
+  } else if (workspace.computedSnapshot) {
+    for (const [id, tbl] of Object.entries(workspace.computedSnapshot.derivedTables ?? {})) {
+      resolvedTables[id] = tbl;
     }
   }
 
   const snapshot = evaluatedWorkspace.computedSnapshot;
-  const analysisRows = summarizeAnalysisRows(evaluatedWorkspace);
-  const primaryAn = evaluatedWorkspace.analyses.find((a) => a.enabled) ?? evaluatedWorkspace.analyses[0];
+  const hasExplicitSelection = Boolean(options.plotId || options.tableId || options.analysisId);
+  let selectedTable: DataTable | undefined;
+  let selectedPlot: PlotSpec | undefined;
+  let selectedAnalysis: AnalysisNode | undefined;
+  let scopedWorkspace: SigCurveWorkspace = evaluatedWorkspace;
+
+  if (hasExplicitSelection) {
+    const derivedOnly = Object.values(resolvedTables).filter(
+      (rt) => !evaluatedWorkspace.tables.some((raw) => raw.id === rt.id),
+    );
+    const lookupWs: SigCurveWorkspace =
+      derivedOnly.length > 0
+        ? { ...evaluatedWorkspace, tables: [...evaluatedWorkspace.tables, ...derivedOnly] }
+        : evaluatedWorkspace;
+    const sel = resolveScriptSource(lookupWs, {
+      plotId: options.plotId,
+      tableId: options.tableId,
+      analysisId: options.analysisId,
+    });
+    selectedTable = sel.table;
+    selectedPlot = sel.plot;
+    selectedAnalysis = sel.analysis;
+
+    const scopedAnalyses = options.analysisId
+      ? (sel.analysis ? [sel.analysis] : [])
+      : sel.relevantAnalyses;
+    scopedWorkspace = {
+      ...evaluatedWorkspace,
+      tables: [sel.table],
+      plots: sel.plot ? [sel.plot] : [],
+      analyses: scopedAnalyses,
+    };
+  } else if (evaluatedWorkspace.tables.length > 0) {
+    try {
+      const derivedOnly = Object.values(resolvedTables).filter(
+        (rt) => !evaluatedWorkspace.tables.some((raw) => raw.id === rt.id),
+      );
+      const lookupWs: SigCurveWorkspace =
+        derivedOnly.length > 0
+          ? { ...evaluatedWorkspace, tables: [...evaluatedWorkspace.tables, ...derivedOnly] }
+          : evaluatedWorkspace;
+      const sel = resolveScriptSource(lookupWs, {});
+      selectedTable = sel.table;
+      selectedPlot = sel.plot;
+      selectedAnalysis = sel.analysis;
+    } catch {
+      selectedTable = evaluatedWorkspace.tables[0];
+      selectedPlot = evaluatedWorkspace.plots[0];
+    }
+  }
+
+  const analysisRows = summarizeAnalysisRows(scopedWorkspace);
+  const primaryAn = hasExplicitSelection
+    ? selectedAnalysis
+    : (scopedWorkspace.analyses.find((a) => a.enabled) ?? scopedWorkspace.analyses[0]);
   const primaryRes = primaryAn ? snapshot?.results[primaryAn.id] : undefined;
   const primaryRow =
     (primaryAn ? analysisRows.find((r) => r.analysisId === primaryAn.id) : undefined) ??
@@ -984,16 +1073,27 @@ export function extractWorkspaceExperimentSummary(
     analysisRows.find((r) => r.pValue !== null)?.pValue ??
     null;
 
-  const assayType = inferAssayType(evaluatedWorkspace, primaryRes);
-  const sampleSize = evaluatedWorkspace.tables.reduce(
+  const assayType = inferAssayType(scopedWorkspace, primaryRes);
+  const scopedTables = hasExplicitSelection && selectedTable ? [selectedTable] : evaluatedWorkspace.tables;
+  const sampleSize = scopedTables.reduce(
     (sum, t) => sum + countEffectiveTableSampleSize(t),
     0,
   );
-  const activeExclusions = evaluatedWorkspace.tables.reduce(
+  const activeExclusions = scopedTables.reduce(
     (acc, t) => acc + countActiveExclusions(t),
     0,
   );
-  const diagnostics: readonly GuardrailDiagnostic[] = snapshot?.diagnostics ?? [];
+  const allDiagnostics: readonly GuardrailDiagnostic[] = snapshot?.diagnostics ?? [];
+  const allowedNodeIds = hasExplicitSelection
+    ? new Set<string>([
+        ...(selectedTable ? [selectedTable.id] : []),
+        ...(selectedPlot ? [selectedPlot.id, selectedPlot.sourceId] : []),
+        ...scopedWorkspace.analyses.map((a) => a.id),
+      ])
+    : null;
+  const diagnostics: readonly GuardrailDiagnostic[] = allowedNodeIds
+    ? allDiagnostics.filter((d) => d.targetType === 'workspace' || allowedNodeIds.has(d.targetId))
+    : allDiagnostics;
   const criticalCount = diagnostics.filter((d) => d.severity === 'critical').length;
   const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
 
@@ -1017,13 +1117,13 @@ export function extractWorkspaceExperimentSummary(
   );
 
   let methodsParagraph = options.methodsParagraph?.trim() ?? '';
-  if (!methodsParagraph && snapshot?.methodsParagraphs) {
+  if (!methodsParagraph && !hasExplicitSelection && snapshot?.methodsParagraphs) {
     methodsParagraph = Object.values(snapshot.methodsParagraphs).filter(Boolean).join('\n\n').trim();
   }
   if (!methodsParagraph) {
     try {
       methodsParagraph = generateWorkspaceMethodsSection(
-        evaluatedWorkspace,
+        scopedWorkspace,
         snapshot?.results ?? {},
         resolvedTables,
       ).fullText.trim();
@@ -1037,7 +1137,7 @@ export function extractWorkspaceExperimentSummary(
     assayType,
     headlineMetric:
       primaryRow?.headline ??
-      `${evaluatedWorkspace.tables.length} table(s), n = ${sampleSize}`,
+      `${scopedTables.length} table(s), n = ${sampleSize}`,
     primaryPValue,
     sampleSize,
     activeExclusions,
@@ -1053,6 +1153,11 @@ export function extractWorkspaceExperimentSummary(
     diagnostics,
     evaluatedWorkspace,
     resolvedTables,
+    selectedTable,
+    selectedPlot,
+    selectedAnalysis,
+    scopedTables,
+    scopedAnalysisIds: scopedWorkspace.analyses.map((a) => a.id),
   };
 }
 
@@ -1090,16 +1195,27 @@ function escapeMarkdownLinkTarget(url: string): string {
  * Export a Notion-pasteable Markdown + LaTeX Electronic Lab Notebook report.
  */
 export function exportNotionMarkdown(input: NotionReportInput): string {
-  const ws = input.workspace;
-  const title = input.title ?? ws.name;
-  const dateIso = (input.createdAt ?? ws.updatedAt ?? new Date().toISOString()).slice(0, 10);
-  const totalExclusions = ws.tables.reduce((acc, t) => acc + countActiveExclusions(t), 0);
-  const diagnostics: readonly GuardrailDiagnostic[] = ws.computedSnapshot?.diagnostics ?? [];
+  const summary = extractWorkspaceExperimentSummary(input.workspace, {
+    title: input.title,
+    methodsParagraph: input.methodsParagraph,
+    createdAt: input.createdAt,
+    plotId: input.plotId,
+    tableId: input.tableId,
+    analysisId: input.analysisId,
+  });
+  const ws = summary.evaluatedWorkspace;
+  const scopedTables = summary.scopedTables ?? ws.tables;
+  const title = summary.title;
+  const dateIso = summary.dateIso;
+  const totalExclusions = scopedTables.reduce((acc, t) => acc + countActiveExclusions(t), 0);
+  const diagnostics: readonly GuardrailDiagnostic[] = summary.diagnostics;
+  const scopedPlotCount =
+    input.plotId || input.tableId || input.analysisId ? (summary.selectedPlot ? 1 : 0) : ws.plots.length;
 
   const lines: string[] = [
     `# ${title}`,
     '',
-    `> **SigCurve Biostatistics Report** · ${dateIso} · ${ws.tables.length} table(s) · ${ws.analyses.length} analysis node(s) · ${ws.plots.length} figure(s) · ${totalExclusions} active exclusion(s)`,
+    `> **SigCurve Biostatistics Report** · ${dateIso} · ${scopedTables.length} table(s) · ${summary.analysisRows.length} analysis node(s) · ${scopedPlotCount} figure(s) · ${totalExclusions} active exclusion(s)`,
     '',
   ];
 
@@ -1113,11 +1229,11 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     '| Table | Archetype | Active Exclusions |',
     '| :--- | :--- | ---: |',
   );
-  for (const t of ws.tables) {
+  for (const t of scopedTables) {
     lines.push(`| ${escapeNotionMdCell(t.name)} | \`${t.kind}\` | ${countActiveExclusions(t)} |`);
   }
 
-  const analysisRows = summarizeAnalysisRows(ws);
+  const analysisRows = summary.analysisRows;
   if (analysisRows.length > 0) {
     lines.push(
       '',
@@ -1141,7 +1257,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
   }
 
   // Non-destructive exclusion audit table
-  const exEntries = ws.tables.flatMap((t) =>
+  const exEntries = scopedTables.flatMap((t) =>
     t.exclusions.filter((e) => e.active).map((e) => ({ table: t.name, ex: e })),
   );
   if (exEntries.length > 0) {
@@ -1167,9 +1283,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     lines.push('');
   }
 
-  const methods =
-    input.methodsParagraph ??
-    Object.values(ws.computedSnapshot?.methodsParagraphs ?? {}).join('\n\n');
+  const methods = summary.methodsParagraph;
   if (methods) {
     lines.push('## Methods Paragraph', '', methods, '');
   }
@@ -1478,8 +1592,16 @@ export function buildNotionDatabaseRowPayload(
     methodsParagraph: options.methodsParagraph,
     createdAt: options.createdAt,
     software: options.software,
+    plotId: options.plotId,
+    tableId: options.tableId,
+    analysisId: options.analysisId,
   });
   const evalWs = summary.evaluatedWorkspace;
+  const scopedTables = summary.scopedTables ?? evalWs.tables;
+  const isScoped = Boolean(options.plotId || options.tableId || options.analysisId);
+  const scopedPlots = isScoped
+    ? (summary.selectedPlot ? [summary.selectedPlot] : [])
+    : evalWs.plots;
   const titlePropName = options.titlePropertyName?.trim() || 'Name';
 
   const propertiesPreview: NotionDatabaseRowPropertiesPreview = {
@@ -1539,8 +1661,8 @@ export function buildNotionDatabaseRowPayload(
         blocks.push(makeImageBlock(img));
       }
     }
-  } else if (options.includeImagePlaceholders !== false && evalWs.plots.length > 0) {
-    for (const plot of evalWs.plots.slice(0, 4)) {
+  } else if (options.includeImagePlaceholders !== false && scopedPlots.length > 0) {
+    for (const plot of scopedPlots.slice(0, 4)) {
       const filename = `${slugifyId(plot.name, plot.id)}.png`;
       const caption = `${plot.title ?? plot.name} (${plot.widthMm}×${plot.heightMm} mm)`;
       imagePlaceholders.push({ plotId: plot.id, filename, caption });
@@ -1554,12 +1676,12 @@ export function buildNotionDatabaseRowPayload(
   }
 
   // 3. Data Tables & Statistical Results tables
-  if (evalWs.tables.length > 0) {
+  if (scopedTables.length > 0) {
     blocks.push(
       makeHeading(2, 'Data Tables'),
       makeTableBlock(
         ['Table', 'Archetype', 'Sample Size (n)', 'Active Exclusions'],
-        evalWs.tables.map((t) => [
+        scopedTables.map((t) => [
           t.name,
           t.kind,
           String(countEffectiveTableSampleSize(t)),
@@ -1588,7 +1710,7 @@ export function buildNotionDatabaseRowPayload(
   }
 
   // Non-destructive exclusion audit table
-  const exEntries = evalWs.tables.flatMap((t) =>
+  const exEntries = scopedTables.flatMap((t) =>
     t.exclusions.filter((e) => e.active).map((e) => ({ table: t.name, ex: e })),
   );
   if (exEntries.length > 0) {
@@ -1625,8 +1747,13 @@ export function buildNotionDatabaseRowPayload(
   // 5. Collapsible R & Python reproducible code toggle blocks
   if (options.includeCodeToggles !== false && evalWs.tables.length > 0) {
     const codeToggles: NotionBlock[] = [];
+    const scriptOpts = {
+      plotId: options.plotId,
+      tableId: options.tableId,
+      analysisId: options.analysisId,
+    };
     try {
-      const rCode = ejectToRScript(evalWs);
+      const rCode = ejectToRScript(evalWs, scriptOpts);
       codeToggles.push(
         makeToggleBlock('Reproducible R Script (ggplot2 + ggprism)', [makeCodeBlock(rCode, 'r')]),
       );
@@ -1634,7 +1761,7 @@ export function buildNotionDatabaseRowPayload(
       // Skip if workspace table cannot be ejected
     }
     try {
-      const pyCode = ejectToPythonScript(evalWs);
+      const pyCode = ejectToPythonScript(evalWs, scriptOpts);
       codeToggles.push(
         makeToggleBlock('Reproducible Python Script (scipy + matplotlib)', [
           makeCodeBlock(pyCode, 'python'),

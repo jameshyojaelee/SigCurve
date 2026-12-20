@@ -13,7 +13,9 @@
 import { evaluateAst, parseExpression } from '../nlreg/custom-ast.js';
 import {
   getEffectiveCellValue,
+  getSummarySubcolumnLayout,
   isCellExcluded,
+  isSummarySubcolumnFormat,
   type BaselineSubtractTransformStep,
   type CellExclusion,
   type CellValue,
@@ -63,13 +65,6 @@ function getEffectiveNumericAt(
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-function isSummarySubcolumnFormat(table: DataTable): boolean {
-  return (
-    (table.kind === 'xy' || table.kind === 'grouped') &&
-    table.subcolumnFormat !== 'replicates'
-  );
-}
-
 function isNestedCellExcluded(
   table: Pick<DataTable, 'exclusions'>,
   groupId: string,
@@ -81,6 +76,18 @@ function isNestedCellExcluded(
     isCellExcluded(table, { columnId: groupId, subcolumnIndex, rowIndex }) ||
     isCellExcluded(table, { columnId: replicateId, subcolumnIndex: 0, rowIndex })
   );
+}
+
+function isSummaryRowActive(
+  table: XYTable | GroupedTable,
+  columnId: string,
+  subcolumnsLength: number,
+  rowIndex: number,
+): boolean {
+  const layout = getSummarySubcolumnLayout(table.subcolumnFormat, subcolumnsLength);
+  if (subcolumnsLength <= layout.nIndex) return true;
+  const nVal = getEffectiveNumericAt(table, columnId, layout.nIndex, rowIndex);
+  return nVal === null || nVal > 0;
 }
 
 function collectEffectiveNumbersForColumn(
@@ -99,10 +106,14 @@ function collectEffectiveNumbersForColumn(
       }
       const s = table.series.find((x) => x.id === columnId);
       if (!s) return out;
-      const maxSub = isSummarySubcolumnFormat(table) ? Math.min(1, s.subcolumns.length) : s.subcolumns.length;
+      const isSummary = isSummarySubcolumnFormat(table);
+      const maxSub = isSummary ? Math.min(1, s.subcolumns.length) : s.subcolumns.length;
       for (let sub = 0; sub < maxSub; sub++) {
         const col = s.subcolumns[sub]!;
         for (let r = 0; r < col.length; r++) {
+          // Honor __x__ exclusions and missing X rows consistently with evaluator
+          if (getEffectiveNumericAt(table, '__x__', 0, r) === null) continue;
+          if (isSummary && !isSummaryRowActive(table, s.id, s.subcolumns.length, r)) continue;
           const v = getEffectiveNumericAt(table, s.id, sub, r);
           if (v !== null) out.push(v);
         }
@@ -121,10 +132,12 @@ function collectEffectiveNumbersForColumn(
     case 'grouped': {
       const g = table.groups.find((x) => x.id === columnId);
       if (!g) return out;
-      const maxSub = isSummarySubcolumnFormat(table) ? Math.min(1, g.subcolumns.length) : g.subcolumns.length;
+      const isSummary = isSummarySubcolumnFormat(table);
+      const maxSub = isSummary ? Math.min(1, g.subcolumns.length) : g.subcolumns.length;
       for (let sub = 0; sub < maxSub; sub++) {
         const col = g.subcolumns[sub]!;
         for (let r = 0; r < col.length; r++) {
+          if (isSummary && !isSummaryRowActive(table, g.id, g.subcolumns.length, r)) continue;
           const v = getEffectiveNumericAt(table, g.id, sub, r);
           if (v !== null) out.push(v);
         }
@@ -164,9 +177,11 @@ function collectRowMeanInColumn(
 ): number | null {
   switch (table.kind) {
     case 'xy': {
+      if (getEffectiveNumericAt(table, '__x__', 0, rowIndex) === null) return null;
       const s = table.series.find((x) => x.id === columnId);
       if (!s) return null;
       if (isSummarySubcolumnFormat(table)) {
+        if (!isSummaryRowActive(table, s.id, s.subcolumns.length, rowIndex)) return null;
         return getEffectiveNumericAt(table, s.id, 0, rowIndex);
       }
       const vals: number[] = [];
@@ -182,6 +197,7 @@ function collectRowMeanInColumn(
       const g = table.groups.find((x) => x.id === columnId);
       if (!g) return null;
       if (isSummarySubcolumnFormat(table)) {
+        if (!isSummaryRowActive(table, g.id, g.subcolumns.length, rowIndex)) return null;
         return getEffectiveNumericAt(table, g.id, 0, rowIndex);
       }
       const vals: number[] = [];
@@ -206,6 +222,18 @@ function collectRowMeanInColumn(
     default:
       return null;
   }
+}
+
+function collectFirstEffectiveRowMeanInColumn(
+  table: DataTable,
+  columnId: string,
+): number | null {
+  const nRows = getColumnRowCount(table, columnId);
+  for (let r = 0; r < nRows; r++) {
+    const m = collectRowMeanInColumn(table, columnId, r);
+    if (m !== null) return m;
+  }
+  return null;
 }
 
 // ============================================================================
@@ -236,7 +264,9 @@ function applyLogTransform(
   switch (out.kind) {
     case 'xy': {
       if (step.target === 'x' || step.target === 'both') {
-        const origX = out.xValues.slice();
+        const origX = out.xValues.map((v, r) =>
+          isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ? null : v,
+        );
         out.xValues = out.xValues.map((v, r) => {
           if (v === null || isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r })) {
             return v;
@@ -245,7 +275,23 @@ function applyLogTransform(
         });
         if (out.xFormat !== 'numbers' && out.xError) {
           out.xError = out.xError.map((v, r) => {
-            if (v === null || isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 1, rowIndex: r })) {
+            if (
+              v === null ||
+              isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+              isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 1, rowIndex: r })
+            ) {
+              return v;
+            }
+            return propagateErr(v, origX[r]);
+          });
+        }
+        if (out.xFormat !== 'numbers' && out.xErrorUpper) {
+          out.xErrorUpper = out.xErrorUpper.map((v, r) => {
+            if (
+              v === null ||
+              isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+              isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 2, rowIndex: r })
+            ) {
               return v;
             }
             return propagateErr(v, origX[r]);
@@ -256,15 +302,45 @@ function applyLogTransform(
         const isSummary = isSummarySubcolumnFormat(out);
         for (const s of out.series) {
           if (!matchesFilter(s.id, step.columnIds)) continue;
-          const origMeans = s.subcolumns[0] ? s.subcolumns[0].slice() : [];
+          const layout = getSummarySubcolumnLayout(out.subcolumnFormat, s.subcolumns.length);
+          const origMeans = s.subcolumns[0]
+            ? s.subcolumns[0].map((v, r) =>
+                isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+                isCellExcluded(out, { columnId: s.id, subcolumnIndex: 0, rowIndex: r })
+                  ? null
+                  : v,
+              )
+            : [];
+          const origSub1 = s.subcolumns[1] ? s.subcolumns[1].slice() : [];
+          const origSub2 = s.subcolumns[2] ? s.subcolumns[2].slice() : [];
           s.subcolumns = s.subcolumns.map((sub, subIdx) =>
             sub.map((v, r) => {
-              if (v === null || isCellExcluded(out, { columnId: s.id, subcolumnIndex: subIdx, rowIndex: r })) {
+              const xExcl = isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+              if (
+                v === null ||
+                xExcl ||
+                isCellExcluded(out, { columnId: s.id, subcolumnIndex: subIdx, rowIndex: r })
+              ) {
                 return v;
               }
               if (isSummary) {
+                const meanExcl = isCellExcluded(out, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
                 if (subIdx === 0) return fn(v);
-                if (subIdx === 1) return propagateErr(v, origMeans[r]);
+                if (layout.isFourColMeanCiN) {
+                  if (subIdx === 1 || subIdx === 2) {
+                    if (meanExcl) return v;
+                    if (mult < 0) {
+                      const partner = subIdx === 1 ? origSub2[r] : origSub1[r];
+                      return typeof partner === 'number' ? fn(partner) : fn(v);
+                    }
+                    return fn(v);
+                  }
+                  return v;
+                }
+                if (subIdx === 1) {
+                  if (meanExcl) return v;
+                  return propagateErr(v, origMeans[r]);
+                }
                 // subIdx >= 2 (N) stays untouched
                 return v;
               }
@@ -291,15 +367,37 @@ function applyLogTransform(
       const isSummary = isSummarySubcolumnFormat(out);
       for (const g of out.groups) {
         if (!matchesFilter(g.id, step.columnIds)) continue;
-        const origMeans = g.subcolumns[0] ? g.subcolumns[0].slice() : [];
+        const layout = getSummarySubcolumnLayout(out.subcolumnFormat, g.subcolumns.length);
+        const origMeans = g.subcolumns[0]
+          ? g.subcolumns[0].map((v, r) =>
+              isCellExcluded(out, { columnId: g.id, subcolumnIndex: 0, rowIndex: r }) ? null : v,
+            )
+          : [];
+        const origSub1 = g.subcolumns[1] ? g.subcolumns[1].slice() : [];
+        const origSub2 = g.subcolumns[2] ? g.subcolumns[2].slice() : [];
         g.subcolumns = g.subcolumns.map((sub, subIdx) =>
           sub.map((v, r) => {
             if (v === null || isCellExcluded(out, { columnId: g.id, subcolumnIndex: subIdx, rowIndex: r })) {
               return v;
             }
             if (isSummary) {
+              const meanExcl = isCellExcluded(out, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
               if (subIdx === 0) return fn(v);
-              if (subIdx === 1) return propagateErr(v, origMeans[r]);
+              if (layout.isFourColMeanCiN) {
+                if (subIdx === 1 || subIdx === 2) {
+                  if (meanExcl) return v;
+                  if (mult < 0) {
+                    const partner = subIdx === 1 ? origSub2[r] : origSub1[r];
+                    return typeof partner === 'number' ? fn(partner) : fn(v);
+                  }
+                  return fn(v);
+                }
+                return v;
+              }
+              if (subIdx === 1) {
+                if (meanExcl) return v;
+                return propagateErr(v, origMeans[r]);
+              }
               return v;
             }
             return fn(v);
@@ -406,15 +504,46 @@ function mapTableNumericValues(
     case 'xy':
       for (const s of out.series) {
         if (!matchesFilter(s.id, columnIdsFilter)) continue;
-        const origMeans = s.subcolumns[0] ? s.subcolumns[0].slice() : [];
+        const layout = getSummarySubcolumnLayout(out.subcolumnFormat, s.subcolumns.length);
+        const origMeans = s.subcolumns[0]
+          ? s.subcolumns[0].map((v, r) =>
+              isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+              isCellExcluded(out, { columnId: s.id, subcolumnIndex: 0, rowIndex: r })
+                ? null
+                : v,
+            )
+          : [];
+        const origLo = s.subcolumns[1] ? s.subcolumns[1].slice() : [];
+        const origHi = s.subcolumns[2] ? s.subcolumns[2].slice() : [];
         s.subcolumns = s.subcolumns.map((sub, subIdx) =>
           sub.map((v, r) => {
-            if (v === null || isCellExcluded(out, { columnId: s.id, subcolumnIndex: subIdx, rowIndex: r })) {
+            const xExcl = isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+            if (
+              v === null ||
+              xExcl ||
+              isCellExcluded(out, { columnId: s.id, subcolumnIndex: subIdx, rowIndex: r })
+            ) {
               return v;
             }
             if (isSummary) {
+              const meanExcl = isCellExcluded(out, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
               if (subIdx === 0) return transformCell(s.id, 0, r, v);
+              if (layout.isFourColMeanCiN) {
+                if (subIdx === 1 || subIdx === 2) {
+                  if (meanExcl) return v;
+                  const loRaw = origLo[r];
+                  const hiRaw = origHi[r];
+                  const tLo = typeof loRaw === 'number' ? transformCell(s.id, 1, r, loRaw) : null;
+                  const tHi = typeof hiRaw === 'number' ? transformCell(s.id, 2, r, hiRaw) : null;
+                  if (tLo !== null && tHi !== null) {
+                    return subIdx === 1 ? Math.min(tLo, tHi) : Math.max(tLo, tHi);
+                  }
+                  return transformCell(s.id, subIdx, r, v);
+                }
+                return v;
+              }
               if (subIdx === 1) {
+                if (meanExcl) return v;
                 const rawMean = typeof origMeans[r] === 'number' ? origMeans[r]! : null;
                 return transformSummaryError ? transformSummaryError(s.id, r, v, rawMean) : v;
               }
@@ -439,15 +568,38 @@ function mapTableNumericValues(
     case 'grouped':
       for (const g of out.groups) {
         if (!matchesFilter(g.id, columnIdsFilter)) continue;
-        const origMeans = g.subcolumns[0] ? g.subcolumns[0].slice() : [];
+        const layout = getSummarySubcolumnLayout(out.subcolumnFormat, g.subcolumns.length);
+        const origMeans = g.subcolumns[0]
+          ? g.subcolumns[0].map((v, r) =>
+              isCellExcluded(out, { columnId: g.id, subcolumnIndex: 0, rowIndex: r }) ? null : v,
+            )
+          : [];
+        const origLo = g.subcolumns[1] ? g.subcolumns[1].slice() : [];
+        const origHi = g.subcolumns[2] ? g.subcolumns[2].slice() : [];
         g.subcolumns = g.subcolumns.map((sub, subIdx) =>
           sub.map((v, r) => {
             if (v === null || isCellExcluded(out, { columnId: g.id, subcolumnIndex: subIdx, rowIndex: r })) {
               return v;
             }
             if (isSummary) {
+              const meanExcl = isCellExcluded(out, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
               if (subIdx === 0) return transformCell(g.id, 0, r, v);
+              if (layout.isFourColMeanCiN) {
+                if (subIdx === 1 || subIdx === 2) {
+                  if (meanExcl) return v;
+                  const loRaw = origLo[r];
+                  const hiRaw = origHi[r];
+                  const tLo = typeof loRaw === 'number' ? transformCell(g.id, 1, r, loRaw) : null;
+                  const tHi = typeof hiRaw === 'number' ? transformCell(g.id, 2, r, hiRaw) : null;
+                  if (tLo !== null && tHi !== null) {
+                    return subIdx === 1 ? Math.min(tLo, tHi) : Math.max(tLo, tHi);
+                  }
+                  return transformCell(g.id, subIdx, r, v);
+                }
+                return v;
+              }
               if (subIdx === 1) {
+                if (meanExcl) return v;
                 const rawMean = typeof origMeans[r] === 'number' ? origMeans[r]! : null;
                 return transformSummaryError ? transformSummaryError(g.id, r, v, rawMean) : v;
               }
@@ -524,14 +676,8 @@ function applyNormalize0100(
         return Number.isFinite(overallMin) ? overallMin : null;
       case 'largest_overall':
         return Number.isFinite(overallMax) ? overallMax : null;
-      case 'first_row': {
-        const nRows = getColumnRowCount(table, colId);
-        for (let r = 0; r < nRows; r++) {
-          const m = collectRowMeanInColumn(table, colId, r);
-          if (m !== null) return m;
-        }
-        return null;
-      }
+      case 'first_row':
+        return collectFirstEffectiveRowMeanInColumn(table, colId);
       case 'last_row': {
         const nRows = getColumnRowCount(table, colId);
         for (let r = nRows - 1; r >= 0; r--) {
@@ -593,7 +739,7 @@ function applyBaselineSubtract(
     let base: number | null = null;
     switch (step.baselineSource) {
       case 'first_row':
-        base = collectRowMeanInColumn(table, colId, 0);
+        base = collectFirstEffectiveRowMeanInColumn(table, colId);
         break;
       case 'row_index':
         base = collectRowMeanInColumn(table, colId, step.baselineRowIndex ?? 0);
@@ -669,7 +815,7 @@ function applyFoldChange(
   const perColControl = new Map<string, number | null>();
   for (const colId of targetCols) {
     if (step.controlSource === 'first_row') {
-      perColControl.set(colId, collectRowMeanInColumn(table, colId, 0));
+      perColControl.set(colId, collectFirstEffectiveRowMeanInColumn(table, colId));
     } else {
       perColControl.set(colId, globalControl);
     }
@@ -735,12 +881,15 @@ function applyDdCtTransform(
 
   if (table.kind === 'grouped') {
     const out = cloneTable(table) as GroupedTable;
-    const refRowIdx = step.referenceGeneRowLabel
-      ? table.rowLabels.findIndex(
-          (lbl) => lbl.trim().toLowerCase() === step.referenceGeneRowLabel!.trim().toLowerCase(),
-        )
+    const explicitRef = step.referenceGeneRowLabel?.trim();
+    const refRowIdx = explicitRef
+      ? table.rowLabels.findIndex((lbl) => lbl.trim().toLowerCase() === explicitRef.toLowerCase())
       : 0;
-    if (refRowIdx < 0) return out;
+    if (refRowIdx < 0) {
+      throw new Error(
+        `ddCt reference gene row "${step.referenceGeneRowLabel}" was not found in table "${table.name}".`,
+      );
+    }
 
     const calGroupIdx = step.calibratorColumnId
       ? table.groups.findIndex((g) => g.id === step.calibratorColumnId)
@@ -751,9 +900,119 @@ function applyDdCtTransform(
         : 0;
     const calGroup = calGroupIdx >= 0 ? table.groups[calGroupIdx] : undefined;
 
-    // Compute deltaCt[groupIdx][subIdx][rowIdx]
     const nGroups = table.groups.length;
     const nRows = table.rowLabels.length;
+
+    if (isSummarySubcolumnFormat(table)) {
+      // Summary GroupedTable: compute ΔCt / ΔΔCt strictly on Mean (sub 0),
+      // propagate error subcolumn(s) cleanly, and leave N untouched.
+      const deltaCtMeans: (number | null)[][] = [];
+      for (let gIdx = 0; gIdx < nGroups; gIdx++) {
+        const grp = table.groups[gIdx]!;
+        const refVal = getEffectiveNumericAt(table, grp.id, 0, refRowIdx);
+        const rowDeltas: (number | null)[] = [];
+        for (let r = 0; r < nRows; r++) {
+          const val = getEffectiveNumericAt(table, grp.id, 0, r);
+          rowDeltas.push(val !== null && refVal !== null ? val - refVal : null);
+        }
+        deltaCtMeans.push(rowDeltas);
+      }
+
+      const calDeltaMeans: (number | null)[] = new Array<number | null>(nRows).fill(null);
+      if (calGroup && calGroupIdx >= 0) {
+        for (let r = 0; r < nRows; r++) {
+          calDeltaMeans[r] = deltaCtMeans[calGroupIdx]?.[r] ?? null;
+        }
+      }
+
+      const lnBase = Math.log(ampBase);
+      const log2Base = Math.log2(ampBase);
+
+      for (let gIdx = 0; gIdx < nGroups; gIdx++) {
+        const grp = out.groups[gIdx]!;
+        const layout = getSummarySubcolumnLayout(out.subcolumnFormat, grp.subcolumns.length);
+        const origErr1 = grp.subcolumns[1] ? grp.subcolumns[1].slice() : [];
+        const origErr2 = grp.subcolumns[2] ? grp.subcolumns[2].slice() : [];
+
+        const readHalfwidth = (r: number): number | null => {
+          if (layout.isFourColMeanCiN) {
+            const lo = getEffectiveNumericAt(table, grp.id, 1, r);
+            const hi = getEffectiveNumericAt(table, grp.id, 2, r);
+            return lo !== null && hi !== null ? Math.abs(hi - lo) / 2 : null;
+          }
+          const e = getEffectiveNumericAt(table, grp.id, 1, r);
+          return e !== null ? Math.abs(e) : null;
+        };
+
+        const refErr = readHalfwidth(refRowIdx);
+        const meanLen = grp.subcolumns[0]?.length ?? 0;
+
+        for (let r = 0; r < meanLen; r++) {
+          if (isCellExcluded(out, { columnId: grp.id, subcolumnIndex: 0, rowIndex: r })) {
+            continue;
+          }
+          const dCt = deltaCtMeans[gIdx]?.[r] ?? null;
+          const calD = calDeltaMeans[r] ?? null;
+          const outMean = dCt !== null ? formatDdCtValue(dCt, calD, ampBase, mode) : null;
+          grp.subcolumns[0]![r] = outMean;
+
+          const errGene = readHalfwidth(r);
+          const errDeltaCt =
+            r === refRowIdx
+              ? 0
+              : errGene !== null
+                ? refErr !== null
+                  ? Math.hypot(errGene, refErr)
+                  : errGene
+                : null;
+
+          if (layout.isFourColMeanCiN) {
+            const loExcl = isCellExcluded(out, { columnId: grp.id, subcolumnIndex: 1, rowIndex: r });
+            const hiExcl = isCellExcluded(out, { columnId: grp.id, subcolumnIndex: 2, rowIndex: r });
+            let outLo: CellValue = null;
+            let outHi: CellValue = null;
+            if (outMean !== null && errDeltaCt !== null && dCt !== null) {
+              if (mode === 'fold_change' && calD !== null) {
+                const ddCt = dCt - calD;
+                outLo = safeFinite(Math.pow(ampBase, -(ddCt + errDeltaCt)));
+                outHi = safeFinite(Math.pow(ampBase, -(ddCt - errDeltaCt)));
+              } else if (mode === 'log2_fold_change') {
+                const hw = errDeltaCt * log2Base;
+                outLo = safeFinite(outMean - hw);
+                outHi = safeFinite(outMean + hw);
+              } else {
+                outLo = safeFinite(outMean - errDeltaCt);
+                outHi = safeFinite(outMean + errDeltaCt);
+              }
+            }
+            if (!loExcl && grp.subcolumns[1] && r < origErr1.length) {
+              grp.subcolumns[1]![r] = outLo;
+            }
+            if (!hiExcl && grp.subcolumns[2] && r < origErr2.length) {
+              grp.subcolumns[2]![r] = outHi;
+            }
+          } else if (grp.subcolumns[1] && r < origErr1.length) {
+            if (!isCellExcluded(out, { columnId: grp.id, subcolumnIndex: 1, rowIndex: r })) {
+              let outErr: CellValue = null;
+              if (outMean !== null && errDeltaCt !== null) {
+                if (mode === 'fold_change') {
+                  outErr = safeFinite(Math.abs(outMean) * lnBase * errDeltaCt);
+                } else if (mode === 'log2_fold_change') {
+                  outErr = safeFinite(errDeltaCt * log2Base);
+                } else {
+                  outErr = safeFinite(errDeltaCt);
+                }
+              }
+              grp.subcolumns[1]![r] = outErr;
+            }
+          }
+          // N subcolumn (layout.nIndex) remains completely untouched.
+        }
+      }
+      return out;
+    }
+
+    // Replicate GroupedTable: compute deltaCt[groupIdx][subIdx][rowIdx]
     const deltaCtGrid: (number | null)[][][] = [];
 
     for (let gIdx = 0; gIdx < nGroups; gIdx++) {
@@ -805,9 +1064,15 @@ function applyDdCtTransform(
 
   if (table.kind === 'column') {
     const out = cloneTable(table) as ColumnTable;
-    const refCol = step.referenceGeneColumnId
-      ? table.columns.find((c) => c.id === step.referenceGeneColumnId)
+    const explicitRefId = step.referenceGeneColumnId?.trim();
+    const refCol = explicitRefId
+      ? table.columns.find((c) => c.id === explicitRefId)
       : undefined;
+    if (explicitRefId && !refCol) {
+      throw new Error(
+        `ddCt reference gene column "${step.referenceGeneColumnId}" was not found in table "${table.name}".`,
+      );
+    }
     const refMean = refCol ? meanOf(collectEffectiveNumbersForColumn(table, refCol.id)) : 0;
 
     // Compute deltaCt per column and row
@@ -857,9 +1122,15 @@ function applyDdCtTransform(
   if (table.kind === 'multiple_variables') {
     const out = cloneTable(table) as MultipleVariablesTable;
     const numericCols = table.columns.filter((c) => c.kind === 'numeric');
-    const refCol = step.referenceGeneColumnId
-      ? numericCols.find((c) => c.id === step.referenceGeneColumnId)
+    const explicitRefId = step.referenceGeneColumnId?.trim();
+    const refCol = explicitRefId
+      ? numericCols.find((c) => c.id === explicitRefId)
       : undefined;
+    if (explicitRefId && !refCol) {
+      throw new Error(
+        `ddCt reference gene column "${step.referenceGeneColumnId}" was not found in table "${table.name}".`,
+      );
+    }
     const refMean = refCol ? meanOf(collectEffectiveNumbersForColumn(table, refCol.id)) : 0;
 
     const deltaMap = new Map<string, (number | null)[]>();
@@ -936,14 +1207,17 @@ function remapExclusions(
           });
         }
       } else if (keptSliceIds.has(ex.cellRef.columnId)) {
-        // Slice-ID-keyed exclusions address { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 }
-        out.push({
-          ...ex,
-          cellRef: {
-            ...ex.cellRef,
-            rowIndex: 0,
-          },
-        });
+        // Slice-ID-keyed exclusions address { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 | origIdx }
+        const origIdx = table.slices.findIndex((s) => s.id === ex.cellRef.columnId);
+        if (ex.cellRef.rowIndex === 0 || ex.cellRef.rowIndex === origIdx) {
+          out.push({
+            ...ex,
+            cellRef: {
+              ...ex.cellRef,
+              rowIndex: 0,
+            },
+          });
+        }
       }
     }
     return out;
@@ -996,19 +1270,38 @@ function rowHasEffectiveData(table: DataTable, r: number): boolean {
     case 'xy': {
       const x = getEffectiveNumericAt(table, '__x__', 0, r);
       if (x === null) return false;
+      const isSummary = isSummarySubcolumnFormat(table);
       for (const s of table.series) {
-        for (let sub = 0; sub < s.subcolumns.length; sub++) {
-          if (getEffectiveNumericAt(table, s.id, sub, r) !== null) return true;
+        if (isSummary) {
+          if (
+            getEffectiveNumericAt(table, s.id, 0, r) !== null &&
+            isSummaryRowActive(table, s.id, s.subcolumns.length, r)
+          ) {
+            return true;
+          }
+        } else {
+          for (let sub = 0; sub < s.subcolumns.length; sub++) {
+            if (getEffectiveNumericAt(table, s.id, sub, r) !== null) return true;
+          }
         }
       }
       return false;
     }
     case 'column':
       return table.columns.some((c) => getEffectiveNumericAt(table, c.id, 0, r) !== null);
-    case 'grouped':
+    case 'grouped': {
+      const isSummary = isSummarySubcolumnFormat(table);
+      if (isSummary) {
+        return table.groups.some(
+          (g) =>
+            getEffectiveNumericAt(table, g.id, 0, r) !== null &&
+            isSummaryRowActive(table, g.id, g.subcolumns.length, r),
+        );
+      }
       return table.groups.some((g) =>
         g.subcolumns.some((_, sub) => getEffectiveNumericAt(table, g.id, sub, r) !== null),
       );
+    }
     case 'nested':
       return table.groups.some((g) =>
         g.replicates.some((_, sub) => getEffectiveNumericAt(table, g.id, sub, r) !== null),
@@ -1018,10 +1311,11 @@ function rowHasEffectiveData(table: DataTable, r: number): boolean {
         (c) => getEffectiveCellValue(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r }) !== null,
       );
     case 'survival':
-      return table.arms.some(
-        (a) =>
-          getEffectiveCellValue(table, { columnId: a.id, subcolumnIndex: 0, rowIndex: r }) !== null,
-      );
+      return table.arms.some((a) => {
+        const t = getEffectiveNumericAt(table, a.id, 0, r);
+        const st = getEffectiveCellValue(table, { columnId: a.id, subcolumnIndex: 1, rowIndex: r });
+        return t !== null && (st === 0 || st === 1);
+      });
     case 'contingency':
       return table.columns.some((c) => getEffectiveNumericAt(table, c.id, 0, r) !== null);
     case 'parts_of_whole': {
@@ -1230,37 +1524,163 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       new Array<CellValue>(nRows).fill(null),
     );
 
-    for (let sub = 0; sub < nSub; sub++) {
+    if (isSummarySubcolumnFormat(xyTable)) {
+      const layout = getSummarySubcolumnLayout(xyTable.subcolumnFormat, nSub);
       for (let r = 0; r < nRows; r++) {
         const xVal = getEffectiveNumericAt(table, '__x__', 0, r);
         const xNum = xVal !== null ? xVal : Number.NaN;
-        const env = createNullEnv({
-          x: xNum,
-          X: xNum,
-          row: r,
-          ROW: r,
-          subcolumn: sub,
-        });
+        const env = createNullEnv({ x: xNum, X: xNum, row: r, ROW: r, subcolumn: 0 });
+        const aliasesBySource = new Map<string, { aliases: string[]; mean: number | null; err: number | null; n: number | null }>();
+
+        const addAlias = (sourceKey: string, alias: string, mean: number | null, err: number | null, n: number | null) => {
+          let entry = aliasesBySource.get(sourceKey);
+          if (!entry) {
+            entry = { aliases: [], mean, err, n };
+            aliasesBySource.set(sourceKey, entry);
+          }
+          if (!entry.aliases.includes(alias)) entry.aliases.push(alias);
+        };
+
+        const xErrVal =
+          xyTable.xFormat !== 'numbers'
+            ? getEffectiveNumericAt(table, '__x__', 1, r)
+            : null;
+        addAlias('__x__', 'x', xVal, xErrVal !== null ? Math.abs(xErrVal) : null, null);
+        addAlias('__x__', 'X', xVal, xErrVal !== null ? Math.abs(xErrVal) : null, null);
+
         for (const s of xyTable.series) {
-          const v = getEffectiveNumericAt(table, s.id, sub, r);
-          const num = v !== null ? v : Number.NaN;
+          const sLayout = getSummarySubcolumnLayout(xyTable.subcolumnFormat, s.subcolumns.length);
+          const m = getEffectiveNumericAt(table, s.id, 0, r);
+          const num = m !== null ? m : Number.NaN;
           env[s.id] = num;
           env[sanitizeVarName(s.name)] = num;
+          let err: number | null = null;
+          if (sLayout.isFourColMeanCiN) {
+            const lo = getEffectiveNumericAt(table, s.id, 1, r);
+            const hi = getEffectiveNumericAt(table, s.id, 2, r);
+            err = lo !== null && hi !== null ? Math.abs(hi - lo) / 2 : null;
+          } else {
+            const e = getEffectiveNumericAt(table, s.id, 1, r);
+            err = e !== null ? Math.abs(e) : null;
+          }
+          const nVal = s.subcolumns.length > sLayout.nIndex
+            ? getEffectiveNumericAt(table, s.id, sLayout.nIndex, r)
+            : null;
+          addAlias(s.id, s.id, m, err, nVal);
+          addAlias(s.id, sanitizeVarName(s.name), m, err, nVal);
         }
         if (xyTable.series.length > 0) {
-          const y0 = getEffectiveNumericAt(table, xyTable.series[0]!.id, sub, r);
+          const s0 = xyTable.series[0]!;
+          const y0 = getEffectiveNumericAt(table, s0.id, 0, r);
           const y0Num = y0 !== null ? y0 : Number.NaN;
           env.y = y0Num;
           env.Y = y0Num;
+          const s0Entry = aliasesBySource.get(s0.id);
+          if (s0Entry) {
+            if (!s0Entry.aliases.includes('y')) s0Entry.aliases.push('y');
+            if (!s0Entry.aliases.includes('Y')) s0Entry.aliases.push('Y');
+          }
         }
         for (const [alias, sourceColId] of Object.entries(varMap)) {
           const v =
             sourceColId === '__x__'
               ? xVal
-              : getEffectiveNumericAt(table, sourceColId, sub, r);
+              : getEffectiveNumericAt(table, sourceColId, 0, r);
           env[alias] = v !== null ? v : Number.NaN;
+          const entry = aliasesBySource.get(sourceColId);
+          if (entry && !entry.aliases.includes(alias)) entry.aliases.push(alias);
         }
-        subcolumns[sub]![r] = evalWithEnv(env);
+
+        const f0 = evalWithEnv(env);
+        subcolumns[0]![r] = f0;
+        if (f0 === null) continue;
+
+        let varSum = 0;
+        let missingContribErr = false;
+        const contribNs: number[] = [];
+        for (const [sourceKey, info] of aliasesBySource.entries()) {
+          if (info.mean === null) continue;
+          const h = Math.max(1e-6 * Math.abs(info.mean), 1e-7);
+          const envPlus = createNullEnv(env);
+          const envMinus = createNullEnv(env);
+          for (const a of info.aliases) {
+            envPlus[a] = info.mean + h;
+            envMinus[a] = info.mean - h;
+          }
+          const fPlus = evalWithEnv(envPlus);
+          const fMinus = evalWithEnv(envMinus);
+          if (fPlus === null || fMinus === null) {
+            if (sourceKey !== '__x__') missingContribErr = true;
+            continue;
+          }
+          const deriv = (fPlus - fMinus) / (2 * h);
+          if (Math.abs(deriv) > 1e-14) {
+            if (sourceKey !== '__x__') {
+              if (info.n !== null && info.n > 0) contribNs.push(info.n);
+              if (info.err === null) {
+                missingContribErr = true;
+              } else {
+                varSum += (deriv * info.err) * (deriv * info.err);
+              }
+            } else if (info.err !== null) {
+              varSum += (deriv * info.err) * (deriv * info.err);
+            }
+          }
+        }
+
+        const propErr = !missingContribErr ? safeFinite(Math.sqrt(Math.max(0, varSum))) : null;
+        if (layout.isFourColMeanCiN) {
+          if (subcolumns[1]) subcolumns[1]![r] = propErr !== null ? safeFinite(f0 - propErr) : null;
+          if (subcolumns[2]) subcolumns[2]![r] = propErr !== null ? safeFinite(f0 + propErr) : null;
+        } else if (subcolumns[1]) {
+          subcolumns[1]![r] = propErr;
+        }
+        if (subcolumns[layout.nIndex]) {
+          if (contribNs.length > 0) {
+            subcolumns[layout.nIndex]![r] = Math.min(...contribNs);
+          } else if (xyTable.series.length > 0) {
+            const s0 = xyTable.series[0]!;
+            const s0Layout = getSummarySubcolumnLayout(xyTable.subcolumnFormat, s0.subcolumns.length);
+            const fallbackN = s0.subcolumns.length > s0Layout.nIndex
+              ? getEffectiveNumericAt(table, s0.id, s0Layout.nIndex, r)
+              : null;
+            subcolumns[layout.nIndex]![r] = fallbackN;
+          }
+        }
+      }
+    } else {
+      for (let sub = 0; sub < nSub; sub++) {
+        for (let r = 0; r < nRows; r++) {
+          const xVal = getEffectiveNumericAt(table, '__x__', 0, r);
+          const xNum = xVal !== null ? xVal : Number.NaN;
+          const env = createNullEnv({
+            x: xNum,
+            X: xNum,
+            row: r,
+            ROW: r,
+            subcolumn: sub,
+          });
+          for (const s of xyTable.series) {
+            const v = getEffectiveNumericAt(table, s.id, sub, r);
+            const num = v !== null ? v : Number.NaN;
+            env[s.id] = num;
+            env[sanitizeVarName(s.name)] = num;
+          }
+          if (xyTable.series.length > 0) {
+            const y0 = getEffectiveNumericAt(table, xyTable.series[0]!.id, sub, r);
+            const y0Num = y0 !== null ? y0 : Number.NaN;
+            env.y = y0Num;
+            env.Y = y0Num;
+          }
+          for (const [alias, sourceColId] of Object.entries(varMap)) {
+            const v =
+              sourceColId === '__x__'
+                ? xVal
+                : getEffectiveNumericAt(table, sourceColId, sub, r);
+            env[alias] = v !== null ? v : Number.NaN;
+          }
+          subcolumns[sub]![r] = evalWithEnv(env);
+        }
       }
     }
 
@@ -1283,20 +1703,118 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       new Array<CellValue>(nRows).fill(null),
     );
 
-    for (let sub = 0; sub < nSub; sub++) {
+    if (isSummarySubcolumnFormat(grpTable)) {
+      const layout = getSummarySubcolumnLayout(grpTable.subcolumnFormat, nSub);
       for (let r = 0; r < nRows; r++) {
-        const env = createNullEnv({ row: r, ROW: r, subcolumn: sub });
+        const env = createNullEnv({ row: r, ROW: r, subcolumn: 0 });
+        const aliasesBySource = new Map<string, { aliases: string[]; mean: number | null; err: number | null; n: number | null }>();
+
+        const addAlias = (sourceKey: string, alias: string, mean: number | null, err: number | null, n: number | null) => {
+          let entry = aliasesBySource.get(sourceKey);
+          if (!entry) {
+            entry = { aliases: [], mean, err, n };
+            aliasesBySource.set(sourceKey, entry);
+          }
+          if (!entry.aliases.includes(alias)) entry.aliases.push(alias);
+        };
+
         for (const g of grpTable.groups) {
-          const v = getEffectiveNumericAt(table, g.id, sub, r);
-          const num = v !== null ? v : Number.NaN;
+          const gLayout = getSummarySubcolumnLayout(grpTable.subcolumnFormat, g.subcolumns.length);
+          const m = getEffectiveNumericAt(table, g.id, 0, r);
+          const num = m !== null ? m : Number.NaN;
           env[g.id] = num;
           env[sanitizeVarName(g.name)] = num;
+          let err: number | null = null;
+          if (gLayout.isFourColMeanCiN) {
+            const lo = getEffectiveNumericAt(table, g.id, 1, r);
+            const hi = getEffectiveNumericAt(table, g.id, 2, r);
+            err = lo !== null && hi !== null ? Math.abs(hi - lo) / 2 : null;
+          } else {
+            const e = getEffectiveNumericAt(table, g.id, 1, r);
+            err = e !== null ? Math.abs(e) : null;
+          }
+          const nVal = g.subcolumns.length > gLayout.nIndex
+            ? getEffectiveNumericAt(table, g.id, gLayout.nIndex, r)
+            : null;
+          addAlias(g.id, g.id, m, err, nVal);
+          addAlias(g.id, sanitizeVarName(g.name), m, err, nVal);
         }
         for (const [alias, sourceColId] of Object.entries(varMap)) {
-          const v = getEffectiveNumericAt(table, sourceColId, sub, r);
+          const v = getEffectiveNumericAt(table, sourceColId, 0, r);
           env[alias] = v !== null ? v : Number.NaN;
+          const entry = aliasesBySource.get(sourceColId);
+          if (entry && !entry.aliases.includes(alias)) entry.aliases.push(alias);
         }
-        subcolumns[sub]![r] = evalWithEnv(env);
+
+        const f0 = evalWithEnv(env);
+        subcolumns[0]![r] = f0;
+        if (f0 === null) continue;
+
+        let varSum = 0;
+        let missingContribErr = false;
+        const contribNs: number[] = [];
+        for (const [, info] of aliasesBySource.entries()) {
+          if (info.mean === null) continue;
+          const h = Math.max(1e-6 * Math.abs(info.mean), 1e-7);
+          const envPlus = createNullEnv(env);
+          const envMinus = createNullEnv(env);
+          for (const a of info.aliases) {
+            envPlus[a] = info.mean + h;
+            envMinus[a] = info.mean - h;
+          }
+          const fPlus = evalWithEnv(envPlus);
+          const fMinus = evalWithEnv(envMinus);
+          if (fPlus === null || fMinus === null) {
+            missingContribErr = true;
+            continue;
+          }
+          const deriv = (fPlus - fMinus) / (2 * h);
+          if (Math.abs(deriv) > 1e-14) {
+            if (info.n !== null && info.n > 0) contribNs.push(info.n);
+            if (info.err === null) {
+              missingContribErr = true;
+            } else {
+              varSum += (deriv * info.err) * (deriv * info.err);
+            }
+          }
+        }
+
+        const propErr = !missingContribErr ? safeFinite(Math.sqrt(Math.max(0, varSum))) : null;
+        if (layout.isFourColMeanCiN) {
+          if (subcolumns[1]) subcolumns[1]![r] = propErr !== null ? safeFinite(f0 - propErr) : null;
+          if (subcolumns[2]) subcolumns[2]![r] = propErr !== null ? safeFinite(f0 + propErr) : null;
+        } else if (subcolumns[1]) {
+          subcolumns[1]![r] = propErr;
+        }
+        if (subcolumns[layout.nIndex]) {
+          if (contribNs.length > 0) {
+            subcolumns[layout.nIndex]![r] = Math.min(...contribNs);
+          } else if (grpTable.groups.length > 0) {
+            const g0 = grpTable.groups[0]!;
+            const g0Layout = getSummarySubcolumnLayout(grpTable.subcolumnFormat, g0.subcolumns.length);
+            const fallbackN = g0.subcolumns.length > g0Layout.nIndex
+              ? getEffectiveNumericAt(table, g0.id, g0Layout.nIndex, r)
+              : null;
+            subcolumns[layout.nIndex]![r] = fallbackN;
+          }
+        }
+      }
+    } else {
+      for (let sub = 0; sub < nSub; sub++) {
+        for (let r = 0; r < nRows; r++) {
+          const env = createNullEnv({ row: r, ROW: r, subcolumn: sub });
+          for (const g of grpTable.groups) {
+            const v = getEffectiveNumericAt(table, g.id, sub, r);
+            const num = v !== null ? v : Number.NaN;
+            env[g.id] = num;
+            env[sanitizeVarName(g.name)] = num;
+          }
+          for (const [alias, sourceColId] of Object.entries(varMap)) {
+            const v = getEffectiveNumericAt(table, sourceColId, sub, r);
+            env[alias] = v !== null ? v : Number.NaN;
+          }
+          subcolumns[sub]![r] = evalWithEnv(env);
+        }
       }
     }
 

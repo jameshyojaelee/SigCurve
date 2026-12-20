@@ -79,8 +79,8 @@ function findNanoDropHeader(rows: readonly string[][]): NanoDropHeaderMatch | nu
     const hasNucleicAcid = headers.some((h) => /nucleic\s*acid(?:\s*conc)?/i.test(h));
     const has260280 = headers.some((h) => RATIO_260_280_RE.test(h));
     const has260230 = headers.some((h) => RATIO_260_230_RE.test(h));
-    const hasA260 = headers.some((h) => /^a?260(?:\s*\(|$|\s+10mm)|^a?280(?:\s*\(|$|\s+10mm)/i.test(h));
-    const hasConc = headers.some((h) => /^conc\.?(?:\s*\(|$)/i.test(h));
+    const hasA260 = headers.some((h) => /^a?260(?:\s*[\(\[]|$|\s+10mm)|^a?280(?:\s*[\(\[]|$|\s+10mm)/i.test(h));
+    const hasConc = headers.some((h) => /^conc(?:entration)?\.?(?:\s*[\(\[]|$)/i.test(h) || /^protein\b/i.test(h));
     const hasUnits = headers.some((h) => /^units?$/i.test(h));
     const hasSampleId = headers.some((h) => /^sample\s*id$/i.test(h));
     const hasCursorCol = headers.some((h) => /^cursor\s*(?:pos\.?|nm|abs\.?)$/i.test(h));
@@ -288,9 +288,11 @@ export function parseNanoDrop(
     /^name$/i,
   ]);
   const concCol = findCol(headers, [
-    /^nucleic\s*acid(?:\s*conc\.?)?(?:\s*\(|$)/i,
+    /^nucleic\s*acid(?:\s*conc(?:entration)?\.?)?(?:\s*[\(\[]|$)/i,
     /nucleic\s*acid/i,
-    /^conc\.?(?:\s*\(|$)/i,
+    /^protein(?:\s*a280|\s*conc(?:entration)?\.?)?(?:\s*[\(\[]|$)/i,
+    /^protein\b/i,
+    /^conc(?:entration)?\.?(?:\s*[\(\[]|$)/i,
   ]);
   const unitCol = findCol(headers, [/^unit$/i, /^units$/i]);
   const r260280Cols = findAllCols(headers, RATIO_260_280_RE);
@@ -307,13 +309,47 @@ export function parseNanoDrop(
       formulaTriples.push({ nameCol: i, exprCol, valCol });
     }
   }
-  const isProteinA280 = headers.some((h) => /^a280\s*10mm$/i.test(h) || /^mol\.?\s*wt/i.test(h));
 
-  let unitLabel = isProteinA280 ? 'mg/mL' : 'ng/µL';
+  let headerConcUnit = '';
   if (concCol >= 0) {
     const um = /\(([^)]+)\)|\[([^\]]+)\]/.exec(headers[concCol]);
-    if (um) unitLabel = normalizeUnit(um[1] ?? um[2] ?? unitLabel);
+    if (um) headerConcUnit = (um[1] ?? um[2] ?? '').trim();
   }
+
+  const hasNucleicAcidHeader = headers.some((h) => /nucleic\s*acid/i.test(h));
+  const hasProteinHeader = headers.some(
+    (h) => /^a280\s*10mm$/i.test(h) || /^mol\.?\s*wt/i.test(h) || /^protein\b/i.test(h) || /^e1%$/i.test(h),
+  );
+  const hasStandaloneA280 = headers.some((h) => /^a?280(?:\s*[\(\[]|\s+10mm|$)/i.test(h));
+  const hasStandaloneA260 = headers.some((h) => /^a?260(?:\s*[\(\[]|\s+10mm|$)/i.test(h));
+  const hasA280WithoutA260 = hasStandaloneA280 && !hasStandaloneA260;
+
+  let mgMlRowCount = 0;
+  let ngUlRowCount = 0;
+  for (const row of dataRows) {
+    const sName = (sampleCol >= 0 ? row[sampleCol] : row[0])?.trim() || '';
+    if (/^blank$/i.test(sName)) continue;
+    const rawConc = concCol >= 0 ? (row[concCol] ?? '').trim() : '';
+    if (INVALID_READING_RE.test(rawConc)) continue;
+    const num = parseLocaleNumber(rawConc, decSep);
+    if (num === null || num < 0) continue;
+    const u = ((unitCol >= 0 && row[unitCol]?.trim()) ? row[unitCol].trim() : headerConcUnit)
+      .toLowerCase()
+      .replace(/µ|μ/g, 'u');
+    if (u === 'mg/ml' || u === 'ug/ul' || u === 'g/l') mgMlRowCount++;
+    else if (u === 'ng/ul' || u === 'ug/ml' || u === 'ng/ml' || u === 'pg/ul') ngUlRowCount++;
+  }
+  const mgMlPredominates =
+    (mgMlRowCount > 0 && mgMlRowCount >= ngUlRowCount) ||
+    (mgMlRowCount === 0 &&
+      ngUlRowCount === 0 &&
+      /^(?:mg\/ml|ug\/ul|g\/l)$/i.test(headerConcUnit.replace(/µ|μ/g, 'u')));
+  const isProteinA280 =
+    hasProteinHeader || (!hasNucleicAcidHeader && (hasA280WithoutA260 || mgMlPredominates));
+
+  const canonicalUnit = isProteinA280 ? 'mg/mL' : 'ng/µL';
+  const initialUnitLabel = headerConcUnit ? normalizeUnit(headerConcUnit) : canonicalUnit;
+  let unitLabel = initialUnitLabel;
 
   interface ParsedNanoDropRow {
     sampleName: string;
@@ -326,7 +362,6 @@ export function parseNanoDrop(
   const parsed: ParsedNanoDropRow[] = [];
   const warnings: string[] = [];
   let convertedUnitCount = 0;
-  const canonicalUnit = isProteinA280 ? 'mg/mL' : 'ng/µL';
 
   for (let i = 0; i < dataRows.length; i++) {
     const row = dataRows[i];
@@ -335,18 +370,17 @@ export function parseNanoDrop(
     // Skip blank calibration rows
     if (/^blank$/i.test(sampleName)) continue;
 
-    const rowUnit = (unitCol >= 0 && row[unitCol]?.trim()) ? row[unitCol].trim() : unitLabel;
+    const rowUnit = (unitCol >= 0 && row[unitCol]?.trim()) ? row[unitCol].trim() : initialUnitLabel;
 
     const rawConc = concCol >= 0 ? (row[concCol] ?? '').trim() : '';
-    const concNumRaw = parseLocaleNumber(rawConc, decSep);
+    const isRawInvalid = INVALID_READING_RE.test(rawConc);
+    const concNumRaw = isRawInvalid ? null : parseLocaleNumber(rawConc, decSep);
     let concNum: number | null = concNumRaw;
     if (concNumRaw !== null && concNumRaw >= 0) {
       const conv = convertNanoDropUnit(concNumRaw, rowUnit, isProteinA280);
       concNum = conv.value === 0 ? 0 : Number(conv.value.toPrecision(6));
       if (conv.converted) convertedUnitCount++;
       unitLabel = conv.unit;
-    } else if (unitCol >= 0 && row[unitCol]?.trim()) {
-      unitLabel = normalizeUnit(row[unitCol]);
     }
 
     let r280Num: number | null = null;

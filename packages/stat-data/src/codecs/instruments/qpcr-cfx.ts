@@ -546,13 +546,13 @@ export function parseBioRadCfx(
 
     if (!rawSample && !rawTarget && !rawCq) continue;
 
-    // Handle LightCycler single-column "Gene:Sample" or missing target gracefully
+    // Handle LightCycler single-column "Gene:Sample" (split on FIRST colon so "ACTB:Patient:01" keeps "Patient:01")
     let sampleName = rawSample;
     let targetName = rawTarget;
     if (!targetName && sampleName.includes(':')) {
-      const [lhs, rhs] = sampleName.split(':', 2);
-      targetName = lhs.trim();
-      sampleName = rhs.trim();
+      const colonIdx = sampleName.indexOf(':');
+      targetName = sampleName.slice(0, colonIdx).trim();
+      sampleName = sampleName.slice(colonIdx + 1).trim();
     }
     if (!targetName) targetName = 'Target';
     if (!sampleName) sampleName = well;

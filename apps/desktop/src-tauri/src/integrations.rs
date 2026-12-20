@@ -994,9 +994,13 @@ pub type LlmApiResponse = NotionApiResponse;
 /// Extracts the raw authority host string before `url::Url` normalizes numeric/hex/octal IPs,
 /// ensuring spoofed loopback literals (`2130706433`, `0x7f000001`, `127.1`, `0177.0.0.1`) are blocked.
 fn extract_raw_http_authority_host(trimmed_url: &str) -> Option<&str> {
-    let rest = trimmed_url
-        .get(7..)
-        .filter(|_| trimmed_url[..7].eq_ignore_ascii_case("http://"))?;
+    if !trimmed_url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return None;
+    }
+    let rest = trimmed_url.get(7..)?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -1152,7 +1156,10 @@ pub fn validate_llm_url(
     }
 
     let trimmed = raw_url.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         let url = validate_ollama_url(trimmed)?;
         return Ok((LlmProvider::Ollama, url));
     }
@@ -1233,6 +1240,58 @@ pub fn validate_llm_redirect(
     })
 }
 
+pub const ALLOWED_OFFLINE_OLLAMA_PATHS: &[&str] = &[
+    "/api/tags",
+    "/api/generate",
+    "/api/chat",
+    "/api/embed",
+    "/api/embeddings",
+    "/api/show",
+    "/api/version",
+];
+
+/// Enforces Strict Offline Mode restrictions on local Ollama endpoints so loopback requests
+/// (including redirect hops) cannot invoke outbound-capable endpoints like `/api/pull` or `/api/push`.
+pub fn validate_offline_ollama_policy(
+    method: &reqwest::Method,
+    url: &url::Url,
+) -> Result<(), String> {
+    if method != reqwest::Method::GET && method != reqwest::Method::POST {
+        return Err(format!(
+            "Strict Offline Mode restricts local Ollama proxy to GET/POST (blocked method '{}')",
+            method.as_str()
+        ));
+    }
+    if !ALLOWED_OFFLINE_OLLAMA_PATHS.contains(&url.path()) {
+        return Err(format!(
+            "Strict Offline Mode restricts local Ollama to local inference/metadata endpoints (blocked '{}')",
+            url.path()
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an LLM redirect hop and re-enforces Strict Offline Mode policies on every hop
+/// (blocking local Ollama 307 redirects to `/api/pull`, `/api/push`, etc. when offline).
+pub fn validate_llm_redirect_for_state(
+    state: &IntegrationState,
+    provider: LlmProvider,
+    method: &reqwest::Method,
+    current: &url::Url,
+    next: &url::Url,
+) -> Result<url::Url, String> {
+    let validated_next = validate_llm_redirect(provider, current, next)?;
+    if provider.is_local_only() && state.is_strict_offline() {
+        validate_offline_ollama_policy(method, &validated_next)?;
+    } else if !provider.is_local_only() && state.is_strict_offline() {
+        return Err(format!(
+            "Strict Offline Mode is active: aborting outbound {} BYOK redirect.",
+            provider.display_name()
+        ));
+    }
+    Ok(validated_next)
+}
+
 /// Validates provider policy, offline gate, URL, HTTP method, headers, and body for `llm_api_request`
 /// without performing network I/O.
 pub fn prepare_llm_request(
@@ -1262,27 +1321,7 @@ pub fn prepare_llm_request(
 
     let method = validate_http_method(&req.method)?;
     if provider.is_local_only() && state.is_strict_offline() {
-        const ALLOWED_OFFLINE_OLLAMA_PATHS: &[&str] = &[
-            "/api/tags",
-            "/api/generate",
-            "/api/chat",
-            "/api/embed",
-            "/api/embeddings",
-            "/api/show",
-            "/api/version",
-        ];
-        if method != reqwest::Method::GET && method != reqwest::Method::POST {
-            return Err(format!(
-                "Strict Offline Mode restricts local Ollama proxy to GET/POST (blocked method '{}')",
-                method.as_str()
-            ));
-        }
-        if !ALLOWED_OFFLINE_OLLAMA_PATHS.contains(&validated_url.path()) {
-            return Err(format!(
-                "Strict Offline Mode restricts local Ollama to local inference/metadata endpoints (blocked '{}')",
-                validated_url.path()
-            ));
-        }
+        validate_offline_ollama_policy(&method, &validated_url)?;
     }
     let headers = validate_and_collect_headers(req.headers.clone())?;
     let body = decode_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
@@ -1325,7 +1364,8 @@ pub async fn execute_llm_request(
                 .ok_or_else(|| "LLM proxy URL is missing a host".to_string())?;
             verify_dns_not_private(host, 443).await?;
         } else {
-            // Defense-in-depth: confirm local Ollama target remains pinned to literal 127.0.0.1:11434.
+            // Defense-in-depth: confirm local Ollama target remains pinned to literal 127.0.0.1:11434
+            // and re-check Strict Offline endpoint restrictions before every hop.
             if current_url.scheme() != "http"
                 || current_url.host_str() != Some(ALLOWED_OLLAMA_HOST)
                 || current_url.port() != Some(ALLOWED_OLLAMA_PORT)
@@ -1335,6 +1375,9 @@ pub async fn execute_llm_request(
                     "Refusing local Ollama request that escaped loopback 127.0.0.1:11434/api/*"
                         .to_string(),
                 );
+            }
+            if state.is_strict_offline() {
+                validate_offline_ollama_policy(&current_method, &current_url)?;
             }
         }
 
@@ -1372,18 +1415,31 @@ pub async fn execute_llm_request(
                 .join(loc_str)
                 .map_err(|e| format!("Invalid redirect Location '{loc_str}': {e}"))?;
 
-            let validated_next = validate_llm_redirect(provider, &current_url, &next_url)?;
-            strip_sensitive_headers_for_redirect(&current_url, &validated_next, &mut current_headers);
+            let mut next_method = current_method.clone();
+            let mut next_body = current_body.clone();
+            let mut next_headers = current_headers.clone();
 
             if matches!(status.as_u16(), 301 | 302 | 303)
-                && current_method != reqwest::Method::GET
-                && current_method != reqwest::Method::HEAD
+                && next_method != reqwest::Method::GET
+                && next_method != reqwest::Method::HEAD
             {
-                current_method = reqwest::Method::GET;
-                current_body = None;
-                current_headers.retain(|(name, _)| name.as_str() != "content-type");
+                next_method = reqwest::Method::GET;
+                next_body = None;
+                next_headers.retain(|(name, _)| name.as_str() != "content-type");
             }
 
+            let validated_next = validate_llm_redirect_for_state(
+                state,
+                provider,
+                &next_method,
+                &current_url,
+                &next_url,
+            )?;
+            strip_sensitive_headers_for_redirect(&current_url, &validated_next, &mut next_headers);
+
+            current_method = next_method;
+            current_body = next_body;
+            current_headers = next_headers;
             current_url = validated_next;
             continue;
         }
@@ -2266,5 +2322,105 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn validate_llm_url_handles_multibyte_utf8_without_panicking() {
+        let state = IntegrationState::new();
+        let multibyte_inputs = [
+            "日本語",
+            "éééé",
+            "🧬🧬🧬🧬",
+            "http://日本語",
+            "🎉http://127.0.0.1:11434/api/tags",
+            "ääääää",
+            "αβγδεζηθ",
+        ];
+
+        for raw in multibyte_inputs {
+            assert!(
+                validate_llm_url(None, raw).is_err(),
+                "multi-byte UTF-8 URL '{raw}' must return Err without panicking"
+            );
+            assert!(
+                validate_ollama_url(raw).is_err(),
+                "validate_ollama_url on '{raw}' must return Err without panicking"
+            );
+            let res = llm_api_request(
+                &state,
+                LlmApiRequest {
+                    provider: None,
+                    url: raw.to_string(),
+                    method: "POST".to_string(),
+                    headers: None,
+                    body: None,
+                    body_base64: None,
+                },
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "llm_api_request on multi-byte UTF-8 URL '{raw}' must cleanly return Err"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_offline_blocks_ollama_redirects_to_disallowed_paths_like_api_pull() {
+        let state = IntegrationState::new();
+        assert!(state.is_strict_offline());
+
+        let cur = url::Url::parse("http://127.0.0.1:11434/api/chat").unwrap();
+        let ok_next = url::Url::parse("http://127.0.0.1:11434/api/generate").unwrap();
+        let pull_next = url::Url::parse("http://127.0.0.1:11434/api/pull").unwrap();
+        let push_next = url::Url::parse("http://127.0.0.1:11434/api/push").unwrap();
+        let delete_next = url::Url::parse("http://127.0.0.1:11434/api/delete").unwrap();
+
+        // Allowed inference endpoint remains permitted in strict offline mode.
+        assert!(validate_llm_redirect_for_state(
+            &state,
+            LlmProvider::Ollama,
+            &reqwest::Method::POST,
+            &cur,
+            &ok_next
+        )
+        .is_ok());
+
+        // 307 redirect to /api/pull, /api/push, /api/delete MUST be blocked when strict_offline=true.
+        for blocked in [&pull_next, &push_next, &delete_next] {
+            let err = validate_llm_redirect_for_state(
+                &state,
+                LlmProvider::Ollama,
+                &reqwest::Method::POST,
+                &cur,
+                blocked,
+            )
+            .expect_err("strict offline mode MUST block Ollama redirect to non-allowlisted endpoint");
+            assert!(
+                err.contains("Strict Offline Mode"),
+                "expected Strict Offline Mode error for '{blocked}', got: {err}"
+            );
+        }
+
+        // Disallowed HTTP method (e.g. DELETE) on redirect is also blocked in strict offline mode.
+        assert!(validate_llm_redirect_for_state(
+            &state,
+            LlmProvider::Ollama,
+            &reqwest::Method::DELETE,
+            &cur,
+            &ok_next
+        )
+        .is_err());
+
+        // When strict offline mode is disabled, same-origin Ollama /api/pull redirect is permitted.
+        state.set_strict_offline(false);
+        assert!(validate_llm_redirect_for_state(
+            &state,
+            LlmProvider::Ollama,
+            &reqwest::Method::POST,
+            &cur,
+            &pull_next
+        )
+        .is_ok());
     }
 }
