@@ -67,17 +67,22 @@ export interface SurvivalPlotRenderInput {
   showCensoringTicks?: boolean;
   showMedianLine?: boolean;
   showRiskTable?: boolean;
-  /** Optional statistical test callout (Log-rank p, HR + 95% CI) */
+  /** Optional statistical test callout (Log-rank / Gehan-Breslow-Wilcoxon / trend p, HR + CI) */
   statCallout?: {
     logRankP?: number;
+    comparisonTest?: 'log_rank' | 'gehan_breslow_wilcoxon' | 'log_rank_trend';
+    testLabel?: string;
+    ciLevelPercent?: number;
     hazardRatio?: number;
     hrCiLow?: number;
     hrCiHigh?: number;
     customLines?: string[];
   };
   palette?: readonly string[];
+  showLegend?: boolean;
   legendPosition?: 'top-right' | 'bottom-left' | 'top-left' | 'bottom-right';
   legendOverrideMm?: { x: number; y: number };
+  legendFrame?: boolean;
   typography?: Partial<TypographySpec>;
 }
 
@@ -106,11 +111,32 @@ function fitRiskLabelToWidthMm(label: string, fontSizePt: number, maxWidthMm: nu
   return `${base.slice(0, 1)}…`;
 }
 
-function evaluateSurvivalAtTime(steps: readonly SurvivalCurveStep[], t: number, scale: number): number {
+function detectPercentScale(steps: readonly SurvivalCurveStep[]): boolean {
+  for (const s of steps) {
+    if (Number.isFinite(s.survival) && s.survival > 1.0001) return true;
+    if (s.ciHigh !== undefined && Number.isFinite(s.ciHigh) && s.ciHigh > 1.0001) return true;
+    if (s.ciLow !== undefined && Number.isFinite(s.ciLow) && s.ciLow > 1.0001) return true;
+  }
+  return false;
+}
+
+function convertSurvivalScale(v: number, inputIsPercent: boolean, yScale: number): number {
+  if (inputIsPercent) {
+    return yScale === 100 ? v : v / 100;
+  }
+  return yScale === 100 ? v * 100 : v;
+}
+
+function evaluateSurvivalAtTime(
+  steps: readonly SurvivalCurveStep[],
+  t: number,
+  inputIsPercent: boolean,
+  scale: number,
+): number {
   let val = 1 * scale;
   for (const s of steps) {
     if (s.time <= t + 1e-12) {
-      val = s.survival <= 1.0001 && scale === 100 ? s.survival * 100 : s.survival;
+      val = convertSurvivalScale(s.survival, inputIsPercent, scale);
     } else {
       break;
     }
@@ -194,7 +220,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     fill: typo.backgroundColor,
   });
 
-  let maxTime = 1;
+  let maxTime = 0;
   for (const arm of input.arms) {
     for (const s of arm.steps) {
       if (Number.isFinite(s.time) && s.time > maxTime) maxTime = s.time;
@@ -203,6 +229,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
       if (Number.isFinite(ct) && ct > maxTime) maxTime = ct;
     }
   }
+  if (maxTime <= 0) maxTime = 1;
 
   const marginRight = 5.0;
 
@@ -336,7 +363,8 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     const arm = input.arms[ai];
     const color = arm.color ?? palette[ai % palette.length];
     const sorted = [...arm.steps].sort((a, b) => a.time - b.time);
-    const normVal = (v: number) => (v <= 1.0001 && yScale === 100 ? v * 100 : v);
+    const inputIsPercent = detectPercentScale(sorted);
+    const normVal = (v: number) => convertSurvivalScale(v, inputIsPercent, yScale);
 
     legendItems.push({
       label: arm.label,
@@ -347,20 +375,26 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
 
     if (sorted.length === 0) continue;
 
-    // Ensure curve starts at t=0, S=1
+    // Ensure curve starts at t=0, S=1 (or S=100% on percent scale)
+    const startRaw = inputIsPercent ? 100 : 1;
     const seq: SurvivalCurveStep[] =
       sorted[0].time > 0
-        ? [{ time: 0, survival: 1, ciLow: 1, ciHigh: 1, atRisk: sorted[0].atRisk }, ...sorted]
+        ? [{ time: 0, survival: startRaw, ciLow: startRaw, ciHigh: startRaw, atRisk: sorted[0].atRisk }, ...sorted]
         : sorted;
 
-    // 1. Asymmetric log-log 95% confidence band stepped polygon
+    // 1. Confidence band stepped polygon
     if (input.showConfidenceBands !== false && seq.some((s) => s.ciLow !== undefined && s.ciHigh !== undefined)) {
       const upper: Array<[number, number]> = [];
       const lower: Array<[number, number]> = [];
       let prevHi = normVal(seq[0].ciHigh ?? seq[0].survival);
       let prevLo = normVal(seq[0].ciLow ?? seq[0].survival);
-      upper.push([xAxis.toMm(seq[0].time), yAxis.toMm(prevHi)]);
-      lower.push([xAxis.toMm(seq[0].time), yAxis.toMm(prevLo)]);
+      const x0 = xAxis.toMm(seq[0].time);
+      if (seq[0].time === 0 && (prevHi < yScale - 1e-9 || prevLo < yScale - 1e-9)) {
+        upper.push([x0, yAxis.toMm(yScale)]);
+        lower.push([x0, yAxis.toMm(yScale)]);
+      }
+      upper.push([x0, yAxis.toMm(prevHi)]);
+      lower.push([x0, yAxis.toMm(prevLo)]);
 
       for (let i = 1; i < seq.length; i++) {
         const tx = xAxis.toMm(seq[i].time);
@@ -385,10 +419,14 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
       });
     }
 
-    // 2. Step-function survival polyline
+    // 2. Step-function survival polyline (including t=0 vertical drop when events occur at t=0)
     const stepPts: Array<[number, number]> = [];
     let prevS = normVal(seq[0].survival);
-    stepPts.push([xAxis.toMm(seq[0].time), yAxis.toMm(prevS)]);
+    const xStart = xAxis.toMm(seq[0].time);
+    if (seq[0].time === 0 && prevS < yScale - 1e-9) {
+      stepPts.push([xStart, yAxis.toMm(yScale)]);
+    }
+    stepPts.push([xStart, yAxis.toMm(prevS)]);
     for (let i = 1; i < seq.length; i++) {
       const tx = xAxis.toMm(seq[i].time);
       const curS = normVal(seq[i].survival);
@@ -419,7 +457,7 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
       const tickHalfH = 1.05;
       for (const ct of censorTimes) {
         const cx = xAxis.toMm(ct);
-        const sy = yAxis.toMm(evaluateSurvivalAtTime(seq, ct, yScale));
+        const sy = yAxis.toMm(evaluateSurvivalAtTime(seq, ct, inputIsPercent, yScale));
         pointsLayer.nodes.push({
           kind: 'line',
           x1: cx,
@@ -459,15 +497,30 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     const maxTextW = Math.max(12, box.width - 2.4 - padX * 2);
 
     const rawLines: string[] = [];
-    if (input.statCallout.logRankP !== undefined) {
-      rawLines.push(`Log-rank ${formatPValueLabel(input.statCallout.logRankP, 'exact')}`);
+    if (input.statCallout.logRankP !== undefined && Number.isFinite(input.statCallout.logRankP)) {
+      const testLabel =
+        input.statCallout.testLabel ??
+        (input.statCallout.comparisonTest === 'gehan_breslow_wilcoxon'
+          ? 'Gehan-Breslow-Wilcoxon'
+          : input.statCallout.comparisonTest === 'log_rank_trend'
+            ? 'Log-rank trend'
+            : 'Log-rank');
+      rawLines.push(`${testLabel} ${formatPValueLabel(input.statCallout.logRankP, 'exact')}`);
     }
-    if (input.statCallout.hazardRatio !== undefined) {
+    if (input.statCallout.hazardRatio !== undefined && Number.isFinite(input.statCallout.hazardRatio)) {
       const hr = input.statCallout.hazardRatio.toFixed(2);
-      const ci =
-        input.statCallout.hrCiLow !== undefined && input.statCallout.hrCiHigh !== undefined
-          ? `(95% CI ${input.statCallout.hrCiLow.toFixed(2)}–${input.statCallout.hrCiHigh.toFixed(2)})`
-          : '';
+      const ciPct =
+        input.statCallout.ciLevelPercent !== undefined && Number.isFinite(input.statCallout.ciLevelPercent)
+          ? Number(input.statCallout.ciLevelPercent.toPrecision(4)).toString()
+          : '95';
+      const hasFiniteCi =
+        input.statCallout.hrCiLow !== undefined &&
+        input.statCallout.hrCiHigh !== undefined &&
+        Number.isFinite(input.statCallout.hrCiLow) &&
+        Number.isFinite(input.statCallout.hrCiHigh);
+      const ci = hasFiniteCi
+        ? `(${ciPct}% CI ${input.statCallout.hrCiLow!.toFixed(2)}–${input.statCallout.hrCiHigh!.toFixed(2)})`
+        : '';
       const combined = ci ? `HR = ${hr} ${ci}` : `HR = ${hr}`;
       if (ci && estimateTextWidthMm(combined, calloutFontPt) > maxTextW) {
         rawLines.push(`HR = ${hr}`, ci);
@@ -600,11 +653,14 @@ export function buildSurvivalPlotScene(input: SurvivalPlotRenderInput): SceneDoc
     }
   }
 
-  renderLegendToScene(doc, legendItems, box, typo, {
-    position: input.legendPosition ?? 'top-right',
-    overrideXMm: input.legendOverrideMm?.x,
-    overrideYMm: input.legendOverrideMm?.y,
-  });
+  if (input.showLegend !== false && legendItems.length > 0) {
+    renderLegendToScene(doc, legendItems, box, typo, {
+      position: input.legendPosition ?? 'top-right',
+      overrideXMm: input.legendOverrideMm?.x,
+      overrideYMm: input.legendOverrideMm?.y,
+      frame: input.legendFrame,
+    });
+  }
 
   return doc;
 }

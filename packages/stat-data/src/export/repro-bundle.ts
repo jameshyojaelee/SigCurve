@@ -49,6 +49,12 @@ export interface CliBatchSnippetOptions {
   outDir?: string;
   /** Include commented Snakemake rule template. Default: `true`. */
   includeSnakemake?: boolean;
+  /** Optional explicit table ID for header metadata (defaults to primary table). */
+  tableId?: string;
+  /** Optional table name override (e.g. for resolved TransformNode tables). */
+  tableName?: string;
+  /** Optional table kind override. */
+  tableKind?: string;
 }
 
 export interface ReproducibleBundleOptions {
@@ -181,7 +187,11 @@ export function generateCliBatchSnippet(
   const figFormat = ALLOWED_FIG_FORMATS.has(rawFormat) ? rawFormat : 'svg';
   const outDir = (options.outDir ?? './batch_out').replace(/[\r\n\u2028\u2029]+/g, ' ');
   const includeSnakemake = options.includeSnakemake ?? true;
-  const primaryTable = workspace.tables[0];
+  const primaryTable =
+    (options.tableId ? workspace.tables.find((t) => t.id === options.tableId) : undefined) ??
+    workspace.tables[0];
+  const tableName = options.tableName ?? primaryTable?.name;
+  const tableKind = options.tableKind ?? primaryTable?.kind;
 
   const lines: string[] = [
     '#!/usr/bin/env bash',
@@ -189,8 +199,8 @@ export function generateCliBatchSnippet(
     '',
     `# =============================================================================`,
     `# SigCurve Reproducible CLI & Batch Pipeline — ${sanitizeShellComment(workspace.name)}`,
-    ...(primaryTable
-      ? [`# Template Table: ${sanitizeShellComment(primaryTable.name)} (${primaryTable.kind})`]
+    ...(tableName
+      ? [`# Template Table: ${sanitizeShellComment(tableName)}${tableKind ? ` (${tableKind})` : ''}`]
       : []),
     `# Install CLI: npm install -g @sigcurve/cli   (or run via npx @sigcurve/cli)`,
     `# =============================================================================`,
@@ -205,7 +215,7 @@ export function generateCliBatchSnippet(
     'sigcurve audit "$TEMPLATE" --min-score 80',
     '',
     '# 2. Render publication vector figure from canonical workspace',
-    `sigcurve render "$TEMPLATE" --format "$FIG_FORMAT" --out "$OUT_DIR/${slug}.${figFormat}"`,
+    `sigcurve plot "$TEMPLATE" --format "$FIG_FORMAT" --out "$OUT_DIR/${slug}.${figFormat}"`,
     '',
     '# 3. Batch-apply this workspace template across multiple plate CSVs / Prism files',
     `#    Usage: ./run_batch.sh ${sanitizeShellComment(inputGlob)}`,
@@ -232,6 +242,8 @@ export function generateCliBatchSnippet(
       '#     output:',
       `#         ws  = ${JSON.stringify(`${outDir}/{sample}.sigcurve.json`)},`,
       `#         fig = ${JSON.stringify(`${outDir}/{sample}.${figFormat}`)}`,
+      '#     params:',
+      `#         out_dir = ${JSON.stringify(outDir)}`,
       '#     shell:',
       `#         "sigcurve batch {input.template} {input.plate} --format ${figFormat} --out {params.out_dir}"`,
     );
@@ -310,6 +322,9 @@ export function exportReproducibleCodeBundle(
     templateFilename: templateName,
     figureFormat: 'svg',
     includeSnakemake: true,
+    tableId: table.id,
+    tableName: table.name,
+    tableKind: table.kind,
   });
 
   const readmeLines: string[] = [

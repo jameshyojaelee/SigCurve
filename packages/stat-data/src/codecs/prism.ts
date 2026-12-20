@@ -100,6 +100,8 @@ interface PrismTableContentJson {
   kind?: TableKind;
   subcolumnFormat?: SubcolumnFormat;
   subcolumnCount?: number;
+  nativeDataFormat?: string;
+  nativeXDataFormat?: string;
   xFormat?: XColumnFormat;
   hasXError?: boolean;
   hasXErrorUpper?: boolean;
@@ -112,17 +114,27 @@ interface PrismTableContentJson {
   yUnits?: string;
   rowFactorName?: string;
   columnFactorName?: string;
+  groupFactorName?: string;
+  bioReplicateLabel?: string;
   rowLabels?: string[];
   rowTitles?: string[];
   matchedRows?: boolean;
+  repeatedMeasures?: GroupedTable['repeatedMeasures'];
   columns?: Array<{
     id?: string;
     title?: string;
     name?: string;
     subcolumns?: number;
     subcolumnLabels?: string[];
-    batchIds?: string[];
+    replicateIds?: string[];
+    replicateLengths?: number[];
+    batchIds?: Array<string | null>;
     kind?: 'numeric' | 'categorical' | 'ordinal' | 'id';
+    units?: string;
+    levels?: string[];
+    ordinalNumeric?: boolean[];
+    rowCount?: number;
+    nativeFormat?: string;
   }>;
   dataSets?: Array<{
     id?: string;
@@ -130,8 +142,15 @@ interface PrismTableContentJson {
     name?: string;
     subcolumns?: number;
     subcolumnLabels?: string[];
-    batchIds?: string[];
+    replicateIds?: string[];
+    replicateLengths?: number[];
+    batchIds?: Array<string | null>;
     kind?: 'numeric' | 'categorical' | 'ordinal' | 'id';
+    units?: string;
+    levels?: string[];
+    ordinalNumeric?: boolean[];
+    rowCount?: number;
+    nativeFormat?: string;
   }>;
   exclusions?: CellExclusion[];
   numberOfColumns?: number;
@@ -286,11 +305,26 @@ function impliedSubcolumnCountForDataFormat(dataFormat?: string): number {
     f === 'y_high_low' ||
     f === 'y_low_high' ||
     f === 'y_upper_lower' ||
-    f === 'y_plus_minus'
+    f === 'y_plus_minus' ||
+    f === 'x_sd_n' ||
+    f === 'x_se_n' ||
+    f === 'x_sem_n' ||
+    f === 'x_high_low' ||
+    f === 'x_low_high' ||
+    f === 'x_upper_lower' ||
+    f === 'x_plus_minus'
   ) {
     return 3;
   }
-  if (f === 'y_sd' || f === 'y_se' || f === 'y_sem' || f === 'y_cv') {
+  if (
+    f === 'y_sd' ||
+    f === 'y_se' ||
+    f === 'y_sem' ||
+    f === 'y_cv' ||
+    f === 'x_sd' ||
+    f === 'x_se' ||
+    f === 'x_sem'
+  ) {
     return 2;
   }
   return 1;
@@ -319,10 +353,56 @@ function countNativeDataSetSubcolumns(
       return Math.max(maxEnd + 1, fallbackReplicates ?? 1);
     }
   }
+  // Check implied summary subcolumn count BEFORE falling back to fallbackReplicates (e.g. replicatesCount: 1)
+  const impliedFromDs = impliedSubcolumnCountForDataFormat(dsJson?.format);
+  if (impliedFromDs > 1) return impliedFromDs;
+  const impliedFromTable = impliedSubcolumnCountForDataFormat(dataFormat);
+  if (impliedFromTable > 1) return impliedFromTable;
+
   if (typeof fallbackReplicates === 'number' && fallbackReplicates >= 1) {
     return Math.floor(fallbackReplicates);
   }
-  return impliedSubcolumnCountForDataFormat(dsJson?.format ?? dataFormat);
+  return 1;
+}
+
+function normalizeNativeAsymSubcolumns(
+  rawFormat: string | undefined,
+  subcolumns: CellValue[][],
+): CellValue[][] {
+  const f = (rawFormat ?? '').toLowerCase().trim();
+  if (subcolumns.length < 3) return subcolumns;
+  const rowLen = Math.max(...subcolumns.map((sc) => sc.length), 0);
+  const pad = (sc: CellValue[] | undefined): CellValue[] =>
+    Array.from({ length: rowLen }, (_, r) => sc?.[r] ?? null);
+
+  if (f === 'y_upper_lower' || f === 'y_high_low') {
+    // [mean, upper, lower] -> canonical 4-subcol [mean, ci_lower, ci_upper, nulls]
+    return [pad(subcolumns[0]), pad(subcolumns[2]), pad(subcolumns[1]), new Array<CellValue>(rowLen).fill(null)];
+  }
+  if (f === 'y_low_high') {
+    // [mean, lower, upper] -> canonical 4-subcol [mean, ci_lower, ci_upper, nulls]
+    return [pad(subcolumns[0]), pad(subcolumns[1]), pad(subcolumns[2]), new Array<CellValue>(rowLen).fill(null)];
+  }
+  if (f === 'y_plus_minus') {
+    // [mean, +err, -err] -> canonical 4-subcol [mean, mean - |errMinus|, mean + |errPlus|, nulls]
+    const means = pad(subcolumns[0]);
+    const errPlus = pad(subcolumns[1]);
+    const errMinus = pad(subcolumns[2]);
+    const lowers: CellValue[] = means.map((m, r) => {
+      const em = errMinus[r];
+      return m !== null && em !== null && Number.isFinite(m) && Number.isFinite(em)
+        ? m - Math.abs(em)
+        : null;
+    });
+    const uppers: CellValue[] = means.map((m, r) => {
+      const ep = errPlus[r];
+      return m !== null && ep !== null && Number.isFinite(m) && Number.isFinite(ep)
+        ? m + Math.abs(ep)
+        : null;
+    });
+    return [means, lowers, uppers, new Array<CellValue>(rowLen).fill(null)];
+  }
+  return subcolumns;
 }
 
 function mapPrism10XFormat(xDataSetFormat: string | undefined, xSubCount: number): XColumnFormat {
@@ -393,6 +473,29 @@ function reconstructTableFromPrismParts(
       if (grid.headers[cursor] === '__xErrorUpper__' || content?.hasXErrorUpper) {
         xErrorUpper = colAt(cursor++);
       }
+      if (content?.nativePrism10 && xError && xErrorUpper) {
+        const xf = (content.nativeXDataFormat ?? '').toLowerCase().trim();
+        if (xf === 'x_upper_lower' || xf === 'x_high_low' || xf === 'y_upper_lower' || xf === 'y_high_low') {
+          const tmp = xError;
+          xError = xErrorUpper;
+          xErrorUpper = tmp;
+        } else if (xf === 'x_plus_minus' || xf === 'y_plus_minus') {
+          const errPlus = xError;
+          const errMinus = xErrorUpper;
+          xError = xValues.map((x, r) => {
+            const em = errMinus[r];
+            return x !== null && em !== null && Number.isFinite(x) && Number.isFinite(em)
+              ? x - Math.abs(em)
+              : null;
+          });
+          xErrorUpper = xValues.map((x, r) => {
+            const ep = errPlus[r];
+            return x !== null && ep !== null && Number.isFinite(x) && Number.isFinite(ep)
+              ? x + Math.abs(ep)
+              : null;
+          });
+        }
+      }
       const xFormat: XColumnFormat =
         content?.xFormat ?? (xErrorUpper ? 'mean_ci' : xError ? 'mean_sd' : 'numbers');
 
@@ -403,9 +506,15 @@ function reconstructTableFromPrismParts(
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
           const scCount = Math.max(1, ds.subcolumns ?? content?.subcolumnCount ?? 1);
-          const subcolumns: CellValue[][] = [];
+          let subcolumns: CellValue[][] = [];
           for (let sc = 0; sc < scCount; sc++) {
             subcolumns.push(colAt(cursor++));
+          }
+          if (content?.nativePrism10) {
+            subcolumns = normalizeNativeAsymSubcolumns(
+              ds.nativeFormat ?? content.nativeDataFormat,
+              subcolumns,
+            );
           }
           series.push({
             id: ds.id ?? `ser-${i}`,
@@ -448,9 +557,12 @@ function reconstructTableFromPrismParts(
     case 'grouped': {
       const hasRowCol =
         grid.headers[0] === '__rowLabel__' || Boolean(content?.hasRowTitles);
-      const rowLabels = hasRowCol
-        ? grid.rows.map((r, i) => r[0] || `Row ${i + 1}`)
-        : (content?.rowLabels ?? grid.rows.map((_, i) => `Row ${i + 1}`));
+      const rowLabels =
+        !content?.nativePrism10 && Array.isArray(content?.rowLabels)
+          ? [...content.rowLabels]
+          : hasRowCol
+            ? grid.rows.map((r, i) => (content?.nativePrism10 ? r[0] || `Row ${i + 1}` : (r[0] ?? '')))
+            : (content?.rowLabels ?? grid.rows.map((_, i) => `Row ${i + 1}`));
       let cursor = hasRowCol ? 1 : 0;
       const groups: GroupedTable['groups'] = [];
       const dataSets = normalizedDataSets;
@@ -459,8 +571,14 @@ function reconstructTableFromPrismParts(
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
           const scCount = Math.max(1, ds.subcolumns ?? content?.subcolumnCount ?? 1);
-          const subcolumns: CellValue[][] = [];
+          let subcolumns: CellValue[][] = [];
           for (let sc = 0; sc < scCount; sc++) subcolumns.push(colAt(cursor++));
+          if (content?.nativePrism10) {
+            subcolumns = normalizeNativeAsymSubcolumns(
+              ds.nativeFormat ?? content.nativeDataFormat,
+              subcolumns,
+            );
+          }
           groups.push({
             id: ds.id ?? `grp-${i}`,
             name: ds.name ?? ds.title ?? `Group ${i + 1}`,
@@ -493,6 +611,7 @@ function reconstructTableFromPrismParts(
         rowLabels,
         subcolumnFormat,
         subcolumnCount: Math.max(1, content?.subcolumnCount ?? 1, ...groups.map((g) => g.subcolumns.length)),
+        ...(content?.repeatedMeasures ? { repeatedMeasures: content.repeatedMeasures } : {}),
         groups,
         exclusions,
       };
@@ -509,18 +628,29 @@ function reconstructTableFromPrismParts(
           const replicates = [];
           for (let ri = 0; ri < repCount; ri++) {
             const rawVals = colAt(cursor);
-            // Trim trailing nulls from ragged nested replicate lengths
-            let end = rawVals.length;
-            while (end > 0 && rawVals[end - 1] === null) end--;
+            const savedLen = ds.replicateLengths?.[ri];
+            let values: CellValue[];
+            if (typeof savedLen === 'number' && savedLen >= 0) {
+              values = Array.from({ length: savedLen }, (_, r) => rawVals[r] ?? null);
+            } else {
+              // Trim trailing nulls from ragged nested replicate lengths in external files
+              let end = rawVals.length;
+              while (end > 0 && rawVals[end - 1] === null) end--;
+              values = rawVals.slice(0, end);
+            }
             const repLabel =
               ds.subcolumnLabels?.[ri] ??
               (hasHeader ? grid.headers[cursor] : undefined) ??
               `Replicate ${ri + 1}`;
+            const hasBatchArray = Array.isArray(ds.batchIds);
+            const resolvedBatchId = hasBatchArray
+              ? (ds.batchIds![ri] ?? undefined)
+              : repLabel;
             replicates.push({
-              id: `${ds.id ?? `grp-${i}`}-rep-${ri}`,
+              id: ds.replicateIds?.[ri] ?? `${ds.id ?? `grp-${i}`}-rep-${ri}`,
               name: repLabel,
-              batchId: ds.batchIds?.[ri] ?? repLabel,
-              values: rawVals.slice(0, end),
+              ...(resolvedBatchId !== undefined ? { batchId: resolvedBatchId } : {}),
+              values,
             });
             cursor++;
           }
@@ -537,6 +667,8 @@ function reconstructTableFromPrismParts(
         kind: 'nested',
         yTitle: content?.yTitle,
         yUnits: content?.yUnits,
+        ...(content?.groupFactorName ? { groupFactorName: content.groupFactorName } : {}),
+        ...(content?.bioReplicateLabel ? { bioReplicateLabel: content.bioReplicateLabel } : {}),
         groups,
         exclusions,
       };
@@ -544,9 +676,12 @@ function reconstructTableFromPrismParts(
 
     case 'contingency': {
       const hasRowCol = grid.headers[0] === '__rowLabel__' || Boolean(content?.hasRowTitles);
-      const rowLabels = hasRowCol
-        ? grid.rows.map((r, i) => r[0] || `Row ${i + 1}`)
-        : (content?.rowLabels ?? grid.rows.map((_, i) => `Row ${i + 1}`));
+      const rowLabels =
+        !content?.nativePrism10 && Array.isArray(content?.rowLabels)
+          ? [...content.rowLabels]
+          : hasRowCol
+            ? grid.rows.map((r, i) => (content?.nativePrism10 ? r[0] || `Row ${i + 1}` : (r[0] ?? '')))
+            : (content?.rowLabels ?? grid.rows.map((_, i) => `Row ${i + 1}`));
       let cursor = hasRowCol ? 1 : 0;
       const columns: ContingencyTable['columns'] = [];
       const dataSets = normalizedDataSets;
@@ -633,10 +768,25 @@ function reconstructTableFromPrismParts(
           const sCol = colAt(cursor++);
           const times: CellValue[] = [];
           const status: SurvivalEventStatus[] = [];
-          for (let r = 0; r < Math.max(tCol.length, sCol.length); r++) {
-            if (tCol[r] === null && sCol[r] === null) continue;
-            times.push(tCol[r]);
-            status.push(sCol[r] === 1 ? 1 : sCol[r] === 0 ? 0 : null);
+          let targetLen: number;
+          if (typeof ds.rowCount === 'number' && ds.rowCount >= 0) {
+            targetLen = ds.rowCount;
+          } else {
+            // Trim ONLY trailing (null, null) CSV padding so internal (null, null) gaps and exclusion indices stay aligned
+            targetLen = Math.max(tCol.length, sCol.length);
+            while (
+              targetLen > 0 &&
+              (tCol[targetLen - 1] ?? null) === null &&
+              (sCol[targetLen - 1] ?? null) === null
+            ) {
+              targetLen--;
+            }
+          }
+          for (let r = 0; r < targetLen; r++) {
+            const tVal = tCol[r] ?? null;
+            const sVal = sCol[r] ?? null;
+            times.push(tVal);
+            status.push(sVal === 1 ? 1 : sVal === 0 ? 0 : null);
           }
           arms.push({
             id: ds.id ?? `arm-${i}`,
@@ -722,11 +872,40 @@ function reconstructTableFromPrismParts(
                   const nums = colAt(colIdx).filter((v) => v !== null);
                   return raw.length === 0 || nums.length >= raw.length * 0.6 ? 'numeric' : 'categorical';
                 })();
+              const rawVals = rawColAt(colIdx);
+              const numVals = colAt(colIdx);
+              const targetLen =
+                typeof ds.rowCount === 'number' && ds.rowCount >= 0
+                  ? ds.rowCount
+                  : rawVals.length;
+              let values: (number | string | null)[];
+              if (colKind === 'numeric') {
+                values = Array.from({ length: targetLen }, (_, r) => numVals[r] ?? null);
+              } else if (colKind === 'ordinal') {
+                if (Array.isArray(ds.ordinalNumeric)) {
+                  values = Array.from({ length: targetLen }, (_, r) => {
+                    if (ds.ordinalNumeric![r]) return numVals[r] ?? null;
+                    return rawVals[r] ?? null;
+                  });
+                } else {
+                  const nonNullRaw = rawVals.filter((v): v is string => v !== null);
+                  const allNum =
+                    nonNullRaw.length > 0 &&
+                    nonNullRaw.every((v) => !/^0\d+$/.test(v) && parseLocaleNumber(v, '.') !== null);
+                  values = Array.from({ length: targetLen }, (_, r) =>
+                    allNum ? (numVals[r] ?? null) : (rawVals[r] ?? null),
+                  );
+                }
+              } else {
+                values = Array.from({ length: targetLen }, (_, r) => rawVals[r] ?? null);
+              }
               return {
                 id: ds.id ?? `var-${i}`,
                 name: ds.name ?? ds.title ?? `Var ${i + 1}`,
                 kind: colKind,
-                values: colKind === 'numeric' ? colAt(colIdx) : rawColAt(colIdx),
+                ...(ds.units !== undefined ? { units: ds.units } : {}),
+                ...(ds.levels !== undefined ? { levels: ds.levels } : {}),
+                values,
               };
             })
           : grid.headers.slice(start).map((h, i) => {
@@ -743,10 +922,13 @@ function reconstructTableFromPrismParts(
                 values: colKind === 'numeric' ? colAt(colIdx) : rawColAt(colIdx),
               };
             });
+      const mvRowTitles =
+        content?.rowTitles && content.rowTitles.length > 0 ? content.rowTitles : undefined;
       return {
         id: uid,
         name: title,
         kind: 'multiple_variables',
+        ...(mvRowTitles ? { rowTitles: mvRowTitles } : {}),
         columns,
         exclusions,
       };
@@ -767,12 +949,18 @@ function reconstructTableFromPrismParts(
           const ds = dataSets[i];
           const vals = colAt(cursor);
           cursor += Math.max(1, ds.subcolumns ?? 1);
-          let end = vals.length;
-          while (end > 0 && vals[end - 1] === null) end--;
+          let colValues: CellValue[];
+          if (typeof ds.rowCount === 'number' && ds.rowCount >= 0) {
+            colValues = Array.from({ length: ds.rowCount }, (_, r) => vals[r] ?? null);
+          } else {
+            let end = vals.length;
+            while (end > 0 && vals[end - 1] === null) end--;
+            colValues = vals.slice(0, end);
+          }
           columns.push({
             id: ds.id ?? `col-${i}`,
             name: ds.name ?? ds.title ?? (hasHeader ? grid.headers[i] : undefined) ?? `Column ${i + 1}`,
-            values: vals.slice(0, end),
+            values: colValues,
           });
         }
       } else {
@@ -901,20 +1089,26 @@ export function readPrismArchive(
       // Resolve xDataSet metadata (title & subcolumn count for X error bars)
       let xTitle: string | undefined;
       let xSubCount = 0;
+      let resolvedXFormatRaw: string | undefined = nativeTable.xDataSetFormat;
       if (nativeTable.xDataSet && isSafeUid(nativeTable.xDataSet)) {
         const xDsJson = parseJsonEntry<PrismNativeDataSetJson>(
           entries,
           `data/sets/${nativeTable.xDataSet}.json`,
         );
         xTitle = unwrapPrismTitle(xDsJson?.title);
-        xSubCount = countNativeDataSetSubcolumns(xDsJson, 1, nativeTable.xDataSetFormat);
+        resolvedXFormatRaw = xDsJson?.format ?? nativeTable.xDataSetFormat;
+        xSubCount = countNativeDataSetSubcolumns(xDsJson, undefined, nativeTable.xDataSetFormat);
       }
 
       // Resolve Y dataSets metadata from data/sets/<dsUid>.json
       const resolvedDataSets: NonNullable<PrismTableContentJson['dataSets']> = [];
+      let fallbackDsFormat: string | undefined;
       for (const dsUid of nativeTable.dataSets ?? []) {
         if (typeof dsUid !== 'string' || !isSafeUid(dsUid)) continue;
         const dsJson = parseJsonEntry<PrismNativeDataSetJson>(entries, `data/sets/${dsUid}.json`);
+        if (dsJson?.format && !fallbackDsFormat) {
+          fallbackDsFormat = dsJson.format;
+        }
         const scCount = countNativeDataSetSubcolumns(
           dsJson,
           nativeTable.replicatesCount,
@@ -933,6 +1127,7 @@ export function readPrismArchive(
           id: dsUid,
           ...(dsTitle ? { name: dsTitle, title: dsTitle } : {}),
           subcolumns: scCount,
+          ...(dsJson?.format ? { nativeFormat: dsJson.format } : {}),
           ...(subcolumnLabels ? { subcolumnLabels } : {}),
           ...(firstValType === 'string' ? { kind: 'categorical' } : {}),
         });
@@ -944,12 +1139,23 @@ export function readPrismArchive(
         storageContent?.title ??
         tableUid;
 
+      // Fall back to dsJson.format when nativeTable.dataFormat is absent or differs (e.g. summary format in dsJson)
+      const firstSummaryDsFormat = resolvedDataSets.find(
+        (d) => d.nativeFormat && mapPrism10DataFormat(d.nativeFormat) !== 'replicates',
+      )?.nativeFormat;
+      const effectiveDataFormat =
+        nativeTable.dataFormat && mapPrism10DataFormat(nativeTable.dataFormat) !== 'replicates'
+          ? nativeTable.dataFormat
+          : (firstSummaryDsFormat ?? fallbackDsFormat ?? nativeTable.dataFormat);
+
       const nativeContent: PrismTableContentJson = {
         uid: tableUid,
         title: sheetTitle,
         tableType: nativeTable.format,
         kind: normalizePrismTableKind(nativeTable.format),
-        subcolumnFormat: mapPrism10DataFormat(nativeTable.dataFormat),
+        subcolumnFormat: mapPrism10DataFormat(effectiveDataFormat),
+        nativeDataFormat: effectiveDataFormat,
+        nativeXDataFormat: resolvedXFormatRaw,
         subcolumnCount: Math.max(
           1,
           nativeTable.replicatesCount ?? 1,
@@ -960,7 +1166,7 @@ export function readPrismArchive(
         hasRowTitles: Boolean(nativeTable.rowTitlesDataSet),
         ...(xTitle ? { xTitle } : {}),
         ...(nativeTable.xDataSet
-          ? { xFormat: mapPrism10XFormat(nativeTable.xDataSetFormat, xSubCount) }
+          ? { xFormat: mapPrism10XFormat(resolvedXFormatRaw, xSubCount) }
           : {}),
         ...(xSubCount >= 2 ? { hasXError: true } : {}),
         ...(xSubCount >= 3 ? { hasXErrorUpper: true } : {}),
@@ -1115,7 +1321,10 @@ function serializeTableToPrismParts(table: DataTable): {
         if (hasXError) row.push(table.xError?.[r] ?? null);
         if (hasXErrorUpper) row.push(table.xErrorUpper?.[r] ?? null);
         for (const s of table.series) {
-          for (const sc of s.subcolumns) row.push(sc[r] ?? null);
+          const scCount = Math.max(1, s.subcolumns.length);
+          for (let sc = 0; sc < scCount; sc++) {
+            row.push(s.subcolumns[sc]?.[r] ?? null);
+          }
         }
         rows.push(row);
       }
@@ -1138,10 +1347,17 @@ function serializeTableToPrismParts(table: DataTable): {
           headers.push(`${g.name}_${sc + 1}`);
         }
       }
-      for (let r = 0; r < table.rowLabels.length; r++) {
-        const row: Array<string | number | null> = [table.rowLabels[r]];
+      const nRows = Math.max(
+        table.rowLabels.length,
+        ...table.groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
+      );
+      for (let r = 0; r < nRows; r++) {
+        const row: Array<string | number | null> = [table.rowLabels[r] ?? ''];
         for (const g of table.groups) {
-          for (const sc of g.subcolumns) row.push(sc[r] ?? null);
+          const scCount = Math.max(1, g.subcolumns.length);
+          for (let sc = 0; sc < scCount; sc++) {
+            row.push(g.subcolumns[sc]?.[r] ?? null);
+          }
         }
         rows.push(row);
       }
@@ -1158,7 +1374,9 @@ function serializeTableToPrismParts(table: DataTable): {
           title: g.name,
           subcolumns: g.replicates.length,
           subcolumnLabels: g.replicates.map((rep) => rep.name),
-          batchIds: g.replicates.map((rep) => rep.batchId ?? rep.name),
+          replicateIds: g.replicates.map((rep) => rep.id),
+          replicateLengths: g.replicates.map((rep) => rep.values.length),
+          batchIds: g.replicates.map((rep) => rep.batchId ?? null),
         });
         for (const rep of g.replicates) {
           headers.push(`${g.name}:${rep.name}`);
@@ -1182,8 +1400,9 @@ function serializeTableToPrismParts(table: DataTable): {
         headers.push(c.name);
         dataSets.push({ id: c.id, name: c.name, title: c.name, subcolumns: 1 });
       }
-      for (let r = 0; r < table.rowLabels.length; r++) {
-        rows.push([table.rowLabels[r], ...table.columns.map((c) => c.counts[r] ?? null)]);
+      const nRows = Math.max(table.rowLabels.length, ...table.columns.map((c) => c.counts.length));
+      for (let r = 0; r < nRows; r++) {
+        rows.push([table.rowLabels[r] ?? '', ...table.columns.map((c) => c.counts[r] ?? null)]);
       }
       break;
     }
@@ -1192,9 +1411,10 @@ function serializeTableToPrismParts(table: DataTable): {
       prismTableType = 'Survival';
       let maxRows = 0;
       for (const arm of table.arms) {
+        const armLen = Math.max(arm.times.length, arm.status.length);
         headers.push(`${arm.name}_Time`, `${arm.name}_Status`);
-        dataSets.push({ id: arm.id, name: arm.name, title: arm.name, subcolumns: 2 });
-        maxRows = Math.max(maxRows, arm.times.length, arm.status.length);
+        dataSets.push({ id: arm.id, name: arm.name, title: arm.name, subcolumns: 2, rowCount: armLen });
+        maxRows = Math.max(maxRows, armLen);
       }
       for (let r = 0; r < maxRows; r++) {
         const row: Array<string | number | null> = [];
@@ -1221,7 +1441,17 @@ function serializeTableToPrismParts(table: DataTable): {
       let maxRows = 0;
       for (const c of table.columns) {
         headers.push(c.name);
-        dataSets.push({ id: c.id, name: c.name, title: c.name, kind: c.kind, subcolumns: 1 });
+        dataSets.push({
+          id: c.id,
+          name: c.name,
+          title: c.name,
+          kind: c.kind,
+          ...(c.units !== undefined ? { units: c.units } : {}),
+          ...(c.levels !== undefined ? { levels: c.levels } : {}),
+          ...(c.kind === 'ordinal' ? { ordinalNumeric: c.values.map((v) => typeof v === 'number') } : {}),
+          rowCount: c.values.length,
+          subcolumns: 1,
+        });
         if (c.values.length > maxRows) maxRows = c.values.length;
       }
       for (let r = 0; r < maxRows; r++) {
@@ -1236,7 +1466,7 @@ function serializeTableToPrismParts(table: DataTable): {
       let maxRows = 0;
       for (const c of table.columns) {
         headers.push(c.name);
-        dataSets.push({ id: c.id, name: c.name, title: c.name, subcolumns: 1 });
+        dataSets.push({ id: c.id, name: c.name, title: c.name, subcolumns: 1, rowCount: c.values.length });
         if (c.values.length > maxRows) maxRows = c.values.length;
       }
       for (let r = 0; r < maxRows; r++) {
@@ -1266,7 +1496,10 @@ function serializeTableToPrismParts(table: DataTable): {
     ...('valueUnits' in table && table.valueUnits ? { yUnits: table.valueUnits } : {}),
     ...('rowFactorName' in table && table.rowFactorName ? { rowFactorName: table.rowFactorName } : {}),
     ...('columnFactorName' in table && table.columnFactorName ? { columnFactorName: table.columnFactorName } : {}),
+    ...(table.kind === 'nested' && table.groupFactorName ? { groupFactorName: table.groupFactorName } : {}),
+    ...(table.kind === 'nested' && table.bioReplicateLabel ? { bioReplicateLabel: table.bioReplicateLabel } : {}),
     ...('rowLabels' in table ? { rowLabels: table.rowLabels } : {}),
+    ...(table.kind === 'grouped' && table.repeatedMeasures ? { repeatedMeasures: table.repeatedMeasures } : {}),
     ...('matchedRows' in table && table.matchedRows ? { matchedRows: true } : {}),
     ...(table.rowTitles ? { rowTitles: table.rowTitles } : {}),
     dataSets,

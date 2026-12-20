@@ -652,13 +652,25 @@ export function parseSeahorseExport(
     }
   }
 
-  // Drop completely empty groups (0 finite OCR observations, e.g. all-ERR sensor groups) so stats never emit NaN
+  // Drop completely empty groups (0 non-excluded finite OCR observations, e.g. all-ERR or all-artifact sensor groups)
+  const activeOcrExclusions = new Set(
+    ocrExclusions
+      .filter((e) => e.active)
+      .map((e) => `${e.cellRef.columnId}:${e.cellRef.subcolumnIndex}:${e.cellRef.rowIndex}`),
+  );
   const nonEmptyOcrSeries = ocrSeries.filter((s) =>
-    s.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+    s.subcolumns.some((sc, wi) =>
+      sc.some(
+        (v, ri) =>
+          typeof v === 'number' &&
+          Number.isFinite(v) &&
+          !activeOcrExclusions.has(`${s.seriesId}:${wi}:${ri}`),
+      ),
+    ),
   );
   if (nonEmptyOcrSeries.length < ocrSeries.length) {
     warnings.push(
-      `Skipped ${ocrSeries.length - nonEmptyOcrSeries.length} Seahorse group(s) with no finite OCR measurements.`,
+      `Skipped ${ocrSeries.length - nonEmptyOcrSeries.length} Seahorse group(s) with no non-excluded finite OCR measurements.`,
     );
   }
   const activeOcrSeries = nonEmptyOcrSeries.length > 0 ? nonEmptyOcrSeries : ocrSeries;
@@ -711,7 +723,7 @@ export function parseSeahorseExport(
   let bRot = 0;
   let hasMitoPhases = nCycles >= 4;
 
-  const hasAssayConfigPorts = Boolean(injectionPorts && injectionPorts.length >= 3);
+  const hasAssayConfigPorts = Boolean(injectionPorts && injectionPorts.length > 0);
   if (hasAssayConfigPorts && injectionPorts && nCycles >= injectionPorts.length + 1) {
     const totalPhases = injectionPorts.length + 1;
     const phaseLen = Math.max(1, Math.floor(nCycles / totalPhases));
@@ -739,52 +751,63 @@ export function parseSeahorseExport(
       bFccp = portStarts.get(fccpPort.port)!;
       bRot = portStarts.get(rotPort.port)!;
     } else {
-      bOligo = portStarts.get(injectionPorts[0].port) ?? Math.min(phaseLen, nCycles - 1);
-      bFccp = portStarts.get(injectionPorts[1].port) ?? Math.min(phaseLen * 2, nCycles - 1);
-      bRot = portStarts.get(injectionPorts[2].port) ?? Math.min(phaseLen * 3, nCycles - 1);
-    }
-  } else if (nCycles >= 4) {
-    const phaseSize = Math.max(1, Math.floor(nCycles / 4));
-    bOligo = Math.min(phaseSize, nCycles - 1);
-    bFccp = Math.min(phaseSize * 2, nCycles - 1);
-    bRot = Math.min(phaseSize * 3, nCycles - 1);
-    if (nCycles !== 12 && !hasAssayConfigPorts) {
+      hasMitoPhases = false;
       warnings.push(
-        `No Assay Configuration injection schedule found (${nCycles} cycles); assumed equal 4-phase Mito Stress Test boundaries.`,
+        `Detected non-Mito Stress Test injection protocol (${injectionPorts.map((p) => `${p.port}: ${p.compound}`).join(', ')}); skipping Mito Stress bioenergetic metrics.`,
       );
     }
-    if (bOligo > 0 && bOligo < nCycles) {
-      injectionRefLines.push({
-        id: 'inj-oligomycin',
-        axis: 'x',
-        value: round3((xValues[bOligo - 1] + xValues[bOligo]) / 2),
-        label: 'Oligomycin',
-        color: '#475569',
-        dashArray: '2 1.5',
-        strokeWidthPt: 0.65,
-      });
-    }
-    if (nCycles >= 6 && bFccp > bOligo && bFccp < nCycles) {
-      injectionRefLines.push({
-        id: 'inj-fccp',
-        axis: 'x',
-        value: round3((xValues[bFccp - 1] + xValues[bFccp]) / 2),
-        label: 'FCCP',
-        color: '#475569',
-        dashArray: '2 1.5',
-        strokeWidthPt: 0.65,
-      });
-    }
-    if (nCycles >= 8 && bRot > bFccp && bRot < nCycles) {
-      injectionRefLines.push({
-        id: 'inj-rotaa',
-        axis: 'x',
-        value: round3((xValues[bRot - 1] + xValues[bRot]) / 2),
-        label: 'Rot/AA',
-        color: '#475569',
-        dashArray: '2 1.5',
-        strokeWidthPt: 0.65,
-      });
+  } else if (nCycles >= 4) {
+    const isExplicitNonMitoTitle =
+      /\b(glycolysis|glyco\s*rate|atp\s*rate|real-?time\s*atp)\b/i.test(assayTitle) &&
+      !/\bmito/i.test(assayTitle);
+    if (isExplicitNonMitoTitle) {
+      hasMitoPhases = false;
+      warnings.push(
+        `Detected non-Mito Stress Test protocol ("${assayTitle}"); skipping Mito Stress bioenergetic metrics.`,
+      );
+    } else {
+      const phaseSize = Math.max(1, Math.floor(nCycles / 4));
+      bOligo = Math.min(phaseSize, nCycles - 1);
+      bFccp = Math.min(phaseSize * 2, nCycles - 1);
+      bRot = Math.min(phaseSize * 3, nCycles - 1);
+      if (nCycles !== 12 && !hasAssayConfigPorts) {
+        warnings.push(
+          `No Assay Configuration injection schedule found (${nCycles} cycles); assumed equal 4-phase Mito Stress Test boundaries.`,
+        );
+      }
+      if (bOligo > 0 && bOligo < nCycles) {
+        injectionRefLines.push({
+          id: 'inj-oligomycin',
+          axis: 'x',
+          value: round3((xValues[bOligo - 1] + xValues[bOligo]) / 2),
+          label: 'Oligomycin',
+          color: '#475569',
+          dashArray: '2 1.5',
+          strokeWidthPt: 0.65,
+        });
+      }
+      if (nCycles >= 6 && bFccp > bOligo && bFccp < nCycles) {
+        injectionRefLines.push({
+          id: 'inj-fccp',
+          axis: 'x',
+          value: round3((xValues[bFccp - 1] + xValues[bFccp]) / 2),
+          label: 'FCCP',
+          color: '#475569',
+          dashArray: '2 1.5',
+          strokeWidthPt: 0.65,
+        });
+      }
+      if (nCycles >= 8 && bRot > bFccp && bRot < nCycles) {
+        injectionRefLines.push({
+          id: 'inj-rotaa',
+          axis: 'x',
+          value: round3((xValues[bRot - 1] + xValues[bRot]) / 2),
+          label: 'Rot/AA',
+          color: '#475569',
+          dashArray: '2 1.5',
+          strokeWidthPt: 0.65,
+        });
+      }
     }
   } else {
     hasMitoPhases = false;
@@ -795,17 +818,12 @@ export function parseSeahorseExport(
 
   // Derive Bioenergetic Metrics GroupedTable (Basal, ATP-Linked, Maximal, Spare Capacity)
   // Agilent Wave formulas:
-  //   Non-Mito = min(Rot/AA phase)
+  //   Non-Mito = min(Rot/AA phase)  (null if Rot/AA phase has no valid readings -> Basal/Maximal/Spare = null)
   //   Basal = last_pre_Oligo - Non-Mito
   //   ATP-Linked = last_pre_Oligo - min(Oligo phase)
-  //   Maximal = max(FCCP phase) - Non-Mito  (null if FCCP phase has no valid readings)
+  //   Maximal = max(FCCP phase) - Non-Mito  (null if FCCP or Rot/AA phase has no valid readings)
   //   Spare Capacity = Maximal - Basal      (may be negative if FCCP < Basal)
   const metricLabels = ['Basal', 'ATP-Linked', 'Maximal', 'Spare Capacity'];
-  const activeOcrExclusions = new Set(
-    ocrExclusions
-      .filter((e) => e.active)
-      .map((e) => `${e.cellRef.columnId}:${e.cellRef.subcolumnIndex}:${e.cellRef.rowIndex}`),
-  );
 
   const metricGroups = activeOcrSeries.map((s, gi) => {
     const subcolumns: CellValue[][] = Array.from({ length: maxReplicates }, () => [
@@ -832,15 +850,15 @@ export function parseSeahorseExport(
         const pFccp = readPhase(bFccp, bRot);
         const pRot = readPhase(bRot, nCycles);
 
-        const nonMito = pRot.length > 0 ? (minOf(pRot) ?? 0) : 0;
+        const nonMito = pRot.length > 0 ? minOf(pRot) : null;
         const basalRaw = pBasal.length > 0 ? pBasal[pBasal.length - 1] : null;
         const oligoMin = minOf(pOligo);
         const fccpMax = maxOf(pFccp);
 
-        const basal = basalRaw !== null ? round3(basalRaw - nonMito) : null;
+        const basal = basalRaw !== null && nonMito !== null ? round3(basalRaw - nonMito) : null;
         const atpLinked =
           basalRaw !== null && oligoMin !== null ? round3(basalRaw - oligoMin) : null;
-        const maximal = fccpMax !== null ? round3(fccpMax - nonMito) : null;
+        const maximal = fccpMax !== null && nonMito !== null ? round3(fccpMax - nonMito) : null;
         const spareCapacity =
           maximal !== null && basal !== null ? round3(maximal - basal) : null;
 
@@ -856,6 +874,11 @@ export function parseSeahorseExport(
     };
   });
 
+  const nonEmptyMetricGroups = metricGroups.filter((grp) =>
+    grp.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+  );
+  const includeMetrics = hasMitoPhases && nonEmptyMetricGroups.length > 0;
+
   const metricsTable: GroupedTable = {
     id: 'tbl-seahorse-metrics',
     name: `${assayTitle} — Bioenergetic Metrics`,
@@ -868,7 +891,7 @@ export function parseSeahorseExport(
     rowLabels: metricLabels,
     subcolumnFormat: 'replicates',
     subcolumnCount: maxReplicates,
-    groups: metricGroups,
+    groups: nonEmptyMetricGroups,
     exclusions: [],
     metadata: {
       instrument: 'Seahorse XF',
@@ -880,7 +903,7 @@ export function parseSeahorseExport(
   // Check if Two-Way ANOVA has >= 2 groups and >= 2 observations per cell
   let minCellCount = Number.POSITIVE_INFINITY;
   for (let r = 0; r < metricLabels.length; r++) {
-    for (const grp of metricGroups) {
+    for (const grp of nonEmptyMetricGroups) {
       let n = 0;
       for (const sc of grp.subcolumns) {
         if (typeof sc[r] === 'number' && Number.isFinite(sc[r])) n++;
@@ -888,45 +911,67 @@ export function parseSeahorseExport(
       if (n < minCellCount) minCellCount = n;
     }
   }
-  const canRunTwoWayAnova = metricGroups.length >= 2 && minCellCount >= 2;
+  const canRunTwoWayAnova = includeMetrics && nonEmptyMetricGroups.length >= 2 && minCellCount >= 2;
 
   const ws: SigCurveWorkspace = createEmptyWorkspace({
     id: `ws-seahorse-${slugifyInstrumentId(assayTitle, 'mito')}`,
     name: `Seahorse XF — ${assayTitle}`,
-    description:
-      'Auto-imported Seahorse XF Cell Mito Stress Test with OCR kinetic profile, injection markers (Oligomycin, FCCP, Rot/AA), and derived Bioenergetic Metrics.',
+    description: includeMetrics
+      ? 'Auto-imported Seahorse XF Cell Mito Stress Test with OCR kinetic profile, injection markers (Oligomycin, FCCP, Rot/AA), and derived Bioenergetic Metrics.'
+      : 'Auto-imported Seahorse XF OCR/ECAR kinetic profile.',
     now,
   });
 
-  ws.tables.push(ocrTable, metricsTable);
+  ws.tables.push(ocrTable);
+  if (includeMetrics) {
+    ws.tables.push(metricsTable);
+  }
 
   if (hasAnyEcar) {
-    const ecarTable: XYTable = {
-      id: 'tbl-seahorse-ecar',
-      name: `${assayTitle} — ECAR Kinetic Profile`,
-      kind: 'xy',
-      sourceFile: filename,
-      xTitle: 'Time',
-      xUnits: 'min',
-      xFormat: 'numbers',
-      xValues: [...xValues],
-      yTitle: 'ECAR',
-      yUnits: 'mpH/min',
-      subcolumnFormat: 'replicates',
-      subcolumnCount: maxReplicates,
-      series: ecarSeries.map((s) => ({
-        id: s.seriesId,
-        name: s.groupName,
-        subcolumns: s.subcolumns,
-        subcolumnLabels: s.subcolumnLabels,
-      })),
-      exclusions: ecarExclusions,
-      metadata: {
-        instrument: 'Seahorse XF',
-        channel: 'ECAR',
-      },
-    };
-    ws.tables.push(ecarTable);
+    const activeEcarExclusions = new Set(
+      ecarExclusions
+        .filter((e) => e.active)
+        .map((e) => `${e.cellRef.columnId}:${e.cellRef.subcolumnIndex}:${e.cellRef.rowIndex}`),
+    );
+    const nonEmptyEcarSeries = ecarSeries.filter((s) =>
+      s.subcolumns.some((sc, wi) =>
+        sc.some(
+          (v, ri) =>
+            typeof v === 'number' &&
+            Number.isFinite(v) &&
+            !activeEcarExclusions.has(`${s.seriesId}:${wi}:${ri}`),
+        ),
+      ),
+    );
+    if (nonEmptyEcarSeries.length > 0) {
+      const keptEcarIds = new Set(nonEmptyEcarSeries.map((s) => s.seriesId));
+      const ecarTable: XYTable = {
+        id: 'tbl-seahorse-ecar',
+        name: `${assayTitle} — ECAR Kinetic Profile`,
+        kind: 'xy',
+        sourceFile: filename,
+        xTitle: 'Time',
+        xUnits: 'min',
+        xFormat: 'numbers',
+        xValues: [...xValues],
+        yTitle: 'ECAR',
+        yUnits: 'mpH/min',
+        subcolumnFormat: 'replicates',
+        subcolumnCount: maxReplicates,
+        series: nonEmptyEcarSeries.map((s) => ({
+          id: s.seriesId,
+          name: s.groupName,
+          subcolumns: s.subcolumns,
+          subcolumnLabels: s.subcolumnLabels,
+        })),
+        exclusions: ecarExclusions.filter((e) => keptEcarIds.has(e.cellRef.columnId)),
+        metadata: {
+          instrument: 'Seahorse XF',
+          channel: 'ECAR',
+        },
+      };
+      ws.tables.push(ecarTable);
+    }
   }
 
   ws.analyses.push({
@@ -937,29 +982,31 @@ export function parseSeahorseExport(
     enabled: true,
   });
 
-  ws.analyses.push({
-    id: 'an-seahorse-metrics',
-    name: canRunTwoWayAnova
-      ? 'Two-Way ANOVA (Bioenergetic Metrics × Condition)'
-      : 'Bioenergetic Metrics Summary',
-    sourceId: metricsTable.id,
-    spec: canRunTwoWayAnova
-      ? {
-          kind: 'two_way_anova',
-          method: 'ordinary_type3',
-          postHoc: { method: 'tukey', family: 'within_rows', alpha: 0.05 },
-          alpha: 0.05,
-        }
-      : { kind: 'descriptive', alpha: 0.05, ciLevel: 0.95 },
-    enabled: true,
-  });
+  if (includeMetrics) {
+    ws.analyses.push({
+      id: 'an-seahorse-metrics',
+      name: canRunTwoWayAnova
+        ? 'Two-Way ANOVA (Bioenergetic Metrics × Condition)'
+        : 'Bioenergetic Metrics Summary',
+      sourceId: metricsTable.id,
+      spec: canRunTwoWayAnova
+        ? {
+            kind: 'two_way_anova',
+            method: 'ordinary_type3',
+            postHoc: { method: 'tukey', family: 'within_rows', alpha: 0.05 },
+            alpha: 0.05,
+          }
+        : { kind: 'descriptive', alpha: 0.05, ciLevel: 0.95 },
+      enabled: true,
+    });
+  }
 
   // Compute tight publication-grade axis limits so injection lines & legend never overlap
   const maxTime = xValues.length > 0 ? Math.max(...xValues) : 75;
   const xMaxNice = Math.max(20, Math.ceil((maxTime + 12) / 10) * 10);
 
   let maxOcr = 0;
-  for (const s of ocrSeries) {
+  for (const s of activeOcrSeries) {
     for (let wi = 0; wi < s.subcolumns.length; wi++) {
       for (let ri = 0; ri < s.subcolumns[wi].length; ri++) {
         if (activeOcrExclusions.has(`${s.seriesId}:${wi}:${ri}`)) continue;
@@ -971,7 +1018,7 @@ export function parseSeahorseExport(
   const ocrYMaxNice = maxOcr > 0 ? Math.ceil((maxOcr * 1.18) / 50) * 50 : 250;
 
   let maxMetric = 0;
-  for (const grp of metricGroups) {
+  for (const grp of nonEmptyMetricGroups) {
     for (const sc of grp.subcolumns) {
       for (const v of sc) {
         if (typeof v === 'number' && Number.isFinite(v) && v > maxMetric) maxMetric = v;
@@ -983,7 +1030,7 @@ export function parseSeahorseExport(
   const ocrPlot = createDefaultPlotSpec({
     id: 'plot-seahorse-ocr',
     name: 'OCR Kinetic Trace',
-    title: 'Mito Stress Test — OCR Profile',
+    title: includeMetrics ? 'Mito Stress Test — OCR Profile' : `${assayTitle} — OCR Profile`,
     sourceId: ocrTable.id,
     kind: 'xy',
     analysisIds: ['an-seahorse-ocr-desc'],
@@ -1000,7 +1047,7 @@ export function parseSeahorseExport(
   ocrPlot.yAxis.min = 0;
   ocrPlot.yAxis.max = ocrYMaxNice;
   ocrPlot.referenceLines = injectionRefLines;
-  ocrPlot.seriesStyles = ocrSeries.map((s) => ({
+  ocrPlot.seriesStyles = activeOcrSeries.map((s) => ({
     seriesId: s.seriesId,
     lineStyle: 'solid',
     lineWidthPt: 1.2,
@@ -1013,61 +1060,67 @@ export function parseSeahorseExport(
     frame: false,
   };
 
-  const metricsPlot = createDefaultPlotSpec({
-    id: 'plot-seahorse-metrics',
-    name: 'Bioenergetic Metrics',
-    title: 'Mitochondrial Bioenergetics',
-    sourceId: metricsTable.id,
-    kind: 'grouped',
-    representation: 'points_mean_sd',
-    errorBar: 'sd',
-    analysisIds: ['an-seahorse-metrics'],
-    palette: 'okabe_ito',
-    journalPreset: 'nature-1col',
-    widthMm: 81,
-    heightMm: 66,
-    xTitle: 'Parameter',
-    yTitle: 'OCR (pmol/min)',
-  });
-  metricsPlot.yAxis.min = 0;
-  metricsPlot.yAxis.max = metricsYMaxNice;
-  metricsPlot.legend = { visible: true, position: 'top_left', frame: false };
+  ws.plots.push(ocrPlot);
 
-  ws.plots.push(ocrPlot, metricsPlot);
-
-  const layout = createDefaultLayoutSpec({
-    id: 'layout-seahorse-mito',
-    name: 'Seahorse XF Mito Stress Figure (Nature 2-col)',
-    journalPreset: 'nature-2col',
-    widthMm: 183,
-    heightMm: 78,
-  });
-  layout.panels.push(
-    {
-      id: 'panel-a',
-      plotId: ocrPlot.id,
-      xMm: 3,
-      yMm: 6,
-      widthMm: 94,
-      heightMm: 66,
-    },
-    {
-      id: 'panel-b',
-      plotId: metricsPlot.id,
-      xMm: 99,
-      yMm: 6,
+  let primaryLayoutId: string | undefined;
+  if (includeMetrics) {
+    const metricsPlot = createDefaultPlotSpec({
+      id: 'plot-seahorse-metrics',
+      name: 'Bioenergetic Metrics',
+      title: 'Mitochondrial Bioenergetics',
+      sourceId: metricsTable.id,
+      kind: 'grouped',
+      representation: 'points_mean_sd',
+      errorBar: 'sd',
+      analysisIds: ['an-seahorse-metrics'],
+      palette: 'okabe_ito',
+      journalPreset: 'nature-1col',
       widthMm: 81,
       heightMm: 66,
-    },
-  );
-  ws.layouts.push(layout);
+      xTitle: 'Parameter',
+      yTitle: 'OCR (pmol/min)',
+    });
+    metricsPlot.yAxis.min = 0;
+    metricsPlot.yAxis.max = metricsYMaxNice;
+    metricsPlot.legend = { visible: true, position: 'top_left', frame: false };
+
+    ws.plots.push(metricsPlot);
+
+    const layout = createDefaultLayoutSpec({
+      id: 'layout-seahorse-mito',
+      name: 'Seahorse XF Mito Stress Figure (Nature 2-col)',
+      journalPreset: 'nature-2col',
+      widthMm: 183,
+      heightMm: 78,
+    });
+    layout.panels.push(
+      {
+        id: 'panel-a',
+        plotId: ocrPlot.id,
+        xMm: 3,
+        yMm: 6,
+        widthMm: 94,
+        heightMm: 66,
+      },
+      {
+        id: 'panel-b',
+        plotId: metricsPlot.id,
+        xMm: 99,
+        yMm: 6,
+        widthMm: 81,
+        heightMm: 66,
+      },
+    );
+    ws.layouts.push(layout);
+    primaryLayoutId = layout.id;
+  }
 
   ws.provenance.push({
     id: 'prov-import-seahorse',
     timestamp: now,
     actor: 'importer',
     action: 'import_instrument',
-    summary: `Imported Seahorse XF ${sourceKind.toUpperCase()} (${groupOrder.length} groups, ${sortedCycles.length} measurements, ${ocrExclusions.length} QC flag(s))`,
+    summary: `Imported Seahorse XF ${sourceKind.toUpperCase()} (${activeOcrSeries.length} groups, ${sortedCycles.length} measurements, ${ocrExclusions.length} QC flag(s))`,
   });
 
   const evaluated = evaluateWorkspace(ws, { now });
@@ -1078,12 +1131,16 @@ export function parseSeahorseExport(
     instrumentId: 'seahorse',
     displayName: 'Seahorse XF',
     category: 'metabolism',
-    recipeLabel: 'Mito Stress OCR + Bioenergetics (2-Panel)',
-    summary: `${groupOrder.length} condition(s) × ${sortedCycles.length} cycles (Oligomycin / FCCP / Rot-AA + Bioenergetic Metrics)`,
+    recipeLabel: includeMetrics
+      ? 'Mito Stress OCR + Bioenergetics (2-Panel)'
+      : 'Seahorse XF OCR Kinetic Profile',
+    summary: includeMetrics
+      ? `${activeOcrSeries.length} condition(s) × ${sortedCycles.length} cycles (Oligomycin / FCCP / Rot-AA + Bioenergetic Metrics)`
+      : `${activeOcrSeries.length} condition(s) × ${sortedCycles.length} cycles (OCR kinetic profile)`,
     workspace: ws,
     primaryTableId: ocrTable.id,
     primaryPlotId: ocrPlot.id,
-    primaryLayoutId: layout.id,
+    ...(primaryLayoutId ? { primaryLayoutId } : {}),
     autoExcludedCount,
     warnings,
   };

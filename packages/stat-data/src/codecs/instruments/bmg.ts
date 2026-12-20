@@ -148,6 +148,7 @@ function extractBmgFromGrid(
   }
 
   const hasVendorCue = BMG_VENDOR_RE.test(head);
+  const hasMarsTableViewCue = /\bWell\s*Row\b/i.test(head) && /\bWell\s*Col(?:umn)?\b/i.test(head);
   let marsHeaderHits = 0;
   if (/^\s*User\s*[:\t,]/im.test(head)) marsHeaderHits++;
   if (/^\s*Test\s+Name\s*[:\t,]/im.test(head)) marsHeaderHits++;
@@ -155,6 +156,7 @@ function extractBmgFromGrid(
   if (/^\s*Chromatic\s*[:\t,]/im.test(head)) marsHeaderHits++;
   if (/^\s*ID1\s*[:\t,]/im.test(head)) marsHeaderHits++;
   if (/\bRaw\s+Data\b/im.test(head)) marsHeaderHits++;
+  if (hasMarsTableViewCue) marsHeaderHits += 2;
 
   if (!hasVendorCue && marsHeaderHits < 2) {
     return null;
@@ -176,20 +178,38 @@ function extractBmgFromGrid(
     }
 
     // 1a. Check for Vertical Well Table header (`Well`, `Content`, `Raw Data (...)`)
+    //     or BMG MARS Table View (`Well Row`, `Well Col`, `Content`, `Raw Data (...)`)
     const wellIdx = cells.findIndex((c) => /^well(?:\s*id|\s*pos(?:ition)?)?$/i.test(c));
+    const wellRowIdx = cells.findIndex((c) => /^well\s*row$/i.test(c));
+    const wellColIdx = cells.findIndex((c) => /^well\s*col(?:umn)?$/i.test(c));
+    const hasSplitWell = wellRowIdx >= 0 && wellColIdx >= 0;
     const rawDataIndices = cells
       .map((c, idx) => ({ c, idx }))
-      .filter(({ c, idx }) => idx !== wellIdx && /raw\s*data|absorbance|fluorescence|luminescence|\d{3}\s*nm/i.test(c));
+      .filter(
+        ({ c, idx }) =>
+          idx !== wellIdx &&
+          idx !== wellRowIdx &&
+          idx !== wellColIdx &&
+          /raw\s*data|blank\s*corrected|absorbance|fluorescence|luminescence|\d{3}\s*nm/i.test(c),
+      );
 
-    if (wellIdx >= 0 && rawDataIndices.length >= 1) {
+    if ((wellIdx >= 0 || hasSplitWell) && rawDataIndices.length >= 1) {
       const contentIdx = cells.findIndex((c) => /^(content|group|sample(?:\s*name)?)$/i.test(c));
       const channels = rawDataIndices.map((x) => x.c);
       const parsedRows: BmgWellRow[] = [];
       i++;
       while (i < gridRows.length && gridRows[i].some((c) => c !== '')) {
         const rCells = gridRows[i];
-        const well = rCells[wellIdx] ?? '';
-        if (!/^[A-P]\d{1,2}$/i.test(well)) break;
+        let well = '';
+        if (hasSplitWell) {
+          const rTok = (rCells[wellRowIdx] ?? '').trim().toUpperCase();
+          const cTok = (rCells[wellColIdx] ?? '').trim();
+          if (!WELL_ROW_RE.test(rTok) || !/^\d{1,2}$/.test(cTok)) break;
+          well = `${rTok}${cTok}`;
+        } else {
+          well = (rCells[wellIdx] ?? '').trim();
+          if (!/^[A-P]\d{1,2}$/i.test(well)) break;
+        }
         const content = contentIdx >= 0 ? (rCells[contentIdx] ?? '').trim() || well : well;
         const channelValues = rawDataIndices.map(({ idx }) => {
           const raw = (rCells[idx] ?? '').trim();
@@ -528,18 +548,38 @@ export function parseBmgExport(
 
     if (parsed.contentMatrix) {
       const contentMat = parsed.contentMatrix;
-      const cellEntries: Array<{ rIdx: number; cIdx: number; well: string; rawLabel: string }> = [];
+      // Match Content and Raw Data matrices by (rowLabel, colLabel) rather than raw array index
+      const contentRowMap = new Map<string, number>();
+      contentMat.rowLabels.forEach((rl, idx) => contentRowMap.set(rl.toUpperCase(), idx));
+      const contentColMap = new Map<string, number>();
+      contentMat.colLabels.forEach((cl, idx) => contentColMap.set(cl.trim(), idx));
+
+      const dataMatrixMaps = parsed.dataMatrices.map((mat) => {
+        const rMap = new Map<string, number>();
+        mat.rowLabels.forEach((rl, idx) => rMap.set(rl.toUpperCase(), idx));
+        const cMap = new Map<string, number>();
+        mat.colLabels.forEach((cl, idx) => cMap.set(cl.trim(), idx));
+        return { mat, rMap, cMap };
+      });
+
+      const cellEntries: Array<{ rowLabel: string; colLabel: string; well: string; rawLabel: string }> = [];
 
       for (let c = 0; c < firstMatrix.colLabels.length; c++) {
+        const colLabel = firstMatrix.colLabels[c].trim();
         for (let r = 0; r < firstMatrix.rowLabels.length; r++) {
-          const rawLabel = (contentMat.rawCells[r]?.[c] ?? '').trim() || `Col ${firstMatrix.colLabels[c]}`;
-          const well = `${firstMatrix.rowLabels[r]}${firstMatrix.colLabels[c]}`;
-          cellEntries.push({ rIdx: r, cIdx: c, well, rawLabel });
+          const rowLabel = firstMatrix.rowLabels[r].toUpperCase();
+          const cr = contentRowMap.get(rowLabel);
+          const cc = contentColMap.get(colLabel);
+          const rawLabel =
+            (cr !== undefined && cc !== undefined ? (contentMat.rawCells[cr]?.[cc] ?? '').trim() : '') ||
+            `Col ${colLabel}`;
+          const well = `${rowLabel}${colLabel}`;
+          cellEntries.push({ rowLabel, colLabel, well, rawLabel });
         }
       }
       const matGrouping = groupSampleLabels(cellEntries.map((e) => e.rawLabel));
       const groupOrder: string[] = [];
-      const groupCoordMap = new Map<string, Array<{ rIdx: number; cIdx: number; well: string }>>();
+      const groupCoordMap = new Map<string, Array<{ rowLabel: string; colLabel: string; well: string }>>();
       for (let idx = 0; idx < cellEntries.length; idx++) {
         const entry = cellEntries[idx];
         const grpName = matGrouping.groupOfIndex[idx] || entry.rawLabel;
@@ -547,7 +587,11 @@ export function parseBmgExport(
           groupOrder.push(grpName);
           groupCoordMap.set(grpName, []);
         }
-        groupCoordMap.get(grpName)!.push({ rIdx: entry.rIdx, cIdx: entry.cIdx, well: entry.well });
+        groupCoordMap.get(grpName)!.push({
+          rowLabel: entry.rowLabel,
+          colLabel: entry.colLabel,
+          well: entry.well,
+        });
       }
 
       const maxRep = Math.max(1, ...[...groupCoordMap.values()].map((arr) => arr.length));
@@ -563,9 +607,12 @@ export function parseBmgExport(
         );
 
         for (let wi = 0; wi < coords.length; wi++) {
-          const { rIdx, cIdx, well } = coords[wi];
-          for (let mi = 0; mi < parsed.dataMatrices.length; mi++) {
-            const rawTok = parsed.dataMatrices[mi].rawCells[rIdx]?.[cIdx] ?? '';
+          const { rowLabel, colLabel, well } = coords[wi];
+          for (let mi = 0; mi < dataMatrixMaps.length; mi++) {
+            const { mat, rMap, cMap } = dataMatrixMaps[mi];
+            const mr = rMap.get(rowLabel);
+            const mc = cMap.get(colLabel);
+            const rawTok = mr !== undefined && mc !== undefined ? (mat.rawCells[mr]?.[mc] ?? '') : '';
             if (rawTok !== '' && BMG_OVERFLOW_RE.test(rawTok)) {
               subcolumns[wi][mi] = null;
               exCounter++;

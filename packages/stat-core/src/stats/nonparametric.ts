@@ -391,6 +391,12 @@ function selectTriangularWalsh(dSorted: Float64Array, k: number): number {
   return buf[Math.max(0, Math.min(pos - 1, k - countBelow))]!;
 }
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
 /**
  * Computes Hodges-Lehmann two-sample location shift median(a_i - b_j) and 1-alpha CI.
  * Exact order-statistic inversion matching R's wilcox.test(a, b, conf.int = TRUE).
@@ -408,12 +414,13 @@ export function hodgesLehmannTwoSample(
     continuityCorrection?: boolean;
   } = {},
 ): { estimate: number; ciLower: number; ciUpper: number } {
+  const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const n1 = a.length;
   const n2 = b.length;
   const total = n1 * n2;
   if (total === 0) return { estimate: NaN, ciLower: NaN, ciUpper: NaN };
 
-  const alpha = options.alpha ?? 0.05;
   const tail = options.tail ?? 'two_sided';
 
   // Determine critical rank q (1-based lower order statistic index)
@@ -514,6 +521,8 @@ export function hodgesLehmannOneSample(
     continuityCorrection?: boolean;
   } = {},
 ): { estimate: number; ciLower: number; ciUpper: number } {
+  const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const n = diffs.length;
   if (n === 0) return { estimate: NaN, ciLower: NaN, ciUpper: NaN };
   if (n === 1) {
@@ -521,7 +530,6 @@ export function hodgesLehmannOneSample(
     return { estimate: v, ciLower: v, ciUpper: v };
   }
 
-  const alpha = options.alpha ?? 0.05;
   const tail = options.tail ?? 'two_sided';
   const total = (n * (n + 1)) / 2;
   const targetTail = tail === 'two_sided' ? alpha / 2 : alpha;
@@ -618,6 +626,7 @@ export function mannWhitneyU(
   const nA = xa.length;
   const nB = xb.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const continuityCorrection = options.continuityCorrection ?? true;
   const groupAId = options.groupAId ?? 'group-a';
@@ -966,6 +975,7 @@ export function wilcoxonSignedRank(
   const { aClean, bClean } = extractFinitePairs(a, b);
   const n = aClean.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupAId = options.groupAId ?? 'group-a';
   const groupAName = options.groupAName ?? groupAId;
@@ -1023,6 +1033,7 @@ export function oneSampleWilcoxon(
   const x = cleanFinite(values);
   const n = x.length;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   const groupId = options.groupId ?? options.groupAId ?? 'group-1';
   const groupName = options.groupName ?? options.groupAName ?? groupId;
@@ -1070,6 +1081,7 @@ export function runOneSampleWilcoxon(
   options: WilcoxonOptions = {},
 ): OneSampleTestResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const tail = options.tail ?? 'two_sided';
   return {
     kind: 'one_sample_test',

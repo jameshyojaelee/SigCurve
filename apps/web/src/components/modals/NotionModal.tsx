@@ -1,7 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  buildLayoutScene,
-  buildPlotScene,
   generateWorkspaceMethodsSection,
   type DataTable,
 } from '@sigcurve/stat-core';
@@ -28,7 +26,8 @@ import {
 } from '@sigcurve/stat-data';
 import { createDesktopNotionFetch } from '../../store/desktopBridge';
 import { createStarterPlotForTable, slugFilename, triggerFileDownload } from '../../store/importers';
-import { useStudio } from '../../store/workspaceStore';
+import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../../store/plotScene';
+import { resolveStudioContextTargets, useStudio } from '../../store/workspaceStore';
 import { copyToClipboard, fmtP, Icon, Modal } from '../UI';
 
 export type ElnTabId = 'notion' | 'obsidian' | 'benchling' | 'elabftw' | 'quarto' | 'overleaf';
@@ -245,7 +244,36 @@ export function NotionModal({ close, initialEln, initialNotionTab }: NotionModal
     ? window.location.origin + window.location.pathname
     : 'https://jameshyojaelee.github.io/SigCurve/';
 
-  const activePlotId = s.activePlot?.id ?? s.workspace.plots[0]?.id;
+  const contextTargets = useMemo(
+    () =>
+      resolveStudioContextTargets({
+        workspace: s.workspace,
+        section: s.section,
+        activeId: s.activeId,
+        activeTable: s.activeTable,
+        activeTransform: s.activeTransform,
+        activeAnalysis: s.activeAnalysis,
+        activePlot: s.activePlot,
+        activeLayout: s.activeLayout,
+        splitView: s.splitView,
+        splitTable: s.splitTable,
+        splitPlot: s.splitPlot,
+      }),
+    [
+      s.workspace,
+      s.section,
+      s.activeId,
+      s.activeTable,
+      s.activeTransform,
+      s.activeAnalysis,
+      s.activePlot,
+      s.activeLayout,
+      s.splitView,
+      s.splitTable,
+      s.splitPlot,
+    ],
+  );
+  const activePlotId = contextTargets.plot?.id;
   const activeLayoutId = s.activeLayout?.id;
 
   const wsWithSnapshot = useMemo(
@@ -423,23 +451,25 @@ export function NotionModal({ close, initialEln, initialNotionTab }: NotionModal
     const plots: Array<{ filename: string; caption: string; pngBytes: Uint8Array }> = [];
     if (!includePng) return plots;
     if (s.activeLayout) {
-      const doc = buildLayoutScene(s.activeLayout, wsWithSnapshot);
+      const doc = buildResolvedLayoutScene(
+        s.activeLayout,
+        s.workspace,
+        s.snapshot,
+        s.resolvedTables,
+        { mode: 'export' },
+      );
       plots.push({
         filename: slugFilename(s.activeLayout.name, 'png'),
         caption: s.activeLayout.name,
         pngBytes: exportSceneToPng(doc, { dpi: 180, supersample: 2 }),
       });
     } else {
-      const plot = s.activePlot ?? s.workspace.plots[0];
+      const plot = contextTargets.plot;
       if (plot) {
-        const tbl =
-          s.resolvedTables[plot.sourceId] ??
-          s.workspace.tables.find((t) => t.id === plot.sourceId);
-        if (tbl) {
-          const linked = plot.analysisIds
-            .map((id) => s.snapshot.results[id])
-            .filter((r): r is NonNullable<typeof r> => Boolean(r));
-          const doc = buildPlotScene(plot, tbl, linked);
+        const doc = buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
+          mode: 'export',
+        });
+        if (doc) {
           plots.push({
             filename: slugFilename(plot.name, 'png'),
             caption: plot.title ?? plot.name,

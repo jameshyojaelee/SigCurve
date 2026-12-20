@@ -44,6 +44,8 @@ export interface SceneAxisSpec {
   categories?: string[];
   /** Custom explicit major tick values */
   explicitTicks?: number[];
+  /** Optional explicit linear major tick step interval */
+  tickStep?: number;
   /** Optional unit suffix */
   unit?: string;
   /** Optional tick number format */
@@ -533,45 +535,94 @@ export function createAxisMapper(
   };
 
   if (scale === 'log10') {
-    const posMin = Math.max(1e-30, spec.min ?? (dataMin > 0 ? dataMin : 1e-3));
-    const posMax = Math.max(posMin * 10, spec.max ?? (dataMax > posMin ? dataMax : posMin * 100));
-    const expMin = spec.min !== undefined ? Math.log10(posMin) : Math.floor(Math.log10(posMin));
-    const expMax = spec.max !== undefined ? Math.log10(posMax) : Math.ceil(Math.log10(posMax));
-    const domMin = Math.pow(10, expMin);
-    const domMax = Math.pow(10, expMax);
+    const hasExplicitMin = spec.min !== undefined && Number.isFinite(spec.min) && spec.min > 0;
+    const hasExplicitMax = spec.max !== undefined && Number.isFinite(spec.max) && spec.max > 0;
+    const safeDataMin = Number.isFinite(dataMin) && dataMin > 0 ? dataMin : undefined;
+    const safeDataMax = Number.isFinite(dataMax) && dataMax > 0 ? dataMax : undefined;
+    const posMin = Math.max(
+      1e-300,
+      hasExplicitMin ? spec.min! : (safeDataMin ?? (safeDataMax !== undefined ? safeDataMax / 100 : 1e-3)),
+    );
+    let posMax: number;
+    if (hasExplicitMax && spec.max! > posMin) {
+      posMax = spec.max!;
+    } else if (safeDataMax !== undefined && safeDataMax > posMin) {
+      posMax = safeDataMax;
+    } else {
+      posMax = posMin * 10;
+    }
+    const expMin = hasExplicitMin ? Math.log10(posMin) : Math.floor(Math.log10(posMin) + 1e-12);
+    let expMax = hasExplicitMax ? Math.log10(posMax) : Math.ceil(Math.log10(posMax) - 1e-12);
+    if (!hasExplicitMax && expMax <= expMin) expMax = expMin + 1;
+    if (expMax <= expMin) expMax = expMin + 1e-6;
+    const domMin = hasExplicitMin ? posMin : Math.pow(10, expMin);
+    const domMax = hasExplicitMax ? posMax : Math.pow(10, expMax);
     const logSpan = Math.max(1e-9, expMax - expMin);
 
     const toMm = (val: number): number => {
-      const clamped = Math.max(domMin * 1e-6, val);
-      const t = (Math.log10(clamped) - expMin) / logSpan;
-      return effStartMm + t * spanMm;
+      if (!Number.isFinite(val) || val <= 0) return effStartMm;
+      const t = (Math.log10(val) - expMin) / logSpan;
+      const clampedT = Number.isFinite(t) ? Math.max(-10, Math.min(10, t)) : 0;
+      return effStartMm + clampedT * spanMm;
     };
 
     const ticks: ComputedTick[] = [];
     const eStart = Math.ceil(expMin - 1e-9);
     const eEnd = Math.floor(expMax + 1e-9);
-    const decadeStep = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
-    for (let e = eStart; e <= eEnd; e++) {
-      const val = Math.pow(10, e);
-      const isMajor = (e - eStart) % decadeStep === 0;
-      ticks.push({
-        value: val,
-        positionMm: toMm(val),
-        label: isMajor ? formatLog10Label(val) : '',
-        major: isMajor,
-      });
-      if (spec.showMinorTicks !== false && e < eEnd && eEnd - eStart <= 6) {
-        for (let m = 2; m <= 9; m++) {
-          const mv = m * val;
-          if (mv <= domMax * 1.0001) {
-            ticks.push({
-              value: mv,
-              positionMm: toMm(mv),
-              label: '',
-              major: false,
-            });
+    if (eStart <= eEnd) {
+      const decadeStep = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
+      for (let e = eStart; e <= eEnd; e++) {
+        const val = Math.pow(10, e);
+        const isMajor = (e - eStart) % decadeStep === 0;
+        ticks.push({
+          value: val,
+          positionMm: toMm(val),
+          label: isMajor ? formatLog10Label(val) : '',
+          major: isMajor,
+        });
+        if (spec.showMinorTicks !== false && e < eEnd && eEnd - eStart <= 6) {
+          for (let m = 2; m <= 9; m++) {
+            const mv = m * val;
+            if (mv <= domMax * 1.0001) {
+              ticks.push({
+                value: mv,
+                positionMm: toMm(mv),
+                label: '',
+                major: false,
+              });
+            }
           }
         }
+      }
+      // Also emit sub-decade ticks below eStart or above eEnd if explicit bounds lie mid-decade
+      if (hasExplicitMin && domMin < Math.pow(10, eStart) * (1 - 1e-6)) {
+        ticks.unshift({
+          value: domMin,
+          positionMm: toMm(domMin),
+          label: formatCustomTick(domMin),
+          major: true,
+        });
+      }
+      if (hasExplicitMax && domMax > Math.pow(10, eEnd) * (1 + 1e-6)) {
+        ticks.push({
+          value: domMax,
+          positionMm: toMm(domMax),
+          label: formatCustomTick(domMax),
+          major: true,
+        });
+      }
+    } else {
+      // Sub-decade explicit range (e.g., min = 2, max = 5)
+      const subNice = computeNiceLinearTicks(domMin, domMax, Math.min(5, targetTicks), false);
+      const subVals = subNice.ticks.filter((v) => v >= domMin * (1 - 1e-9) && v <= domMax * (1 + 1e-9));
+      const finalVals = subVals.length >= 2 ? subVals : [domMin, domMax];
+      for (const v of finalVals) {
+        ticks.push({
+          value: v,
+          positionMm: toMm(v),
+          label: formatCustomTick(v),
+          major: true,
+        });
       }
     }
     return {
@@ -586,67 +637,119 @@ export function createAxisMapper(
   }
 
   if (scale === 'log2') {
-    const posMin = Math.max(1e-12, spec.min ?? (dataMin > 0 ? dataMin : 1));
-    const posMax = Math.max(posMin * 2, spec.max ?? (dataMax > posMin ? dataMax : posMin * 16));
-    const expMin = spec.min !== undefined ? Math.log2(posMin) : Math.floor(Math.log2(posMin));
-    const expMax = spec.max !== undefined ? Math.log2(posMax) : Math.ceil(Math.log2(posMax));
-    const domMin = Math.pow(2, expMin);
-    const domMax = Math.pow(2, expMax);
+    const hasExplicitMin = spec.min !== undefined && Number.isFinite(spec.min) && spec.min > 0;
+    const hasExplicitMax = spec.max !== undefined && Number.isFinite(spec.max) && spec.max > 0;
+    const safeDataMin = Number.isFinite(dataMin) && dataMin > 0 ? dataMin : undefined;
+    const safeDataMax = Number.isFinite(dataMax) && dataMax > 0 ? dataMax : undefined;
+    const posMin = Math.max(
+      1e-300,
+      hasExplicitMin ? spec.min! : (safeDataMin ?? (safeDataMax !== undefined ? safeDataMax / 16 : 1)),
+    );
+    let posMax: number;
+    if (hasExplicitMax && spec.max! > posMin) {
+      posMax = spec.max!;
+    } else if (safeDataMax !== undefined && safeDataMax > posMin) {
+      posMax = safeDataMax;
+    } else {
+      posMax = posMin * 2;
+    }
+    const expMin = hasExplicitMin ? Math.log2(posMin) : Math.floor(Math.log2(posMin) + 1e-12);
+    let expMax = hasExplicitMax ? Math.log2(posMax) : Math.ceil(Math.log2(posMax) - 1e-12);
+    if (!hasExplicitMax && expMax <= expMin) expMax = expMin + 1;
+    if (expMax <= expMin) expMax = expMin + 1e-6;
+    const domMin = hasExplicitMin ? posMin : Math.pow(2, expMin);
+    const domMax = hasExplicitMax ? posMax : Math.pow(2, expMax);
     const logSpan = Math.max(1e-9, expMax - expMin);
     const toMm = (val: number): number => {
-      const t = (Math.log2(Math.max(domMin * 1e-6, val)) - expMin) / logSpan;
-      return effStartMm + t * spanMm;
+      if (!Number.isFinite(val) || val <= 0) return effStartMm;
+      const t = (Math.log2(val) - expMin) / logSpan;
+      const clampedT = Number.isFinite(t) ? Math.max(-10, Math.min(10, t)) : 0;
+      return effStartMm + clampedT * spanMm;
     };
     const ticks: ComputedTick[] = [];
-    const eStart = Math.ceil(expMin);
-    const eEnd = Math.floor(expMax);
-    const step = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
-    for (let e = eStart; e <= eEnd; e += step) {
-      const val = Math.pow(2, e);
-      ticks.push({
-        value: val,
-        positionMm: toMm(val),
-        label: formatCustomTick(val),
-        major: true,
-      });
+    const eStart = Math.ceil(expMin - 1e-9);
+    const eEnd = Math.floor(expMax + 1e-9);
+    if (eStart <= eEnd) {
+      const step = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
+      for (let e = eStart; e <= eEnd; e += step) {
+        const val = Math.pow(2, e);
+        ticks.push({
+          value: val,
+          positionMm: toMm(val),
+          label: formatCustomTick(val),
+          major: true,
+        });
+      }
+    } else {
+      for (const v of [domMin, domMax]) {
+        ticks.push({ value: v, positionMm: toMm(v), label: formatCustomTick(v), major: true });
+      }
     }
     return { scale, domainMin: domMin, domainMax: domMax, rangeStartMm: effStartMm, rangeEndMm: effEndMm, toMm, ticks };
   }
 
   if (scale === 'ln') {
-    const posMin = Math.max(1e-12, spec.min ?? (dataMin > 0 ? dataMin : 1));
-    const posMax = Math.max(posMin * Math.E, spec.max ?? (dataMax > posMin ? dataMax : posMin * Math.exp(4)));
-    const lnMin = spec.min !== undefined ? Math.log(posMin) : Math.floor(Math.log(posMin));
-    const lnMax = spec.max !== undefined ? Math.log(posMax) : Math.ceil(Math.log(posMax));
-    const domMin = Math.exp(lnMin);
-    const domMax = Math.exp(lnMax);
+    const hasExplicitMin = spec.min !== undefined && Number.isFinite(spec.min) && spec.min > 0;
+    const hasExplicitMax = spec.max !== undefined && Number.isFinite(spec.max) && spec.max > 0;
+    const safeDataMin = Number.isFinite(dataMin) && dataMin > 0 ? dataMin : undefined;
+    const safeDataMax = Number.isFinite(dataMax) && dataMax > 0 ? dataMax : undefined;
+    const posMin = Math.max(
+      1e-300,
+      hasExplicitMin ? spec.min! : (safeDataMin ?? (safeDataMax !== undefined ? safeDataMax / Math.exp(4) : 1)),
+    );
+    let posMax: number;
+    if (hasExplicitMax && spec.max! > posMin) {
+      posMax = spec.max!;
+    } else if (safeDataMax !== undefined && safeDataMax > posMin) {
+      posMax = safeDataMax;
+    } else {
+      posMax = posMin * Math.E;
+    }
+    const lnMin = hasExplicitMin ? Math.log(posMin) : Math.floor(Math.log(posMin) + 1e-12);
+    let lnMax = hasExplicitMax ? Math.log(posMax) : Math.ceil(Math.log(posMax) - 1e-12);
+    if (!hasExplicitMax && lnMax <= lnMin) lnMax = lnMin + 1;
+    if (lnMax <= lnMin) lnMax = lnMin + 1e-6;
+    const domMin = hasExplicitMin ? posMin : Math.exp(lnMin);
+    const domMax = hasExplicitMax ? posMax : Math.exp(lnMax);
     const logSpan = Math.max(1e-9, lnMax - lnMin);
     const toMm = (val: number): number => {
-      const t = (Math.log(Math.max(domMin * 1e-6, val)) - lnMin) / logSpan;
-      return effStartMm + t * spanMm;
+      if (!Number.isFinite(val) || val <= 0) return effStartMm;
+      const t = (Math.log(val) - lnMin) / logSpan;
+      const clampedT = Number.isFinite(t) ? Math.max(-10, Math.min(10, t)) : 0;
+      return effStartMm + clampedT * spanMm;
     };
     const ticks: ComputedTick[] = [];
-    const eStart = Math.ceil(lnMin);
-    const eEnd = Math.floor(lnMax);
-    const step = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
-    for (let e = eStart; e <= eEnd; e += step) {
-      const val = Math.exp(e);
-      ticks.push({
-        value: val,
-        positionMm: toMm(val),
-        label: `e${toSuperscript(String(e))}`,
-        major: true,
-      });
+    const eStart = Math.ceil(lnMin - 1e-9);
+    const eEnd = Math.floor(lnMax + 1e-9);
+    if (eStart <= eEnd) {
+      const step = Math.max(1, Math.ceil((eEnd - eStart) / Math.max(3, targetTicks)));
+      for (let e = eStart; e <= eEnd; e += step) {
+        const val = Math.exp(e);
+        ticks.push({
+          value: val,
+          positionMm: toMm(val),
+          label: `e${toSuperscript(String(e))}`,
+          major: true,
+        });
+      }
+    } else {
+      for (const v of [domMin, domMax]) {
+        ticks.push({ value: v, positionMm: toMm(v), label: formatCustomTick(v), major: true });
+      }
     }
     return { scale, domainMin: domMin, domainMax: domMax, rangeStartMm: effStartMm, rangeEndMm: effEndMm, toMm, ticks };
   }
 
   // Linear scale (with optional split axis break!)
+  const effIncludeZero =
+    (spec.includeZero ?? false) &&
+    (spec.min === undefined || spec.min <= 0) &&
+    (spec.max === undefined || spec.max >= 0);
   const nice = computeNiceLinearTicks(
     spec.min ?? dataMin,
     spec.max ?? dataMax,
     targetTicks,
-    spec.includeZero ?? false,
+    effIncludeZero,
   );
   const domMin = spec.min ?? nice.min;
   const domMax = spec.max ?? nice.max;
@@ -662,6 +765,7 @@ export function createAxisMapper(
     const upperStartMm = lowerEndMm + dir * gapMm;
 
     const toMm = (val: number): number => {
+      if (!Number.isFinite(val)) return effStartMm;
       if (val <= brk.start) {
         const t = (val - domMin) / Math.max(1e-12, brk.start - domMin);
         return effStartMm + dir * t * lowerSpan;
@@ -714,8 +818,30 @@ export function createAxisMapper(
   };
 
   const tol = useHalfScale ? 0 : Math.max(1e-9, Math.abs(domSpan) * 1e-9);
+  let stepTicks: number[] | undefined;
+  if (
+    !spec.explicitTicks &&
+    spec.tickStep !== undefined &&
+    Number.isFinite(spec.tickStep) &&
+    spec.tickStep > 0 &&
+    !useHalfScale
+  ) {
+    const startK = Math.ceil((domMin - tol) / spec.tickStep);
+    const endK = Math.floor((domMax + tol) / spec.tickStep);
+    if (endK >= startK && endK - startK <= 200) {
+      stepTicks = [];
+      for (let k = startK; k <= endK; k++) {
+        const raw = k * spec.tickStep;
+        const clean = Math.abs(raw) < spec.tickStep * 1e-9 ? 0 : Number(raw.toPrecision(10));
+        if (stepTicks.length === 0 || stepTicks[stepTicks.length - 1] !== clean) {
+          stepTicks.push(clean);
+        }
+      }
+    }
+  }
   const majorValues =
-    spec.explicitTicks ?? nice.ticks.filter((v) => v >= domMin - tol && v <= domMax + tol);
+    spec.explicitTicks ??
+    (stepTicks && stepTicks.length >= 2 ? stepTicks : nice.ticks.filter((v) => v >= domMin - tol && v <= domMax + tol));
   const ticks: ComputedTick[] = [];
   let lastMajorPosMm: number | null = null;
   for (const v of majorValues) {
@@ -814,15 +940,15 @@ export function renderAxesToScene(
     }
   }
 
-  // Y-axis spine (supports axis break gap + diagonal slash marks!)
+  // Y-axis spine (supports axis break gap + diagonal slash marks, respecting reverse!)
   if (yAxis.breakSlashMm) {
-    const [lowY, highY] = yAxis.breakSlashMm; // note lowY > highY in SVG coords
+    const [lowY, highY] = yAxis.breakSlashMm;
     axesLayer.nodes.push(
       {
         kind: 'line',
         id: 'axis-y-lower',
         x1: box.x,
-        y1: bottomY,
+        y1: yAxis.rangeStartMm,
         x2: box.x,
         y2: lowY,
         stroke: typo.inkColor,
@@ -835,7 +961,7 @@ export function renderAxesToScene(
         x1: box.x,
         y1: highY,
         x2: box.x,
-        y2: box.y,
+        y2: yAxis.rangeEndMm,
         stroke: typo.inkColor,
         strokeWidth: typo.axisLineWidthMm,
         strokeLinecap: 'square',
@@ -882,7 +1008,7 @@ export function renderAxesToScene(
         {
           kind: 'line',
           id: 'axis-x-lower',
-          x1: box.x,
+          x1: xAxis.rangeStartMm,
           y1: bottomY,
           x2: lowX,
           y2: bottomY,
@@ -895,7 +1021,7 @@ export function renderAxesToScene(
           id: 'axis-x-upper',
           x1: highX,
           y1: bottomY,
-          x2: box.x + box.width,
+          x2: xAxis.rangeEndMm,
           y2: bottomY,
           stroke: typo.inkColor,
           strokeWidth: typo.axisLineWidthMm,
@@ -1367,13 +1493,13 @@ function shiftSceneNodeY(node: SceneNode, dy: number): void {
   }
 }
 
-/** Render placed significance brackets onto the semantic `brackets` layer. */
+/** Render placed significance brackets onto the semantic `brackets` layer. Returns any added top headroom in mm. */
 export function renderSignificanceBracketsToScene(
   doc: SceneDocument,
   brackets: readonly PlacedSignificanceBracket[],
   typo: TypographySpec,
-): void {
-  if (brackets.length === 0) return;
+): number {
+  if (brackets.length === 0) return 0;
 
   // Dynamically expand SVG top headroom whenever stacked brackets or p-value labels
   // extend above the plot title or top viewBox margin, keeping all labels strictly y >= 0.
@@ -1477,6 +1603,7 @@ export function renderSignificanceBracketsToScene(
     };
     layer.nodes.push(group);
   }
+  return extraTopMm;
 }
 
 export interface LegendItem {

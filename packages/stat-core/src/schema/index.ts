@@ -17,10 +17,12 @@ import {
   type LayoutSpec,
   type PaletteId,
   type PanelLabelStyle,
+  type PartsOfWholeTable,
   type PlotKind,
   type PlotSpec,
   type SigCurveWorkspace,
   type SignificanceStars,
+  type SubcolumnFormat,
 } from './types.js';
 import { SigCurveWorkspaceSchema } from './zod.js';
 
@@ -276,11 +278,51 @@ function getExclusionIndex(
 }
 
 /**
- * Return the active CellExclusion matching a cell reference, if any.
- * Uses a WeakMap-backed per-table index for O(1) lookups while automatically
- * invalidating when `table.exclusions` reference, length, or endpoints change.
+ * Canonical layout indices for pre-summarized XY / Grouped subcolumns:
+ * - `mean_sd_n`: `[mean, sd, n]`
+ * - `mean_sem_n`: `[mean, sem, n]`
+ * - 3-subcolumn `mean_ci_n`: `[mean, halfwidth, n]`
+ * - 4-subcolumn `mean_ci_n`: `[mean, ci_lower, ci_upper, n]` (with `n` nullable)
  */
-export function getActiveExclusion(
+export interface SummarySubcolumnLayout {
+  readonly meanIndex: 0;
+  readonly errorIndex: 1;
+  readonly ciUpperIndex: 2 | null;
+  readonly nIndex: 2 | 3;
+  readonly isFourColMeanCiN: boolean;
+}
+
+/**
+ * Return true when an XY or Grouped table stores pre-summarized statistics
+ * (`mean_sd_n`, `mean_sem_n`, `mean_ci_n`) rather than raw replicates.
+ */
+export function isSummarySubcolumnFormat(table: DataTable): boolean {
+  return (
+    (table.kind === 'xy' || table.kind === 'grouped') &&
+    table.subcolumnFormat !== 'replicates'
+  );
+}
+
+/**
+ * Resolve canonical subcolumn indices for a pre-summarized format, supporting
+ * both 3-subcolumn (`[mean, halfwidth, n]`) and 4-subcolumn (`[mean, ci_lower, ci_upper, n]`)
+ * `mean_ci_n` layouts.
+ */
+export function getSummarySubcolumnLayout(
+  format: SubcolumnFormat,
+  subcolumnCount: number,
+): SummarySubcolumnLayout {
+  const isFourColMeanCiN = format === 'mean_ci_n' && subcolumnCount >= 4;
+  return {
+    meanIndex: 0,
+    errorIndex: 1,
+    ciUpperIndex: isFourColMeanCiN ? 2 : null,
+    nIndex: isFourColMeanCiN ? 3 : 2,
+    isFourColMeanCiN,
+  };
+}
+
+function getExactActiveExclusion(
   table: Pick<DataTable, 'exclusions'>,
   ref: CellRef,
 ): CellExclusion | undefined {
@@ -311,6 +353,56 @@ export function getActiveExclusion(
       ex.cellRef.rowIndex === ref.rowIndex
     ) {
       return ex;
+    }
+  }
+  return undefined;
+}
+
+function isPartsOfWholeTable(
+  table: Pick<DataTable, 'exclusions'>,
+): table is PartsOfWholeTable {
+  return (
+    'kind' in table &&
+    (table as Partial<DataTable>).kind === 'parts_of_whole' &&
+    Array.isArray((table as Partial<PartsOfWholeTable>).slices)
+  );
+}
+
+/**
+ * Return the active CellExclusion matching a cell reference, if any.
+ * Uses a WeakMap-backed per-table index for O(1) lookups while automatically
+ * invalidating when `table.exclusions` reference, length, or endpoints change.
+ * For `PartsOfWholeTable`, unifies `'values'`, `'slices'`, and `slice.id`
+ * (at `rowIndex: 0` or `sliceIdx`) addressing schemes.
+ */
+export function getActiveExclusion(
+  table: Pick<DataTable, 'exclusions'>,
+  ref: CellRef,
+): CellExclusion | undefined {
+  if (table.exclusions.length === 0) return undefined;
+  const direct = getExactActiveExclusion(table, ref);
+  if (direct !== undefined) return direct;
+
+  if (ref.subcolumnIndex === 0 && isPartsOfWholeTable(table)) {
+    let sliceIdx = -1;
+    if (ref.columnId === 'values' || ref.columnId === 'slices') {
+      sliceIdx = ref.rowIndex;
+    } else {
+      const idx = table.slices.findIndex((s) => s.id === ref.columnId);
+      if (idx !== -1 && (ref.rowIndex === 0 || ref.rowIndex === idx)) {
+        sliceIdx = idx;
+      }
+    }
+    if (sliceIdx >= 0 && sliceIdx < table.slices.length) {
+      const slice = table.slices[sliceIdx]!;
+      return (
+        getExactActiveExclusion(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: sliceIdx }) ??
+        getExactActiveExclusion(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: sliceIdx }) ??
+        getExactActiveExclusion(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 }) ??
+        (sliceIdx !== 0
+          ? getExactActiveExclusion(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: sliceIdx })
+          : undefined)
+      );
     }
   }
   return undefined;
@@ -442,17 +534,11 @@ export function getEffectiveCellValue(
       if (ref.columnId === 'values' || ref.columnId === 'slices') {
         const slice = table.slices[ref.rowIndex];
         if (!slice) return null;
-        if (isCellExcluded(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 })) {
-          return null;
-        }
         return normalizeCellValue(slice.value);
       }
       const sliceIdx = table.slices.findIndex((s) => s.id === ref.columnId);
       if (sliceIdx === -1) return null;
       if (ref.rowIndex !== 0 && ref.rowIndex !== sliceIdx) return null;
-      if (isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: sliceIdx })) {
-        return null;
-      }
       return normalizeCellValue(table.slices[sliceIdx].value);
     }
 

@@ -25,6 +25,7 @@ import {
   buildWorkspaceFromPreview,
   createStarterPlotForTable,
   previewImportFile,
+  rebuildQpcrInstrumentResult,
   rebuildQpcrPreview,
   type DryRunImportPreview,
 } from '../../store/importers';
@@ -386,6 +387,7 @@ export function ImportWizardModal({ close }: { close: () => void }) {
   const [calibrator, setCalibrator] = useState<string>(() => preview?.qpcr?.samples[0] ?? 'Untreated');
   const [efficiency, setEfficiency] = useState<number>(2.0);
   const [outputMode, setOutputMode] = useState<NonNullable<LivakDdCtOptions['outputMode']>>('fold_change');
+  const [autoComputeDdCt, setAutoComputeDdCt] = useState<boolean>(true);
 
   // Tidy Long-Format (R / pandas) CSV auto-pivot state
   const [wideFallbackTables, setWideFallbackTables] = useState<DataTable[]>(() => s.pendingImportPreview?.tables ?? []);
@@ -612,6 +614,9 @@ export function ImportWizardModal({ close }: { close: () => void }) {
           '';
         setRefGene(defRef);
         setCalibrator(defCal);
+        setEfficiency(2.0);
+        setOutputMode('fold_change');
+        setAutoComputeDdCt(true);
       }
       return;
     }
@@ -646,21 +651,38 @@ export function ImportWizardModal({ close }: { close: () => void }) {
     nextCal: string,
     nextEff: number,
     nextMode: NonNullable<LivakDdCtOptions['outputMode']>,
+    nextAutoCompute = autoComputeDdCt,
   ) => {
     setRefGene(nextRef);
     setCalibrator(nextCal);
     setEfficiency(nextEff);
     setOutputMode(nextMode);
-    if (preview?.qpcr && nextRef && nextCal) {
+    setAutoComputeDdCt(nextAutoCompute);
+    if (preview?.qpcr && (nextAutoCompute ? Boolean(nextRef && nextCal) : true)) {
       try {
-        setPreview(
-          rebuildQpcrPreview(preview, {
-            referenceGene: nextRef,
-            calibratorSample: nextCal,
-            efficiency: nextEff,
-            outputMode: nextMode,
-          }),
-        );
+        const ddctOpts: LivakDdCtOptions = {
+          referenceGene: nextRef,
+          calibratorSample: nextCal,
+          efficiency: nextEff,
+          outputMode: nextMode,
+        };
+        const rebuiltPreview = rebuildQpcrPreview(preview, ddctOpts, {
+          autoComputeDdCt: nextAutoCompute,
+        });
+        setPreview(rebuiltPreview);
+        if (instrumentPreview && instrumentPreview.result.instrumentId === 'quantstudio') {
+          const rebuiltInst = rebuildQpcrInstrumentResult(
+            instrumentPreview.result,
+            preview.qpcr,
+            ddctOpts,
+            nextAutoCompute,
+            preview.fileName,
+          );
+          setInstrumentPreview({
+            ...instrumentPreview,
+            result: rebuiltInst,
+          });
+        }
         setError(null);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -1333,129 +1355,168 @@ export function ImportWizardModal({ close }: { close: () => void }) {
             {preview.qpcr && (
               <div
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                  display: 'flex',
+                  flexDirection: 'column',
                   gap: 8,
                 }}
                 data-testid="qpcr-ddct-builder"
               >
                 <label
                   style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--edge)',
-                    background: 'var(--panel)',
-                    fontSize: 11,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    color: 'var(--ink)',
+                    cursor: 'pointer',
                   }}
                 >
-                  <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
-                    Reference Gene
-                  </strong>
-                  <select
-                    className="sc-select"
-                    value={refGene}
-                    onChange={(e) => updateQpcr(e.target.value, calibrator, efficiency, outputMode)}
-                  >
-                    {preview.qpcr.targets.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--edge)',
-                    background: 'var(--panel)',
-                    fontSize: 11,
-                  }}
-                >
-                  <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
-                    Calibrator Sample
-                  </strong>
-                  <select
-                    className="sc-select"
-                    value={calibrator}
-                    onChange={(e) => updateQpcr(refGene, e.target.value, efficiency, outputMode)}
-                  >
-                    {preview.qpcr.samples.map((smp) => (
-                      <option key={smp} value={smp}>
-                        {smp}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--edge)',
-                    background: 'var(--panel)',
-                    fontSize: 11,
-                  }}
-                >
-                  <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
-                    Efficiency Base
-                  </strong>
                   <input
-                    type="number"
-                    step="0.05"
-                    min="1.1"
-                    max="2.5"
-                    className="sc-input"
-                    value={efficiency}
+                    type="checkbox"
+                    data-testid="qpcr-auto-ddct-toggle"
+                    checked={autoComputeDdCt}
                     onChange={(e) =>
-                      updateQpcr(refGene, calibrator, Number(e.target.value) || 2.0, outputMode)
+                      updateQpcr(refGene, calibrator, efficiency, outputMode, e.target.checked)
                     }
                   />
+                  <span>Auto-compute Livak ΔΔCt normalization</span>
                 </label>
 
-                <label
+                <div
                   style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--edge)',
-                    background: 'var(--panel)',
-                    fontSize: 11,
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                    gap: 8,
+                    opacity: autoComputeDdCt ? 1 : 0.55,
                   }}
                 >
-                  <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
-                    Output Metric
-                  </strong>
-                  <select
-                    className="sc-select"
-                    value={outputMode}
-                    onChange={(e) =>
-                      updateQpcr(
-                        refGene,
-                        calibrator,
-                        efficiency,
-                        e.target.value as NonNullable<LivakDdCtOptions['outputMode']>,
-                      )
-                    }
+                  <label
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--edge)',
+                      background: 'var(--panel)',
+                      fontSize: 11,
+                    }}
                   >
-                    <option value="fold_change">Fold-Change (2^-ΔΔCt)</option>
-                    <option value="log2_fold_change">Log₂ Fold-Change</option>
-                    <option value="delta_ct">ΔCt</option>
-                    <option value="delta_delta_ct">ΔΔCt</option>
-                  </select>
-                </label>
+                    <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
+                      Reference Gene
+                    </strong>
+                    <select
+                      className="sc-select"
+                      data-testid="qpcr-ref-gene-select"
+                      disabled={!autoComputeDdCt}
+                      value={refGene}
+                      onChange={(e) => updateQpcr(e.target.value, calibrator, efficiency, outputMode)}
+                    >
+                      {preview.qpcr.targets.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--edge)',
+                      background: 'var(--panel)',
+                      fontSize: 11,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
+                      Calibrator Sample
+                    </strong>
+                    <select
+                      className="sc-select"
+                      data-testid="qpcr-calibrator-select"
+                      disabled={!autoComputeDdCt}
+                      value={calibrator}
+                      onChange={(e) => updateQpcr(refGene, e.target.value, efficiency, outputMode)}
+                    >
+                      {preview.qpcr.samples.map((smp) => (
+                        <option key={smp} value={smp}>
+                          {smp}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--edge)',
+                      background: 'var(--panel)',
+                      fontSize: 11,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
+                      Efficiency Base
+                    </strong>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="1.1"
+                      max="2.5"
+                      className="sc-input"
+                      data-testid="qpcr-efficiency-input"
+                      disabled={!autoComputeDdCt}
+                      value={efficiency}
+                      onChange={(e) =>
+                        updateQpcr(refGene, calibrator, Number(e.target.value) || 2.0, outputMode)
+                      }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--edge)',
+                      background: 'var(--panel)',
+                      fontSize: 11,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '0.04em', fontSize: 10 }}>
+                      Output Metric
+                    </strong>
+                    <select
+                      className="sc-select"
+                      data-testid="qpcr-output-mode-select"
+                      disabled={!autoComputeDdCt}
+                      value={outputMode}
+                      onChange={(e) =>
+                        updateQpcr(
+                          refGene,
+                          calibrator,
+                          efficiency,
+                          e.target.value as NonNullable<LivakDdCtOptions['outputMode']>,
+                        )
+                      }
+                    >
+                      <option value="fold_change">Fold-Change (2^-ΔΔCt)</option>
+                      <option value="log2_fold_change">Log₂ Fold-Change</option>
+                      <option value="delta_ct">ΔCt</option>
+                      <option value="delta_delta_ct">ΔΔCt</option>
+                    </select>
+                  </label>
+                </div>
               </div>
             )}
 

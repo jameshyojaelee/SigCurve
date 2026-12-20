@@ -79,6 +79,18 @@ function cleanFiniteWithIndices(
   return { x: Float64Array.from(vals), rawIndices };
 }
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
+function assertValidQPercent(qPercent: number): void {
+  if (!Number.isFinite(qPercent) || qPercent <= 0 || qPercent >= 100) {
+    throw new RangeError(`qPercent must be a finite number in (0, 100) (got ${qPercent})`);
+  }
+}
+
 /**
  * Exact two-sided Grubbs' ESD test for a single most-extreme outlier.
  * Returns `outlierIndex` in the caller's raw input coordinate space (preserving NaN/null gaps).
@@ -87,6 +99,7 @@ export function grubbsTest(
   values: ArrayLike<number | null | undefined>,
   alpha = 0.05,
 ): GrubbsResult {
+  assertValidAlpha(alpha);
   const { x, rawIndices } = cleanFiniteWithIndices(values);
   const n = x.length;
   if (n < 3) {
@@ -253,6 +266,7 @@ export function routFromResiduals(
   location = 0,
   scale = 1,
 ): RoutResult {
+  assertValidQPercent(qPercent);
   const n = residuals.length;
   const df = n - numParams;
   if (n < 3 || df < 1) {
@@ -352,9 +366,21 @@ export function routFromResiduals(
     qValues[idx] = Math.min(1, minQ);
   }
 
-  // Motulsky & Brown (2006) BH discovery starting from upper 30% of |residuals|
+  // Motulsky & Brown (2006) BH discovery starting from upper 30% of |residuals|,
+  // extending across tied |residual| values so identical points receive identical outlier flags
+  // invariant to input permutation.
   const q = qPercent / 100;
-  const startIdx = Math.max(0, Math.floor(0.7 * n));
+  let startIdx = Math.max(0, Math.floor(0.7 * n));
+  if (startIdx > 0 && startIdx < n) {
+    const boundaryVal = absRes[order[startIdx]!]!;
+    const tieTol = 1e-12 * boundaryVal;
+    while (
+      startIdx > 0 &&
+      Math.abs(absRes[order[startIdx - 1]!]! - boundaryVal) <= tieTol
+    ) {
+      startIdx--;
+    }
+  }
   let firstOutlierPos = -1;
   for (let pos = n - 1; pos >= startIdx; pos--) {
     const rankFromTop = n - pos;
@@ -366,6 +392,14 @@ export function routFromResiduals(
 
   const flaggedSet = new Set<number>();
   if (firstOutlierPos !== -1) {
+    const cutoffVal = absRes[order[firstOutlierPos]!]!;
+    const tieTol = 1e-12 * cutoffVal;
+    while (
+      firstOutlierPos > 0 &&
+      Math.abs(absRes[order[firstOutlierPos - 1]!]! - cutoffVal) <= tieTol
+    ) {
+      firstOutlierPos--;
+    }
     for (let pos = firstOutlierPos; pos < n; pos++) {
       flaggedSet.add(order[pos]!);
     }
@@ -405,6 +439,7 @@ export function routOutliers(
   values: ArrayLike<number | null | undefined>,
   qPercent = 1.0,
 ): RoutResult {
+  assertValidQPercent(qPercent);
   const { x, rawIndices } = cleanFiniteWithIndices(values);
   const n = x.length;
   const remapIndices = (res: RoutResult): RoutResult => ({
@@ -460,6 +495,8 @@ export function runOutliersAnalysis(
   const method = options.method;
   const qPercent = options.qPercent ?? 1.0;
   const alpha = options.alpha ?? 0.05;
+  if (method === 'rout') assertValidQPercent(qPercent);
+  else assertValidAlpha(alpha);
 
   const perGroup: OutliersGroupResult[] = groups.map((g) => {
     // Map original row indices of finite observations

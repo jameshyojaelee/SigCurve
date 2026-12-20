@@ -36,7 +36,29 @@ import {
 } from './types.js';
 
 const QC_FLAG_RE = /^(out\s*of\s*focus|n\/?a|nan|err(?:or)?|over|ovrflw|invalid|--)$/i;
-const STD_COL_RE = /\b(std\s*err|sem|std\s*dev|sd|stdev|error)\b/i;
+const BARE_ERR_COL_RE = /^(?:std\.?\s*err(?:or)?|std\.?\s*dev(?:iation)?|st\.?\s*dev|sem|sd|error)$/i;
+const EXPLICIT_ERR_SUFFIX_RE =
+  /(?:^|[\s,_\-\(\[])(?:std\.?\s*err(?:or)?|std\.?\s*dev(?:iation)?|st\.?\s*dev|standard\s*(?:err(?:or)?|dev(?:iation)?)|error)\s*[\)\]]?\s*$/i;
+const SHORT_ERR_SUFFIX_RE =
+  /^(.+?)(?:[\s,_\-]+|\s*[\(\[]\s*)(sem|sd)\s*[\)\]]?\s*$/i;
+const MEAN_SUFFIX_RE = /(?:[\s,_\-]+|\s*[\(\[]\s*)(?:mean|avg|average)\s*[\)\]]?\s*$/i;
+
+function isIncucyteErrorColumn(header: string, allHeaders: readonly string[]): boolean {
+  const h = header.trim();
+  if (!h) return false;
+  if (BARE_ERR_COL_RE.test(h) || EXPLICIT_ERR_SUFFIX_RE.test(h)) return true;
+  const m = SHORT_ERR_SUFFIX_RE.exec(h);
+  if (!m) return false;
+  const base = m[1].trim().toLowerCase();
+  if (!base) return false;
+  // Only treat trailing SD / SEM as a pre-computed error column when a sibling base column exists
+  return allHeaders.some((other) => {
+    const ot = other.trim();
+    if (!ot || ot === h) return false;
+    const normOther = ot.replace(MEAN_SUFFIX_RE, '').trim().toLowerCase();
+    return normOther === base;
+  });
+}
 
 /**
  * Clean-room synthetic Incucyte S3 Live-Cell Phase Confluence export (72 h proliferation assay).
@@ -167,15 +189,16 @@ function inferIncucyteConditionName(header: string): { groupName: string; wellTa
     return { groupName: parenWell[1].trim(), wellTag: imgTag ? `${wt} ${imgTag}` : wt };
   }
 
-  // Only strip unparenthesized well coordinates after `,` or `_` (or space/hyphen if not a biological protein/gene prefix like `Cyclin D1`, `Apo E3`, `IFN A2`)
+  // Strip unparenthesized well coordinates after `,`, `_`, or spaced hyphen ` - ` (consistent for 1- and 2-digit wells)
   const sepWell = /^(.+?)([,_\-\s]+)([A-P](?:2[0-4]|1\d|0?[1-9]))$/i.exec(baseHeader);
   if (sepWell && sepWell[1].trim().length >= 2) {
     const prefix = sepWell[1].trim();
     const sep = sepWell[2];
     const wt = sepWell[3].toUpperCase();
-    const isDelimitedWell = sep.includes(',') || sep.includes('_');
+    const isSpacedHyphen = /\s-\s|-\s|\s-/.test(sep);
+    const isDelimitedWell = sep.includes(',') || sep.includes('_') || isSpacedHyphen;
     if (isDelimitedWell || !INCUCYTE_BIO_PROTEIN_PREFIX_RE.test(prefix)) {
-      // For space-separated single-digit tags like "Apo E3" or "Cyclin D1", be extra conservative
+      // For bare space/tight-hyphen single-digit tags like "Apo E3" or "Cyclin D1", be extra conservative
       if (isDelimitedWell || sepWell[3].length >= 3 || /^0/.test(sepWell[3].slice(1))) {
         return { groupName: prefix, wellTag: imgTag ? `${wt} ${imgTag}` : wt };
       }
@@ -221,7 +244,7 @@ export function detectIncucyte(input: string | Uint8Array, filename?: string): I
     const h = (extracted.rows[extracted.headerRowIndex][ci] ?? '').trim();
     return (
       /[\(\[]\s*[A-P](?:2[0-4]|1\d|0?[1-9])\s*[\)\]]$/i.test(h) ||
-      /[,_]\s*[A-P](?:2[0-4]|1\d|0?[1-9])$/i.test(h) ||
+      /(?:[,_]|\s-\s*)[A-P](?:2[0-4]|1\d|0?[1-9])$/i.test(h) ||
       /^[A-P](?:2[0-4]|1\d|0?[1-9])(?:,|\s+image|\s*$)/i.test(h) ||
       /,\s*image\s*#?\d+$/i.test(h)
     );
@@ -258,7 +281,10 @@ export function parseIncucyteExport(
   const warnings: string[] = [];
 
   // Filter out separate Std Err / SD summary columns if raw mean columns exist
-  const activeColIndices = dataColumnIndices.filter((ci) => !STD_COL_RE.test(headerRow[ci]));
+  const dataColHeaders = dataColumnIndices.map((ci) => headerRow[ci]);
+  const activeColIndices = dataColumnIndices.filter(
+    (ci) => !isIncucyteErrorColumn(headerRow[ci], dataColHeaders),
+  );
   const skippedErrorCols = dataColumnIndices.length - activeColIndices.length;
   if (skippedErrorCols > 0) {
     warnings.push(

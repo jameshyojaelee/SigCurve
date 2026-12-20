@@ -10,7 +10,11 @@ import {
   type AgentTargetId,
   type AgentTargetStatus,
 } from '../../store/desktopBridge';
-import { useStudio, type ApplyAiPatchOutcome } from '../../store/workspaceStore';
+import {
+  resolveStudioContextTargets,
+  useStudio,
+  type ApplyAiPatchOutcome,
+} from '../../store/workspaceStore';
 import { copyToClipboard, Icon, Modal, type IconName } from '../UI';
 
 const ALL_11_CLIENTS: Array<{ id: AgentTargetId; label: string }> = [
@@ -186,28 +190,51 @@ export function AgentHubModal({
     [s.workspace, s.snapshot],
   );
 
+  const contextTargets = useMemo(
+    () =>
+      resolveStudioContextTargets({
+        workspace: s.workspace,
+        section: s.section,
+        activeId: s.activeId,
+        activeTable: s.activeTable,
+        activeTransform: s.activeTransform,
+        activeAnalysis: s.activeAnalysis,
+        activePlot: s.activePlot,
+        activeLayout: s.activeLayout,
+        splitView: s.splitView,
+        splitTable: s.splitTable,
+        splitPlot: s.splitPlot,
+      }),
+    [
+      s.workspace,
+      s.section,
+      s.activeId,
+      s.activeTable,
+      s.activeTransform,
+      s.activeAnalysis,
+      s.activePlot,
+      s.activeLayout,
+      s.splitView,
+      s.splitTable,
+      s.splitPlot,
+    ],
+  );
+  const packPlotId = contextTargets.linkedPlot?.id;
+  const packTableId = contextTargets.sourceId ?? contextTargets.table?.id;
+
   const contextPack = useMemo(() => {
     if (tab !== 'subscriptions') return null;
     try {
       return buildAiSubscriptionContextPack(wsWithSnapshot, {
-        plotId: s.activePlot?.id ?? s.workspace.plots[0]?.id,
-        tableId: s.activeTable?.id ?? s.workspace.tables[0]?.id,
+        plotId: packPlotId,
+        tableId: packTableId,
         targetAssistant,
         userGoal: contextGoal.trim() || undefined,
       });
     } catch {
       return null;
     }
-  }, [
-    tab,
-    wsWithSnapshot,
-    s.activePlot?.id,
-    s.workspace.plots,
-    s.activeTable?.id,
-    s.workspace.tables,
-    targetAssistant,
-    contextGoal,
-  ]);
+  }, [tab, wsWithSnapshot, packPlotId, packTableId, targetAssistant, contextGoal]);
 
   const parsedPatchPreview = useMemo(() => {
     if (!patchInput.trim()) return null;
@@ -221,8 +248,8 @@ export function AgentHubModal({
       !assistantOverride && contextPack
         ? contextPack
         : buildAiSubscriptionContextPack(wsWithSnapshot, {
-            plotId: s.activePlot?.id ?? s.workspace.plots[0]?.id,
-            tableId: s.activeTable?.id ?? s.workspace.tables[0]?.id,
+            plotId: packPlotId,
+            tableId: packTableId,
             targetAssistant: assistant,
             userGoal: contextGoal.trim() || undefined,
           });

@@ -25,7 +25,7 @@ import type {
 } from '../schema/types.js';
 import { cleanFinite } from './descriptive.js';
 import { runPostHoc, type GroupStatsInput } from './posthoc.js';
-import { fitRemlRandomIntercept } from './reml.js';
+import { fitRemlRandomIntercept, remlOrthonormalHelmert } from './reml.js';
 
 export interface NestedBioReplicateInput {
   id: string;
@@ -60,6 +60,9 @@ export function fitNestedModel(
   options: NestedModelOptions = {},
 ): NestedModelDetailedResult {
   const alpha = options.alpha ?? 0.05;
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
   const K = groups.length;
 
   // Flatten non-empty biological replicates and compute per-bio summaries (for SuperPlots)
@@ -211,12 +214,9 @@ export function fitNestedModel(
       stars: formatSignificanceStars(pValue),
     };
   } else {
-    // Omnibus F-test H0: mu_0 = mu_1 = ... = mu_{K-1}
-    const L = matZeros(K - 1, K);
-    for (let j = 0; j < K - 1; j++) {
-      L.data[j * K] = -1;
-      L.data[j * K + (j + 1)] = 1;
-    }
+    // Orthonormal Helmert omnibus F-test H0: mu_0 = mu_1 = ... = mu_{K-1}
+    // (strictly invariant to group ordering for Satterthwaite dfDen and pValue)
+    const L = remlOrthonormalHelmert(K);
     const omnibus = fit.testLinearContrast(L);
     fixedEffect = {
       statistic: omnibus.f,

@@ -17,6 +17,7 @@ import {
   type DataTable,
   type GroupedTable,
   type SigCurveWorkspace,
+  type XYTable,
 } from '@sigcurve/stat-core/schema';
 import {
   BIOTEK_GEN5_RAW_FIXTURE,
@@ -67,21 +68,47 @@ function buildGroupedTableFromPlateReads(
   filename: string | undefined,
   now: string,
 ): { table: GroupedTable; autoExcludedCount: number } {
-  const first = reads[0];
-  const nReps = Math.max(1, first.rowLabels.length);
+  // Take the union of rowLabels and colLabels across ALL reads so rows/cols/overflows in reads[1..K] are never dropped
+  const allRowLabels: string[] = [];
+  const rowLabelSet = new Set<string>();
+  const allColLabels: string[] = [];
+  const colLabelSet = new Set<string>();
+
+  for (const read of reads) {
+    for (const rl of read.rowLabels) {
+      if (!rowLabelSet.has(rl)) {
+        rowLabelSet.add(rl);
+        allRowLabels.push(rl);
+      }
+    }
+    for (const cl of read.colLabels) {
+      if (!colLabelSet.has(cl)) {
+        colLabelSet.add(cl);
+        allColLabels.push(cl);
+      }
+    }
+  }
+  if (allRowLabels.length > 1 && allRowLabels.every((r) => /^[A-P]$/i.test(r))) {
+    allRowLabels.sort((a, b) => a.localeCompare(b));
+  }
+  if (allColLabels.length > 1 && allColLabels.every((c) => /^\d+$/.test(c))) {
+    allColLabels.sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+  }
+
+  const nReps = Math.max(1, allRowLabels.length);
   const rowLabels = reads.map((r, idx) => r.name || `Read ${idx + 1}`);
   const exclusions: CellExclusion[] = [];
   let exCounter = 0;
 
-  const groups = first.colLabels.map((colLabel, cIdx) => {
+  const groups = allColLabels.map((colLabel, cIdx) => {
     const gid = `col-${slugifyInstrumentId(colLabel, `${cIdx + 1}`)}`;
     const subcolumns: CellValue[][] = Array.from({ length: nReps }, () =>
       Array.from({ length: reads.length }, () => null),
     );
-    const subcolumnLabels = first.rowLabels.map((r) => `${r}${colLabel}`);
+    const subcolumnLabels = allRowLabels.map((r) => `${r}${colLabel}`);
 
-    for (let rIdx = 0; rIdx < first.rowLabels.length; rIdx++) {
-      const rLabel = first.rowLabels[rIdx];
+    for (let rIdx = 0; rIdx < allRowLabels.length; rIdx++) {
+      const rLabel = allRowLabels[rIdx];
       for (let mIdx = 0; mIdx < reads.length; mIdx++) {
         const read = reads[mIdx];
         const rr = read.rowLabels.indexOf(rLabel);
@@ -125,7 +152,7 @@ function buildGroupedTableFromPlateReads(
   const retainedIds = new Set(nonEmptyGroups.map((g) => g.id));
   const retainedExclusions = exclusions.filter((ex) => retainedIds.has(ex.cellRef.columnId));
 
-  const wavelength = first.wavelength;
+  const wavelength = reads.find((r) => r.wavelength)?.wavelength;
   const table: GroupedTable = {
     id: tableId,
     name: tableName,
@@ -180,6 +207,8 @@ function plateResultToImport(
     (r) => r.rowLabels.length > 0 && r.colLabels.length > 0,
   );
 
+  let extraKineticCount = 0;
+
   if (validReads.length > 0) {
     const built = buildGroupedTableFromPlateReads(
       validReads,
@@ -192,6 +221,32 @@ function plateResultToImport(
     ws.tables.push(built.table);
     primaryTableId = built.table.id;
     autoExcludedCount = built.autoExcludedCount;
+
+    // Preserve any non-read kinetic XY tables alongside plate summary tables (e.g., mixed Tecan exports)
+    const kineticTables: XYTable[] = [];
+    for (const t of parsed.tables) {
+      if (t.kind !== 'xy') continue;
+      const nonEmptySeries = t.series.filter((s) =>
+        s.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+      );
+      if (nonEmptySeries.length === 0) continue;
+      const keptSeriesIds = new Set(nonEmptySeries.map((s) => s.id));
+      const resolvedSourceFile = filename ?? t.sourceFile;
+      kineticTables.push({
+        ...t,
+        ...(resolvedSourceFile !== undefined ? { sourceFile: resolvedSourceFile } : {}),
+        series: nonEmptySeries,
+        exclusions: t.exclusions.filter((ex) => keptSeriesIds.has(ex.cellRef.columnId)),
+      });
+    }
+
+    if (kineticTables.length > 0) {
+      ws.tables.push(...kineticTables);
+      extraKineticCount = kineticTables.length;
+      for (const kt of kineticTables) {
+        autoExcludedCount += kt.exclusions.length;
+      }
+    }
 
     const analysisId = `an-${instrumentId}-desc`;
     ws.analyses.push({
@@ -295,7 +350,7 @@ function plateResultToImport(
     displayName,
     category: 'plate_reader',
     recipeLabel,
-    summary: `${validReads.length > 0 ? `${validReads.length} plate read(s)` : `${parsed.tables.length} kinetic table(s)`}${autoExcludedCount > 0 ? `, ${autoExcludedCount} overflow well(s) auto-excluded` : ''}`,
+    summary: `${validReads.length > 0 ? `${validReads.length} plate read(s)${extraKineticCount > 0 ? ` + ${extraKineticCount} kinetic table(s)` : ''}` : `${parsed.tables.length} kinetic table(s)`}${autoExcludedCount > 0 ? `, ${autoExcludedCount} overflow well(s) auto-excluded` : ''}`,
     workspace: ws,
     primaryTableId,
     primaryPlotId,
@@ -357,7 +412,7 @@ function detectQuantStudio(input: string | Uint8Array, filename?: string): Instr
   const hasVendor = /QuantStudio/i.test(text);
   const hasQpcrHeaders =
     /\b(?:Sample\s*Name|Target\s*Name|Well\s*Position)\b/i.test(text) &&
-    /\b(?:C[rR]?[tTqQ]|Cycle|Delta\s*Rn|ΔRn|Reporter|Task)\b/i.test(text);
+    /(?:^|[\s,\t;])(?:C[rR]?[tTqQ\u0442\u0422\u03c4\u03a4]|Cycle|Delta\s*Rn|ΔRn|Reporter|Task)(?:$|[\s,\t;])/i.test(text);
   const hasAmpHeaders = /\bCycle\b/i.test(text) && /\b(?:Rn|Delta\s*Rn|ΔRn)\b/i.test(text);
 
   // Require actual QuantStudio section/header structure (never hijack plain CSV notes or generic INI `[Results]`)
@@ -539,12 +594,30 @@ function parseQuantStudioAdapter(
       }))
       .filter((tbl) => tbl.columns.length > 0);
 
-    const nonEmptyGroupedGroups = ddct.groupedTable.groups.filter((g) =>
-      g.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
-    );
+    // Prune ghost all-null target rows and empty sample groups so grouped ΔΔCt stats never emit NaN
+    const keptTargetIndices: number[] = [];
+    for (let rIdx = 0; rIdx < ddct.groupedTable.rowLabels.length; rIdx++) {
+      const hasFinite = ddct.groupedTable.groups.some((g) =>
+        g.subcolumns.some((sc) => {
+          const v = sc[rIdx];
+          return typeof v === 'number' && Number.isFinite(v);
+        }),
+      );
+      if (hasFinite) keptTargetIndices.push(rIdx);
+    }
+
+    const nonEmptyGroupedGroups = ddct.groupedTable.groups
+      .map((g) => ({
+        ...g,
+        subcolumns: g.subcolumns.map((sc) => keptTargetIndices.map((idx) => sc[idx] ?? null)),
+      }))
+      .filter((g) =>
+        g.subcolumns.some((sc) => sc.some((v) => typeof v === 'number' && Number.isFinite(v))),
+      );
     const cleanedGrouped = {
       ...ddct.groupedTable,
       sourceFile: filename,
+      rowLabels: keptTargetIndices.map((idx) => ddct.groupedTable.rowLabels[idx]),
       groups: nonEmptyGroupedGroups,
     };
 

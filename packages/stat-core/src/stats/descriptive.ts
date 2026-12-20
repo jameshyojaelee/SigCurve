@@ -59,10 +59,19 @@ export function cleanFinite(
 }
 
 /**
- * Returns a sorted ascending Float64Array copy of finite numeric input.
+ * Returns a sorted ascending Float64Array copy of non-NaN numeric input.
  */
 export function sortedCopy(values: ArrayLike<number>): Float64Array {
-  const out = Float64Array.from(values);
+  const nRaw = values.length;
+  const buf = new Float64Array(nRaw);
+  let count = 0;
+  for (let i = 0; i < nRaw; i++) {
+    const v = values[i]!;
+    if (!Number.isNaN(v)) {
+      buf[count++] = v;
+    }
+  }
+  const out = count === nRaw ? buf : buf.subarray(0, count);
   out.sort();
   return out;
 }
@@ -130,6 +139,8 @@ export interface RankResult {
 
 /**
  * Computes 1-based average ranks (midranks for ties) along with exact tie-group statistics.
+ * NaN entries receive rank NaN and are excluded from sorting/ranking so finite values
+ * retain strictly monotone, permutation-invariant ranks.
  */
 export function computeRanks(values: ArrayLike<number>): RankResult {
   const n = values.length;
@@ -141,15 +152,31 @@ export function computeRanks(values: ArrayLike<number>): RankResult {
     return { ranks, tieSizes, tieCorrectionSum, hasTies: false };
   }
 
-  const order = new Int32Array(n);
-  for (let i = 0; i < n; i++) order[i] = i;
-  order.sort((a, b) => values[a]! - values[b]!);
+  const orderBuf = new Int32Array(n);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    if (Number.isNaN(values[i]!)) {
+      ranks[i] = NaN;
+    } else {
+      orderBuf[m++] = i;
+    }
+  }
+  if (m === 0) {
+    return { ranks, tieSizes, tieCorrectionSum, hasTies: false };
+  }
+
+  const order = m === n ? orderBuf : orderBuf.subarray(0, m);
+  order.sort((a, b) => {
+    const va = values[a]!;
+    const vb = values[b]!;
+    return va < vb ? -1 : va > vb ? 1 : 0;
+  });
 
   let i = 0;
-  while (i < n) {
+  while (i < m) {
     let j = i + 1;
     const vi = values[order[i]!]!;
-    while (j < n && values[order[j]!]! === vi) {
+    while (j < m && values[order[j]!]! === vi) {
       j++;
     }
     const count = j - i;
@@ -189,6 +216,11 @@ export function computeDescriptive(
     options.ciLevel !== undefined
       ? options.ciLevel
       : 1 - (options.alpha ?? 0.05);
+  if (!Number.isFinite(ciLevel) || ciLevel <= 0 || ciLevel >= 1) {
+    throw new RangeError(
+      `confidence/alpha level must be strictly in (0, 1) (got ciLevel=${ciLevel}, alpha=${options.alpha})`,
+    );
+  }
 
   if (n === 0) {
     return {
@@ -217,8 +249,8 @@ export function computeDescriptive(
   }
 
   const { mean, m2 } = welfordMeanM2(data);
-  const sd = n >= 2 ? Math.sqrt(m2 / (n - 1)) : 0;
-  const sem = n >= 2 ? sd / Math.sqrt(n) : 0;
+  const sd = n >= 2 ? Math.sqrt(m2 / (n - 1)) : NaN;
+  const sem = n >= 2 ? sd / Math.sqrt(n) : NaN;
 
   const sorted = sortedCopy(data);
   const minVal = sorted[0]!;
@@ -228,8 +260,8 @@ export function computeDescriptive(
   const q3 = quantileSorted(sorted, 0.75);
   const iqr = q3 - q1;
 
-  let ciLower = mean;
-  let ciUpper = mean;
+  let ciLower = NaN;
+  let ciUpper = NaN;
   if (n >= 2) {
     const tCrit = tQuantile(1 - (1 - ciLevel) / 2, n - 1);
     const halfWidth = tCrit * sem;
@@ -261,8 +293,6 @@ export function computeDescriptive(
           logM2 += d * d;
         }
         geometricSdFactor = Math.exp(Math.sqrt(logM2 / (n - 1)));
-      } else {
-        geometricSdFactor = 1;
       }
     }
   }
@@ -326,6 +356,11 @@ export function runDescriptiveAnalysis(
     options.ciLevel !== undefined
       ? options.ciLevel
       : 1 - (options.alpha ?? 0.05);
+  if (!Number.isFinite(ciLevel) || ciLevel <= 0 || ciLevel >= 1) {
+    throw new RangeError(
+      `confidence/alpha level must be strictly in (0, 1) (got ciLevel=${ciLevel}, alpha=${options.alpha})`,
+    );
+  }
   const alpha = options.alpha ?? 1 - ciLevel;
 
   return {

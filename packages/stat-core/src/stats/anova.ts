@@ -868,7 +868,10 @@ export function rmOneWayAnova(
     };
   }
 
-  // Compute means and exact SS decomposition
+  // Anchor by first observation before computing means & exact SS decomposition
+  // so constant non-dyadic arrays (e.g. 0.1) produce exact zero sums of squares
+  // and high-offset arrays retain full floating-point precision.
+  const anchor = completeRows[0]![0]!;
   let grandSum = 0;
   const subjMeans = new Float64Array(n);
   const condMeans = new Float64Array(k);
@@ -876,7 +879,7 @@ export function rmOneWayAnova(
     let rs = 0;
     const row = completeRows[i]!;
     for (let j = 0; j < k; j++) {
-      const v = row[j]!;
+      const v = row[j]! - anchor;
       rs += v;
       condMeans[j] = condMeans[j]! + v;
     }
@@ -900,10 +903,15 @@ export function rmOneWayAnova(
   for (let i = 0; i < n; i++) {
     const row = completeRows[i]!;
     for (let j = 0; j < k; j++) {
-      const resid = row[j]! - subjMeans[i]! - condMeans[j]! + grandMean;
+      const resid = (row[j]! - anchor) - subjMeans[i]! - condMeans[j]! + grandMean;
       ssErr += resid * resid;
     }
   }
+  const ssScale = ssCond + ssSubj + ssErr;
+  const ssZeroTol = 1e-24 * ssScale;
+  if (ssCond <= ssZeroTol) ssCond = 0;
+  if (ssSubj <= ssZeroTol) ssSubj = 0;
+  if (ssErr <= ssZeroTol) ssErr = 0;
   const ssTotal = ssCond + ssSubj + ssErr;
   const msCond = ssCond / df1;
   const msSubj = ssSubj / (n - 1);
@@ -917,7 +925,7 @@ export function rmOneWayAnova(
   for (let i = 0; i < n; i++) {
     const row = completeRows[i]!;
     for (let j = 0; j < k; j++) {
-      Yc.data[i * k + j] = row[j]! - condMeans[j]!;
+      Yc.data[i * k + j] = (row[j]! - anchor) - condMeans[j]!;
     }
   }
   const C = orthonormalHelmertMatrix(k);
@@ -1571,9 +1579,12 @@ export function rmTwoWayMixedAnova(
   }
 
   // Design matrix X_B (N x G) with sum-to-zero coding [1, contr.sum(G)]
+  // Anchor Y by the first observation so constant non-dyadic values (e.g. 0.1) yield exact zero SS.
+  const anchor = validSubjects[0]!.withinValues[0]!;
   const XB = matZeros(N, G);
   const Y = matZeros(N, W);
   const subjMeans = new Float64Array(N);
+  let grandSum = 0;
 
   for (let i = 0; i < N; i++) {
     const s = validSubjects[i]!;
@@ -1583,12 +1594,20 @@ export function rmTwoWayMixedAnova(
     for (let c = 0; c < G - 1; c++) XB.data[i * G + 1 + c] = cg[c]!;
     let sum = 0;
     for (let w = 0; w < W; w++) {
-      const v = s.withinValues[w]!;
+      const v = s.withinValues[w]! - anchor;
       Y.data[i * W + w] = v;
       sum += v;
     }
     subjMeans[i] = sum / W;
+    grandSum += sum;
   }
+  const grandMean = grandSum / (N * W);
+  let ssScale = 0;
+  for (let idx = 0; idx < Y.data.length; idx++) {
+    const d = Y.data[idx]! - grandMean;
+    ssScale += d * d;
+  }
+  const ssZeroTol = 1e-24 * ssScale;
 
   // 1. Between-subjects ANOVA on subject means (scaled by W)
   const XtX = matMulAtB(XB, XB); // G x G
@@ -1601,11 +1620,12 @@ export function rmTwoWayMixedAnova(
   const sqrtW = Math.sqrt(W);
   for (let i = 0; i < N; i++) yProj[i] = subjMeans[i]! * sqrtW;
   const fullBetween = qrSolveLeastSquares(XB, yProj);
-  const ssSubj = fullBetween.rss;
+  const ssSubj = fullBetween.rss <= ssZeroTol ? 0 : fullBetween.rss;
   const dropG = new Set<number>();
   for (let c = 1; c < G; c++) dropG.add(c);
   const redBetween = qrSolveLeastSquares(dropColumns(XB, dropG), yProj);
-  const ssBetween = Math.max(0, redBetween.rss - ssSubj);
+  const rawSsBetween = Math.max(0, redBetween.rss - fullBetween.rss);
+  const ssBetween = rawSsBetween <= ssZeroTol ? 0 : rawSsBetween;
 
   const msBetween = ssBetween / dfBetween;
   const msSubj = ssSubj / dfSubj;
@@ -1626,7 +1646,8 @@ export function rmTwoWayMixedAnova(
     Resid.data[i] = Z.data[i]! - Zhat.data[i]!;
   }
   const E = matMulAtB(Resid, Resid); // q x q error SSP matrix
-  const ssWithinErr = matTrace(E);
+  const rawSsWithinErr = matTrace(E);
+  const ssWithinErr = rawSsWithinErr <= ssZeroTol ? 0 : rawSsWithinErr;
   const dfWithinErr = q * dfSubj;
   const msWithinErr = ssWithinErr / dfWithinErr;
 
@@ -1637,6 +1658,7 @@ export function rmTwoWayMixedAnova(
     const b0j = Bhat.data[j]!;
     ssWithin += (b0j * b0j) / inv00;
   }
+  if (ssWithin <= ssZeroTol) ssWithin = 0;
 
   // Type III SS for Interaction: H_GW = B_G^T * (XtXInv[1:, 1:])^{-1} * B_G
   const covG = matZeros(G - 1, G - 1);
@@ -1651,7 +1673,8 @@ export function rmTwoWayMixedAnova(
   }
   const covGInv = invertMatrix(covG);
   const Hgw = matMul(matMulAtB(BG, covGInv), BG); // q x q
-  const ssInteraction = Math.max(0, matTrace(Hgw));
+  const rawSsInteraction = Math.max(0, matTrace(Hgw));
+  const ssInteraction = rawSsInteraction <= ssZeroTol ? 0 : rawSsInteraction;
 
   const dfWithin = q;
   const dfInteraction = (G - 1) * q;
@@ -1894,7 +1917,9 @@ export function rmTwoWayBothAnova(input: TwoWayRmBothInput): TwoWayAnovaResult {
     };
   }
 
-  // Flatten each subject's R x C observations into row of Y (N x RC)
+  // Flatten each subject's R x C observations into row of Y (N x RC), anchored by first observation
+  // so constant non-dyadic arrays (e.g. 0.1) yield exact zero sums of squares.
+  const anchor = valid[0]![0]![0]!;
   const RC = R * C;
   const Y = matZeros(N, RC);
   let grandSum = 0;
@@ -1903,7 +1928,7 @@ export function rmTwoWayBothAnova(input: TwoWayRmBothInput): TwoWayAnovaResult {
     let ss = 0;
     for (let a = 0; a < R; a++) {
       for (let b = 0; b < C; b++) {
-        const v = valid[s]![a]![b]!;
+        const v = valid[s]![a]![b]! - anchor;
         Y.data[s * RC + a * C + b] = v;
         ss += v;
       }
@@ -1912,11 +1937,18 @@ export function rmTwoWayBothAnova(input: TwoWayRmBothInput): TwoWayAnovaResult {
     grandSum += ss;
   }
   const grandMean = grandSum / (N * RC);
+  let ssScale = 0;
+  for (let idx = 0; idx < Y.data.length; idx++) {
+    const d = Y.data[idx]! - grandMean;
+    ssScale += d * d;
+  }
+  const ssZeroTol = 1e-24 * ssScale;
   let ssSubj = 0;
   for (let s = 0; s < N; s++) {
     const d = subjMeans[s]! - grandMean;
     ssSubj += RC * d * d;
   }
+  if (ssSubj <= ssZeroTol) ssSubj = 0;
 
   const CR = orthonormalHelmertMatrix(R);
   const CC = orthonormalHelmertMatrix(C);
@@ -1946,7 +1978,9 @@ export function rmTwoWayBothAnova(input: TwoWayRmBothInput): TwoWayAnovaResult {
       }
     }
     const E = matMulAtB(Zc, Zc);
-    const ssErr = matTrace(E);
+    let ssErr = matTrace(E);
+    if (ssEff <= ssZeroTol) ssEff = 0;
+    if (ssErr <= ssZeroTol) ssErr = 0;
     const df1 = q;
     const df2 = q * (N - 1);
     const msEff = ssEff / df1;

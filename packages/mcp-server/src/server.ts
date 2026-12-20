@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  AnalysisSpecSchema,
   applyAllSafeIntegrityFixes,
   applyPlotPatch,
   auditStudyIntegrity,
   autoAnalyzeTable,
   buildLayoutScene,
   buildPlotScene,
+  ColumnRepresentationSchema,
   compareModels,
   compileCustomEquation,
   countActiveExclusions,
@@ -16,6 +18,8 @@ import {
   createDefaultPlotSpec,
   createEmptyWorkspace,
   DataTableSchema,
+  EquationIdSchema,
+  ErrorBarStyleSchema,
   evaluateAnalysisNode,
   evaluateWorkspace,
   fitNonlinear,
@@ -23,11 +27,21 @@ import {
   getAlgorithmSignature,
   getEffectiveCellValue,
   getMethodSignatureForAnalysis,
+  getSummarySubcolumnLayout,
   interpolateUnknowns,
+  isCellExcluded,
+  isSummarySubcolumnFormat,
   listAlgorithmRegistry,
   listEquations,
+  normalQuantile,
+  PaletteIdSchema,
+  ParameterConstraintSchema,
   proposeFigureCritique,
+  RobustLossModeSchema,
   runScientificSelfTest,
+  tQuantile,
+  TransformStepSchema,
+  WeightingModeSchema,
   type AnalysisNode,
   type AnalysisResult,
   type AnalysisSpec,
@@ -143,11 +157,34 @@ const ALLOWED_ELN_EXPORT_EXTENSIONS = [
   '.zip',
   '.md',
   '.markdown',
+  '.html',
   '.json',
   '.ipynb',
   '.qmd',
   '.tex',
 ] as const;
+
+const ALLOWED_ELN_FORMATS = new Set<ElnFormat>([
+  'notion',
+  'obsidian',
+  'benchling',
+  'elabftw',
+  'ro-crate-eln',
+  'quarto',
+  'jupyter',
+  'latex',
+]);
+
+const ALLOWED_AXIS_SCALES = new Set(['linear', 'log10', 'log2', 'ln']);
+const ALLOWED_EXPORT_FILE_FORMATS = new Set(['sigcurve', 'pzfx', 'prism', 'xlsx', 'csv', 'tsv']);
+const ALLOWED_EXPORT_FIGURE_FORMATS = new Set(['svg', 'pdf', 'eps', 'png', 'tiff']);
+const ROW_PRESERVING_TRANSFORM_KINDS = new Set<TransformStep['kind']>([
+  'log10',
+  'ln',
+  'normalize_0_100',
+  'baseline_subtract',
+  'fold_change',
+]);
 
 const ALLOWED_REPRO_BUNDLE_EXTENSIONS = ['.zip'] as const;
 
@@ -461,9 +498,13 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         method: { type: 'string' },
         groupAId: { type: 'string' },
         groupBId: { type: 'string' },
+        columnIds: { type: 'array', items: { type: 'string' } },
         hypotheticalMean: { type: 'number' },
         tail: { type: 'string', enum: ['two_sided', 'greater', 'less'] },
+        continuityCorrection: { type: 'boolean' },
+        zeroHandling: { type: 'string', enum: ['wilcoxon', 'pratt'] },
         alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
         ciMethod: { type: 'string', enum: ['baptista_pike', 'woolf'] },
         yatesCorrection: { type: 'boolean' },
         saveAnalysis: { type: 'boolean' },
@@ -485,8 +526,10 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         design: { type: 'string', enum: ['one_way_rm', 'two_way_rm_row', 'two_way_rm_column', 'two_way_rm_both'] },
         sphericityCorrection: { type: 'string', enum: ['none', 'geisser_greenhouse', 'huynh_feldt'] },
         dfMethod: { type: 'string', enum: ['satterthwaite', 'geisser_greenhouse'] },
+        columnIds: { type: 'array', items: { type: 'string' } },
         postHoc: { type: 'object', description: 'Optional PostHocSpec (method, family, controlGroupId, alpha, fdrQ)' },
         alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
         saveAnalysis: { type: 'boolean' },
       },
       required: ['kind'],
@@ -504,7 +547,9 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         comparisonTest: { type: 'string', enum: ['log_rank', 'gehan_breslow_wilcoxon', 'log_rank_trend'] },
         ciType: { type: 'string', enum: ['log_log', 'asymptotic'] },
         alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
         riskTableTimes: { type: 'array', items: { type: 'number' } },
+        trendScores: { type: 'array', items: { type: 'number' } },
         saveAnalysis: { type: 'boolean' },
       },
     },
@@ -1400,9 +1445,11 @@ export function buildSceneForWorkspace(
   workspace: SigCurveWorkspace,
   options: { plotId?: string; layoutId?: string; journalPreset?: JournalPresetId } = {},
 ): { scene: SceneDocument; targetType: 'plot' | 'layout'; targetId: string } {
-  const evaluated = workspace.computedSnapshot
-    ? workspace
-    : { ...workspace, computedSnapshot: evaluateWorkspace(workspace).snapshot };
+  const evalRes = evaluateWorkspace(workspace);
+  const evaluated: SigCurveWorkspace = {
+    ...workspace,
+    computedSnapshot: evalRes.snapshot,
+  };
 
   if (options.layoutId) {
     const layout = evaluated.layouts.find((l) => l.id === options.layoutId);
@@ -1449,11 +1496,11 @@ export function buildSceneForWorkspace(
   }
 
   const resolvedTable =
+    evalRes.resolvedTables[plot.sourceId] ??
     evaluated.computedSnapshot?.derivedTables?.[plot.sourceId] ??
-    evaluated.tables.find((t) => t.id === plot.sourceId) ??
-    evaluated.tables[0];
+    evaluated.tables.find((t) => t.id === plot.sourceId);
   if (!resolvedTable) {
-    throw new Error(`Source table "${plot.sourceId}" not found for plot "${plot.id}"`);
+    throw new Error(`Source table or transform "${plot.sourceId}" not found for plot "${plot.id}"`);
   }
 
   const linkedResults: AnalysisResult[] = [];
@@ -1605,6 +1652,79 @@ export class SigCurveMcpEngine {
     const table = derived ?? this.workspace.tables.find((t) => t.id === id);
     if (!table) throw new Error(`Source table or transform "${id}" not found`);
     return table;
+  }
+
+  private resolveMutableRawTableForExclusion(sourceId: string): DataTable {
+    const direct = this.workspace.tables.find((t) => t.id === sourceId);
+    if (direct) return direct;
+
+    let currentId = sourceId;
+    const visited = new Set<string>();
+    while (!visited.has(currentId)) {
+      visited.add(currentId);
+      const tr = this.workspace.transforms.find((t) => t.id === currentId);
+      if (!tr) break;
+      const nonPreserving = tr.steps.find((s) => !ROW_PRESERVING_TRANSFORM_KINDS.has(s.kind));
+      if (nonPreserving) {
+        throw new Error(
+          `Cannot autoExclude on derived transform "${sourceId}" because step "${nonPreserving.kind}" alters cell coordinates; run detect_outliers with autoExclude on the underlying raw table instead`,
+        );
+      }
+      const upstreamTable = this.workspace.tables.find((t) => t.id === tr.sourceId);
+      if (upstreamTable) return upstreamTable;
+      currentId = tr.sourceId;
+    }
+
+    throw new Error(
+      `Cannot autoExclude: source "${sourceId}" does not resolve to a raw DataTable in workspace`,
+    );
+  }
+
+  private assertExistingTableOrTransformId(id: string | undefined, label = 'tableId'): void {
+    if (id === undefined) return;
+    const trimmed = id.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid empty ${label}`);
+    }
+    const found =
+      this.workspace.tables.some((t) => t.id === trimmed) ||
+      this.workspace.transforms.some((tr) => tr.id === trimmed);
+    if (!found) {
+      throw new Error(`Table or transform "${trimmed}" not found in workspace`);
+    }
+  }
+
+  private assertExistingPlotId(id: string | undefined, label = 'plotId'): void {
+    if (id === undefined) return;
+    const trimmed = id.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid empty ${label}`);
+    }
+    if (!this.workspace.plots.some((p) => p.id === trimmed)) {
+      throw new Error(`Plot "${trimmed}" not found in workspace`);
+    }
+  }
+
+  private assertExistingLayoutId(id: string | undefined, label = 'layoutId'): void {
+    if (id === undefined) return;
+    const trimmed = id.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid empty ${label}`);
+    }
+    if (!this.workspace.layouts.some((l) => l.id === trimmed)) {
+      throw new Error(`Layout "${trimmed}" not found in workspace`);
+    }
+  }
+
+  private assertExistingAnalysisId(id: string | undefined, label = 'analysisId'): void {
+    if (id === undefined) return;
+    const trimmed = id.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid empty ${label}`);
+    }
+    if (!this.workspace.analyses.some((a) => a.id === trimmed)) {
+      throw new Error(`Analysis "${trimmed}" not found in workspace`);
+    }
   }
 
   async handleRequestAsync(rawReq: unknown): Promise<JsonRpcResponse | null> {
@@ -2007,6 +2127,9 @@ export class SigCurveMcpEngine {
         }
 
         if (merge) {
+          const deduped = deduplicateImportedWorkspaceIds(this.workspace, importedWs, instrumentInfo);
+          importedWs = deduped.workspace;
+          instrumentInfo = deduped.instrument;
           this.workspace.tables.push(...importedWs.tables);
           this.workspace.transforms.push(...importedWs.transforms);
           this.workspace.analyses.push(...importedWs.analyses);
@@ -2048,6 +2171,14 @@ export class SigCurveMcpEngine {
         const rawPath = String(args.filePath ?? '');
         const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
         assertAllowedOutputExtension(safePath, ALLOWED_EXPORT_FILE_EXTENSIONS, 'export_file');
+        if (args.format !== undefined) {
+          const fmtStr = String(args.format);
+          if (!ALLOWED_EXPORT_FILE_FORMATS.has(fmtStr)) {
+            throw new Error(
+              `Invalid format "${fmtStr}" for export_file: expected one of ${Array.from(ALLOWED_EXPORT_FILE_FORMATS).join(', ')}`,
+            );
+          }
+        }
         const saved = saveWorkspaceToPath(this.workspace, safePath, {
           format: args.format as 'sigcurve' | 'pzfx' | 'prism' | 'xlsx' | 'csv' | 'tsv' | undefined,
           tableId: args.tableId as string | undefined,
@@ -2136,11 +2267,21 @@ export class SigCurveMcpEngine {
       }
 
       case 'apply_transform': {
-        const sourceId = (args.sourceId as string | undefined) ?? this.workspace.tables[0]?.id;
-        if (!sourceId) throw new Error('No source table available for transform');
-        const id = (args.id as string | undefined) ?? `tr-${crypto.randomBytes(3).toString('hex')}`;
-        const trName = (args.name as string | undefined) ?? `Transform (${id})`;
-        const steps = (args.steps as TransformStep[]) ?? [];
+        const requestedSourceId =
+          typeof args.sourceId === 'string' && args.sourceId.trim().length > 0
+            ? args.sourceId.trim()
+            : undefined;
+        const resolvedSource = this.resolveSourceTable(requestedSourceId);
+        const sourceId = resolvedSource.id;
+        const id =
+          typeof args.id === 'string' && args.id.trim().length > 0
+            ? args.id.trim()
+            : `tr-${crypto.randomBytes(3).toString('hex')}`;
+        const trName =
+          typeof args.name === 'string' && args.name.trim().length > 0
+            ? args.name.trim()
+            : `Transform (${id})`;
+        const steps = normalizeAndValidateTransformSteps(args.steps);
         const node: TransformNode = { id, name: trName, sourceId, steps, enabled: true };
         const idx = this.workspace.transforms.findIndex((t) => t.id === id);
         const prevNode = idx >= 0 ? this.workspace.transforms[idx] : undefined;
@@ -2169,50 +2310,76 @@ export class SigCurveMcpEngine {
         };
       }
 
-      case 'run_descriptive':
-        return this.runAdHocOrSavedAnalysis(
-          args.sourceId as string | undefined,
+      case 'run_descriptive': {
+        const alpha = parseOptionalAlpha(args, 'run_descriptive');
+        const ciLevel =
+          args.ciLevel !== undefined
+            ? parseStrictUnitInterval(args.ciLevel, 'ciLevel', 'run_descriptive')
+            : args.confidenceLevel !== undefined
+              ? parseStrictUnitInterval(args.confidenceLevel, 'confidenceLevel', 'run_descriptive')
+              : undefined;
+        const spec = validateAnalysisSpec(
           {
             kind: 'descriptive',
-            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-            ...(typeof args.ciLevel === 'number' ? { ciLevel: args.ciLevel } : {}),
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+            ...(ciLevel !== undefined ? { ciLevel } : {}),
           },
+          'run_descriptive',
+        );
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
           'Descriptive Statistics',
           Boolean(args.saveAnalysis),
         );
+      }
 
-      case 'check_assumptions':
-        return this.runAdHocOrSavedAnalysis(
-          args.sourceId as string | undefined,
+      case 'check_assumptions': {
+        const alpha = parseOptionalAlpha(args, 'check_assumptions');
+        const spec = validateAnalysisSpec(
           {
             kind: 'assumptions',
-            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-            ...(args.tests ? { tests: args.tests as never } : {}),
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+            ...(args.tests !== undefined ? { tests: args.tests } : {}),
           },
+          'check_assumptions',
+        );
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
           'Normality & Homoscedasticity Assumptions',
           Boolean(args.saveAnalysis),
         );
+      }
 
       case 'detect_outliers': {
         const table = this.resolveSourceTable(args.sourceId as string | undefined);
-        const method = (args.method as 'rout' | 'grubbs' | undefined) ?? 'rout';
-        const qPercent = typeof args.qPercent === 'number' ? args.qPercent : 1.0;
-        const alpha = typeof args.alpha === 'number' ? args.alpha : 0.05;
+        const alpha = parseOptionalAlpha(args, 'detect_outliers') ?? 0.05;
+        const spec = validateAnalysisSpec(
+          {
+            kind: 'outliers',
+            method: args.method !== undefined ? args.method : 'rout',
+            qPercent: args.qPercent !== undefined ? args.qPercent : 1.0,
+            alpha,
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            autoExclude: Boolean(args.autoExclude),
+          },
+          'detect_outliers',
+        );
+        if (spec.kind !== 'outliers') {
+          throw new Error('Unexpected analysis spec kind for detect_outliers');
+        }
+        const method = spec.method;
+        const qPercent = spec.qPercent ?? 1.0;
+        const effAlpha = spec.alpha ?? 0.05;
         const node: AnalysisNode = {
           id: 'adhoc-outliers',
           name: `Outliers (${method.toUpperCase()})`,
           sourceId: table.id,
           enabled: true,
-          spec: {
-            kind: 'outliers',
-            method,
-            qPercent,
-            alpha,
-            ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
-            autoExclude: Boolean(args.autoExclude),
-          },
+          spec,
         };
         const result = evaluateAnalysisNode(node, table);
         const methodSignature =
@@ -2222,73 +2389,111 @@ export class SigCurveMcpEngine {
           : { ...result, methodSignature };
         let excludedCount = 0;
         if (Boolean(args.autoExclude) && result.kind === 'outliers') {
-          const rawTable = this.workspace.tables.find((t) => t.id === table.id);
-          if (rawTable) {
-            for (const grp of result.perGroup) {
-              for (const det of grp.detected) {
-                if (!det.flagged) continue;
+          const rawTable = this.resolveMutableRawTableForExclusion(table.id);
+          for (const grp of result.perGroup) {
+            for (const det of grp.detected) {
+              if (!det.flagged) continue;
+              const cellRef: CellRef = {
+                columnId: grp.groupId,
+                subcolumnIndex: det.subcolumnIndex,
+                rowIndex: det.rowIndex,
+              };
+              if (!isCellRefInBounds(rawTable, cellRef)) {
+                throw new Error(
+                  `Outlier coordinate (${cellRef.columnId}, sub ${cellRef.subcolumnIndex}, row ${cellRef.rowIndex}) is out of bounds for table "${rawTable.id}"`,
+                );
+              }
+              const existingExcl = rawTable.exclusions.find(
+                (e) =>
+                  e.cellRef.columnId === cellRef.columnId &&
+                  e.cellRef.subcolumnIndex === cellRef.subcolumnIndex &&
+                  e.cellRef.rowIndex === cellRef.rowIndex,
+              );
+              const ruleDetail = `${method.toUpperCase()} (${method === 'rout' ? `Q = ${qPercent}%` : `alpha = ${effAlpha}`}, score = ${det.score.toFixed(2)})`;
+              if (existingExcl) {
+                if (!existingExcl.active) {
+                  existingExcl.active = true;
+                  existingExcl.source = method;
+                  existingExcl.ruleDetail = ruleDetail;
+                  existingExcl.reason = `Flagged by ${method.toUpperCase()} outlier detection`;
+                  existingExcl.timestamp = new Date().toISOString();
+                  excludedCount++;
+                }
+              } else {
                 rawTable.exclusions.push({
                   id: `excl-out-${crypto.randomBytes(3).toString('hex')}`,
-                  cellRef: {
-                    columnId: grp.groupId,
-                    subcolumnIndex: det.subcolumnIndex,
-                    rowIndex: det.rowIndex,
-                  },
+                  cellRef,
                   active: true,
                   source: method,
-                  ruleDetail: `${method.toUpperCase()} (${method === 'rout' ? `Q = ${qPercent}%` : `alpha = ${alpha}`}, score = ${det.score.toFixed(2)})`,
+                  ruleDetail,
                   reason: `Flagged by ${method.toUpperCase()} outlier detection`,
                   timestamp: new Date().toISOString(),
                 });
                 excludedCount++;
               }
             }
-            if (excludedCount > 0) {
-              const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${rawTable.name}"`;
-              this.recompute();
-              this.emitBridge('exclusion:toggle', {
-                agentAction: 'detect_outliers',
-                summary,
-                tableId: rawTable.id,
-                excludedCount,
-                workspace: this.workspace,
-              });
-              this.emitAgentActivity('detect_outliers', summary, { tableId: rawTable.id });
-            }
+          }
+          if (excludedCount > 0) {
+            const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${rawTable.name}"`;
+            this.appendProvenance('detect_outliers', summary, rawTable.id);
+            this.recompute();
+            this.emitBridge('exclusion:toggle', {
+              agentAction: 'detect_outliers',
+              summary,
+              tableId: rawTable.id,
+              excludedCount,
+              workspace: this.workspace,
+            });
+            this.emitAgentActivity('detect_outliers', summary, { tableId: rawTable.id });
           }
         }
         return { methodSignature, result: enrichedResult, autoExcludedCount: excludedCount };
       }
 
       case 'run_hypothesis_test': {
-        const kind = String(args.kind ?? 'two_sample_test');
-        let spec: AnalysisSpec;
+        const kind = String(args.kind ?? '');
+        const alpha = parseOptionalAlpha(args, 'run_hypothesis_test');
+        let rawSpec: Record<string, unknown>;
         if (kind === 'one_sample_test') {
-          spec = {
+          rawSpec = {
             kind: 'one_sample_test',
-            method: (args.method as 'one_sample_t' | 'wilcoxon_signed_rank') ?? 'one_sample_t',
-            hypotheticalMean: typeof args.hypotheticalMean === 'number' ? args.hypotheticalMean : 0,
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-            ...(args.tail ? { tail: args.tail as 'two_sided' | 'greater' | 'less' } : {}),
+            method: args.method !== undefined ? args.method : 'one_sample_t',
+            hypotheticalMean: args.hypotheticalMean !== undefined ? args.hypotheticalMean : 0,
+            ...(alpha !== undefined ? { alpha } : {}),
+            ...(args.tail !== undefined ? { tail: args.tail } : {}),
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(args.continuityCorrection !== undefined
+              ? { continuityCorrection: args.continuityCorrection }
+              : {}),
+            ...(args.zeroHandling !== undefined ? { zeroHandling: args.zeroHandling } : {}),
           };
         } else if (kind === 'contingency') {
-          spec = {
+          rawSpec = {
             kind: 'contingency',
-            method: (args.method as 'fisher_exact' | 'chi_square' | 'chi_square_trend') ?? 'fisher_exact',
-            ...(typeof args.yatesCorrection === 'boolean' ? { yatesCorrection: args.yatesCorrection } : {}),
-            ...(args.ciMethod ? { ciMethod: args.ciMethod as 'baptista_pike' | 'woolf' } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            method: args.method !== undefined ? args.method : 'fisher_exact',
+            ...(args.yatesCorrection !== undefined ? { yatesCorrection: args.yatesCorrection } : {}),
+            ...(args.ciMethod !== undefined ? { ciMethod: args.ciMethod } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+          };
+        } else if (kind === 'two_sample_test') {
+          rawSpec = {
+            kind: 'two_sample_test',
+            method: args.method !== undefined ? args.method : 'welch_t',
+            ...(args.groupAId !== undefined ? { groupAId: String(args.groupAId) } : {}),
+            ...(args.groupBId !== undefined ? { groupBId: String(args.groupBId) } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+            ...(args.tail !== undefined ? { tail: args.tail } : {}),
+            ...(args.continuityCorrection !== undefined
+              ? { continuityCorrection: args.continuityCorrection }
+              : {}),
+            ...(args.zeroHandling !== undefined ? { zeroHandling: args.zeroHandling } : {}),
           };
         } else {
-          spec = {
-            kind: 'two_sample_test',
-            method: (args.method as never) ?? 'welch_t',
-            ...(args.groupAId ? { groupAId: String(args.groupAId) } : {}),
-            ...(args.groupBId ? { groupBId: String(args.groupBId) } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-            ...(args.tail ? { tail: args.tail as 'two_sided' | 'greater' | 'less' } : {}),
-          };
+          throw new Error(
+            `Invalid kind "${kind}" for run_hypothesis_test: expected "one_sample_test", "two_sample_test", or "contingency"`,
+          );
         }
+        const spec = validateAnalysisSpec(rawSpec, 'run_hypothesis_test');
         return this.runAdHocOrSavedAnalysis(
           args.sourceId as string | undefined,
           spec,
@@ -2298,41 +2503,51 @@ export class SigCurveMcpEngine {
       }
 
       case 'run_anova_reml': {
-        const kind = String(args.kind ?? 'one_way_anova');
-        const postHoc = args.postHoc as PostHocSpec | undefined;
-        let spec: AnalysisSpec;
+        const kind = String(args.kind ?? '');
+        const alpha = parseOptionalAlpha(args, 'run_anova_reml');
+        let rawSpec: Record<string, unknown>;
         if (kind === 'two_way_anova') {
-          spec = {
+          rawSpec = {
             kind: 'two_way_anova',
-            method: (args.method as never) ?? 'ordinary_type3',
-            ...(args.sphericityCorrection ? { sphericityCorrection: args.sphericityCorrection as never } : {}),
-            ...(postHoc ? { postHoc } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            method: args.method !== undefined ? args.method : 'ordinary_type3',
+            ...(args.sphericityCorrection !== undefined
+              ? { sphericityCorrection: args.sphericityCorrection }
+              : {}),
+            ...(args.postHoc !== undefined ? { postHoc: args.postHoc } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
           };
         } else if (kind === 'reml_mixed') {
-          spec = {
+          rawSpec = {
             kind: 'reml_mixed',
-            design: (args.design as never) ?? 'two_way_rm_row',
-            ...(args.dfMethod ? { dfMethod: args.dfMethod as 'satterthwaite' | 'geisser_greenhouse' } : {}),
-            ...(postHoc ? { postHoc } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            design: args.design !== undefined ? args.design : 'two_way_rm_row',
+            ...(args.dfMethod !== undefined ? { dfMethod: args.dfMethod } : {}),
+            ...(args.postHoc !== undefined ? { postHoc: args.postHoc } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
           };
         } else if (kind === 'nested_model') {
-          spec = {
+          rawSpec = {
             kind: 'nested_model',
-            method: (args.method as 'nested_t' | 'nested_one_way_anova') ?? 'nested_one_way_anova',
-            ...(postHoc ? { postHoc } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            method: args.method !== undefined ? args.method : 'nested_one_way_anova',
+            ...(args.postHoc !== undefined ? { postHoc: args.postHoc } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+          };
+        } else if (kind === 'one_way_anova') {
+          rawSpec = {
+            kind: 'one_way_anova',
+            method: args.method !== undefined ? args.method : 'ordinary',
+            ...(args.sphericityCorrection !== undefined
+              ? { sphericityCorrection: args.sphericityCorrection }
+              : {}),
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(args.postHoc !== undefined ? { postHoc: args.postHoc } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
           };
         } else {
-          spec = {
-            kind: 'one_way_anova',
-            method: (args.method as never) ?? 'ordinary',
-            ...(args.sphericityCorrection ? { sphericityCorrection: args.sphericityCorrection as never } : {}),
-            ...(postHoc ? { postHoc } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-          };
+          throw new Error(
+            `Invalid kind "${kind}" for run_anova_reml: expected "one_way_anova", "two_way_anova", "reml_mixed", or "nested_model"`,
+          );
         }
+        const spec = validateAnalysisSpec(rawSpec, 'run_anova_reml');
         return this.runAdHocOrSavedAnalysis(
           args.sourceId as string | undefined,
           spec,
@@ -2341,53 +2556,79 @@ export class SigCurveMcpEngine {
         );
       }
 
-      case 'run_survival':
-        return this.runAdHocOrSavedAnalysis(
-          args.sourceId as string | undefined,
+      case 'run_survival': {
+        const alpha = parseOptionalAlpha(args, 'run_survival');
+        const spec = validateAnalysisSpec(
           {
             kind: 'survival',
-            ...(args.comparisonTest ? { comparisonTest: args.comparisonTest as never } : {}),
-            ...(args.ciType ? { ciType: args.ciType as 'log_log' | 'asymptotic' } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-            ...(args.riskTableTimes ? { riskTableTimes: args.riskTableTimes as number[] } : {}),
+            ...(args.comparisonTest !== undefined ? { comparisonTest: args.comparisonTest } : {}),
+            ...(args.ciType !== undefined ? { ciType: args.ciType } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+            ...(args.riskTableTimes !== undefined ? { riskTableTimes: args.riskTableTimes } : {}),
+            ...(args.trendScores !== undefined ? { trendScores: args.trendScores } : {}),
           },
+          'run_survival',
+        );
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
           'Kaplan-Meier Survival Analysis',
           Boolean(args.saveAnalysis),
         );
+      }
 
-      case 'run_roc':
-        return this.runAdHocOrSavedAnalysis(
-          args.sourceId as string | undefined,
+      case 'run_roc': {
+        const alpha = parseOptionalAlpha(args, 'run_roc');
+        const spec = validateAnalysisSpec(
           {
             kind: 'roc',
-            ...(args.controlColumnId ? { controlColumnId: String(args.controlColumnId) } : {}),
-            ...(args.caseColumnId ? { caseColumnId: String(args.caseColumnId) } : {}),
-            ...(args.seMethod ? { seMethod: args.seMethod as 'delong' | 'hanley_mcneil' } : {}),
-            ...(args.direction ? { direction: args.direction as never } : {}),
-            ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+            ...(args.controlColumnId !== undefined
+              ? { controlColumnId: String(args.controlColumnId) }
+              : {}),
+            ...(args.caseColumnId !== undefined ? { caseColumnId: String(args.caseColumnId) } : {}),
+            ...(args.curves !== undefined ? { curves: args.curves } : {}),
+            ...(args.seMethod !== undefined ? { seMethod: args.seMethod } : {}),
+            ...(args.direction !== undefined ? { direction: args.direction } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
           },
+          'run_roc',
+        );
+        return this.runAdHocOrSavedAnalysis(
+          args.sourceId as string | undefined,
+          spec,
           'ROC Curve Analysis',
           Boolean(args.saveAnalysis),
         );
+      }
 
       case 'run_correlation_pca': {
-        const kind = String(args.kind ?? 'correlation');
-        const spec: AnalysisSpec =
-          kind === 'pca'
-            ? {
-                kind: 'pca',
-                ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
-                ...(typeof args.standardize === 'boolean' ? { standardize: args.standardize } : {}),
-                ...(typeof args.maxComponents === 'number' ? { maxComponents: args.maxComponents } : {}),
-                ...(args.groupColumnId ? { groupColumnId: String(args.groupColumnId) } : {}),
-              }
-            : {
-                kind: 'correlation',
-                method: (args.method as 'pearson' | 'spearman' | 'kendall') ?? 'pearson',
-                ...(args.columnIds ? { columnIds: args.columnIds as string[] } : {}),
-                ...(typeof args.fdrAdjust === 'boolean' ? { fdrAdjust: args.fdrAdjust } : {}),
-                ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
-              };
+        const kind = String(args.kind ?? '');
+        const alpha = parseOptionalAlpha(args, 'run_correlation_pca');
+        let rawSpec: Record<string, unknown>;
+        if (kind === 'pca') {
+          rawSpec = {
+            kind: 'pca',
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(args.standardize !== undefined ? { standardize: args.standardize } : {}),
+            ...(args.maxComponents !== undefined ? { maxComponents: args.maxComponents } : {}),
+            ...(args.groupColumnId !== undefined
+              ? { groupColumnId: String(args.groupColumnId) }
+              : {}),
+          };
+        } else if (kind === 'correlation') {
+          rawSpec = {
+            kind: 'correlation',
+            method: args.method !== undefined ? args.method : 'pearson',
+            ...(args.columnIds !== undefined ? { columnIds: args.columnIds } : {}),
+            ...(args.fdrAdjust !== undefined ? { fdrAdjust: args.fdrAdjust } : {}),
+            ...(alpha !== undefined ? { alpha } : {}),
+          };
+        } else {
+          throw new Error(
+            `Invalid kind "${kind}" for run_correlation_pca: expected "correlation" or "pca"`,
+          );
+        }
+        const spec = validateAnalysisSpec(rawSpec, 'run_correlation_pca');
         return this.runAdHocOrSavedAnalysis(
           args.sourceId as string | undefined,
           spec,
@@ -2398,22 +2639,44 @@ export class SigCurveMcpEngine {
 
       case 'fit_curve': {
         const table = this.resolveSourceTable(args.sourceId as string | undefined);
-        const equationId = (args.equationId as EquationId | undefined) ?? 'log_inhibitor_4pl';
-        const spec: NonlinearRegressionSpec = {
-          kind: 'nonlinear_regression',
-          equationId,
-          ...(args.customExpression ? { customExpression: String(args.customExpression) } : {}),
-          ...(args.seriesIds ? { seriesIds: args.seriesIds as string[] } : {}),
-          ...(args.constraints ? { constraints: args.constraints as never } : {}),
-          ...(args.weighting ? { weighting: args.weighting as WeightingMode } : {}),
-          ...(args.robustLoss ? { robustLoss: args.robustLoss as RobustLossMode } : {}),
-          ...(typeof args.routQPercent === 'number' ? { routQPercent: args.routQPercent } : {}),
-          ciMethod: (args.ciMethod as ConfidenceIntervalMethod | undefined) ?? 'profile_likelihood',
-          alpha: typeof args.alpha === 'number' ? args.alpha : 0.05,
-        };
+        const alpha = parseOptionalAlpha(args, 'fit_curve') ?? 0.05;
+        const spec = validateAnalysisSpec(
+          {
+            kind: 'nonlinear_regression',
+            equationId: args.equationId !== undefined ? args.equationId : 'log_inhibitor_4pl',
+            ...(args.customExpression !== undefined
+              ? { customExpression: String(args.customExpression) }
+              : {}),
+            ...(args.seriesIds !== undefined ? { seriesIds: args.seriesIds } : {}),
+            ...(args.constraints !== undefined ? { constraints: args.constraints } : {}),
+            ...(args.weighting !== undefined ? { weighting: args.weighting } : {}),
+            ...(args.robustLoss !== undefined ? { robustLoss: args.robustLoss } : {}),
+            ...(args.routQPercent !== undefined ? { routQPercent: args.routQPercent } : {}),
+            ciMethod: args.ciMethod !== undefined ? args.ciMethod : 'profile_likelihood',
+            alpha,
+            ...(args.compareWith !== undefined ? { compareWith: args.compareWith } : {}),
+            ...(args.interpolateUnknowns !== undefined
+              ? { interpolateUnknowns: args.interpolateUnknowns }
+              : {}),
+            ...(args.demingVarianceRatio !== undefined
+              ? { demingVarianceRatio: args.demingVarianceRatio }
+              : {}),
+          },
+          'fit_curve',
+        );
+        if (spec.kind !== 'nonlinear_regression') {
+          throw new Error('Unexpected analysis spec kind for fit_curve');
+        }
+        const equationId = spec.equationId;
         const save = args.saveAnalysis !== false;
-        const id = (args.id as string | undefined) ?? `an-fit-${equationId}`;
-        const label = (args.name as string | undefined) ?? `Nonlinear Fit (${equationId})`;
+        const id =
+          typeof args.id === 'string' && args.id.trim().length > 0
+            ? args.id.trim()
+            : `an-fit-${table.id}-${equationId}`;
+        const label =
+          typeof args.name === 'string' && args.name.trim().length > 0
+            ? args.name.trim()
+            : `Nonlinear Fit (${equationId})`;
         const out = this.runAdHocOrSavedAnalysis(table.id, spec, label, save, id, 'fit_curve');
         if (save) {
           const summary = `Fitted ${equationId} on "${table.name}"`;
@@ -2435,6 +2698,7 @@ export class SigCurveMcpEngine {
             ? args.analysisId.trim()
             : undefined;
         let analysisSpec: NonlinearRegressionSpec | undefined;
+        let analysisSourceId: string | undefined;
         if (requestedAnalysisId) {
           const found = this.workspace.analyses.find((a) => a.id === requestedAnalysisId);
           if (!found || found.spec.kind !== 'nonlinear_regression') {
@@ -2443,18 +2707,58 @@ export class SigCurveMcpEngine {
             );
           }
           analysisSpec = found.spec;
+          analysisSourceId = found.sourceId;
         }
         const table = this.resolveSourceTable(
-          (args.sourceId as string | undefined) ??
-            (requestedAnalysisId
-              ? this.workspace.analyses.find((a) => a.id === requestedAnalysisId)?.sourceId
-              : undefined),
+          (args.sourceId as string | undefined) ?? analysisSourceId,
         );
         if (table.kind !== 'xy') {
           throw new Error(`compare_models requires an XY table, got "${table.kind}"`);
         }
-        const nullEq = String(args.nullEquationId ?? 'log_inhibitor_3pl') as EquationId;
-        const altEq = String(args.altEquationId ?? 'log_inhibitor_4pl') as EquationId;
+
+        const nullEqParsed = EquationIdSchema.safeParse(args.nullEquationId ?? 'log_inhibitor_3pl');
+        if (!nullEqParsed.success) {
+          throw new Error(`Invalid nullEquationId "${String(args.nullEquationId)}" for compare_models`);
+        }
+        const altEqParsed = EquationIdSchema.safeParse(args.altEquationId ?? 'log_inhibitor_4pl');
+        if (!altEqParsed.success) {
+          throw new Error(`Invalid altEquationId "${String(args.altEquationId)}" for compare_models`);
+        }
+        const nullEq = nullEqParsed.data;
+        const altEq = altEqParsed.data;
+
+        if (args.method !== undefined && args.method !== 'extra_ss_f' && args.method !== 'aicc') {
+          throw new Error(
+            `Invalid method "${String(args.method)}" for compare_models: expected "extra_ss_f" or "aicc"`,
+          );
+        }
+        if (args.weighting !== undefined && !WeightingModeSchema.safeParse(args.weighting).success) {
+          throw new Error(`Invalid weighting "${String(args.weighting)}" for compare_models`);
+        }
+        if (args.robustLoss !== undefined && !RobustLossModeSchema.safeParse(args.robustLoss).success) {
+          throw new Error(`Invalid robustLoss "${String(args.robustLoss)}" for compare_models`);
+        }
+        if (args.constraints !== undefined) {
+          if (!args.constraints || typeof args.constraints !== 'object' || Array.isArray(args.constraints)) {
+            throw new Error('Invalid constraints for compare_models: expected an object');
+          }
+          for (const [k, v] of Object.entries(args.constraints as Record<string, unknown>)) {
+            if (!ParameterConstraintSchema.safeParse(v).success) {
+              throw new Error(`Invalid constraint for parameter "${k}" in compare_models`);
+            }
+          }
+        }
+        if (args.routQPercent !== undefined) {
+          const q = Number(args.routQPercent);
+          if (typeof args.routQPercent !== 'number' || !Number.isFinite(q) || q <= 0 || q > 50) {
+            throw new Error(`Invalid routQPercent "${String(args.routQPercent)}": expected number in (0, 50]`);
+          }
+        }
+
+        const explicitAlpha = parseOptionalAlpha(args, 'compare_models');
+        const effAlpha = explicitAlpha ?? analysisSpec?.alpha ?? 0.05;
+        const confidenceLevel = 1 - effAlpha;
+
         const requestedSeriesId =
           typeof args.seriesId === 'string' && args.seriesId.trim().length > 0
             ? args.seriesId.trim()
@@ -2470,7 +2774,7 @@ export class SigCurveMcpEngine {
           );
         }
 
-        const { xs, ys } = extractEffectiveXYSeries(table, series.id);
+        const extracted = extractEffectiveXYSeries(table, series.id, confidenceLevel);
         const mergedSpec: Partial<NonlinearRegressionSpec> = {
           ...(analysisSpec ?? {}),
           ...(args.constraints && typeof args.constraints === 'object'
@@ -2478,9 +2782,14 @@ export class SigCurveMcpEngine {
             : {}),
           ...(typeof args.weighting === 'string' ? { weighting: args.weighting as WeightingMode } : {}),
           ...(typeof args.robustLoss === 'string' ? { robustLoss: args.robustLoss as RobustLossMode } : {}),
-          ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          ...(typeof args.routQPercent === 'number' ? { routQPercent: args.routQPercent } : {}),
+          alpha: effAlpha,
         };
-        const fitOpts = buildNlregFitOptionsFromSpec(mergedSpec);
+        const fitOpts = {
+          ...buildNlregFitOptionsFromSpec(mergedSpec),
+          ...(extracted.sd ? { sd: extracted.sd } : {}),
+          ...(extracted.nReplicates ? { nReplicates: extracted.nReplicates } : {}),
+        };
         const resolvedNullEq: EquationDefinition | EquationId =
           nullEq === 'custom'
             ? compileCustomEquation(
@@ -2494,8 +2803,8 @@ export class SigCurveMcpEngine {
               )
             : altEq;
 
-        const fitNull = fitNonlinear(xs, ys, resolvedNullEq, fitOpts);
-        const fitAlt = fitNonlinear(xs, ys, resolvedAltEq, fitOpts);
+        const fitNull = fitNonlinear(extracted.xs, extracted.ys, resolvedNullEq, fitOpts);
+        const fitAlt = fitNonlinear(extracted.xs, extracted.ys, resolvedAltEq, fitOpts);
         const cmp = compareModels({
           nullModel: {
             id: nullEq,
@@ -2514,7 +2823,7 @@ export class SigCurveMcpEngine {
             df: fitAlt.df,
           },
           method: args.method as 'extra_ss_f' | 'aicc' | undefined,
-          alpha: typeof args.alpha === 'number' ? args.alpha : 0.05,
+          alpha: effAlpha,
         });
         const methodSignature = getAlgorithmSignature('nlreg_model_compare');
         return {
@@ -2526,8 +2835,25 @@ export class SigCurveMcpEngine {
       }
 
       case 'interpolate_unknowns': {
-        const direction = (args.direction as 'x_from_y' | 'y_from_x') ?? 'x_from_y';
-        const values = Array.isArray(args.values) ? (args.values as number[]) : [];
+        const directionRaw = args.direction ?? 'x_from_y';
+        if (directionRaw !== 'x_from_y' && directionRaw !== 'y_from_x') {
+          throw new Error(
+            `Invalid direction "${String(directionRaw)}" for interpolate_unknowns: expected "x_from_y" or "y_from_x"`,
+          );
+        }
+        const direction: 'x_from_y' | 'y_from_x' = directionRaw;
+        if (!Array.isArray(args.values)) {
+          throw new Error('interpolate_unknowns requires "values" array of finite numbers');
+        }
+        const values: number[] = [];
+        for (let i = 0; i < args.values.length; i++) {
+          const v = args.values[i];
+          if (typeof v !== 'number' || !Number.isFinite(v)) {
+            throw new Error(`Invalid value at values[${i}] for interpolate_unknowns: expected finite number`);
+          }
+          values.push(v);
+        }
+        const explicitAlpha = parseOptionalAlpha(args, 'interpolate_unknowns');
         const requestedAnalysisId =
           typeof args.analysisId === 'string' && args.analysisId.trim().length > 0
             ? args.analysisId.trim()
@@ -2559,14 +2885,20 @@ export class SigCurveMcpEngine {
           );
         }
 
-        const { xs, ys } = extractEffectiveXYSeries(table, series.id);
+        const effAlpha = explicitAlpha ?? analysisNode.spec.alpha ?? 0.05;
+        const confidenceLevel = 1 - effAlpha;
+        const extracted = extractEffectiveXYSeries(table, series.id, confidenceLevel);
         const resolvedEq: EquationDefinition | EquationId =
           analysisNode.spec.equationId === 'custom'
             ? compileCustomEquation(analysisNode.spec.customExpression ?? '')
             : analysisNode.spec.equationId;
-        const fitOpts = buildNlregFitOptionsFromSpec(analysisNode.spec);
-        const fit = fitNonlinear(xs, ys, resolvedEq, fitOpts);
-        const xRange: [number, number] = [Math.min(...xs), Math.max(...xs)];
+        const fitOpts = {
+          ...buildNlregFitOptionsFromSpec({ ...analysisNode.spec, alpha: effAlpha }),
+          ...(extracted.sd ? { sd: extracted.sd } : {}),
+          ...(extracted.nReplicates ? { nReplicates: extracted.nReplicates } : {}),
+        };
+        const fit = fitNonlinear(extracted.xs, extracted.ys, resolvedEq, fitOpts);
+        const xRange: [number, number] = [Math.min(...extracted.xs), Math.max(...extracted.xs)];
         const points = interpolateUnknowns({
           direction,
           values,
@@ -2578,23 +2910,74 @@ export class SigCurveMcpEngine {
       }
 
       case 'configure_plot': {
-        const sourceId = (args.sourceId as string | undefined) ?? this.workspace.tables[0]?.id;
+        const requestedPlotId =
+          typeof args.id === 'string' && args.id.trim().length > 0 ? args.id.trim() : undefined;
+        const existing = requestedPlotId
+          ? this.workspace.plots.find((p) => p.id === requestedPlotId)
+          : undefined;
+        const requestedSourceId =
+          typeof args.sourceId === 'string' && args.sourceId.trim().length > 0
+            ? args.sourceId.trim()
+            : undefined;
+        const sourceId = requestedSourceId ?? existing?.sourceId ?? this.workspace.tables[0]?.id;
         if (!sourceId) throw new Error('No source table available for plot');
         const table = this.resolveSourceTable(sourceId);
-        const existing = args.id ? this.workspace.plots.find((p) => p.id === args.id) : undefined;
+
+        if (
+          args.representation !== undefined &&
+          !ColumnRepresentationSchema.safeParse(args.representation).success
+        ) {
+          throw new Error(`Invalid representation "${String(args.representation)}" for configure_plot`);
+        }
+        if (args.errorBar !== undefined && !ErrorBarStyleSchema.safeParse(args.errorBar).success) {
+          throw new Error(`Invalid errorBar "${String(args.errorBar)}" for configure_plot`);
+        }
+        if (args.palette !== undefined && !PaletteIdSchema.safeParse(args.palette).success) {
+          throw new Error(`Invalid palette "${String(args.palette)}" for configure_plot`);
+        }
+        if (args.xScale !== undefined && !ALLOWED_AXIS_SCALES.has(String(args.xScale))) {
+          throw new Error(`Invalid xScale "${String(args.xScale)}" for configure_plot`);
+        }
+        if (args.yScale !== undefined && !ALLOWED_AXIS_SCALES.has(String(args.yScale))) {
+          throw new Error(`Invalid yScale "${String(args.yScale)}" for configure_plot`);
+        }
+        if (
+          args.widthMm !== undefined &&
+          (typeof args.widthMm !== 'number' || !Number.isFinite(args.widthMm) || args.widthMm <= 0)
+        ) {
+          throw new Error(`Invalid widthMm "${String(args.widthMm)}": expected positive finite number`);
+        }
+        if (
+          args.heightMm !== undefined &&
+          (typeof args.heightMm !== 'number' || !Number.isFinite(args.heightMm) || args.heightMm <= 0)
+        ) {
+          throw new Error(`Invalid heightMm "${String(args.heightMm)}": expected positive finite number`);
+        }
+        if (args.analysisIds !== undefined) {
+          if (!Array.isArray(args.analysisIds)) {
+            throw new Error('Invalid analysisIds for configure_plot: expected array of analysis IDs');
+          }
+          for (const aid of args.analysisIds) {
+            const aidStr = String(aid);
+            if (!this.workspace.analyses.some((a) => a.id === aidStr)) {
+              throw new Error(`Analysis "${aidStr}" not found in workspace`);
+            }
+          }
+        }
+
         const preset = args.journalPreset ? getJournalPreset(String(args.journalPreset)) : undefined;
 
         const base =
           existing ??
           createDefaultPlotSpec({
-            id: (args.id as string | undefined) ?? `plot-${crypto.randomBytes(3).toString('hex')}`,
+            id: requestedPlotId ?? `plot-${crypto.randomBytes(3).toString('hex')}`,
             name: (args.name as string | undefined) ?? table.name,
             title: (args.title as string | undefined) ?? table.name,
-            sourceId,
+            sourceId: table.id,
             kind: (args.kind as PlotKind | undefined) ?? inferDefaultPlotKind(table),
             analysisIds:
               (args.analysisIds as string[] | undefined) ??
-              this.workspace.analyses.filter((a) => a.sourceId === sourceId).map((a) => a.id),
+              this.workspace.analyses.filter((a) => a.sourceId === table.id).map((a) => a.id),
             representation: args.representation as ColumnRepresentation | undefined,
             errorBar: args.errorBar as ErrorBarStyle | undefined,
             palette: args.palette as PaletteId | undefined,
@@ -2605,12 +2988,22 @@ export class SigCurveMcpEngine {
             yTitle: args.yTitle as string | undefined,
           });
 
+        const sourceChanged = Boolean(existing && requestedSourceId && table.id !== existing.sourceId);
         const updated: PlotSpec = {
           ...base,
+          sourceId: table.id,
           ...(args.name ? { name: String(args.name) } : {}),
           ...(args.title !== undefined ? { title: String(args.title) } : {}),
           ...(args.kind ? { kind: args.kind as PlotKind } : {}),
-          ...(args.analysisIds ? { analysisIds: args.analysisIds as string[] } : {}),
+          ...(args.analysisIds
+            ? { analysisIds: (args.analysisIds as unknown[]).map(String) }
+            : sourceChanged
+              ? {
+                  analysisIds: this.workspace.analyses
+                    .filter((a) => a.sourceId === table.id)
+                    .map((a) => a.id),
+                }
+              : {}),
           ...(args.representation ? { representation: args.representation as ColumnRepresentation } : {}),
           ...(args.errorBar ? { errorBar: args.errorBar as ErrorBarStyle } : {}),
           ...(args.palette ? { palette: args.palette as PaletteId } : {}),
@@ -2643,7 +3036,7 @@ export class SigCurveMcpEngine {
           workspace: this.workspace,
         });
         this.emitAgentActivity('configure_plot', summary, {
-          tableId: sourceId,
+          tableId: updated.sourceId,
           plotId: updated.id,
         });
         return { ok: true, plot: updated };
@@ -2664,10 +3057,20 @@ export class SigCurveMcpEngine {
         let panels: LayoutPanel[] = [];
         if (Array.isArray(args.panels)) {
           panels = args.panels as LayoutPanel[];
+          for (const panel of panels) {
+            if (panel && typeof panel.plotId === 'string') {
+              this.assertExistingPlotId(panel.plotId, 'panels[].plotId');
+            }
+          }
         } else {
           const plotIds = Array.isArray(args.plotIds)
             ? (args.plotIds as string[])
             : this.workspace.plots.map((p) => p.id);
+          if (Array.isArray(args.plotIds)) {
+            for (const pid of plotIds) {
+              this.assertExistingPlotId(String(pid), 'plotIds[]');
+            }
+          }
           const cols = Math.max(1, Math.min(2, plotIds.length));
           const rows = Math.max(1, Math.ceil(plotIds.length / cols));
           const gutter = 4;
@@ -2746,6 +3149,11 @@ export class SigCurveMcpEngine {
         const rawPath = String(args.filePath ?? '');
         const safePath = resolveSafeWorkspacePath(this.workspaceRoot, rawPath);
         assertAllowedOutputExtension(safePath, ALLOWED_EXPORT_FIGURE_EXTENSIONS, 'export_figure');
+        if (args.format !== undefined && !ALLOWED_EXPORT_FIGURE_FORMATS.has(String(args.format))) {
+          throw new Error(
+            `Invalid format "${String(args.format)}" for export_figure: expected one of ${Array.from(ALLOWED_EXPORT_FIGURE_FORMATS).join(', ')}`,
+          );
+        }
         const lower = safePath.toLowerCase();
         const format =
           (args.format as 'svg' | 'pdf' | 'eps' | 'png' | 'tiff' | undefined) ??
@@ -2798,11 +3206,22 @@ export class SigCurveMcpEngine {
       }
 
       case 'eject_code': {
-        const lang = String(args.language ?? 'r').toLowerCase();
+        const lang = String(args.language ?? 'r').trim().toLowerCase();
+        if (lang !== 'r' && lang !== 'python' && lang !== 'py' && lang !== 'both') {
+          throw new Error(
+            `Invalid language "${String(args.language)}" for eject_code: expected "r", "python", or "both"`,
+          );
+        }
+        const tableId = typeof args.tableId === 'string' ? args.tableId.trim() : undefined;
+        const analysisId = typeof args.analysisId === 'string' ? args.analysisId.trim() : undefined;
+        const plotId = typeof args.plotId === 'string' ? args.plotId.trim() : undefined;
+        this.assertExistingTableOrTransformId(tableId, 'tableId');
+        this.assertExistingAnalysisId(analysisId, 'analysisId');
+        this.assertExistingPlotId(plotId, 'plotId');
         const opts = {
-          tableId: args.tableId as string | undefined,
-          analysisId: args.analysisId as string | undefined,
-          plotId: args.plotId as string | undefined,
+          tableId,
+          analysisId,
+          plotId,
         };
         if (lang === 'both') {
           return {
@@ -2949,16 +3368,33 @@ export class SigCurveMcpEngine {
       }
 
       case 'auto_analyze_study': {
-        const tableId =
-          (typeof args.tableId === 'string' && args.tableId.trim().length > 0
+        const requestedTableId =
+          typeof args.tableId === 'string' && args.tableId.trim().length > 0
             ? args.tableId.trim()
-            : this.workspace.tables[0]?.id) ?? '';
+            : undefined;
+        if (requestedTableId !== undefined) {
+          this.assertExistingTableOrTransformId(requestedTableId, 'tableId');
+        }
+        const tableId = requestedTableId ?? this.workspace.tables[0]?.id ?? '';
         if (!tableId) {
           throw new Error('Workspace contains no tables to auto-analyze');
         }
+        const alpha = parseOptionalAlpha(args, 'auto_analyze_study');
+        if (args.routQPercent !== undefined) {
+          if (
+            typeof args.routQPercent !== 'number' ||
+            !Number.isFinite(args.routQPercent) ||
+            args.routQPercent <= 0 ||
+            args.routQPercent > 50
+          ) {
+            throw new Error(
+              `Invalid routQPercent "${String(args.routQPercent)}" for auto_analyze_study: expected number in (0, 50]`,
+            );
+          }
+        }
         const apply = args.apply !== false;
         const autoOpts: AutoAnalyzeOptions = {
-          ...(typeof args.alpha === 'number' ? { alpha: args.alpha } : {}),
+          ...(alpha !== undefined ? { alpha } : {}),
           ...(typeof args.preferNonparametric === 'boolean'
             ? { preferNonparametric: args.preferNonparametric }
             : {}),
@@ -3210,11 +3646,27 @@ export class SigCurveMcpEngine {
 
       case 'eln_export': {
         const format = String(args.format ?? '').trim() as ElnFormat;
-        if (!format) {
+        if (!format || !ALLOWED_ELN_FORMATS.has(format)) {
           throw new Error(
-            'eln_export requires "format" (notion|obsidian|benchling|elabftw|ro-crate-eln|quarto|jupyter|latex)',
+            `Invalid format "${format}" for eln_export: expected one of ${Array.from(ALLOWED_ELN_FORMATS).join(', ')}`,
           );
         }
+        const plotId = typeof args.plotId === 'string' ? args.plotId.trim() : undefined;
+        const layoutId = typeof args.layoutId === 'string' ? args.layoutId.trim() : undefined;
+        this.assertExistingPlotId(plotId, 'plotId');
+        this.assertExistingLayoutId(layoutId, 'layoutId');
+        if (
+          args.quartoEngine !== undefined &&
+          args.quartoEngine !== 'r' &&
+          args.quartoEngine !== 'python' &&
+          args.quartoEngine !== 'both'
+        ) {
+          throw new Error(
+            `Invalid quartoEngine "${String(args.quartoEngine)}" for eln_export: expected "r", "python", or "both"`,
+          );
+        }
+        const pngDpi =
+          args.pngDpi !== undefined ? parseBoundedDpi(args.pngDpi, 150, 72, 1200) : undefined;
         const evalRes = evaluateWorkspace(this.workspace);
         const evaluatedWs: SigCurveWorkspace = { ...this.workspace, computedSnapshot: evalRes.snapshot };
         const methods = generateWorkspaceMethodsSection(
@@ -3228,8 +3680,8 @@ export class SigCurveMcpEngine {
           title: typeof args.title === 'string' ? args.title : undefined,
           notes: typeof args.notes === 'string' ? args.notes : undefined,
           author: typeof args.author === 'string' ? args.author : undefined,
-          plotId: typeof args.plotId === 'string' ? args.plotId : undefined,
-          layoutId: typeof args.layoutId === 'string' ? args.layoutId : undefined,
+          plotId,
+          layoutId,
           methodsParagraph: methods.fullText,
           quartoEngine:
             typeof args.quartoEngine === 'string'
@@ -3239,7 +3691,7 @@ export class SigCurveMcpEngine {
           notionDatabaseId:
             typeof args.notionDatabaseId === 'string' ? args.notionDatabaseId : undefined,
           includePng: typeof args.includePng === 'boolean' ? args.includePng : undefined,
-          pngDpi: typeof args.pngDpi === 'number' ? args.pngDpi : undefined,
+          pngDpi,
           tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
         };
 
@@ -3661,11 +4113,19 @@ export class SigCurveMcpEngine {
       }
 
       case 'export_repro_bundle': {
+        const tableId = typeof args.tableId === 'string' ? args.tableId.trim() : undefined;
+        const analysisId = typeof args.analysisId === 'string' ? args.analysisId.trim() : undefined;
+        const plotId = typeof args.plotId === 'string' ? args.plotId.trim() : undefined;
+        const layoutId = typeof args.layoutId === 'string' ? args.layoutId.trim() : undefined;
+        this.assertExistingTableOrTransformId(tableId, 'tableId');
+        this.assertExistingAnalysisId(analysisId, 'analysisId');
+        this.assertExistingPlotId(plotId, 'plotId');
+        this.assertExistingLayoutId(layoutId, 'layoutId');
         const bundle = exportReproducibleCodeBundle(this.workspace, {
-          tableId: typeof args.tableId === 'string' ? args.tableId : undefined,
-          analysisId: typeof args.analysisId === 'string' ? args.analysisId : undefined,
-          plotId: typeof args.plotId === 'string' ? args.plotId : undefined,
-          layoutId: typeof args.layoutId === 'string' ? args.layoutId : undefined,
+          tableId,
+          analysisId,
+          plotId,
+          layoutId,
           title: typeof args.title === 'string' ? args.title : undefined,
           author: typeof args.author === 'string' ? args.author : undefined,
           includeWorkspaceJson:
@@ -3731,8 +4191,10 @@ export class SigCurveMcpEngine {
         }
 
         const parsedPatch = parseAiPatchResponse(rawPatchText);
+        validateAiPatchTargets(this.workspace, parsedPatch);
+        const existingAnalysisIds = new Set(this.workspace.analyses.map((a) => a.id));
         const applied = applyAiPatchToWorkspace(this.workspace, parsedPatch);
-        this.workspace = applied.workspace;
+        this.workspace = normalizeAiPatchRunFitIds(applied.workspace, existingAnalysisIds);
         const summary = applied.summary;
         this.appendProvenance('apply_ai_patch', summary);
         this.recompute();
@@ -4080,11 +4542,17 @@ function cloneFamilyTemplateForWorkspace(
   const newTableId = `${srcTable.id}-clone-${suffix}`;
   idMap.set(srcTable.id, newTableId);
 
+  const clonedRaw = deepCloneJson(srcTable);
   let clonedTable: DataTable = {
-    ...deepCloneJson(srcTable),
+    ...clonedRaw,
     id: newTableId,
     name: options.newTableName,
-    exclusions: [],
+    exclusions: options.clearData
+      ? []
+      : clonedRaw.exclusions.map((e, idx) => ({
+          ...e,
+          id: `${e.id}-clone-${suffix}-${idx + 1}`,
+        })),
   };
   if (options.clearData) {
     clonedTable = clearTableMeasurementValues(clonedTable);
@@ -4291,13 +4759,20 @@ function buildTableFromShorthand(
 function extractEffectiveXYSeries(
   table: XYTable,
   seriesId: string,
-): { xs: number[]; ys: number[] } {
+  confidenceLevel = 0.95,
+): { xs: number[]; ys: number[]; sd?: number[]; nReplicates?: number[] } {
   const series = table.series.find((s) => s.id === seriesId);
   if (!series) {
     throw new Error(`Series "${seriesId}" not found in XY table "${table.id}"`);
   }
   const xs: number[] = [];
   const ys: number[] = [];
+  const sds: number[] = [];
+  const nReps: number[] = [];
+  const isSummary = isSummarySubcolumnFormat(table);
+  const positiveRowSds: number[] = [];
+  const repRowSdSlots: Array<number | null> = [];
+
   for (let r = 0; r < table.xValues.length; r++) {
     const x = getEffectiveCellValue(table, {
       columnId: '__x__',
@@ -4305,19 +4780,136 @@ function extractEffectiveXYSeries(
       rowIndex: r,
     });
     if (typeof x !== 'number' || !Number.isFinite(x)) continue;
-    for (let sc = 0; sc < series.subcolumns.length; sc++) {
-      const y = getEffectiveCellValue(table, {
+
+    if (isSummary) {
+      if (isCellExcluded(table, { columnId: series.id, subcolumnIndex: 0, rowIndex: r })) {
+        continue;
+      }
+      const meanVal = getEffectiveCellValue(table, {
         columnId: series.id,
-        subcolumnIndex: sc,
+        subcolumnIndex: 0,
         rowIndex: r,
       });
-      if (typeof y === 'number' && Number.isFinite(y)) {
+      if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
+
+      const layout = getSummarySubcolumnLayout(table.subcolumnFormat, series.subcolumns.length);
+      const rawN =
+        series.subcolumns.length > layout.nIndex
+          ? getEffectiveCellValue(table, {
+              columnId: series.id,
+              subcolumnIndex: layout.nIndex,
+              rowIndex: r,
+            })
+          : null;
+      if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) {
+        continue;
+      }
+      const n = typeof rawN === 'number' && rawN > 0 ? rawN : 1;
+
+      let sd = Number.NaN;
+      if (layout.isFourColMeanCiN) {
+        const loVal = getEffectiveCellValue(table, {
+          columnId: series.id,
+          subcolumnIndex: 1,
+          rowIndex: r,
+        });
+        const hiVal = getEffectiveCellValue(table, {
+          columnId: series.id,
+          subcolumnIndex: 2,
+          rowIndex: r,
+        });
+        const lo = typeof loVal === 'number' && Number.isFinite(loVal) ? loVal : null;
+        const hi = typeof hiVal === 'number' && Number.isFinite(hiVal) ? hiVal : null;
+        if (lo !== null && hi !== null) {
+          const halfwidth = Math.abs(hi - lo) / 2;
+          if (halfwidth >= 0) {
+            const crit =
+              n > 1
+                ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+                : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+            sd = (halfwidth / crit) * Math.sqrt(n);
+          }
+        }
+      } else {
+        const errVal = getEffectiveCellValue(table, {
+          columnId: series.id,
+          subcolumnIndex: 1,
+          rowIndex: r,
+        });
+        const err =
+          typeof errVal === 'number' && Number.isFinite(errVal) && errVal >= 0 ? errVal : null;
+        if (err !== null) {
+          if (table.subcolumnFormat === 'mean_sd_n') {
+            sd = err;
+          } else if (table.subcolumnFormat === 'mean_sem_n') {
+            sd = n > 1 ? err * Math.sqrt(n) : err;
+          } else if (table.subcolumnFormat === 'mean_ci_n') {
+            const crit =
+              n > 1
+                ? Math.max(tQuantile(0.5 + 0.5 * confidenceLevel, n - 1), 1e-6)
+                : Math.max(normalQuantile(0.5 + 0.5 * confidenceLevel), 1e-6);
+            sd = (err / crit) * Math.sqrt(n);
+          }
+        }
+      }
+
+      xs.push(x);
+      ys.push(meanVal);
+      sds.push(Number.isFinite(sd) && sd > 0 ? sd : 1);
+      nReps.push(n);
+    } else {
+      const rowYs: number[] = [];
+      for (let sc = 0; sc < series.subcolumns.length; sc++) {
+        const y = getEffectiveCellValue(table, {
+          columnId: series.id,
+          subcolumnIndex: sc,
+          rowIndex: r,
+        });
+        if (typeof y === 'number' && Number.isFinite(y)) {
+          rowYs.push(y);
+        }
+      }
+      if (rowYs.length === 0) continue;
+
+      let rowSd: number | null = null;
+      if (rowYs.length >= 2) {
+        let sum = 0;
+        for (const yv of rowYs) sum += yv;
+        const mean = sum / rowYs.length;
+        let ss = 0;
+        for (const yv of rowYs) {
+          const d = yv - mean;
+          ss += d * d;
+        }
+        const sdVal = Math.sqrt(ss / (rowYs.length - 1));
+        if (Number.isFinite(sdVal) && sdVal > 0) {
+          rowSd = sdVal;
+          positiveRowSds.push(sdVal);
+        }
+      }
+
+      for (const yv of rowYs) {
         xs.push(x);
-        ys.push(y);
+        ys.push(yv);
+        repRowSdSlots.push(rowSd);
       }
     }
   }
-  return { xs, ys };
+
+  let replicateSds: number[] | undefined;
+  if (!isSummary && positiveRowSds.length > 0) {
+    const sorted = [...positiveRowSds].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const fallbackSd =
+      sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+    replicateSds = repRowSdSlots.map((sdVal) => (sdVal !== null ? sdVal : fallbackSd));
+  }
+
+  return {
+    xs,
+    ys,
+    ...(isSummary ? { sd: sds, nReplicates: nReps } : replicateSds ? { sd: replicateSds } : {}),
+  };
 }
 
 function buildNlregFitOptionsFromSpec(spec?: Partial<NonlinearRegressionSpec>): {
@@ -4390,18 +4982,26 @@ function applyCellUpdate(
   switch (table.kind) {
     case 'xy': {
       if (columnId === '__x__') {
+        while (table.xValues.length < rowIndex) table.xValues.push(null);
         table.xValues[rowIndex] = numVal;
         return;
       }
       const ser = table.series.find((s) => s.id === columnId);
       if (!ser) throw new Error(`XY series "${columnId}" not found`);
       while (ser.subcolumns.length <= subcolumnIndex) ser.subcolumns.push([]);
-      ser.subcolumns[subcolumnIndex][rowIndex] = numVal;
+      const subCol = ser.subcolumns[subcolumnIndex]!;
+      while (subCol.length < rowIndex) subCol.push(null);
+      subCol[rowIndex] = numVal;
+      table.subcolumnCount = Math.max(
+        table.subcolumnCount,
+        ...table.series.map((s) => s.subcolumns.length),
+      );
       return;
     }
     case 'column': {
       const col = table.columns.find((c) => c.id === columnId);
       if (!col) throw new Error(`Column "${columnId}" not found`);
+      while (col.values.length < rowIndex) col.values.push(null);
       col.values[rowIndex] = numVal;
       return;
     }
@@ -4409,7 +5009,13 @@ function applyCellUpdate(
       const grp = table.groups.find((g) => g.id === columnId);
       if (!grp) throw new Error(`Group "${columnId}" not found`);
       while (grp.subcolumns.length <= subcolumnIndex) grp.subcolumns.push([]);
-      grp.subcolumns[subcolumnIndex][rowIndex] = numVal;
+      const subCol = grp.subcolumns[subcolumnIndex]!;
+      while (subCol.length < rowIndex) subCol.push(null);
+      subCol[rowIndex] = numVal;
+      table.subcolumnCount = Math.max(
+        table.subcolumnCount,
+        ...table.groups.map((g) => g.subcolumns.length),
+      );
       return;
     }
     case 'nested': {
@@ -4417,12 +5023,15 @@ function applyCellUpdate(
       if (!grp || !grp.replicates[subcolumnIndex]) {
         throw new Error(`Nested replicate (${columnId}, ${subcolumnIndex}) not found`);
       }
-      grp.replicates[subcolumnIndex].values[rowIndex] = numVal;
+      const vals = grp.replicates[subcolumnIndex]!.values;
+      while (vals.length < rowIndex) vals.push(null);
+      vals[rowIndex] = numVal;
       return;
     }
     case 'contingency': {
       const col = table.columns.find((c) => c.id === columnId);
       if (!col) throw new Error(`Contingency column "${columnId}" not found`);
+      while (col.counts.length < rowIndex) col.counts.push(null);
       col.counts[rowIndex] = numVal;
       return;
     }
@@ -4430,14 +5039,24 @@ function applyCellUpdate(
       const arm = table.arms.find((a) => a.id === columnId);
       if (!arm) throw new Error(`Survival arm "${columnId}" not found`);
       if (subcolumnIndex === 1) {
+        while (arm.status.length < rowIndex) arm.status.push(null);
         arm.status[rowIndex] = numVal === 0 || numVal === 1 ? numVal : null;
       } else {
+        while (arm.times.length < rowIndex) arm.times.push(null);
         arm.times[rowIndex] = numVal;
       }
       return;
     }
     case 'parts_of_whole': {
-      const slice = table.slices.find((s) => s.id === columnId) ?? table.slices[rowIndex];
+      if (columnId === 'values' || columnId === 'slices') {
+        const slice = table.slices[rowIndex];
+        if (!slice) {
+          throw new Error(`Slice at rowIndex ${rowIndex} not found in table "${table.id}"`);
+        }
+        slice.value = numVal;
+        return;
+      }
+      const slice = table.slices.find((s) => s.id === columnId);
       if (!slice) throw new Error(`Slice "${columnId}" not found`);
       slice.value = numVal;
       return;
@@ -4445,10 +5064,358 @@ function applyCellUpdate(
     case 'multiple_variables': {
       const col = table.columns.find((c) => c.id === columnId);
       if (!col) throw new Error(`Column "${columnId}" not found`);
+      while (col.values.length < rowIndex) col.values.push(null);
       col.values[rowIndex] = value;
       return;
     }
   }
+}
+
+function parseStrictUnitInterval(raw: unknown, fieldName: string, toolName: string): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw >= 1) {
+    throw new Error(
+      `Invalid ${fieldName} "${String(raw)}" for ${toolName}: expected finite number strictly between 0 and 1`,
+    );
+  }
+  return raw;
+}
+
+function parseOptionalAlpha(
+  args: Record<string, unknown>,
+  toolName: string,
+): number | undefined {
+  let alpha: number | undefined;
+  if (args.alpha !== undefined) {
+    alpha = parseStrictUnitInterval(args.alpha, 'alpha', toolName);
+  }
+  if (args.confidenceLevel !== undefined) {
+    const conf = parseStrictUnitInterval(args.confidenceLevel, 'confidenceLevel', toolName);
+    if (alpha === undefined) {
+      alpha = Number((1 - conf).toPrecision(12));
+    }
+  }
+  return alpha;
+}
+
+function validateAnalysisSpec(candidate: unknown, toolName: string): AnalysisSpec {
+  const parsed = AnalysisSpecSchema.safeParse(candidate);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .slice(0, 5)
+      .map((iss) => `${iss.path.join('.') || '(root)'}: ${iss.message}`)
+      .join('; ');
+    throw new Error(`Invalid parameters for ${toolName}: ${detail}`);
+  }
+  return parsed.data;
+}
+
+function normalizeAndValidateTransformSteps(rawSteps: unknown): TransformStep[] {
+  if (!Array.isArray(rawSteps)) {
+    throw new Error('apply_transform requires "steps" to be an array of TransformStep objects');
+  }
+  const validated: TransformStep[] = [];
+  for (let idx = 0; idx < rawSteps.length; idx++) {
+    const raw = rawSteps[idx];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`Invalid transform step at index ${idx}: expected an object`);
+    }
+    const rec = { ...(raw as Record<string, unknown>) };
+    if (typeof rec.id !== 'string' || rec.id.trim().length === 0) {
+      rec.id = `step-${idx + 1}`;
+    }
+    if (rec.kind === 'normalize_0_100') {
+      if (rec.zeroDef === undefined) rec.zeroDef = 'smallest_in_series';
+      if (rec.hundredDef === undefined) rec.hundredDef = 'largest_in_series';
+    } else if ((rec.kind === 'log10' || rec.kind === 'ln') && rec.target === undefined) {
+      rec.target = 'y';
+    } else if (rec.kind === 'baseline_subtract') {
+      if (rec.mode === undefined) rec.mode = 'subtract';
+      if (rec.baselineSource === undefined) rec.baselineSource = 'first_row';
+    } else if (rec.kind === 'fold_change' && rec.controlSource === undefined) {
+      rec.controlSource = 'first_column';
+    }
+    const parsed = TransformStepSchema.safeParse(rec);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .slice(0, 5)
+        .map((iss) => `${iss.path.join('.') || '(root)'}: ${iss.message}`)
+        .join('; ');
+      throw new Error(`Invalid transform step at index ${idx}: ${detail}`);
+    }
+    validated.push(parsed.data);
+  }
+  return validated;
+}
+
+function isCellRefInBounds(table: DataTable, ref: CellRef): boolean {
+  if (
+    !Number.isInteger(ref.subcolumnIndex) ||
+    ref.subcolumnIndex < 0 ||
+    !Number.isInteger(ref.rowIndex) ||
+    ref.rowIndex < 0
+  ) {
+    return false;
+  }
+  switch (table.kind) {
+    case 'column': {
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      return Boolean(col && ref.subcolumnIndex === 0 && ref.rowIndex < col.values.length);
+    }
+    case 'multiple_variables': {
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      return Boolean(col && ref.subcolumnIndex === 0 && ref.rowIndex < col.values.length);
+    }
+    case 'xy': {
+      if (ref.columnId === '__x__') {
+        return ref.subcolumnIndex === 0 && ref.rowIndex < table.xValues.length;
+      }
+      const ser = table.series.find((s) => s.id === ref.columnId);
+      const sub = ser?.subcolumns[ref.subcolumnIndex];
+      return Boolean(sub && ref.rowIndex < sub.length);
+    }
+    case 'grouped': {
+      const grp = table.groups.find((g) => g.id === ref.columnId);
+      const sub = grp?.subcolumns[ref.subcolumnIndex];
+      return Boolean(sub && ref.rowIndex < sub.length);
+    }
+    case 'nested': {
+      const grp = table.groups.find((g) => g.id === ref.columnId);
+      if (grp) {
+        const rep = grp.replicates[ref.subcolumnIndex];
+        return Boolean(rep && ref.rowIndex < rep.values.length);
+      }
+      for (const g of table.groups) {
+        const rep = g.replicates.find((r) => r.id === ref.columnId);
+        if (rep) {
+          return ref.subcolumnIndex === 0 && ref.rowIndex < rep.values.length;
+        }
+      }
+      return false;
+    }
+    case 'contingency': {
+      const col = table.columns.find((c) => c.id === ref.columnId);
+      return Boolean(col && ref.subcolumnIndex === 0 && ref.rowIndex < col.counts.length);
+    }
+    case 'survival': {
+      const arm = table.arms.find((a) => a.id === ref.columnId);
+      if (!arm) return false;
+      if (ref.subcolumnIndex === 0) return ref.rowIndex < arm.times.length;
+      if (ref.subcolumnIndex === 1) return ref.rowIndex < arm.status.length;
+      return false;
+    }
+    case 'parts_of_whole': {
+      if (ref.subcolumnIndex !== 0) return false;
+      if (ref.columnId === 'values' || ref.columnId === 'slices') {
+        return ref.rowIndex < table.slices.length;
+      }
+      const idx = table.slices.findIndex((s) => s.id === ref.columnId);
+      return idx >= 0 && (ref.rowIndex === 0 || ref.rowIndex === idx);
+    }
+  }
+}
+
+function allocateUniqueId(baseId: string, used: Set<string>): string {
+  if (!used.has(baseId)) {
+    used.add(baseId);
+    return baseId;
+  }
+  const match = /^(.*)-(\d+)$/.exec(baseId);
+  if (match) {
+    const prefix = match[1]!;
+    let n = Number(match[2]!) + 1;
+    while (used.has(`${prefix}-${n}`)) n++;
+    const next = `${prefix}-${n}`;
+    used.add(next);
+    return next;
+  }
+  let n = 2;
+  while (used.has(`${baseId}-${n}`)) n++;
+  const next = `${baseId}-${n}`;
+  used.add(next);
+  return next;
+}
+
+function deduplicateImportedWorkspaceIds(
+  existing: SigCurveWorkspace,
+  imported: SigCurveWorkspace,
+  instrument?: LoadedInstrumentMetadata,
+): { workspace: SigCurveWorkspace; instrument?: LoadedInstrumentMetadata } {
+  const cloned = deepCloneJson(imported);
+  const usedSourceIds = new Set<string>([
+    ...existing.tables.map((t) => t.id),
+    ...existing.transforms.map((tr) => tr.id),
+  ]);
+  const usedAnalysisIds = new Set<string>(existing.analyses.map((a) => a.id));
+  const usedPlotIds = new Set<string>(existing.plots.map((p) => p.id));
+  const usedLayoutIds = new Set<string>(existing.layouts.map((l) => l.id));
+
+  const sourceIdMap = new Map<string, string>();
+  const analysisIdMap = new Map<string, string>();
+  const plotIdMap = new Map<string, string>();
+  const layoutIdMap = new Map<string, string>();
+
+  const tables: DataTable[] = cloned.tables.map((tbl) => {
+    const nextId = allocateUniqueId(tbl.id, usedSourceIds);
+    sourceIdMap.set(tbl.id, nextId);
+    return { ...tbl, id: nextId };
+  });
+
+  const transforms: TransformNode[] = cloned.transforms.map((tr) => {
+    const nextId = allocateUniqueId(tr.id, usedSourceIds);
+    sourceIdMap.set(tr.id, nextId);
+    return { ...tr, id: nextId };
+  });
+  for (const tr of transforms) {
+    tr.sourceId = sourceIdMap.get(tr.sourceId) ?? tr.sourceId;
+  }
+
+  const analyses: AnalysisNode[] = cloned.analyses.map((an) => {
+    const nextId = allocateUniqueId(an.id, usedAnalysisIds);
+    analysisIdMap.set(an.id, nextId);
+    return {
+      ...an,
+      id: nextId,
+      sourceId: sourceIdMap.get(an.sourceId) ?? an.sourceId,
+    };
+  });
+
+  const plots: PlotSpec[] = cloned.plots.map((pl) => {
+    const nextId = allocateUniqueId(pl.id, usedPlotIds);
+    plotIdMap.set(pl.id, nextId);
+    return {
+      ...pl,
+      id: nextId,
+      sourceId: sourceIdMap.get(pl.sourceId) ?? pl.sourceId,
+      analysisIds: pl.analysisIds.map((aid) => analysisIdMap.get(aid) ?? aid),
+      brackets: pl.brackets.map((b) => ({
+        ...b,
+        ...(b.sourceAnalysisId
+          ? { sourceAnalysisId: analysisIdMap.get(b.sourceAnalysisId) ?? b.sourceAnalysisId }
+          : {}),
+      })),
+      annotations: pl.annotations.map((ann) => ({
+        ...ann,
+        ...(ann.sourceAnalysisId
+          ? { sourceAnalysisId: analysisIdMap.get(ann.sourceAnalysisId) ?? ann.sourceAnalysisId }
+          : {}),
+      })),
+    };
+  });
+
+  const layouts: LayoutSpec[] = cloned.layouts.map((ly) => {
+    const nextId = allocateUniqueId(ly.id, usedLayoutIds);
+    layoutIdMap.set(ly.id, nextId);
+    return {
+      ...ly,
+      id: nextId,
+      panels: ly.panels.map((panel) => ({
+        ...panel,
+        plotId: plotIdMap.get(panel.plotId) ?? panel.plotId,
+      })),
+    };
+  });
+
+  const remappedInstrument: LoadedInstrumentMetadata | undefined = instrument
+    ? {
+        ...instrument,
+        primaryTableId: sourceIdMap.get(instrument.primaryTableId) ?? instrument.primaryTableId,
+        primaryPlotId: plotIdMap.get(instrument.primaryPlotId) ?? instrument.primaryPlotId,
+        ...(instrument.primaryLayoutId
+          ? {
+              primaryLayoutId:
+                layoutIdMap.get(instrument.primaryLayoutId) ?? instrument.primaryLayoutId,
+            }
+          : {}),
+      }
+    : undefined;
+
+  return {
+    workspace: {
+      ...cloned,
+      tables,
+      transforms,
+      analyses,
+      plots,
+      layouts,
+    },
+    ...(remappedInstrument ? { instrument: remappedInstrument } : {}),
+  };
+}
+
+function validateAiPatchTargets(
+  workspace: SigCurveWorkspace,
+  patch: ReturnType<typeof parseAiPatchResponse>,
+): void {
+  const tableIds = new Set(workspace.tables.map((t) => t.id));
+  const transformIds = new Set(workspace.transforms.map((tr) => tr.id));
+  const plotIds = new Set(workspace.plots.map((p) => p.id));
+
+  for (const action of patch.actions) {
+    if ('tableId' in action && typeof action.tableId === 'string' && action.tableId.length > 0) {
+      if (action.op === 'run_fit') {
+        if (!tableIds.has(action.tableId)) {
+          throw new Error(`Table "${action.tableId}" not found in workspace`);
+        }
+      } else if (!tableIds.has(action.tableId) && !transformIds.has(action.tableId)) {
+        throw new Error(`Table or transform "${action.tableId}" not found in workspace`);
+      }
+    }
+    if (
+      'plotId' in action &&
+      typeof action.plotId === 'string' &&
+      action.plotId.length > 0 &&
+      action.plotId !== 'all'
+    ) {
+      if (!plotIds.has(action.plotId)) {
+        throw new Error(`Plot "${action.plotId}" not found in workspace`);
+      }
+    }
+  }
+}
+
+function normalizeAiPatchRunFitIds(
+  workspace: SigCurveWorkspace,
+  preExistingAnalysisIds: ReadonlySet<string>,
+): SigCurveWorkspace {
+  const usedIds = new Set<string>(preExistingAnalysisIds);
+  const renamedBySourceAndOld = new Map<string, string>();
+  let changed = false;
+
+  const analyses = workspace.analyses.map((an) => {
+    if (preExistingAnalysisIds.has(an.id)) {
+      return an;
+    }
+    const isUnscopedAiFit =
+      an.spec.kind === 'nonlinear_regression' &&
+      an.id === `an-ai-fit-${an.spec.equationId}`;
+    if (!isUnscopedAiFit && !usedIds.has(an.id)) {
+      usedIds.add(an.id);
+      return an;
+    }
+    const desiredBase =
+      an.spec.kind === 'nonlinear_regression'
+        ? `an-ai-fit-${an.sourceId}-${an.spec.equationId}`
+        : `${an.id}-${an.sourceId}`;
+    const nextId = allocateUniqueId(desiredBase, usedIds);
+    renamedBySourceAndOld.set(`${an.sourceId}::${an.id}`, nextId);
+    changed = true;
+    return { ...an, id: nextId };
+  });
+
+  if (!changed) return workspace;
+
+  const plots = workspace.plots.map((p) => ({
+    ...p,
+    analysisIds: p.analysisIds.map(
+      (aid) => renamedBySourceAndOld.get(`${p.sourceId}::${aid}`) ?? aid,
+    ),
+  }));
+
+  return {
+    ...workspace,
+    analyses,
+    plots,
+  };
 }
 
 /**

@@ -13,10 +13,13 @@ import {
   countActiveExclusions,
   type AnalysisNode,
   type AnalysisResult,
+  type AnalysisSpec,
   type DataTable,
   type PlotSpec,
   type PostHocMethod,
   type SigCurveWorkspace,
+  type TransformNode,
+  type TransformStep,
 } from '../schema/index.js';
 import { getMethodSignatureForAnalysis } from './provenance.js';
 
@@ -54,6 +57,69 @@ function fmtNum(v: number, digits = 3): string {
   return Number(v.toPrecision(digits + 1)).toString();
 }
 
+function fmtCiPct(alpha: number): string {
+  const safeAlpha = Number.isFinite(alpha) && alpha > 0 && alpha < 1 ? alpha : 0.05;
+  const pct = (1 - safeAlpha) * 100;
+  const rounded = Math.round(pct * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : Number(pct.toPrecision(4)).toString();
+}
+
+function describeTransformStepKind(step: TransformStep): string {
+  switch (step.kind) {
+    case 'log10':
+      return 'log10';
+    case 'ln':
+      return 'ln';
+    case 'normalize_0_100':
+      return '0–100% normalization';
+    case 'baseline_subtract':
+      return 'baseline subtraction';
+    case 'fold_change':
+      return 'fold-change';
+    case 'ddCt':
+      return 'ΔΔCt';
+    case 'formula_col':
+      return 'formula';
+    case 'prune_rows':
+      return 'row pruning';
+    default:
+      return String((step as { kind?: string }).kind ?? 'custom');
+  }
+}
+
+function describeTransformChain(
+  workspace: SigCurveWorkspace,
+  sourceId: string,
+): string | null {
+  const chain: TransformNode[] = [];
+  const visited = new Set<string>();
+  let curId: string | undefined = sourceId;
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    const tr = workspace.transforms.find((t) => t.enabled && t.id === curId);
+    if (!tr) break;
+    if (tr.steps.length > 0) {
+      chain.unshift(tr);
+    }
+    curId = tr.sourceId;
+  }
+  if (chain.length === 0) return null;
+  if (chain.length === 1) {
+    const transform = chain[0]!;
+    if (transform.steps.length === 1) {
+      const kind = describeTransformStepKind(transform.steps[0]!);
+      return `The analysis used the ${kind} transform “${transform.name}”.`;
+    }
+    const stepSummary = transform.steps.map(describeTransformStepKind).join(', ');
+    return `The analysis used the transform “${transform.name}” (${stepSummary}).`;
+  }
+  const parts = chain.map((tr) => {
+    const stepSummary = tr.steps.map(describeTransformStepKind).join(', ');
+    return `“${tr.name}” (${stepSummary})`;
+  });
+  return `The analysis used upstream transforms ${parts.join(' → ')}.`;
+}
+
 function describeExclusions(table?: DataTable): string | null {
   if (!table) return null;
   const active = table.exclusions.filter((e) => e.active);
@@ -80,21 +146,94 @@ function describeExclusions(table?: DataTable): string | null {
   return `${n} observation${n === 1 ? ' was' : 's were'} excluded non-destructively prior to analysis (${parts.join(', ')}${ruleSuffix}), preserving all raw source values in the audit trail.`;
 }
 
-function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable): string | null {
+function describePlotPresentation(
+  plots: readonly PlotSpec[],
+  table?: DataTable,
+  analysisSpec?: AnalysisSpec,
+  analysisResult?: AnalysisResult,
+): string | null {
   if (plots.length === 0) return null;
   const primary = plots[0]!;
+
+  // Non-continuous specialized plot kinds must NEVER emit "mean ± SD" continuous-data prose!
+  if (primary.kind === 'roc') {
+    return 'Diagnostic performance is displayed as ROC curves with optimal Youden J thresholds.';
+  }
+  if (primary.kind === 'contingency') {
+    return 'Categorical counts are plotted as grouped frequency bars.';
+  }
+  if (primary.kind === 'parts_of_whole') {
+    return 'Proportions are displayed as a parts-of-whole donut chart.';
+  }
+  if (primary.kind === 'heatmap') {
+    return 'Pairwise correlations are displayed as a diverging-color heatmap.';
+  }
+  if (primary.kind === 'pca_biplot') {
+    return 'Principal component scores and variable loading vectors are displayed as a PCA biplot.';
+  }
+  if (primary.kind === 'qq') {
+    return 'Observed versus theoretical normal quantiles are displayed as Q–Q plots.';
+  }
+
   if (primary.kind === 'superplot' || primary.representation === 'superplot') {
-    return 'Data are presented as SuperPlots showing color-coded technical observations overlaid with biological replicate means and grand mean ± SD.';
+    const superErrMap: Record<PlotSpec['errorBar'], string> = {
+      sd: 'grand mean ± SD',
+      sem: 'grand mean ± SEM',
+      ci95: 'grand mean with 95% confidence interval',
+      iqr: 'grand median with interquartile range (IQR)',
+      range: 'grand median with min–max range',
+      none: 'grand mean without nested error bars',
+    };
+    const techPrefix =
+      primary.superplot?.showTechDots === false
+        ? 'biological replicate means'
+        : 'color-coded technical observations overlaid with biological replicate means';
+    return `Data are presented as SuperPlots showing ${techPrefix} and ${superErrMap[primary.errorBar ?? 'sd']}.`;
   }
+
   if (primary.kind === 'survival') {
-    return 'Survival curves are displayed as Kaplan-Meier product-limit estimates with right-censoring ticks, asymmetric log-log 95% confidence bands, and aligned number-at-risk tables.';
+    const survOpts = primary.survival;
+    const ciType = analysisSpec?.kind === 'survival' ? (analysisSpec.ciType ?? 'log_log') : 'log_log';
+    const alpha =
+      analysisResult?.kind === 'survival'
+        ? analysisResult.alpha
+        : analysisSpec?.kind === 'survival'
+          ? (analysisSpec.alpha ?? 0.05)
+          : 0.05;
+    const ciPct = fmtCiPct(alpha);
+    const features: string[] = [];
+    if (survOpts?.showCensorTicks !== false) {
+      features.push('right-censoring ticks');
+    }
+    if (survOpts?.showConfidenceBand !== false && primary.showConfidenceBands !== false) {
+      features.push(
+        `${ciType === 'asymptotic' ? 'linear Greenwood' : 'asymmetric log-log'} ${ciPct}% confidence bands`,
+      );
+    }
+    if (survOpts?.showMedianLines === true) {
+      features.push('median survival drop-lines');
+    }
+    if (survOpts?.showRiskTable !== false) {
+      features.push('aligned number-at-risk tables');
+    }
+    if (features.length === 0) {
+      return 'Survival curves are displayed as Kaplan-Meier product-limit estimates.';
+    }
+    const featureStr =
+      features.length === 1
+        ? features[0]!
+        : features.length === 2
+          ? `${features[0]} and ${features[1]}`
+          : `${features.slice(0, -1).join(', ')}, and ${features[features.length - 1]}`;
+    return `Survival curves are displayed as Kaplan-Meier product-limit estimates with ${featureStr}.`;
   }
+
   if (primary.kind === 'xy') {
     if (table?.kind !== 'xy' || table.id !== primary.sourceId) return null;
     const format = table.subcolumnFormat;
     if (format !== 'replicates') {
       if (primary.errorBar === 'none') return 'XY plots show the table means without error bars.';
-      // The renderer uses the supplied half-width directly, regardless of the selected error style.
+      // Keep wording synced with xy-intervals.test.ts expectations
       const errors = {
         mean_sd_n: 'standard deviations',
         mean_sem_n: 'standard errors',
@@ -105,6 +244,7 @@ function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable)
     if (primary.errorBar === 'none') return 'XY plots show individual observations without error bars.';
     if (primary.errorBar === 'range') return 'XY replicates are summarized by the mean with min–max range.';
   }
+
   const errMap: Record<PlotSpec['errorBar'], string> = {
     sd: 'mean ± SD',
     sem: 'mean ± SEM',
@@ -114,20 +254,44 @@ function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable)
     none: 'summary centers without error bars',
   };
   if (primary.kind === 'xy') return `XY replicates are summarized by the ${errMap[primary.errorBar ?? 'sd']}.`;
+
+  // Representation-accurate prose for Column / Grouped plots
+  if (primary.representation === 'before_after') {
+    return 'Paired observations are plotted as individual points connected across conditions.';
+  }
+  if (primary.representation === 'box_points') {
+    return 'Continuous data are plotted as individual observations overlaid on box-and-whisker plots (median, IQR, and 1.5×IQR Tukey whiskers).';
+  }
+  if (primary.representation === 'violin_points') {
+    return 'Continuous data are plotted as individual observations overlaid on violin density distributions with medians.';
+  }
+  if (primary.representation === 'raincloud') {
+    return 'Continuous data are plotted as raincloud distributions combining half-violin densities, box-and-whisker summaries, and individual observations.';
+  }
+
+  const rawErr = primary.errorBar ?? 'sd';
+  const effError: PlotSpec['errorBar'] =
+    primary.representation === 'points_mean_sem' || primary.representation === 'bar_points_sem'
+      ? rawErr !== 'sd'
+        ? rawErr
+        : 'sem'
+      : primary.representation === 'points_median_iqr'
+        ? rawErr !== 'sd'
+          ? rawErr
+          : 'iqr'
+        : rawErr;
+
   const showsPoints =
     primary.representation === 'points_mean_sd' ||
     primary.representation === 'points_mean_sem' ||
     primary.representation === 'points_median_iqr' ||
     primary.representation === 'bar_points_sd' ||
-    primary.representation === 'bar_points_sem' ||
-    primary.representation === 'box_points' ||
-    primary.representation === 'violin_points' ||
-    primary.representation === 'raincloud';
+    primary.representation === 'bar_points_sem';
 
   if (showsPoints) {
-    return `Continuous data are plotted as individual observations overlaid with ${errMap[primary.errorBar]}.`;
+    return `Continuous data are plotted as individual observations overlaid with ${errMap[effError]}.`;
   }
-  return `Summary values are plotted as ${errMap[primary.errorBar]}.`;
+  return `Summary values are plotted as ${errMap[effError]}.`;
 }
 
 /**
@@ -170,6 +334,11 @@ export function generateMethodsParagraph(
       if (testsUsed.length > 0) {
         sentences.push(
           `Normality was evaluated per group using the ${testsUsed.join(', ')} test${testsUsed.length > 1 ? 's' : ''} (alpha = ${result.alpha}).`,
+        );
+      }
+      if (result.perGroup.some((g) => g.lognormality)) {
+        sentences.push(
+          'Normal versus lognormal distributional fit was compared per group using corrected Akaike information criterion (AICc) relative likelihood.',
         );
       }
       const varTests: string[] = [];
@@ -281,8 +450,13 @@ export function generateMethodsParagraph(
         `Differences across ${k} groups (${nDesc}) were analyzed by ${methodNames[result.method]}${sphDesc} (${result.omnibus.statisticName}${dfStr} = ${fmtNum(result.omnibus.statistic, 3)}, p ${fmtP(result.omnibus.pValue)}${effStr}; alpha = ${result.alpha}).`,
       );
       if (result.postHoc) {
+        const isFdr =
+          result.postHoc.method === 'bh_fdr' || result.postHoc.method === 'bky_fdr';
+        const thresholdDesc = isFdr
+          ? `false discovery rate Q = ${result.postHoc.alpha}`
+          : `family-wise alpha = ${result.postHoc.alpha}`;
         sentences.push(
-          `Post-hoc multiple comparisons were adjusted using ${POST_HOC_LABELS[result.postHoc.method]} correction (family-wise alpha = ${result.postHoc.alpha}).`,
+          `Post-hoc multiple comparisons were adjusted using ${POST_HOC_LABELS[result.postHoc.method]} correction (${thresholdDesc}).`,
         );
       }
       break;
@@ -335,8 +509,12 @@ export function generateMethodsParagraph(
         result.method === 'nested_t' ? 'hierarchical nested t-test' : 'hierarchical nested one-way ANOVA';
       const nBioTotal = result.groupSummaries.reduce((a, g) => a + g.nBioReplicates, 0);
       const nTechTotal = result.groupSummaries.reduce((a, g) => a + g.nTechTotal, 0);
+      const statNotation =
+        result.method === 'nested_t' || result.fixedEffect.statisticName === 't'
+          ? `t(${fmtNum(result.fixedEffect.dfDen, 1)}) = ${fmtNum(result.fixedEffect.statistic, 3)}`
+          : `${result.fixedEffect.statisticName}(${fmtNum(result.fixedEffect.dfNum, 1)}, ${fmtNum(result.fixedEffect.dfDen, 1)}) = ${fmtNum(result.fixedEffect.statistic, 3)}`;
       sentences.push(
-        `To avoid pseudoreplication, nested observations (${nTechTotal} technical measurements across ${nBioTotal} biological replicates in ${result.groupSummaries.length} groups) were analyzed with a REML ${testLabel} (ICC = ${(result.icc * 100).toFixed(1)}%, ${result.fixedEffect.statisticName}(${fmtNum(result.fixedEffect.dfNum, 1)}, ${fmtNum(result.fixedEffect.dfDen, 1)}) = ${fmtNum(result.fixedEffect.statistic, 3)}, p ${fmtP(result.fixedEffect.pValue)}; alpha = ${result.alpha}).`,
+        `To avoid pseudoreplication, nested observations (${nTechTotal} technical measurements across ${nBioTotal} biological replicates in ${result.groupSummaries.length} groups) were analyzed with a REML ${testLabel} (ICC = ${(result.icc * 100).toFixed(1)}%, ${statNotation}, p ${fmtP(result.fixedEffect.pValue)}; alpha = ${result.alpha}).`,
       );
       if (result.postHoc) {
         sentences.push(
@@ -353,8 +531,9 @@ export function generateMethodsParagraph(
           : result.method === 'chi_square_trend'
             ? 'Cochran-Armitage chi-square test for trend'
             : "Pearson's chi-square test";
+      const ciPct = fmtCiPct(result.alpha);
       const orDesc = result.effectSizes?.oddsRatio
-        ? ` (OR = ${fmtNum(result.effectSizes.oddsRatio.estimate, 3)}, 95% CI [${fmtNum(result.effectSizes.oddsRatio.ciLower, 3)}, ${fmtNum(result.effectSizes.oddsRatio.ciUpper, 3)}] via ${result.effectSizes.oddsRatio.method === 'baptista_pike' ? 'Baptista-Pike exact conditional' : 'Woolf logit'} method)`
+        ? ` (OR = ${fmtNum(result.effectSizes.oddsRatio.estimate, 3)}, ${ciPct}% CI [${fmtNum(result.effectSizes.oddsRatio.ciLower, 3)}, ${fmtNum(result.effectSizes.oddsRatio.ciUpper, 3)}] via ${result.effectSizes.oddsRatio.method === 'baptista_pike' ? 'Baptista-Pike exact conditional' : 'Woolf logit'} method)`
         : '';
       sentences.push(
         `Categorical associations in the ${result.rows}×${result.cols} contingency table (N = ${result.totalN}) were tested using ${methodLabel} (p ${fmtP(result.pValue)}, alpha = ${result.alpha})${orDesc}.`,
@@ -369,6 +548,10 @@ export function generateMethodsParagraph(
           : result.comparisonTest === 'log_rank_trend'
             ? 'log-rank test for trend'
             : 'Mantel-Cox log-rank test';
+      const ciType = node.spec.kind === 'survival' ? (node.spec.ciType ?? 'log_log') : 'log_log';
+      const ciBandLabel =
+        ciType === 'asymptotic' ? 'linear asymptotic Greenwood' : 'asymmetric log-log';
+      const ciPct = fmtCiPct(result.alpha);
       const armDesc = result.curves
         .map((c) => `${c.armName} (n = ${c.nTotal}, ${c.nEvents} events)`)
         .join(' vs. ');
@@ -377,27 +560,29 @@ export function generateMethodsParagraph(
         compStr = ` Groups were compared via the ${testLabel} (chi² = ${fmtNum(result.comparison.chi2, 3)}, df = ${result.comparison.df}, p ${fmtP(result.comparison.pValue)}).`;
       }
       let hrStr = '';
-      if (result.hazardRatio) {
+      if (result.hazardRatio && Number.isFinite(result.hazardRatio.mantelHaenszel.hr)) {
         const mh = result.hazardRatio.mantelHaenszel;
-        hrStr = ` The Mantel-Haenszel hazard ratio was ${fmtNum(mh.hr, 3)} (95% CI ${fmtNum(mh.ciLower, 3)}–${fmtNum(mh.ciUpper, 3)}).`;
+        hrStr = ` The Mantel-Haenszel hazard ratio was ${fmtNum(mh.hr, 3)} (${ciPct}% CI ${fmtNum(mh.ciLower, 3)}–${fmtNum(mh.ciUpper, 3)}).`;
       }
       sentences.push(
-        `Time-to-event outcomes for ${armDesc} were estimated by the Kaplan-Meier product-limit method with Greenwood standard errors and asymmetric log-log 95% confidence bands.${compStr}${hrStr}`,
+        `Time-to-event outcomes for ${armDesc} were estimated by the Kaplan-Meier product-limit method with Greenwood standard errors and ${ciBandLabel} ${ciPct}% confidence bands.${compStr}${hrStr}`,
       );
       break;
     }
 
     case 'roc': {
       const seLabel = result.seMethod === 'delong' ? 'DeLong' : 'Hanley-McNeil';
+      const ciPct = fmtCiPct(result.alpha);
       const curveSummary = result.curves
         .map(
           (c) =>
-            `${c.name} (AUC = ${c.auc.toFixed(3)}, 95% CI ${c.ciLower.toFixed(3)}–${c.ciUpper.toFixed(3)}, n_control = ${c.nControl}, n_case = ${c.nCase})`,
+            `${c.name} (AUC = ${c.auc.toFixed(3)}, ${ciPct}% CI ${c.ciLower.toFixed(3)}–${c.ciUpper.toFixed(3)}, n_control = ${c.nControl}, n_case = ${c.nCase})`,
         )
         .join('; ');
       let cmp = '';
       if (result.comparison) {
-        cmp = ` Paired AUC comparison used the two-sided DeLong test (z = ${fmtNum(result.comparison.z, 3)}, p ${fmtP(result.comparison.pValue)}).`;
+        const pairedFlag = (result.comparison as { paired?: boolean }).paired === true;
+        cmp = ` ${pairedFlag ? 'Paired' : 'Unpaired'} AUC comparison used the two-sided DeLong test (z = ${fmtNum(result.comparison.z, 3)}, p ${fmtP(result.comparison.pValue)}).`;
       }
       sentences.push(
         `Diagnostic discrimination was quantified by receiver operating characteristic (ROC) analysis using ${seLabel} standard errors and Youden's J optimal threshold: ${curveSummary}.${cmp}`,
@@ -489,7 +674,12 @@ export function generateMethodsParagraph(
   }
 
   if (includePresentation && context.linkedPlots && context.linkedPlots.length > 0) {
-    const pres = describePlotPresentation(context.linkedPlots, context.plotTable ?? context.table);
+    const pres = describePlotPresentation(
+      context.linkedPlots,
+      context.plotTable ?? context.table,
+      node.spec,
+      result,
+    );
     if (pres) sentences.push(pres);
   }
 
@@ -526,13 +716,9 @@ export function generateWorkspaceMethodsSection(
       linkedPlots,
       options,
     });
-    if (table?.kind === 'xy') {
-      const transform = workspace.transforms.find((t) => t.enabled && t.id === node.sourceId);
-      if (transform?.steps.length) {
-        const step = transform.steps.length === 1 ? transform.steps[0] : undefined;
-        const kind = step?.kind === 'log10' || step?.kind === 'ln' ? step.kind + ' ' : '';
-        para += ` The analysis used the ${kind}transform “${transform.name}”.`;
-      }
+    const transformSentence = describeTransformChain(workspace, node.sourceId);
+    if (transformSentence) {
+      para += ` ${transformSentence}`;
     }
     perAnalysis[node.id] = para;
     paragraphs.push(para);

@@ -68,13 +68,18 @@ export function decodeXmlEntities(raw: string): string {
 }
 
 const FORBIDDEN_DTD_RE = /<!\s*(DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b/i;
+const CDATA_SECTION_RE = /<!\[CDATA\[[\s\S]*?\]\]>/g;
 
 /**
  * Verify that an XML string contains no forbidden DTD/ENTITY declarations
  * (XXE & Billion Laughs entity-expansion protection).
+ * Properly terminated `<![CDATA[...]]>` text payloads are stripped before checking
+ * so literal XML/HTML snippets inside CDATA are allowed while real declarations
+ * outside CDATA (or inside unterminated CDATA) remain strictly blocked.
  */
 export function assertXmlSafe(xml: string): void {
-  if (FORBIDDEN_DTD_RE.test(xml)) {
+  const withoutCdata = xml.includes('<![CDATA[') ? xml.replace(CDATA_SECTION_RE, ' ') : xml;
+  if (FORBIDDEN_DTD_RE.test(withoutCdata)) {
     throw new Error('XML security error: DOCTYPE and ENTITY declarations are forbidden (XXE protection)');
   }
 }

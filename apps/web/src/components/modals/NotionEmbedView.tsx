@@ -1,16 +1,14 @@
 import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import {
-  buildLayoutScene,
-  buildPlotScene,
   evaluateWorkspace,
   generateWorkspaceMethodsSection,
   renderSceneToSvg,
-  type AnalysisResult,
   type DataTable,
   type SceneDocument,
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core';
 import { decodeNotionEmbedPayload } from '@sigcurve/stat-data';
+import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../../store/plotScene';
 import { useStudio } from '../../store/workspaceStore';
 import { copyToClipboard, fmtNum, fmtP, Icon, SigCurveLogoMark } from '../UI';
 
@@ -150,19 +148,19 @@ export function NotionEmbedView() {
   })();
 
   const activeScene = useMemo(() => {
-    const wsWithSnap: SigCurveWorkspace = { ...activeWs, computedSnapshot: activeSnap };
     if (currentSection === 'layouts') {
       const layout = activeWs.layouts.find((l) => l.id === currentId) ?? activeWs.layouts[0];
-      if (layout) return buildLayoutScene(layout, wsWithSnap);
+      if (layout) {
+        return buildResolvedLayoutScene(layout, activeWs, activeSnap, activeTables, {
+          mode: 'export',
+        });
+      }
     }
     const plot = activeWs.plots.find((p) => p.id === currentId) ?? activeWs.plots[0];
     if (!plot) return null;
-    const tbl = activeTables[plot.sourceId] ?? activeWs.tables.find((t) => t.id === plot.sourceId);
-    if (!tbl) return null;
-    const linkedResults: AnalysisResult[] = plot.analysisIds
-      .map((id) => activeSnap.results[id])
-      .filter((r): r is NonNullable<typeof r> => Boolean(r));
-    return buildPlotScene(plot, tbl, linkedResults);
+    return buildResolvedPlotScene(plot, activeWs, activeSnap, activeTables, {
+      mode: 'export',
+    });
   }, [activeWs, activeSnap, activeTables, currentSection, currentId]);
 
   const svgMarkup = useMemo(

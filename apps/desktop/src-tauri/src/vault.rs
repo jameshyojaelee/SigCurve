@@ -64,6 +64,7 @@ pub enum VaultError {
 #[serde(rename_all = "camelCase")]
 pub struct VaultFileEntry {
     pub relative_path: String,
+    pub name: String,
     pub extension: String,
     pub size_bytes: u64,
     pub modified_unix_ms: u64,
@@ -399,6 +400,7 @@ impl WorkspaceVault {
                         .unwrap_or(0);
                     out.push(VaultFileEntry {
                         relative_path: rel,
+                        name: name_str.into_owned(),
                         extension: ext,
                         size_bytes: meta.len(),
                         modified_unix_ms,
@@ -646,5 +648,32 @@ mod tests {
             ]
         );
         assert_eq!(files.last().unwrap().extension, "sigcurve.json");
+        assert_eq!(files.last().unwrap().name, "ic50.sigcurve.json");
+    }
+
+    #[test]
+    fn vault_file_entry_serializes_exact_camel_case_ipc_schema() {
+        let dir = tempdir().unwrap();
+        let vault = WorkspaceVault::open(dir.path()).unwrap();
+        vault
+            .write_workspace("studies/ic50.sigcurve.json", &serde_json::json!({"ok": true}))
+            .unwrap();
+
+        let files = vault.list_data_files().unwrap();
+        assert_eq!(files.len(), 1);
+        let entry = &files[0];
+        assert_eq!(entry.relative_path, "studies/ic50.sigcurve.json");
+        assert_eq!(entry.name, "ic50.sigcurve.json");
+        assert_eq!(entry.extension, "sigcurve.json");
+        assert!(entry.size_bytes > 0);
+
+        let serialized = serde_json::to_value(entry).unwrap();
+        let obj = serialized.as_object().expect("must serialize as JSON object");
+        assert_eq!(obj.len(), 5, "VaultFileEntry must serialize exactly 5 keys");
+        assert_eq!(obj.get("relativePath").and_then(|v| v.as_str()), Some("studies/ic50.sigcurve.json"));
+        assert_eq!(obj.get("name").and_then(|v| v.as_str()), Some("ic50.sigcurve.json"));
+        assert_eq!(obj.get("extension").and_then(|v| v.as_str()), Some("sigcurve.json"));
+        assert!(obj.get("sizeBytes").and_then(|v| v.as_u64()).is_some());
+        assert!(obj.get("modifiedUnixMs").and_then(|v| v.as_u64()).is_some());
     }
 }

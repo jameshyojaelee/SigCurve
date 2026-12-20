@@ -23,7 +23,9 @@ import {
   createDefaultPlotSpec,
   getEffectiveCellValue,
   getEffectiveNumericValues,
+  getSummarySubcolumnLayout,
   isCellExcluded,
+  isSummarySubcolumnFormat,
   type AnalysisNode,
   type AnalysisResult,
   type AnalysisSpec,
@@ -264,17 +266,25 @@ function extractXYPoints(table: XYTable): {
   let totalObs = 0;
   let missingCount = 0;
 
+  const isSummary = isSummarySubcolumnFormat(table);
   for (let sIdx = 0; sIdx < table.series.length; sIdx++) {
     const s = table.series[sIdx]!;
-    const isSummary = table.subcolumnFormat !== 'replicates';
+    const layout = getSummarySubcolumnLayout(table.subcolumnFormat, s.subcolumns.length);
     for (let r = 0; r < table.xValues.length; r++) {
       const xv = getEffectiveCellValue(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
       if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
       uniqueXSet.add(xv);
       if (isSummary) {
         const yv = getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+        const nVal =
+          s.subcolumns.length > layout.nIndex
+            ? getEffectiveCellValue(table, { columnId: s.id, subcolumnIndex: layout.nIndex, rowIndex: r })
+            : null;
+        if (typeof nVal === 'number' && (!Number.isFinite(nVal) || nVal <= 0)) {
+          continue;
+        }
         if (typeof yv === 'number' && Number.isFinite(yv)) {
-          totalObs++;
+          totalObs += typeof nVal === 'number' && nVal > 0 ? nVal : 1;
           if (sIdx === 0) {
             primaryX.push(xv);
             primaryY.push(yv);
@@ -486,7 +496,7 @@ function buildFindingsAndHeadline(
       }
       if (r.comparison) {
         findings.push(
-          `Paired DeLong AUC comparison: ΔAUC = ${r.comparison.aucDiff.toFixed(3)}, z = ${r.comparison.z.toFixed(2)}, p ${fmtP(r.comparison.pValue)} (${r.comparison.stars}).`,
+          `Unpaired DeLong AUC comparison: ΔAUC = ${r.comparison.aucDiff.toFixed(3)}, z = ${r.comparison.z.toFixed(2)}, p ${fmtP(r.comparison.pValue)} (${r.comparison.stars}).`,
         );
       }
       break;
@@ -766,43 +776,97 @@ export function autoAnalyzeTable(
     // ------------------------------------------------------------------------
     case 'grouped': {
       const gt = table as GroupedTable;
+      const isSummary = isSummarySubcolumnFormat(gt);
       groupCount = gt.groups.length;
       const nRows = gt.rowLabels.length;
       const rmRow = Boolean(gt.repeatedMeasures?.rowFactor);
       const rmCol = Boolean(gt.repeatedMeasures?.columnFactor);
       matchedOrRepeated = rmRow || rmCol;
 
-      const flatGroups: Array<{ name: string; values: number[] }> = [];
-      for (const g of gt.groups) {
-        const vals: number[] = [];
-        let expectedPerGroup = 0;
-        for (let sub = 0; sub < g.subcolumns.length; sub++) {
+      if (isSummary) {
+        for (const g of gt.groups) {
+          const layout = getSummarySubcolumnLayout(gt.subcolumnFormat, g.subcolumns.length);
+          const cellNs: number[] = [];
           for (let r = 0; r < nRows; r++) {
-            expectedPerGroup++;
-            const v = getEffectiveCellValue(gt, { columnId: g.id, subcolumnIndex: sub, rowIndex: r });
-            if (typeof v === 'number' && Number.isFinite(v)) {
-              vals.push(v);
-              totalObservations++;
+            const meanVal = getEffectiveCellValue(gt, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
+            const rawN =
+              g.subcolumns.length > layout.nIndex
+                ? getEffectiveCellValue(gt, { columnId: g.id, subcolumnIndex: layout.nIndex, rowIndex: r })
+                : null;
+            if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) {
+              missingCount++;
+              hasMissingCells = true;
+              continue;
+            }
+            if (typeof meanVal === 'number' && Number.isFinite(meanVal)) {
+              const nCell = typeof rawN === 'number' && rawN > 0 ? rawN : 1;
+              cellNs.push(nCell);
+              totalObservations += nCell;
             } else {
               missingCount++;
               hasMissingCells = true;
             }
           }
+          replicateCounts.push(cellNs.length > 0 ? Math.min(...cellNs) : 0);
         }
-        replicateCounts.push(g.subcolumns.length);
-        flatGroups.push({ name: g.name, values: vals });
-        if (vals.length < expectedPerGroup) hasMissingCells = true;
+        // Raw observations are unavailable in pre-summarized tables; skip raw normality/ROUT screening
+        normalityPassed = null;
+        normalityDetails = [];
+        homoscedasticityPassed = null;
+        brownForsytheP = null;
+        routOutlierCount = 0;
+      } else {
+        const flatGroups: Array<{ name: string; values: number[] }> = [];
+        for (const g of gt.groups) {
+          const vals: number[] = [];
+          let expectedPerGroup = 0;
+          for (let sub = 0; sub < g.subcolumns.length; sub++) {
+            for (let r = 0; r < nRows; r++) {
+              expectedPerGroup++;
+              const v = getEffectiveCellValue(gt, { columnId: g.id, subcolumnIndex: sub, rowIndex: r });
+              if (typeof v === 'number' && Number.isFinite(v)) {
+                vals.push(v);
+                totalObservations++;
+              } else {
+                missingCount++;
+                hasMissingCells = true;
+              }
+            }
+          }
+          replicateCounts.push(g.subcolumns.length);
+          flatGroups.push({ name: g.name, values: vals });
+          if (vals.length < expectedPerGroup) hasMissingCells = true;
+        }
+
+        const diag = inspectContinuousGroups(flatGroups, alpha, routQPercent);
+        normalityPassed = diag.normalityPassed;
+        normalityDetails = diag.normalityDetails;
+        homoscedasticityPassed = diag.homoscedasticityPassed;
+        brownForsytheP = diag.brownForsytheP;
+        routOutlierCount = diag.routOutlierCount;
       }
 
-      const diag = inspectContinuousGroups(flatGroups, alpha, routQPercent);
-      normalityPassed = diag.normalityPassed;
-      normalityDetails = diag.normalityDetails;
-      homoscedasticityPassed = diag.homoscedasticityPassed;
-      brownForsytheP = diag.brownForsytheP;
-      routOutlierCount = diag.routOutlierCount;
-
       if (groupCount >= 2 && nRows >= 2) {
-        if (matchedOrRepeated && hasMissingCells) {
+        if (isSummary) {
+          chosenSpec = {
+            kind: 'two_way_anova',
+            method: 'ordinary_type3',
+            postHoc: { method: 'tukey', family: 'within_rows', alpha },
+            alpha,
+          };
+          analysisName = '2-Way Ordinary ANOVA from Summary Data (Type III SS + Tukey)';
+          rationale.push(
+            `Detected pre-summarized (${gt.subcolumnFormat}) 2-way factorial Grouped table (${nRows} row levels × ${groupCount} column groups).`,
+          );
+          rationale.push(
+            'Evaluated exact Type III 2-Way ANOVA directly from cell summary statistics (Mean, SD/SEM/CI, N) with Tukey simple-effect post-hoc comparisons.',
+          );
+          if (matchedOrRepeated) {
+            warnings.push(
+              `Table "${gt.name}" is tagged for repeated measures, but pre-summarized "${gt.subcolumnFormat}" tables lack raw subject profiles required for RM ANOVA / REML; evaluated as independent-groups 2-Way ANOVA from cell summaries.`,
+            );
+          }
+        } else if (matchedOrRepeated && hasMissingCells) {
           const design =
             rmRow && rmCol
               ? 'two_way_rm_both'
@@ -975,7 +1039,7 @@ export function autoAnalyzeTable(
         );
         rejectedAlternatives.push({
           method: 'Hanley-McNeil parametric SE approximation',
-          reason: 'DeLong U-statistic variance is exact, nonparametric, and enables paired AUC comparisons across biomarkers.',
+          reason: 'DeLong U-statistic variance is exact, nonparametric, and enables exact DeLong AUC comparisons across biomarkers.',
         });
         optimalPlotSpec = createDefaultPlotSpec({
           id: primaryPlotId,
@@ -1363,11 +1427,42 @@ export function autoAnalyzeTable(
     // ------------------------------------------------------------------------
     case 'xy': {
       const xy = table as XYTable;
+      const isSummaryXy = isSummarySubcolumnFormat(xy);
       groupCount = xy.series.length;
       const xyInfo = extractXYPoints(xy);
       totalObservations = xyInfo.totalObs;
       missingCount = xyInfo.missingCount;
-      replicateCounts = xy.series.map((s) => s.subcolumns.length);
+      replicateCounts = xy.series.map((s) => {
+        if (isSummaryXy) {
+          const layout = getSummarySubcolumnLayout(xy.subcolumnFormat, s.subcolumns.length);
+          const cellNs: number[] = [];
+          let validRows = 0;
+          for (let r = 0; r < xy.xValues.length; r++) {
+            const xv = getEffectiveCellValue(xy, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+            if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
+            const yv = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof yv !== 'number' || !Number.isFinite(yv)) continue;
+            const rawN =
+              s.subcolumns.length > layout.nIndex
+                ? getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: layout.nIndex, rowIndex: r })
+                : null;
+            if (typeof rawN === 'number' && (!Number.isFinite(rawN) || rawN <= 0)) continue;
+            validRows++;
+            if (typeof rawN === 'number' && rawN > 0) cellNs.push(rawN);
+          }
+          return cellNs.length > 0 ? Math.min(...cellNs) : validRows;
+        }
+        let validObs = 0;
+        for (let r = 0; r < xy.xValues.length; r++) {
+          const xv = getEffectiveCellValue(xy, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r });
+          if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
+          for (let sub = 0; sub < s.subcolumns.length; sub++) {
+            const yv = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: sub, rowIndex: r });
+            if (typeof yv === 'number' && Number.isFinite(yv)) validObs++;
+          }
+        }
+        return validObs;
+      });
 
       const x = xyInfo.primaryX;
       const y = xyInfo.primaryY;
@@ -1674,7 +1769,7 @@ export function autoAnalyzeTable(
       const nRows = Math.max(ct.rowLabels.length, ...ct.columns.map((c) => c.counts.length));
       const nCols = ct.columns.length;
       groupCount = nCols;
-      const mat: number[][] = [];
+      const rawMat: number[][] = [];
       let totalN = 0;
       for (let r = 0; r < nRows; r++) {
         const row: number[] = [];
@@ -1684,25 +1779,44 @@ export function autoAnalyzeTable(
           row.push(num);
           totalN += num;
         }
-        mat.push(row);
+        rawMat.push(row);
       }
+      const keptRows: number[] = [];
+      for (let r = 0; r < rawMat.length; r++) {
+        if (rawMat[r]!.some((v) => v > 0)) keptRows.push(r);
+      }
+      const keptCols: number[] = [];
+      for (let c = 0; c < nCols; c++) {
+        if (keptRows.some((r) => rawMat[r]![c]! > 0)) keptCols.push(c);
+      }
+      const mat =
+        keptRows.length > 0 && keptCols.length > 0
+          ? keptRows.map((r) => keptCols.map((c) => rawMat[r]![c]!))
+          : rawMat;
+      const effRows = mat.length;
+      const effCols = mat[0]?.length ?? 0;
+
       totalObservations = totalN;
-      replicateCounts = ct.columns.map((_, ci) => mat.reduce((acc, row) => acc + (row[ci] ?? 0), 0));
+      replicateCounts = Array.from({ length: effCols }, (_, ci) =>
+        mat.reduce((acc, row) => acc + (row[ci] ?? 0), 0),
+      );
 
       // Compute minimum expected cell count
       const rowSums = mat.map((r) => r.reduce((a, b) => a + b, 0));
-      const colSums = Array.from({ length: nCols }, (_, ci) => mat.reduce((a, r) => a + (r[ci] ?? 0), 0));
+      const colSums = Array.from({ length: effCols }, (_, ci) =>
+        mat.reduce((acc, r) => acc + (r[ci] ?? 0), 0),
+      );
       let minExpected = Infinity;
       let cellsBelow5 = 0;
-      for (let r = 0; r < nRows; r++) {
-        for (let c = 0; c < nCols; c++) {
+      for (let r = 0; r < effRows; r++) {
+        for (let c = 0; c < effCols; c++) {
           const exp = totalN > 0 ? (rowSums[r]! * colSums[c]!) / totalN : 0;
           if (exp < minExpected) minExpected = exp;
           if (exp < 5) cellsBelow5++;
         }
       }
 
-      if (nRows === 2 && nCols === 2 && (totalN <= 1000 || minExpected < 5)) {
+      if (effRows === 2 && effCols === 2 && (totalN <= 1000 || minExpected < 5)) {
         chosenSpec = {
           kind: 'contingency',
           method: 'fisher_exact',
@@ -1730,11 +1844,11 @@ export function autoAnalyzeTable(
         };
         analysisName = "Pearson's Chi-Square Test";
         rationale.push(
-          `Detected ${nRows}×${nCols} contingency table (N = ${totalN}); selected Pearson's chi-square test of independence.`,
+          `Detected ${effRows}×${effCols} contingency table (N = ${totalN}); selected Pearson's chi-square test of independence.`,
         );
-        if (cellsBelow5 > 0.2 * nRows * nCols) {
+        if (cellsBelow5 > 0.2 * effRows * effCols) {
           warnings.push(
-            `${cellsBelow5}/${nRows * nCols} contingency cells have expected count < 5; asymptotic chi-square p-value should be interpreted cautiously.`,
+            `${cellsBelow5}/${effRows * effCols} contingency cells have expected count < 5; asymptotic chi-square p-value should be interpreted cautiously.`,
           );
         }
         rejectedAlternatives.push({
@@ -1817,7 +1931,21 @@ export function autoAnalyzeTable(
         return { id: c.id, name: c.name, values: vals };
       });
       replicateCounts = numGroups.map((g) => g.values.length);
-      const minRows = replicateCounts.length > 0 ? Math.min(...replicateCounts) : 0;
+      const maxRowLen = Math.max(0, ...numCols.map((c) => c.values.length));
+      let completeRows = 0;
+      if (numCols.length > 0) {
+        for (let r = 0; r < maxRowLen; r++) {
+          let allFinite = true;
+          for (const c of numCols) {
+            const v = getEffectiveCellValue(mv, { columnId: c.id, subcolumnIndex: 0, rowIndex: r });
+            if (typeof v !== 'number' || !Number.isFinite(v)) {
+              allFinite = false;
+              break;
+            }
+          }
+          if (allFinite) completeRows++;
+        }
+      }
 
       const diag = inspectContinuousGroups(numGroups, alpha, routQPercent);
       normalityPassed = diag.normalityPassed;
@@ -1827,7 +1955,7 @@ export function autoAnalyzeTable(
       const corrMethod: 'pearson' | 'spearman' =
         normalityPassed === false || options.preferNonparametric ? 'spearman' : 'pearson';
 
-      if (numCols.length >= 3 && minRows >= 3 && intent !== 'correlation') {
+      if (numCols.length >= 3 && completeRows >= 3 && intent !== 'correlation') {
         chosenSpec = {
           kind: 'pca',
           columnIds: numCols.map((c) => c.id),
@@ -1836,7 +1964,7 @@ export function autoAnalyzeTable(
         };
         analysisName = 'Principal Component Analysis (Standardized SVD)';
         rationale.push(
-          `Detected multivariate matrix (${minRows} samples × ${numCols.length} numeric features${catCols[0] ? `, grouped by "${catCols[0].name}"` : ''}).`,
+          `Detected multivariate matrix (${completeRows} complete samples × ${numCols.length} numeric features${catCols[0] ? `, grouped by "${catCols[0].name}"` : ''}).`,
         );
         rationale.push(
           `Selected z-standardized PCA plus companion ${corrMethod === 'pearson' ? 'Pearson' : 'Spearman'} correlation matrix with Benjamini-Hochberg FDR multiplicity adjustment.`,

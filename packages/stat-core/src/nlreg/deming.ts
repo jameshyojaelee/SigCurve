@@ -666,6 +666,33 @@ export function passingBablokRegression(
     return mirrorNegativePassingBablok(runPassingBablokPositiveCore(negPairs, confidenceLevel).result);
   }
 
+  // For posCor === 'auto', select positive vs negative correlation mode symmetrically via the
+  // sign of Kendall's concordant-minus-discordant pair count (strictly invariant to X <-> Y
+  // swap, strictly anti-symmetric under y -> -y, and invariant to permutation/positive scaling).
+  if (posCor === 'auto') {
+    let concordant = 0;
+    let discordant = 0;
+    for (let i = 0; i < n; i++) {
+      const xi = pairs[i]!.x;
+      const yi = pairs[i]!.y;
+      for (let j = i + 1; j < n; j++) {
+        const dx = pairs[j]!.x - xi;
+        const dy = pairs[j]!.y - yi;
+        if ((dx > 0 && dy > 0) || (dx < 0 && dy < 0)) {
+          concordant++;
+        } else if ((dx > 0 && dy < 0) || (dx < 0 && dy > 0)) {
+          discordant++;
+        }
+      }
+    }
+    if (discordant > concordant) {
+      const negPairs = pairs.map((p) => ({ x: p.x, y: -p.y }));
+      return mirrorNegativePassingBablok(
+        runPassingBablokPositiveCore(negPairs, confidenceLevel).result,
+      );
+    }
+  }
+
   const posRun = runPassingBablokPositiveCore(pairs, confidenceLevel);
   if (posRun.medianOverflow && posCor === 'auto') {
     const negPairs = pairs.map((p) => ({ x: p.x, y: -p.y }));

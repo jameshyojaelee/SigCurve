@@ -297,9 +297,21 @@ export function dagostinoPearson(
       (2 / sqrtBeta1 + Math.sqrt(1 + 4 / (sqrtBeta1 * sqrtBeta1)));
   const term1 = 1 - 2 / (9 * A);
   const denomK = 1 + xK * Math.sqrt(2 / (A - 4));
-  const inner = (1 - 2 / A) / denomK;
-  const cbrtInner = Math.cbrt(inner);
-  const zKurt = (term1 - cbrtInner) / Math.sqrt(2 / (9 * A));
+  const cKurt = Math.cbrt(1 - 2 / A);
+  const scaleK = Math.sqrt(2 / (9 * A));
+  // Guard Anscombe-Glynn's reciprocal chi-square pole at denomK -> 0+ (extreme platykurtic
+  // distributions with b2 < 5/3 at large n) via C^1 smooth linear tangent continuation below
+  // d0 = 0.05 so zKurt stays strictly negative, finite, and monotonically increasing in b2.
+  const d0 = 0.05;
+  let zKurt: number;
+  if (denomK >= d0) {
+    zKurt = (term1 - cKurt / Math.cbrt(denomK)) / scaleK;
+  } else {
+    const invCbrt0 = 1 / Math.cbrt(d0);
+    const z0 = (term1 - cKurt * invCbrt0) / scaleK;
+    const slope0 = (cKurt * invCbrt0) / (3 * d0 * scaleK);
+    zKurt = z0 + slope0 * (denomK - d0);
+  }
 
   const k2 = zSkew * zSkew + zKurt * zKurt;
   const pValue = chi2Sf(k2, 2);

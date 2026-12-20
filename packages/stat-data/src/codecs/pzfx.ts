@@ -61,21 +61,136 @@ function slugId(prefix: string, raw: string, fallbackIdx: number): string {
 
 function mapPzfxSubcolumnFormat(yFormat?: string): SubcolumnFormat {
   const f = (yFormat ?? '').toLowerCase().trim();
-  if (f === 'sdn' || f === 'sd' || f === 'mean_sd_n') return 'mean_sd_n';
+  if (f === 'sdn' || f === 'sd' || f === 'mean_sd_n' || f === 'cv' || f === 'cvn' || f === 'mean_cv_n') {
+    return 'mean_sd_n';
+  }
   if (f === 'sen' || f === 'se' || f === 'semn' || f === 'sem' || f === 'mean_sem_n') {
     return 'mean_sem_n';
   }
   if (
     f === 'upperlower' ||
     f === 'upper-lower-limits' ||
+    f === 'high-low' ||
+    f === 'highlow' ||
     f === 'low-high' ||
     f === 'lowhigh' ||
+    f === 'plus-minus' ||
+    f === 'plusminus' ||
+    f === 'plus_minus' ||
     f === 'ci' ||
     f === 'mean_ci_n'
   ) {
     return 'mean_ci_n';
   }
   return 'replicates';
+}
+
+function toPzfxXFormat(format: XYTable['xFormat']): string {
+  switch (format) {
+    case 'mean_sd':
+      return 'SD';
+    case 'mean_sem':
+      return 'SE';
+    case 'mean_ci':
+      return 'low-high';
+    default:
+      return 'numbers';
+  }
+}
+
+function padCellValues(vals: CellValue[] | undefined, len: number): CellValue[] {
+  const out = new Array<CellValue>(len).fill(null);
+  if (!vals) return out;
+  for (let i = 0; i < Math.min(vals.length, len); i++) {
+    out[i] = vals[i] ?? null;
+  }
+  return out;
+}
+
+function normalizePzfxSummarySubcolumns(
+  yFormatAttr: string | undefined,
+  subs: ParsedSubcolumn[],
+  colId: string,
+  addExclusion: (columnId: string, subcolumnIndex: number, rowIndex: number) => void,
+): CellValue[][] {
+  if (subs.length === 0) return [[]];
+  const f = (yFormatAttr ?? '').toLowerCase().trim();
+
+  // CV / CVN store %CV in subcolumn 1 -> convert to SD = |Mean| * (%CV / 100)
+  if (f === 'cv' || f === 'cvn' || f === 'mean_cv_n') {
+    const rowLen = Math.max(...subs.map((s) => s.values.length), 0);
+    const means = padCellValues(subs[0]?.values, rowLen);
+    const cvs = padCellValues(subs[1]?.values, rowLen);
+    const sds: CellValue[] = means.map((m, r) => {
+      const cv = cvs[r];
+      if (m === null || cv === null || !Number.isFinite(m) || !Number.isFinite(cv)) return null;
+      return Math.abs(m) * (Math.abs(cv) / 100);
+    });
+    for (let sci = 0; sci < subs.length; sci++) {
+      for (const r of subs[sci].excludedRows) addExclusion(colId, sci, r);
+    }
+    const out: CellValue[][] = [means, sds];
+    for (let sci = 2; sci < subs.length; sci++) {
+      out.push(padCellValues(subs[sci].values, rowLen));
+    }
+    return out;
+  }
+
+  // upper-lower-limits / high-low: input [mean, upper, lower] -> canonical 4-subcol [mean, ci_lower, ci_upper, nulls]
+  if (f === 'upper-lower-limits' || f === 'upperlower' || f === 'high-low' || f === 'highlow') {
+    const rowLen = Math.max(...subs.map((s) => s.values.length), 0);
+    const means = padCellValues(subs[0]?.values, rowLen);
+    const uppers = padCellValues(subs[1]?.values, rowLen);
+    const lowers = padCellValues(subs[2]?.values, rowLen);
+    const nulls = new Array<CellValue>(rowLen).fill(null);
+    for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
+    for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 2, r);
+    for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 1, r);
+    return [means, lowers, uppers, nulls];
+  }
+
+  // low-high: input [mean, lower, upper] -> canonical 4-subcol [mean, ci_lower, ci_upper, nulls]
+  if (f === 'low-high' || f === 'lowhigh') {
+    const rowLen = Math.max(...subs.map((s) => s.values.length), 0);
+    const means = padCellValues(subs[0]?.values, rowLen);
+    const lowers = padCellValues(subs[1]?.values, rowLen);
+    const uppers = padCellValues(subs[2]?.values, rowLen);
+    const nulls = new Array<CellValue>(rowLen).fill(null);
+    for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
+    for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 1, r);
+    for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 2, r);
+    return [means, lowers, uppers, nulls];
+  }
+
+  // plus-minus: input [mean, +err, -err] -> canonical 4-subcol [mean, mean - |errMinus|, mean + |errPlus|, nulls]
+  if (f === 'plus-minus' || f === 'plusminus' || f === 'plus_minus') {
+    const rowLen = Math.max(...subs.map((s) => s.values.length), 0);
+    const means = padCellValues(subs[0]?.values, rowLen);
+    const errPlus = padCellValues(subs[1]?.values, rowLen);
+    const errMinus = padCellValues(subs[2]?.values, rowLen);
+    const lowers: CellValue[] = means.map((m, r) => {
+      const em = errMinus[r];
+      return m !== null && em !== null && Number.isFinite(m) && Number.isFinite(em)
+        ? m - Math.abs(em)
+        : null;
+    });
+    const uppers: CellValue[] = means.map((m, r) => {
+      const ep = errPlus[r];
+      return m !== null && ep !== null && Number.isFinite(m) && Number.isFinite(ep)
+        ? m + Math.abs(ep)
+        : null;
+    });
+    const nulls = new Array<CellValue>(rowLen).fill(null);
+    for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
+    for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 2, r);
+    for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 1, r);
+    return [means, lowers, uppers, nulls];
+  }
+
+  return subs.map((sc, sci) => {
+    for (const r of sc.excludedRows) addExclusion(colId, sci, r);
+    return sc.values;
+  });
 }
 
 function toPzfxYFormat(format: SubcolumnFormat): string {
@@ -227,19 +342,102 @@ function parseTableElement(
       const xSubs = xColEl ? findChildren(xColEl, 'Subcolumn').map(parseSubcolumnElement) : [];
       const xValues: CellValue[] = xSubs[0]?.values ?? [];
       for (const r of xSubs[0]?.excludedRows ?? []) addExclusion('__x__', 0, r);
-      const xError = xSubs[1]?.values;
-      const xErrorUpper = xSubs[2]?.values;
+
+      let xFormat: XYTable['xFormat'] = 'numbers';
+      let xError: CellValue[] | undefined = xSubs[1]?.values;
+      let xErrorUpper: CellValue[] | undefined = xSubs[2]?.values;
+
+      if (xFormatAttr === 'sd' || xFormatAttr === 'sdn' || xFormatAttr === 'mean_sd') {
+        xFormat = 'mean_sd';
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+      } else if (
+        xFormatAttr === 'se' ||
+        xFormatAttr === 'sen' ||
+        xFormatAttr === 'sem' ||
+        xFormatAttr === 'semn' ||
+        xFormatAttr === 'mean_sem'
+      ) {
+        xFormat = 'mean_sem';
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+      } else if (xFormatAttr === 'error') {
+        xFormat = xSubs.length >= 3 ? 'mean_ci' : 'mean_sd';
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+      } else if (
+        xFormatAttr === 'low-high' ||
+        xFormatAttr === 'lowhigh' ||
+        xFormatAttr === 'mean_ci'
+      ) {
+        xFormat = 'mean_ci';
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+      } else if (
+        xFormatAttr === 'upper-lower-limits' ||
+        xFormatAttr === 'upperlower' ||
+        xFormatAttr === 'high-low' ||
+        xFormatAttr === 'highlow'
+      ) {
+        xFormat = 'mean_ci';
+        const rowLen = Math.max(
+          xValues.length,
+          xSubs[1]?.values.length ?? 0,
+          xSubs[2]?.values.length ?? 0,
+        );
+        xError = xSubs[2] ? padCellValues(xSubs[2].values, rowLen) : undefined;
+        xErrorUpper = xSubs[1] ? padCellValues(xSubs[1].values, rowLen) : undefined;
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+        for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+      } else if (
+        xFormatAttr === 'plus-minus' ||
+        xFormatAttr === 'plusminus' ||
+        xFormatAttr === 'plus_minus'
+      ) {
+        xFormat = 'mean_ci';
+        const rowLen = Math.max(
+          xValues.length,
+          xSubs[1]?.values.length ?? 0,
+          xSubs[2]?.values.length ?? 0,
+        );
+        const xs = padCellValues(xValues, rowLen);
+        const errPlus = padCellValues(xSubs[1]?.values, rowLen);
+        const errMinus = padCellValues(xSubs[2]?.values, rowLen);
+        xError = xs.map((x, r) => {
+          const em = errMinus[r];
+          return x !== null && em !== null && Number.isFinite(x) && Number.isFinite(em)
+            ? x - Math.abs(em)
+            : null;
+        });
+        xErrorUpper = xs.map((x, r) => {
+          const ep = errPlus[r];
+          return x !== null && ep !== null && Number.isFinite(x) && Number.isFinite(ep)
+            ? x + Math.abs(ep)
+            : null;
+        });
+        for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+        for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+      } else {
+        if (
+          xFormatAttr === 'date' ||
+          xFormatAttr === 'time' ||
+          xFormatAttr === 'elapsed-time' ||
+          xFormatAttr === 'datetime'
+        ) {
+          warnings.push(
+            `XY table "${title}" uses XFormat="${tableEl.attrs.XFormat}" (date/time X values are not natively numeric and may parse as null).`,
+          );
+        }
+        for (let xsci = 1; xsci < xSubs.length; xsci++) {
+          for (const r of xSubs[xsci].excludedRows) addExclusion('__x__', xsci, r);
+        }
+      }
 
       let maxSub = 1;
       const series = yColEls.map((yc, yi) => {
         const yTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Series ${yi + 1}`;
         const sid = slugId('ser', yTitle, yi);
         const subs = findChildren(yc, 'Subcolumn').map(parseSubcolumnElement);
-        if (subs.length > maxSub) maxSub = subs.length;
-        const subcolumns = subs.map((sc, sci) => {
-          for (const r of sc.excludedRows) addExclusion(sid, sci, r);
-          return sc.values;
-        });
+        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, sid, addExclusion);
+        if (subcolumns.length > maxSub) maxSub = subcolumns.length;
         return {
           id: sid,
           name: yTitle,
@@ -252,10 +450,7 @@ function parseTableElement(
         name: title,
         kind: 'xy',
         xTitle: xTitle || undefined,
-        xFormat:
-          xFormatAttr === 'error'
-            ? 'mean_sd'
-            : 'numbers',
+        xFormat,
         xValues,
         ...(xError ? { xError } : {}),
         ...(xErrorUpper ? { xErrorUpper } : {}),
@@ -276,12 +471,11 @@ function parseTableElement(
         const gTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Group ${yi + 1}`;
         const gid = slugId('grp', gTitle, yi);
         const subs = findChildren(yc, 'Subcolumn').map(parseSubcolumnElement);
-        if (subs.length > maxSub) maxSub = subs.length;
-        const subcolumns = subs.map((sc, sci) => {
-          if (sc.values.length > maxRows) maxRows = sc.values.length;
-          for (const r of sc.excludedRows) addExclusion(gid, sci, r);
-          return sc.values;
-        });
+        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, gid, addExclusion);
+        if (subcolumns.length > maxSub) maxSub = subcolumns.length;
+        for (const sc of subcolumns) {
+          if (sc.length > maxRows) maxRows = sc.length;
+        }
         return {
           id: gid,
           name: gTitle,
@@ -428,19 +622,32 @@ function parseTableElement(
     }
 
     case 'multiple_variables': {
+      const LEADING_ZERO_ID_RE = /^0\d+$/;
       const columns = yColEls.map((yc, yi) => {
         const cTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Var ${yi + 1}`;
         const cid = slugId('var', cTitle, yi);
         const sub = findChild(yc, 'Subcolumn');
         const parsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
-        const nonEmptyCount = parsed.rawTexts.filter((t) => t !== '').length;
-        const numCount = parsed.values.filter((v) => v !== null).length;
-        const isNumeric = nonEmptyCount === 0 || numCount >= nonEmptyCount * 0.6;
+        const nonEmptyTexts = parsed.rawTexts.filter((t) => t !== '');
+        const hasLeadingZeroId = nonEmptyTexts.some((t) => LEADING_ZERO_ID_RE.test(t));
+        const numCount = parsed.values.filter(
+          (v, idx) => v !== null && !LEADING_ZERO_ID_RE.test(parsed.rawTexts[idx] ?? ''),
+        ).length;
+        const isNumeric =
+          !hasLeadingZeroId &&
+          (nonEmptyTexts.length === 0 || numCount >= nonEmptyTexts.length * 0.6);
+        const allLeadingZeroIds =
+          hasLeadingZeroId && nonEmptyTexts.every((t) => LEADING_ZERO_ID_RE.test(t));
+        const colKind: MultipleVariablesTable['columns'][number]['kind'] = isNumeric
+          ? 'numeric'
+          : allLeadingZeroIds
+            ? 'id'
+            : 'categorical';
         for (const r of parsed.excludedRows) addExclusion(cid, 0, r);
         return {
           id: cid,
           name: cTitle,
-          kind: (isNumeric ? 'numeric' : 'categorical') as 'numeric' | 'categorical',
+          kind: colKind,
           values: isNumeric
             ? parsed.values
             : parsed.rawTexts.map((t) => (t === '' ? null : t)),
@@ -578,6 +785,53 @@ function serializeDataCell(val: number | string | null | undefined, excluded: bo
   return `        <d${exAttr}>${escapeXml(val)}</d>`;
 }
 
+function buildPzfxMeanCiSubcolumns(
+  table: DataTable,
+  colId: string,
+  subcolumns: CellValue[][],
+  rowCount: number,
+): Array<Array<{ val: CellValue; ex: boolean }>> {
+  const is4Sub = subcolumns.length >= 4;
+  const outMean: Array<{ val: CellValue; ex: boolean }> = [];
+  const outUpper: Array<{ val: CellValue; ex: boolean }> = [];
+  const outLower: Array<{ val: CellValue; ex: boolean }> = [];
+
+  for (let r = 0; r < rowCount; r++) {
+    const mean = subcolumns[0]?.[r] ?? null;
+    const meanEx = isCellExcluded(table, { columnId: colId, subcolumnIndex: 0, rowIndex: r });
+    outMean.push({ val: mean, ex: meanEx });
+
+    if (is4Sub) {
+      // 4-subcol canonical [mean, ci_lower, ci_upper, n] -> Prism upper-lower-limits [mean, ci_upper, ci_lower]
+      const ciLower = subcolumns[1]?.[r] ?? null;
+      const ciUpper = subcolumns[2]?.[r] ?? null;
+      outUpper.push({
+        val: ciUpper,
+        ex: isCellExcluded(table, { columnId: colId, subcolumnIndex: 2, rowIndex: r }),
+      });
+      outLower.push({
+        val: ciLower,
+        ex: isCellExcluded(table, { columnId: colId, subcolumnIndex: 1, rowIndex: r }),
+      });
+    } else {
+      // 3-subcol canonical [mean, halfwidth, n] -> Prism upper-lower-limits [mean, mean + hw, mean - hw]
+      const hw = subcolumns[1]?.[r] ?? null;
+      const hwEx = isCellExcluded(table, { columnId: colId, subcolumnIndex: 1, rowIndex: r });
+      const upper =
+        mean !== null && hw !== null && Number.isFinite(mean) && Number.isFinite(hw)
+          ? mean + Math.abs(hw)
+          : null;
+      const lower =
+        mean !== null && hw !== null && Number.isFinite(mean) && Number.isFinite(hw)
+          ? mean - Math.abs(hw)
+          : null;
+      outUpper.push({ val: upper, ex: hwEx });
+      outLower.push({ val: lower, ex: hwEx });
+    }
+  }
+  return [outMean, outUpper, outLower];
+}
+
 function serializeTableToPzfx(table: DataTable, index: number): string {
   const idAttr = escapeXml(table.id || `Table${index}`);
   const titleXml = `    <Title>${escapeXml(table.name)}</Title>`;
@@ -596,8 +850,11 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
   switch (table.kind) {
     case 'xy': {
       const yFmt = toPzfxYFormat(table.subcolumnFormat);
-      const xFmt = table.xFormat === 'numbers' ? 'numbers' : 'error';
-      const subCount = Math.max(1, table.subcolumnCount, ...table.series.map((s) => s.subcolumns.length));
+      const xFmt = toPzfxXFormat(table.xFormat);
+      const isMeanCi = table.subcolumnFormat === 'mean_ci_n';
+      const subCount = isMeanCi
+        ? 3
+        : Math.max(1, table.subcolumnCount, ...table.series.map((s) => s.subcolumns.length));
       const parts: string[] = [
         `  <Table ID="${idAttr}" XFormat="${xFmt}" YFormat="${yFmt}" Replicates="${subCount}" TableType="XY" EVFormat="AsteriskAfterNumber">`,
         titleXml,
@@ -630,22 +887,42 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       parts.push('    </XColumn>');
 
       for (const s of table.series) {
-        const scLen = Math.max(1, s.subcolumns.length);
-        parts.push(
-          `    <YColumn Width="90" Decimals="4" Subcolumns="${scLen}">`,
-          `      <Title>${escapeXml(s.name)}</Title>`,
-        );
-        for (let sci = 0; sci < scLen; sci++) {
-          const vals = s.subcolumns[sci] ?? [];
-          parts.push('      <Subcolumn>');
-          for (let r = 0; r < vals.length; r++) {
-            parts.push(
-              serializeDataCell(vals[r], isCellExcluded(table, { columnId: s.id, subcolumnIndex: sci, rowIndex: r })),
-            );
+        if (isMeanCi) {
+          const rowCount = Math.max(
+            table.xValues.length,
+            ...s.subcolumns.map((sc) => sc.length),
+          );
+          const ciSubs = buildPzfxMeanCiSubcolumns(table, s.id, s.subcolumns, rowCount);
+          parts.push(
+            `    <YColumn Width="90" Decimals="4" Subcolumns="3">`,
+            `      <Title>${escapeXml(s.name)}</Title>`,
+          );
+          for (const sub of ciSubs) {
+            parts.push('      <Subcolumn>');
+            for (const cell of sub) {
+              parts.push(serializeDataCell(cell.val, cell.ex));
+            }
+            parts.push('      </Subcolumn>');
           }
-          parts.push('      </Subcolumn>');
+          parts.push('    </YColumn>');
+        } else {
+          const scLen = Math.max(1, s.subcolumns.length);
+          parts.push(
+            `    <YColumn Width="90" Decimals="4" Subcolumns="${scLen}">`,
+            `      <Title>${escapeXml(s.name)}</Title>`,
+          );
+          for (let sci = 0; sci < scLen; sci++) {
+            const vals = s.subcolumns[sci] ?? [];
+            parts.push('      <Subcolumn>');
+            for (let r = 0; r < vals.length; r++) {
+              parts.push(
+                serializeDataCell(vals[r], isCellExcluded(table, { columnId: s.id, subcolumnIndex: sci, rowIndex: r })),
+              );
+            }
+            parts.push('      </Subcolumn>');
+          }
+          parts.push('    </YColumn>');
         }
-        parts.push('    </YColumn>');
       }
       parts.push('  </Table>');
       return parts.join('\n');
@@ -676,7 +953,10 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
 
     case 'grouped': {
       const yFmt = toPzfxYFormat(table.subcolumnFormat);
-      const subCount = Math.max(1, table.subcolumnCount, ...table.groups.map((g) => g.subcolumns.length));
+      const isMeanCi = table.subcolumnFormat === 'mean_ci_n';
+      const subCount = isMeanCi
+        ? 3
+        : Math.max(1, table.subcolumnCount, ...table.groups.map((g) => g.subcolumns.length));
       const parts: string[] = [
         `  <Table ID="${idAttr}" XFormat="none" YFormat="${yFmt}" Replicates="${subCount}" TableType="TwoWay" EVFormat="AsteriskAfterNumber">`,
         titleXml,
@@ -692,21 +972,37 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       const rt = rowTitlesXml(effectiveRowLabels);
       if (rt) parts.push(rt);
       for (const grp of table.groups) {
-        parts.push(
-          `    <YColumn Width="90" Decimals="4" Subcolumns="${subCount}">`,
-          `      <Title>${escapeXml(grp.name)}</Title>`,
-        );
-        for (let sci = 0; sci < subCount; sci++) {
-          const sc = grp.subcolumns[sci] ?? [];
-          parts.push('      <Subcolumn>');
-          for (let r = 0; r < maxRows; r++) {
-            parts.push(
-              serializeDataCell(sc[r] ?? null, isCellExcluded(table, { columnId: grp.id, subcolumnIndex: sci, rowIndex: r })),
-            );
+        if (isMeanCi) {
+          const ciSubs = buildPzfxMeanCiSubcolumns(table, grp.id, grp.subcolumns, maxRows);
+          parts.push(
+            `    <YColumn Width="90" Decimals="4" Subcolumns="3">`,
+            `      <Title>${escapeXml(grp.name)}</Title>`,
+          );
+          for (const sub of ciSubs) {
+            parts.push('      <Subcolumn>');
+            for (const cell of sub) {
+              parts.push(serializeDataCell(cell.val, cell.ex));
+            }
+            parts.push('      </Subcolumn>');
           }
-          parts.push('      </Subcolumn>');
+          parts.push('    </YColumn>');
+        } else {
+          parts.push(
+            `    <YColumn Width="90" Decimals="4" Subcolumns="${subCount}">`,
+            `      <Title>${escapeXml(grp.name)}</Title>`,
+          );
+          for (let sci = 0; sci < subCount; sci++) {
+            const sc = grp.subcolumns[sci] ?? [];
+            parts.push('      <Subcolumn>');
+            for (let r = 0; r < maxRows; r++) {
+              parts.push(
+                serializeDataCell(sc[r] ?? null, isCellExcluded(table, { columnId: grp.id, subcolumnIndex: sci, rowIndex: r })),
+              );
+            }
+            parts.push('      </Subcolumn>');
+          }
+          parts.push('    </YColumn>');
         }
-        parts.push('    </YColumn>');
       }
       parts.push('  </Table>');
       return parts.join('\n');
@@ -727,7 +1023,7 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
           const rep = grp.replicates[ri];
           parts.push(
             '      <Subcolumn>',
-            `        <Title>${escapeXml(rep.batchId ?? rep.name)}</Title>`,
+            `        <Title>${escapeXml(rep.name)}</Title>`,
           );
           for (let r = 0; r < rep.values.length; r++) {
             const ex =
@@ -823,9 +1119,14 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         '    <YColumn Width="90" Decimals="4" Subcolumns="1">',
         `      <Title>${escapeXml(table.valueTitle ?? 'Value')}</Title>`,
         '      <Subcolumn>',
-        ...table.slices.map((sl) =>
-          serializeDataCell(sl.value, isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: 0 })),
-        ),
+        ...table.slices.map((sl, r) => {
+          const ex =
+            isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: 0 }) ||
+            isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: r }) ||
+            isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r }) ||
+            isCellExcluded(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: r });
+          return serializeDataCell(sl.value, ex);
+        }),
         '      </Subcolumn>',
         '    </YColumn>',
         '  </Table>',

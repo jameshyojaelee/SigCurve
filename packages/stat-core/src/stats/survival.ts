@@ -88,6 +88,12 @@ function cleanSurvivalPairs(
   };
 }
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
 /**
  * Exact Kaplan-Meier estimator with Greenwood SE, asymmetric log-log confidence bands,
  * and Brookmeyer-Crowley median survival & 95% CI.
@@ -100,6 +106,7 @@ export function kaplanMeier(
   const armId = options.armId ?? 'arm-1';
   const armName = options.armName ?? armId;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const ciType = options.ciType ?? 'log_log';
   const zCrit = normalQuantile(1 - alpha / 2);
 
@@ -277,7 +284,7 @@ export function buildNumberAtRiskTable(
       const niceMult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
       const step = niceMult * mag;
       times = [];
-      for (let v = 0; v <= maxT + 1e-9; v += step) {
+      for (let v = 0; v <= maxT * (1 + 1e-9); v += step) {
         times.push(Number(v.toPrecision(10)));
       }
     }
@@ -311,6 +318,7 @@ export function compareSurvivalCurves(
 ): SurvivalComparisonResult {
   const test = options.test ?? 'log_rank';
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const K = arms.length;
 
   if (K < 2) {
@@ -429,13 +437,23 @@ export function compareSurvivalCurves(
     if (maxS - minS <= 0) {
       chi2 = 0;
     } else {
-      const num = vecDot(scores, U);
+      // Mean-center scores (anchored at scores[0] first for high-offset stability)
+      // so log-rank trend is strictly shift-invariant under scores -> scores + c.
+      const s0 = scores[0]!;
+      let deltaSum = 0;
+      for (let a = 0; a < K; a++) deltaSum += scores[a]! - s0;
+      const meanDelta = deltaSum / K;
+      const centered = new Float64Array(K);
+      for (let a = 0; a < K; a++) centered[a] = (scores[a]! - s0) - meanDelta;
+
+      const num = vecDot(centered, U);
       let den = 0;
       let traceScale = 0;
       for (let a = 0; a < K; a++) {
-        traceScale += scores[a]! * scores[a]! * Math.abs(V[a]![a]!);
+        const ca = centered[a]!;
+        traceScale += ca * ca * Math.abs(V[a]![a]!);
         for (let b = 0; b < K; b++) {
-          den += scores[a]! * V[a]![b]! * scores[b]!;
+          den += ca * V[a]![b]! * centered[b]!;
         }
       }
       const eps = Math.max(1e-15, 1e-12 * traceScale);
@@ -486,6 +504,7 @@ export function survivalHazardRatios(
   armB: SurvivalArmInput,
   alpha = 0.05,
 ): HazardRatioPairResult {
+  assertValidAlpha(alpha);
   const cA = cleanSurvivalPairs(armA.times, armA.status);
   const cB = cleanSurvivalPairs(armB.times, armB.status);
   const z = normalQuantile(1 - alpha / 2);
@@ -577,6 +596,7 @@ export function runSurvivalAnalysis(
   } = {},
 ): SurvivalAnalysisResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const comparisonTest = options.comparisonTest ?? 'log_rank';
   const ciType = options.ciType ?? 'log_log';
 

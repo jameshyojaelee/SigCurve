@@ -83,19 +83,45 @@ function convertToNgPerUl(
   unit: string,
 ): { value: number; converted: boolean; unit: string; isMassUnit: boolean } {
   const norm = unit.trim().toLowerCase().replace(/µ|μ/g, 'u');
-  if (!norm || norm === 'ng/ul' || norm === 'ug/ml') {
+  if (!norm || norm === 'ng/ul' || norm === 'ug/ml' || norm === 'mg/l') {
     return { value, converted: false, unit: 'ng/µL', isMassUnit: true };
   }
-  if (norm === 'ng/ml' || norm === 'pg/ul') {
+  if (norm === 'ng/ml' || norm === 'pg/ul' || norm === 'ug/l') {
     return { value: value * 0.001, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
-  if (norm === 'ug/ul' || norm === 'mg/ml') {
+  if (norm === 'ug/ul' || norm === 'mg/ml' || norm === 'g/l') {
     return { value: value * 1000, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
-  if (norm === 'pg/ml') {
+  if (norm === 'pg/ml' || norm === 'ng/l') {
     return { value: value * 1e-6, converted: true, unit: 'ng/µL', isMassUnit: true };
   }
   return { value, converted: false, unit: normalizeUnitDisplay(unit), isMassUnit: false };
+}
+
+function parseMolarUnit(unit: string): { factorToNm: number; displayUnit: string } | null {
+  const trimmed = unit.trim();
+  if (!trimmed) return null;
+  if (trimmed === 'M') return { factorToNm: 1e9, displayUnit: 'M' };
+  const m = /^(f|p|n|u|µ|μ|m)M$/i.exec(trimmed);
+  if (!m) return null;
+  const prefix = m[1].toLowerCase();
+  if (prefix === 'm' && trimmed !== 'mM') return null;
+  switch (prefix) {
+    case 'f':
+      return { factorToNm: 1e-6, displayUnit: 'fM' };
+    case 'p':
+      return { factorToNm: 1e-3, displayUnit: 'pM' };
+    case 'n':
+      return { factorToNm: 1, displayUnit: 'nM' };
+    case 'u':
+    case 'µ':
+    case 'μ':
+      return { factorToNm: 1e3, displayUnit: 'µM' };
+    case 'm':
+      return { factorToNm: 1e6, displayUnit: 'mM' };
+    default:
+      return null;
+  }
 }
 
 interface QubitHeaderMatch {
@@ -296,15 +322,47 @@ export function parseQubit(
   const assayCol = findColumnIndex(headers, [/^assay(\s+name)?$/i]);
   const infoCol = findColumnIndex(headers, [/extended\s*info/i, /flag|status|note|comment|alert/i]);
 
-  const useOrig = origConcCol >= 0;
+  const hasFiniteInCol = (colIdx: number): boolean => {
+    if (colIdx < 0) return false;
+    for (const row of dataRows) {
+      const sName = (sampleCol >= 0 ? row[sampleCol] : row[0])?.trim() || '';
+      if (/^std\s*[12]$/i.test(sName) || /^standard\s*[12]$/i.test(sName)) continue;
+      const tok = (row[colIdx] ?? '').trim();
+      if (!tok || OOR_FLAG_RE.test(tok)) continue;
+      if (parseLocaleNumber(tok, decSep) !== null) return true;
+    }
+    return false;
+  };
+
+  let useOrig = origConcCol >= 0;
+  let fellBackToTube = false;
+  if (useOrig && tubeConcCol >= 0 && !hasFiniteInCol(origConcCol) && hasFiniteInCol(tubeConcCol)) {
+    useOrig = false;
+    fellBackToTube = true;
+  }
   const concCol = useOrig ? origConcCol : tubeConcCol;
-  const unitCol = useOrig ? (origUnitCol >= 0 ? origUnitCol : tubeUnitCol) : tubeUnitCol;
+  const unitCol = useOrig
+    ? origUnitCol >= 0
+      ? origUnitCol
+      : tubeUnitCol
+    : tubeUnitCol >= 0
+      ? tubeUnitCol
+      : origUnitCol;
 
   // Detect unit embedded in header e.g. "Original Sample Conc. (ng/uL)"
   let headerUnit = 'ng/µL';
   if (concCol >= 0) {
     const um = /\(([^)]+)\)|\[([^\]]+)\]/.exec(headers[concCol]);
     if (um) headerUnit = normalizeUnitDisplay(um[1] ?? um[2] ?? 'ng/µL');
+  }
+
+  interface RawQubitRow {
+    sampleName: string;
+    assayName: string;
+    rawNum: number | null;
+    rawUnit: string;
+    flagLabel: string | null;
+    rawFlagText: string | null;
   }
 
   interface ParsedQubitRow {
@@ -315,13 +373,17 @@ export function parseQubit(
     rawFlagText: string | null;
   }
 
-  const parsedRows: ParsedQubitRow[] = [];
+  const rawRows: RawQubitRow[] = [];
   const warnings: string[] = [];
+  if (fellBackToTube) {
+    warnings.push(
+      'Original Sample Conc. column contained no finite numeric readings; fell back to Qubit Tube Conc.',
+    );
+  }
   const assayNames = new Set<string>();
-  let convertedUnitCount = 0;
   let massUnitCount = 0;
-  const nonMassUnits = new Set<string>();
-  let resolvedUnit = headerUnit;
+  const molarUnits = new Set<string>();
+  const otherNonMassUnits = new Set<string>();
 
   for (let i = 0; i < dataRows.length; i++) {
     const row = dataRows[i];
@@ -338,9 +400,10 @@ export function parseQubit(
     const rawConc = concCol >= 0 ? (row[concCol] ?? '').trim() : '';
     const rawTube = tubeConcCol >= 0 ? (row[tubeConcCol] ?? '').trim() : '';
     const rawInfo = infoCol >= 0 ? (row[infoCol] ?? '').trim() : '';
-    const rawUnit = unitCol >= 0 ? (row[unitCol] ?? '').trim() : headerUnit;
+    const rawUnit = (unitCol >= 0 ? (row[unitCol] ?? '').trim() : '') || headerUnit;
 
-    const flagSource = [rawConc, rawTube, rawInfo].find((tok) => OOR_FLAG_RE.test(tok));
+    const flagCandidates = useOrig ? [rawConc, rawTube, rawInfo] : [rawConc, rawInfo];
+    const flagSource = flagCandidates.find((tok) => OOR_FLAG_RE.test(tok));
     const parsedNum = parseLocaleNumber(rawConc, decSep);
 
     if (flagSource || parsedNum === null) {
@@ -349,45 +412,105 @@ export function parseQubit(
           ? rawConc
           : flagSource || rawConc || 'Out of Range';
       const flagLabel = normalizeQubitFlagLabel(combinedFlag);
-      parsedRows.push({
+      rawRows.push({
         sampleName,
         assayName,
-        value: null,
+        rawNum: null,
+        rawUnit,
         flagLabel,
         rawFlagText: rawInfo && rawInfo.toUpperCase() !== 'OK' ? `${combinedFlag} (${rawInfo})` : combinedFlag,
       });
       continue;
     }
 
-    const conv = convertToNgPerUl(parsedNum, rawUnit || headerUnit);
-    if (conv.isMassUnit) {
+    const probe = convertToNgPerUl(parsedNum, rawUnit);
+    if (probe.isMassUnit) {
       massUnitCount++;
-      if (conv.converted) convertedUnitCount++;
-      resolvedUnit = 'ng/µL';
     } else {
-      nonMassUnits.add(conv.unit);
-      if (massUnitCount === 0) {
-        resolvedUnit = conv.unit;
+      const molar = parseMolarUnit(rawUnit);
+      if (molar) {
+        molarUnits.add(molar.displayUnit);
+      } else {
+        otherNonMassUnits.add(probe.unit);
       }
     }
-    const rounded = conv.value === 0 ? 0 : Number(conv.value.toPrecision(6));
-    parsedRows.push({
+
+    rawRows.push({
       sampleName,
       assayName,
-      value: rounded,
+      rawNum: parsedNum,
+      rawUnit,
       flagLabel: null,
       rawFlagText: null,
     });
   }
 
-  if (parsedRows.length === 0) {
+  if (rawRows.length === 0) {
     throw new Error('Qubit CSV contained no sample rows after header.');
   }
 
+  const normalizeMixedMolarToNm =
+    massUnitCount === 0 && molarUnits.size > 1 && otherNonMassUnits.size === 0;
+  let convertedUnitCount = 0;
+  let molarConvertedCount = 0;
+  let resolvedUnit = headerUnit;
+
+  const parsedRows: ParsedQubitRow[] = rawRows.map((rr) => {
+    if (rr.flagLabel !== null || rr.rawNum === null) {
+      return {
+        sampleName: rr.sampleName,
+        assayName: rr.assayName,
+        value: null,
+        flagLabel: rr.flagLabel,
+        rawFlagText: rr.rawFlagText,
+      };
+    }
+
+    if (normalizeMixedMolarToNm) {
+      const molar = parseMolarUnit(rr.rawUnit)!;
+      const scaled = rr.rawNum * molar.factorToNm;
+      if (molar.factorToNm !== 1) molarConvertedCount++;
+      resolvedUnit = 'nM';
+      return {
+        sampleName: rr.sampleName,
+        assayName: rr.assayName,
+        value: scaled === 0 ? 0 : Number(scaled.toPrecision(6)),
+        flagLabel: null,
+        rawFlagText: null,
+      };
+    }
+
+    const conv = convertToNgPerUl(rr.rawNum, rr.rawUnit);
+    if (conv.isMassUnit) {
+      if (conv.converted) convertedUnitCount++;
+      resolvedUnit = 'ng/µL';
+    } else if (massUnitCount === 0) {
+      const molar = parseMolarUnit(rr.rawUnit);
+      resolvedUnit = molar ? molar.displayUnit : conv.unit;
+    }
+    const rounded = conv.value === 0 ? 0 : Number(conv.value.toPrecision(6));
+    return {
+      sampleName: rr.sampleName,
+      assayName: rr.assayName,
+      value: rounded,
+      flagLabel: null,
+      rawFlagText: null,
+    };
+  });
+
+  const nonMassUnits = new Set<string>([...molarUnits, ...otherNonMassUnits]);
   if (massUnitCount > 0 && nonMassUnits.size > 0) {
     resolvedUnit = 'ng/µL';
     warnings.push(
       `Incompatible mass (ng/µL) and non-mass/molar (${[...nonMassUnits].join(', ')}) concentration units detected in the same Qubit export; molar values cannot be converted to ng/µL without fragment molecular weight.`,
+    );
+  } else if (normalizeMixedMolarToNm) {
+    warnings.push(
+      `Normalized ${molarConvertedCount} mixed molar concentration measurement(s) (${[...molarUnits].join(', ')}) to nM.`,
+    );
+  } else if (massUnitCount === 0 && nonMassUnits.size > 1) {
+    warnings.push(
+      `Mixed incompatible concentration units (${[...nonMassUnits].join(', ')}) detected in Qubit export; values were not rescaled.`,
     );
   }
   if (convertedUnitCount > 0) {

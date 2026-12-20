@@ -11,13 +11,11 @@ import {
 import {
   auditStudyIntegrity,
   autoAnalyzeTable,
-  buildPlotScene,
   createDefaultLayoutSpec,
   createDefaultPlotSpec,
   evaluateWorkspace,
   proposeFigureCritique,
   type AnalysisNode,
-  type AnalysisResult,
   type AnalysisSpec,
   type CellExclusion,
   type CellRef,
@@ -92,6 +90,7 @@ import {
   type WsSyncLogEntry,
   type WsSyncState,
 } from './wsSync';
+import { buildResolvedPlotScene, resolvePlotLinkedResults } from './plotScene';
 
 export type StudioSection = 'tables' | 'transforms' | 'analyses' | 'graphs' | 'layouts';
 export type ThemeMode = 'light' | 'dark';
@@ -215,26 +214,246 @@ function getInitialSplitRatio(): number {
   return Number.isFinite(num) ? clampSplitRatio(num) : SPLIT_RATIO_DEFAULT;
 }
 
-function resolveRootTableForSource(ws: SigCurveWorkspace, sourceId: string): DataTable | undefined {
+function collectDerivedSourceIds(ws: SigCurveWorkspace, rootSourceId: string): Set<string> {
+  const ids = new Set<string>([rootSourceId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const tr of ws.transforms) {
+      if (ids.has(tr.sourceId) && !ids.has(tr.id)) {
+        ids.add(tr.id);
+        grew = true;
+      }
+    }
+  }
+  return ids;
+}
+
+function resolveRootTableForSourceStrict(ws: SigCurveWorkspace, sourceId: string): DataTable | undefined {
   const direct = ws.tables.find((t) => t.id === sourceId);
   if (direct) return direct;
   let curId = sourceId;
-  for (let i = 0; i < 6; i++) {
+  const visited = new Set<string>();
+  while (!visited.has(curId)) {
+    visited.add(curId);
     const tr = ws.transforms.find((t) => t.id === curId);
     if (!tr) break;
     const tbl = ws.tables.find((t) => t.id === tr.sourceId);
     if (tbl) return tbl;
     curId = tr.sourceId;
   }
-  return ws.tables[0];
+  return undefined;
+}
+
+function resolveRootTableForSource(ws: SigCurveWorkspace, sourceId: string): DataTable | undefined {
+  return resolveRootTableForSourceStrict(ws, sourceId) ?? ws.tables[0];
+}
+
+function findStrictLinkedPlotForTable(ws: SigCurveWorkspace, tableId: string): PlotSpec | undefined {
+  const direct = ws.plots.find((p) => p.sourceId === tableId);
+  if (direct) return direct;
+  const derivedIds = collectDerivedSourceIds(ws, tableId);
+  return ws.plots.find((p) => derivedIds.has(p.sourceId));
 }
 
 function findLinkedPlotForTable(ws: SigCurveWorkspace, tableId: string): PlotSpec | undefined {
-  const direct = ws.plots.find((p) => p.sourceId === tableId);
+  return findStrictLinkedPlotForTable(ws, tableId) ?? ws.plots[0];
+}
+
+function findStrictLinkedAnalysisForSource(
+  ws: SigCurveWorkspace,
+  sourceId: string,
+  rootTableId?: string,
+): AnalysisNode | undefined {
+  const direct = ws.analyses.find((a) => a.sourceId === sourceId);
   if (direct) return direct;
-  const trIds = new Set(ws.transforms.filter((t) => t.sourceId === tableId).map((t) => t.id));
-  const viaTransform = ws.plots.find((p) => trIds.has(p.sourceId));
-  return viaTransform ?? ws.plots[0];
+  if (rootTableId) {
+    const derivedIds = collectDerivedSourceIds(ws, rootTableId);
+    return ws.analyses.find((a) => derivedIds.has(a.sourceId));
+  }
+  return undefined;
+}
+
+export interface StudioContextTargets {
+  /** Primary data source ID (table or transform) matching the active view. */
+  sourceId: string | undefined;
+  /** Active or linked root DataTable (falls back to tables[0] only when nothing is active). */
+  table: DataTable | undefined;
+  /** Active or strictly linked PlotSpec for the active table/source (no cross-table mismatch). */
+  linkedPlot: PlotSpec | undefined;
+  /** Best plot to act on (linkedPlot, or plots[0] if no linked plot exists). */
+  plot: PlotSpec | undefined;
+  /** Active or strictly linked AnalysisNode for the active table/source. */
+  linkedAnalysis: AnalysisNode | undefined;
+  /** Best analysis to navigate to (linkedAnalysis, or analyses[0]). */
+  analysis: AnalysisNode | undefined;
+  /** Active or first LayoutSpec. */
+  layout: LayoutSpec | undefined;
+}
+
+/**
+ * Resolve the active table, plot, analysis, and sourceId consistently across all 5 Studio
+ * sections and Split View, eliminating stale `[0]` cross-table mismatches.
+ */
+export function resolveStudioContextTargets(ctx: {
+  workspace: SigCurveWorkspace;
+  section: StudioSection;
+  activeId: string;
+  activeTable?: DataTable;
+  activeTransform?: TransformNode;
+  activeAnalysis?: AnalysisNode;
+  activePlot?: PlotSpec;
+  activeLayout?: LayoutSpec;
+  splitView?: boolean;
+  splitTable?: DataTable;
+  splitPlot?: PlotSpec;
+}): StudioContextTargets {
+  const { workspace } = ctx;
+  const layout = ctx.activeLayout ?? workspace.layouts[0];
+
+  if (ctx.section === 'graphs') {
+    const plot =
+      ctx.activePlot ??
+      workspace.plots.find((p) => p.id === ctx.activeId) ??
+      workspace.plots[0];
+    const sourceId = plot?.sourceId;
+    const table = sourceId
+      ? resolveRootTableForSourceStrict(workspace, sourceId)
+      : workspace.tables[0];
+    const linkedAnalysis = plot
+      ? (workspace.analyses.find((a) => plot.analysisIds.includes(a.id)) ??
+        findStrictLinkedAnalysisForSource(workspace, plot.sourceId, table?.id))
+      : undefined;
+    return {
+      sourceId,
+      table: table ?? workspace.tables[0],
+      linkedPlot: plot,
+      plot,
+      linkedAnalysis,
+      analysis: linkedAnalysis ?? workspace.analyses[0],
+      layout,
+    };
+  }
+
+  if (ctx.section === 'tables') {
+    const table =
+      ctx.activeTable ??
+      workspace.tables.find((t) => t.id === ctx.activeId) ??
+      workspace.tables[0];
+    const sourceId = table?.id;
+    const strictPlot = table ? findStrictLinkedPlotForTable(workspace, table.id) : undefined;
+    const splitMatchedPlot =
+      ctx.splitView && ctx.splitPlot && table
+        ? resolveRootTableForSourceStrict(workspace, ctx.splitPlot.sourceId)?.id === table.id
+          ? ctx.splitPlot
+          : undefined
+        : undefined;
+    const linkedPlot = splitMatchedPlot ?? strictPlot;
+    const linkedAnalysis = table
+      ? findStrictLinkedAnalysisForSource(workspace, table.id, table.id)
+      : undefined;
+    return {
+      sourceId,
+      table,
+      linkedPlot,
+      plot: linkedPlot ?? (ctx.splitView ? ctx.splitPlot : undefined) ?? workspace.plots[0],
+      linkedAnalysis,
+      analysis: linkedAnalysis ?? workspace.analyses[0],
+      layout,
+    };
+  }
+
+  if (ctx.section === 'transforms') {
+    const tr =
+      ctx.activeTransform ??
+      workspace.transforms.find((t) => t.id === ctx.activeId) ??
+      workspace.transforms[0];
+    const sourceId = tr?.id;
+    const table = tr ? resolveRootTableForSourceStrict(workspace, tr.id) : workspace.tables[0];
+    const linkedPlot = tr
+      ? (workspace.plots.find((p) => p.sourceId === tr.id) ??
+        (table ? findStrictLinkedPlotForTable(workspace, table.id) : undefined))
+      : undefined;
+    const linkedAnalysis = tr
+      ? findStrictLinkedAnalysisForSource(workspace, tr.id, table?.id)
+      : undefined;
+    return {
+      sourceId: sourceId ?? table?.id,
+      table: table ?? workspace.tables[0],
+      linkedPlot,
+      plot: linkedPlot ?? workspace.plots[0],
+      linkedAnalysis,
+      analysis: linkedAnalysis ?? workspace.analyses[0],
+      layout,
+    };
+  }
+
+  if (ctx.section === 'analyses') {
+    const an =
+      ctx.activeAnalysis ??
+      workspace.analyses.find((a) => a.id === ctx.activeId) ??
+      workspace.analyses[0];
+    const sourceId = an?.sourceId;
+    const table = sourceId
+      ? resolveRootTableForSourceStrict(workspace, sourceId)
+      : workspace.tables[0];
+    const linkedPlot = an
+      ? (workspace.plots.find((p) => p.analysisIds.includes(an.id)) ??
+        workspace.plots.find((p) => p.sourceId === an.sourceId) ??
+        (table ? findStrictLinkedPlotForTable(workspace, table.id) : undefined))
+      : undefined;
+    return {
+      sourceId: sourceId ?? table?.id,
+      table: table ?? workspace.tables[0],
+      linkedPlot,
+      plot: linkedPlot ?? workspace.plots[0],
+      linkedAnalysis: an,
+      analysis: an ?? workspace.analyses[0],
+      layout,
+    };
+  }
+
+  // Layouts section: anchor on the active layout's first panel plot when available
+  const panelPlot = layout?.panels[0]
+    ? workspace.plots.find((p) => p.id === layout.panels[0]!.plotId)
+    : undefined;
+  const sourceId = panelPlot?.sourceId;
+  const table = sourceId
+    ? resolveRootTableForSourceStrict(workspace, sourceId)
+    : workspace.tables[0];
+  const linkedAnalysis = panelPlot
+    ? (workspace.analyses.find((a) => panelPlot.analysisIds.includes(a.id)) ??
+      findStrictLinkedAnalysisForSource(workspace, panelPlot.sourceId, table?.id))
+    : undefined;
+  return {
+    sourceId: sourceId ?? table?.id,
+    table: table ?? workspace.tables[0],
+    linkedPlot: panelPlot,
+    plot: panelPlot ?? workspace.plots[0],
+    linkedAnalysis,
+    analysis: linkedAnalysis ?? workspace.analyses[0],
+    layout,
+  };
+}
+
+function selectionExistsInWorkspace(
+  ws: SigCurveWorkspace,
+  sec: StudioSection,
+  id: string,
+): boolean {
+  if (!id) return false;
+  switch (sec) {
+    case 'tables':
+      return ws.tables.some((t) => t.id === id);
+    case 'transforms':
+      return ws.transforms.some((t) => t.id === id);
+    case 'analyses':
+      return ws.analyses.some((a) => a.id === id);
+    case 'graphs':
+      return ws.plots.some((p) => p.id === id);
+    case 'layouts':
+      return ws.layouts.some((l) => l.id === id);
+  }
 }
 
 // ============================================================================
@@ -1371,10 +1590,14 @@ export interface StudioContextValue {
   // Navigation & selection
   section: StudioSection;
   activeId: string;
-  setSelection: (section: StudioSection, id: string) => void;
+  setSelection: (
+    section: StudioSection,
+    id: string,
+    options?: { preserveSelectedElement?: boolean },
+  ) => void;
   selectedElement: SelectedCanvasElement | null;
   setSelectedElement: (el: SelectedCanvasElement | null) => void;
-  focusInspectorSection: (sec: InspectorSectionId) => void;
+  focusInspectorSection: (sec: InspectorSectionId, sectionOverride?: StudioSection) => void;
   focusedInspectorSection: InspectorSectionId | null;
   inspectorOpenMap: Record<string, boolean>;
   toggleInspectorSection: (key: string) => void;
@@ -1760,8 +1983,25 @@ export function StudioProvider({
   const lastUndoCoalesceRef = useRef<{ key: string; at: number } | null>(null);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+  const pastRef = useRef(past);
+  pastRef.current = past;
+  const futureRef = useRef(future);
+  futureRef.current = future;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const strictOfflineRef = useRef(strictOffline);
+  strictOfflineRef.current = strictOffline;
+  const updateCheckGenRef = useRef(0);
+  /**
+   * Accumulates dirty node IDs across superseded incremental evaluations so a newer
+   * edit never drops dirty nodes from an in-flight worker job. `null` = full eval required.
+   */
+  const pendingDirtyIdsRef = useRef<Set<string> | null>(new Set<string>());
+  const evalSeqRef = useRef(0);
   const receiveSuiteHandoffRef = useRef<
     (payload: SuiteHandoffPayload, channel?: SuiteHandoffChannel) => ImportSuiteHandoffResult
   >(() => {
@@ -1824,22 +2064,59 @@ export function StudioProvider({
     }
   }, [fontPreset, theme]);
 
+  const pushHistoryAndSetWorkspace = useCallback((nextWs: SigCurveWorkspace, prevWs: SigCurveWorkspace) => {
+    const nextPast = [...pastRef.current.slice(-(MAX_UNDO_HISTORY - 1)), prevWs];
+    pastRef.current = nextPast;
+    futureRef.current = [];
+    workspaceRef.current = nextWs;
+    setPast(nextPast);
+    setFuture([]);
+    setWorkspace(nextWs);
+  }, []);
+
+  const resetHistoryAndSetWorkspace = useCallback((nextWs: SigCurveWorkspace) => {
+    pastRef.current = [];
+    futureRef.current = [];
+    workspaceRef.current = nextWs;
+    setPast([]);
+    setFuture([]);
+    setWorkspace(nextWs);
+  }, []);
+
   const runEvaluation = useCallback(
     (nextWs: SigCurveWorkspace, dirtyNodeIds?: string[]) => {
+      const seq = ++evalSeqRef.current;
+      let effectiveDirtyIds: string[] | undefined;
+      if (!dirtyNodeIds || dirtyNodeIds.length === 0) {
+        pendingDirtyIdsRef.current = null;
+        effectiveDirtyIds = undefined;
+      } else if (pendingDirtyIdsRef.current === null) {
+        effectiveDirtyIds = undefined;
+      } else {
+        for (const id of dirtyNodeIds) {
+          pendingDirtyIdsRef.current.add(id);
+        }
+        effectiveDirtyIds = Array.from(pendingDirtyIdsRef.current);
+      }
+
       setComputing(true);
       void computeClient
         .evaluate(nextWs, {
-          previousSnapshot: dirtyNodeIds ? snapshotRef.current : undefined,
-          dirtyNodeIds,
+          previousSnapshot: effectiveDirtyIds ? snapshotRef.current : undefined,
+          dirtyNodeIds: effectiveDirtyIds,
         })
         .then((res) => {
-          if (!res) return;
+          if (!res || seq !== evalSeqRef.current) return;
+          pendingDirtyIdsRef.current = new Set<string>();
+          snapshotRef.current = res.snapshot;
           setSnapshot(res.snapshot);
           setResolvedTables(res.resolvedTables);
           setComputeMs(res.elapsedMs);
           setComputing(false);
         })
         .catch((err) => {
+          if (seq !== evalSeqRef.current) return;
+          pendingDirtyIdsRef.current = null;
           setComputing(false);
           notify(`Compute error: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -1857,10 +2134,7 @@ export function StudioProvider({
       const result = importSuiteHandoffToWorkspace(validated, prevWs);
 
       lastUndoCoalesceRef.current = null;
-      setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), prevWs]);
-      setFuture([]);
-      workspaceRef.current = result.workspace;
-      setWorkspace(result.workspace);
+      pushHistoryAndSetWorkspace(result.workspace, prevWs);
       setActiveFixtureId('custom');
 
       const toastMessage = formatSuiteHandoffToast(result);
@@ -1895,7 +2169,7 @@ export function StudioProvider({
 
       return result;
     },
-    [notify, pushAgentFeed, runEvaluation],
+    [notify, pushAgentFeed, pushHistoryAndSetWorkspace, runEvaluation],
   );
   receiveSuiteHandoffRef.current = receiveSuiteHandoff;
 
@@ -2009,6 +2283,7 @@ export function StudioProvider({
     if (!isDesktop) return;
     void getStrictOffline()
       .then((val) => {
+        strictOfflineRef.current = val;
         setStrictOfflineState(val);
         setDesktopOfflineHydrated(true);
       })
@@ -2030,18 +2305,21 @@ export function StudioProvider({
               const detected = detectInstrumentFile(bytes, name);
               if (detected && detected.matched && detected.confidence >= 0.7) {
                 const imported = importInstrumentToWorkspace(bytes, name, detected.instrumentId);
-                setWorkspace(imported.workspace);
-                setPast([]);
-                setFuture([]);
+                resetHistoryAndSetWorkspace(imported.workspace);
                 setActiveFixtureId('custom');
                 if (imported.workspace.computedSnapshot) {
+                  snapshotRef.current = imported.workspace.computedSnapshot;
                   setSnapshot(imported.workspace.computedSnapshot);
                 }
                 setResolvedTables(
                   Object.fromEntries(imported.workspace.tables.map((t) => [t.id, t])),
                 );
+                const nextPlotId = imported.primaryPlotId || imported.workspace.plots[0]?.id || '';
+                sectionRef.current = 'graphs';
+                activeIdRef.current = nextPlotId;
                 setSection('graphs');
-                setActiveId(imported.primaryPlotId || imported.workspace.plots[0]?.id || '');
+                setActiveId(nextPlotId);
+                setSelectedElement(null);
                 setSplitViewState(true);
                 writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
                 runEvaluation(imported.workspace);
@@ -2051,13 +2329,15 @@ export function StudioProvider({
             }
             const preview = previewImportFile(name, bytes);
             const ws = buildWorkspaceFromPreview(preview);
-            setWorkspace(ws);
-            setPast([]);
-            setFuture([]);
+            resetHistoryAndSetWorkspace(ws);
             setActiveFixtureId('custom');
+            setResolvedTables(Object.fromEntries(ws.tables.map((t) => [t.id, t])));
             const sel = pickInitialSelection(ws);
+            sectionRef.current = sel.section;
+            activeIdRef.current = sel.id;
             setSection(sel.section);
             setActiveId(sel.id);
+            setSelectedElement(null);
             runEvaluation(ws);
             notify(`Opened ${name}`);
           }
@@ -2144,10 +2424,19 @@ export function StudioProvider({
         },
         onWorkspaceReceived: (incoming, source) => {
           lastUndoCoalesceRef.current = null;
-          setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspaceRef.current]);
-          setFuture([]);
-          setWorkspace(incoming);
+          pendingDirtyIdsRef.current = null;
+          const prevWs = workspaceRef.current;
+          pushHistoryAndSetWorkspace(incoming, prevWs);
           setActiveFixtureId('custom');
+          setResolvedTables(Object.fromEntries(incoming.tables.map((t) => [t.id, t])));
+          if (!selectionExistsInWorkspace(incoming, sectionRef.current, activeIdRef.current)) {
+            const sel = pickInitialSelection(incoming);
+            sectionRef.current = sel.section;
+            activeIdRef.current = sel.id;
+            setSection(sel.section);
+            setActiveId(sel.id);
+            setSelectedElement(null);
+          }
           runEvaluation(incoming);
           const latestProv = incoming.provenance[incoming.provenance.length - 1];
           const toolLabel = latestProv?.action || source || 'mcp_sync';
@@ -2198,12 +2487,23 @@ export function StudioProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDesktop]);
 
-  const setSelection = useCallback((nextSection: StudioSection, id: string) => {
-    setSection(nextSection);
-    setActiveId(id);
-    setSelectedElement(null);
-    setOpenDrawer('none');
-  }, []);
+  const setSelection = useCallback(
+    (
+      nextSection: StudioSection,
+      id: string,
+      options?: { preserveSelectedElement?: boolean },
+    ) => {
+      sectionRef.current = nextSection;
+      activeIdRef.current = id;
+      setSection(nextSection);
+      setActiveId(id);
+      if (!options?.preserveSelectedElement) {
+        setSelectedElement(null);
+      }
+      setOpenDrawer('none');
+    },
+    [],
+  );
 
   const toggleInspectorSection = useCallback((key: string) => {
     setInspectorOpenMap((prev) => {
@@ -2214,13 +2514,14 @@ export function StudioProvider({
   }, []);
 
   const focusInspectorSection = useCallback(
-    (sec: InspectorSectionId) => {
+    (sec: InspectorSectionId, sectionOverride?: StudioSection) => {
+      const effectiveSection = sectionOverride ?? sectionRef.current;
       const prefix =
-        section === 'graphs'
+        effectiveSection === 'graphs'
           ? 'plot'
-          : section === 'layouts'
+          : effectiveSection === 'layouts'
             ? 'layout'
-            : section === 'analyses'
+            : effectiveSection === 'analyses'
               ? 'analysis'
               : 'table';
       const key = `${prefix}:${sec}`;
@@ -2235,7 +2536,7 @@ export function StudioProvider({
         setOpenDrawer('inspector');
       }
     },
-    [section],
+    [],
   );
 
   const commitWorkspace = useCallback(
@@ -2245,70 +2546,80 @@ export function StudioProvider({
       dirtyNodeIds?: string[],
       options?: { coalesceKey?: string },
     ) => {
-      setWorkspace((prev) => {
-        const nowMs = Date.now();
-        const now = new Date(nowMs).toISOString();
-        let next = updater(prev);
-        if (next === prev) return prev;
-        if (provenance) {
-          const entry: ProvenanceEntry = {
-            id: `prov-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-            timestamp: now,
-            actor: 'user',
-            action: provenance.action,
-            targetId: provenance.targetId,
-            summary: provenance.summary,
-          };
-          next = { ...next, updatedAt: now, provenance: [...next.provenance, entry] };
-        } else {
-          next = { ...next, updatedAt: now };
-        }
-        const coalesceKey = options?.coalesceKey;
-        const shouldCoalesce = Boolean(
-          coalesceKey &&
-            lastUndoCoalesceRef.current &&
-            lastUndoCoalesceRef.current.key === coalesceKey &&
-            nowMs - lastUndoCoalesceRef.current.at <= 600,
-        );
-        if (shouldCoalesce && coalesceKey) {
-          lastUndoCoalesceRef.current = { key: coalesceKey, at: nowMs };
-        } else {
-          setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), prev]);
-          lastUndoCoalesceRef.current = coalesceKey ? { key: coalesceKey, at: nowMs } : null;
-        }
+      const prev = workspaceRef.current;
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      let next = updater(prev);
+      if (next === prev) return;
+      if (provenance) {
+        const entry: ProvenanceEntry = {
+          id: `prov-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          actor: 'user',
+          action: provenance.action,
+          targetId: provenance.targetId,
+          summary: provenance.summary,
+        };
+        next = { ...next, updatedAt: now, provenance: [...next.provenance, entry] };
+      } else {
+        next = { ...next, updatedAt: now };
+      }
+
+      const coalesceKey = options?.coalesceKey;
+      const shouldCoalesce = Boolean(
+        coalesceKey &&
+          lastUndoCoalesceRef.current &&
+          lastUndoCoalesceRef.current.key === coalesceKey &&
+          nowMs - lastUndoCoalesceRef.current.at <= 600,
+      );
+      if (shouldCoalesce && coalesceKey) {
+        lastUndoCoalesceRef.current = { key: coalesceKey, at: nowMs };
+        futureRef.current = [];
+        workspaceRef.current = next;
         setFuture([]);
-        runEvaluation(next, dirtyNodeIds);
-        return next;
-      });
+        setWorkspace(next);
+      } else {
+        lastUndoCoalesceRef.current = coalesceKey ? { key: coalesceKey, at: nowMs } : null;
+        pushHistoryAndSetWorkspace(next, prev);
+      }
+      runEvaluation(next, dirtyNodeIds);
     },
-    [runEvaluation],
+    [pushHistoryAndSetWorkspace, runEvaluation],
   );
 
   const undo = useCallback(() => {
     lastUndoCoalesceRef.current = null;
-    setPast((prevPast) => {
-      if (prevPast.length === 0) return prevPast;
-      const previous = prevPast[prevPast.length - 1];
-      setFuture((f) => [workspace, ...f.slice(0, MAX_UNDO_HISTORY - 1)]);
-      setWorkspace(previous);
-      runEvaluation(previous);
-      notify('Undid last change');
-      return prevPast.slice(0, -1);
-    });
-  }, [workspace, runEvaluation, notify]);
+    const prevPast = pastRef.current;
+    if (prevPast.length === 0) return;
+    const previous = prevPast[prevPast.length - 1];
+    const nextPast = prevPast.slice(0, -1);
+    const nextFuture = [workspaceRef.current, ...futureRef.current.slice(0, MAX_UNDO_HISTORY - 1)];
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    workspaceRef.current = previous;
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setWorkspace(previous);
+    runEvaluation(previous);
+    notify('Undid last change');
+  }, [runEvaluation, notify]);
 
   const redo = useCallback(() => {
     lastUndoCoalesceRef.current = null;
-    setFuture((prevFuture) => {
-      if (prevFuture.length === 0) return prevFuture;
-      const next = prevFuture[0];
-      setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
-      setWorkspace(next);
-      runEvaluation(next);
-      notify('Redid change');
-      return prevFuture.slice(1);
-    });
-  }, [workspace, runEvaluation, notify]);
+    const prevFuture = futureRef.current;
+    if (prevFuture.length === 0) return;
+    const next = prevFuture[0];
+    const nextFuture = prevFuture.slice(1);
+    const nextPast = [...pastRef.current.slice(-(MAX_UNDO_HISTORY - 1)), workspaceRef.current];
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    workspaceRef.current = next;
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setWorkspace(next);
+    runEvaluation(next);
+    notify('Redid change');
+  }, [runEvaluation, notify]);
 
   const setSplitRatio = useCallback((ratio: number) => {
     const clamped = clampSplitRatio(ratio);
@@ -2332,17 +2643,20 @@ export function StudioProvider({
             (prev) => ({ ...prev, plots: [...prev.plots, starter] }),
             { action: 'create_plot', targetId: starter.id, summary: `Created linked plot "${starter.name}" for Split View` },
           );
-          setSection('graphs');
-          setActiveId(starter.id);
+          setSelection('graphs', starter.id);
         } else if (section !== 'tables' && section !== 'graphs') {
-          setSection('graphs');
-          setActiveId(ws.plots[0].id);
+          const targets = resolveStudioContextTargets({
+            workspace: ws,
+            section: sectionRef.current,
+            activeId: activeIdRef.current,
+          });
+          setSelection('graphs', targets.plot?.id ?? ws.plots[0].id);
         }
       }
       setSplitViewState(next);
       writeStorage(STORAGE_SPLIT_VIEW_KEY, next ? 'true' : 'false');
     },
-    [commitWorkspace, notify, section],
+    [commitWorkspace, notify, section, setSelection],
   );
 
   const toggleSplitView = useCallback(() => {
@@ -2450,17 +2764,25 @@ export function StudioProvider({
       if (!inEditable && e.key >= '1' && e.key <= '5') {
         e.preventDefault();
         const idx = Number(e.key) - 1;
+        const targets = resolveStudioContextTargets({
+          workspace: workspaceRef.current,
+          section: sectionRef.current,
+          activeId: activeIdRef.current,
+        });
         const map: Array<{ sec: StudioSection; id: string | undefined }> = [
-          { sec: 'tables', id: workspace.tables[0]?.id },
-          { sec: 'transforms', id: workspace.transforms[0]?.id },
-          { sec: 'analyses', id: workspace.analyses[0]?.id },
-          { sec: 'graphs', id: workspace.plots[0]?.id },
-          { sec: 'layouts', id: workspace.layouts[0]?.id },
+          { sec: 'tables', id: targets.table?.id },
+          { sec: 'transforms', id: workspaceRef.current.transforms[0]?.id },
+          { sec: 'analyses', id: targets.analysis?.id },
+          { sec: 'graphs', id: targets.plot?.id },
+          { sec: 'layouts', id: targets.layout?.id },
         ];
         const chosen = map[idx];
         if (chosen) {
-          setSection(chosen.sec);
-          if (chosen.id) setActiveId(chosen.id);
+          if (chosen.id) setSelection(chosen.sec, chosen.id);
+          else {
+            sectionRef.current = chosen.sec;
+            setSection(chosen.sec);
+          }
         }
       }
     };
@@ -2483,19 +2805,16 @@ export function StudioProvider({
     (fixtureId: string) => {
       lastUndoCoalesceRef.current = null;
       const next = buildStudioFixture(fixtureId);
-      setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
-      setFuture([]);
-      setWorkspace(next);
+      pushHistoryAndSetWorkspace(next, workspaceRef.current);
       setActiveFixtureId(fixtureId);
       setDismissedGuardrails(new Set());
+      setResolvedTables(Object.fromEntries(next.tables.map((t) => [t.id, t])));
       const sel = pickInitialSelection(next);
-      setSection(sel.section);
-      setActiveId(sel.id);
-      setSelectedElement(null);
+      setSelection(sel.section, sel.id);
       runEvaluation(next);
       notify(`Loaded "${next.name}"`);
     },
-    [workspace, runEvaluation, notify],
+    [pushHistoryAndSetWorkspace, setSelection, runEvaluation, notify],
   );
 
   const replaceWorkspace = useCallback(
@@ -2509,12 +2828,11 @@ export function StudioProvider({
       },
     ) => {
       lastUndoCoalesceRef.current = null;
-      setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
-      setFuture([]);
-      setWorkspace(next);
+      pushHistoryAndSetWorkspace(next, workspaceRef.current);
       setActiveFixtureId('custom');
       setDismissedGuardrails(new Set());
       if (next.computedSnapshot) {
+        snapshotRef.current = next.computedSnapshot;
         setSnapshot(next.computedSnapshot);
       }
       setResolvedTables(Object.fromEntries(next.tables.map((t) => [t.id, t])));
@@ -2522,9 +2840,7 @@ export function StudioProvider({
         options?.focusSection && options?.focusId
           ? { section: options.focusSection, id: options.focusId }
           : pickInitialSelection(next);
-      setSection(sel.section);
-      setActiveId(sel.id);
-      setSelectedElement(null);
+      setSelection(sel.section, sel.id);
       if (options?.openSplitView && next.tables.length > 0) {
         setSplitViewState(true);
         writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
@@ -2532,7 +2848,7 @@ export function StudioProvider({
       runEvaluation(next);
       if (summary) notify(summary);
     },
-    [workspace, runEvaluation, notify],
+    [pushHistoryAndSetWorkspace, setSelection, runEvaluation, notify],
   );
 
   const openInstrumentImport = useCallback(
@@ -2683,7 +2999,17 @@ export function StudioProvider({
             switch (t.kind) {
               case 'xy':
                 if (target.columnId === '__x__') {
-                  return { ...t, xTitle: trimmed };
+                  let cleanedXTitle = trimmed;
+                  if (t.xUnits) {
+                    const unitSuffix = ` (${t.xUnits})`;
+                    while (
+                      cleanedXTitle.endsWith(unitSuffix) &&
+                      cleanedXTitle.length > unitSuffix.length
+                    ) {
+                      cleanedXTitle = cleanedXTitle.slice(0, -unitSuffix.length).trim();
+                    }
+                  }
+                  return { ...t, xTitle: cleanedXTitle || trimmed };
                 }
                 return {
                   ...t,
@@ -2823,6 +3149,16 @@ export function StudioProvider({
             .map((p) => ({
               ...p,
               analysisIds: p.analysisIds.filter((aid) => !removedAnalysisIds.has(aid)),
+              brackets: p.brackets.map((b) =>
+                b.sourceAnalysisId && removedAnalysisIds.has(b.sourceAnalysisId)
+                  ? { ...b, sourceAnalysisId: undefined }
+                  : b,
+              ),
+              annotations: p.annotations.map((ann) =>
+                ann.sourceAnalysisId && removedAnalysisIds.has(ann.sourceAnalysisId)
+                  ? { ...ann, sourceAnalysisId: undefined }
+                  : ann,
+              ),
             })),
           layouts: prev.layouts.map((l) => ({
             ...l,
@@ -2839,6 +3175,12 @@ export function StudioProvider({
         },
       );
 
+      setResolvedTables((prev) => {
+        const next = { ...prev };
+        for (const removedId of removedSources) delete next[removedId];
+        return next;
+      });
+
       if (
         (section === 'tables' && activeId === tableId) ||
         (section === 'transforms' && removedSources.has(activeId)) ||
@@ -2849,8 +3191,11 @@ export function StudioProvider({
         if (nextTable) {
           setSelection('tables', nextTable.id);
         } else {
+          sectionRef.current = 'tables';
+          activeIdRef.current = '';
           setSection('tables');
           setActiveId('');
+          setSelectedElement(null);
         }
       }
       notify(
@@ -2987,6 +3332,16 @@ export function StudioProvider({
             .map((p) => ({
               ...p,
               analysisIds: p.analysisIds.filter((aid) => !removedAnalysisIds.has(aid)),
+              brackets: p.brackets.map((b) =>
+                b.sourceAnalysisId && removedAnalysisIds.has(b.sourceAnalysisId)
+                  ? { ...b, sourceAnalysisId: undefined }
+                  : b,
+              ),
+              annotations: p.annotations.map((ann) =>
+                ann.sourceAnalysisId && removedAnalysisIds.has(ann.sourceAnalysisId)
+                  ? { ...ann, sourceAnalysisId: undefined }
+                  : ann,
+              ),
             })),
           layouts: prev.layouts.map((l) => ({
             ...l,
@@ -2999,11 +3354,32 @@ export function StudioProvider({
           summary: `Deleted transform "${target.name}"`,
         },
       );
-      if (section === 'transforms' && removedIds.has(activeId)) {
+
+      setResolvedTables((prev) => {
+        const next = { ...prev };
+        for (const removedId of removedIds) delete next[removedId];
+        return next;
+      });
+
+      if (
+        (section === 'transforms' && removedIds.has(activeId)) ||
+        (section === 'analyses' && removedAnalysisIds.has(activeId)) ||
+        (section === 'graphs' && removedPlotIds.has(activeId))
+      ) {
         const nextTr = ws.transforms.find((tr) => !removedIds.has(tr.id));
-        if (nextTr) setSelection('transforms', nextTr.id);
+        const nextAn = ws.analyses.find((a) => !removedAnalysisIds.has(a.id));
+        const nextPl = ws.plots.find((p) => !removedPlotIds.has(p.id));
+        if (section === 'analyses' && nextAn) setSelection('analyses', nextAn.id);
+        else if (section === 'graphs' && nextPl) setSelection('graphs', nextPl.id);
+        else if (section === 'transforms' && nextTr) setSelection('transforms', nextTr.id);
         else if (ws.tables[0]) setSelection('tables', ws.tables[0].id);
-        else setActiveId('');
+        else {
+          sectionRef.current = 'tables';
+          activeIdRef.current = '';
+          setSection('tables');
+          setActiveId('');
+          setSelectedElement(null);
+        }
       }
       notify(`Deleted transform "${target.name}" — ⌘Z to undo`);
     },
@@ -3369,20 +3745,18 @@ export function StudioProvider({
 
   const applyGuardrailFix = useCallback(
     (diag: GuardrailDiagnostic) => {
-      const outcome = applyGuardrailFixToWorkspace(workspace, resolvedTables, diag);
-      if (outcome.workspace !== workspace) {
-        setPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), workspace]);
-        setFuture([]);
-        setWorkspace(outcome.workspace);
+      const currentWs = workspaceRef.current;
+      const outcome = applyGuardrailFixToWorkspace(currentWs, resolvedTables, diag);
+      if (outcome.workspace !== currentWs) {
+        pushHistoryAndSetWorkspace(outcome.workspace, currentWs);
         runEvaluation(outcome.workspace);
         if (outcome.focus) {
-          setSection(outcome.focus.section);
-          setActiveId(outcome.focus.id);
+          setSelection(outcome.focus.section, outcome.focus.id);
         }
       }
       notify(outcome.message);
     },
-    [workspace, resolvedTables, runEvaluation, notify],
+    [resolvedTables, pushHistoryAndSetWorkspace, runEvaluation, setSelection, notify],
   );
 
   const handleDropFiles = useCallback(
@@ -3419,17 +3793,25 @@ export function StudioProvider({
     async (next: boolean) => {
       if (isDesktop) {
         const val = await setDesktopStrictOffline(next);
+        strictOfflineRef.current = val;
         setStrictOfflineState(val);
         if (val) {
-          setUpdateStatus((prev) => (prev === 'checking' ? 'offline' : prev));
+          updateCheckGenRef.current++;
+          setAvailableRelease(null);
+          setUpdateError(null);
+          setUpdateStatus('offline');
         }
         notify(val ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled (allowlisted HTTPS enabled)');
         return;
       }
+      strictOfflineRef.current = next;
       setStrictOfflineState(next);
       writeStorage(STORAGE_STRICT_OFFLINE_KEY, next ? 'true' : 'false');
       if (next) {
-        setUpdateStatus((prev) => (prev === 'checking' ? 'offline' : prev));
+        updateCheckGenRef.current++;
+        setAvailableRelease(null);
+        setUpdateError(null);
+        setUpdateStatus('offline');
       }
       notify(next ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled');
     },
@@ -3447,7 +3829,7 @@ export function StudioProvider({
   }, []);
 
   const checkForUpdatesNow = useCallback(async (): Promise<UpdateCheckResult> => {
-    if (strictOffline) {
+    if (strictOfflineRef.current || strictOffline) {
       setUpdateStatus('offline');
       setUpdateError(null);
       return {
@@ -3456,6 +3838,7 @@ export function StudioProvider({
       };
     }
 
+    const gen = ++updateCheckGenRef.current;
     setUpdateStatus('checking');
     setUpdateError(null);
 
@@ -3465,6 +3848,16 @@ export function StudioProvider({
       isDesktop,
       invokeDesktopCheck: isDesktop ? checkLatestReleaseDesktop : undefined,
     });
+
+    if (strictOfflineRef.current || updateCheckGenRef.current !== gen) {
+      setUpdateStatus('offline');
+      setAvailableRelease(null);
+      setUpdateError(null);
+      return {
+        status: 'offline',
+        currentVersion: SIGCURVE_APP_VERSION,
+      };
+    }
 
     setUpdateStatus(res.status);
     setUpdateLastCheckedAt(res.checkedAt ?? null);
@@ -3724,13 +4117,17 @@ export function StudioProvider({
   const runAutoAnalyze = useCallback(
     (tableId?: string) => {
       const ws = workspaceRef.current;
+      const targets = resolveStudioContextTargets({
+        workspace: ws,
+        section: sectionRef.current,
+        activeId: activeIdRef.current,
+        splitView,
+        splitTable,
+        splitPlot,
+      });
       const targetTable =
         (tableId ? ws.tables.find((t) => t.id === tableId) : undefined) ??
-        (section === 'tables'
-          ? ws.tables.find((t) => t.id === activeId)
-          : undefined) ??
-        splitTable ??
-        ws.tables[0];
+        targets.table;
       if (!targetTable) {
         setActiveModal('new-table');
         notify('Create or import a data table first');
@@ -3745,40 +4142,32 @@ export function StudioProvider({
         notify(`Auto-Analyze failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [section, activeId, splitTable, commitWorkspace, setSelection, notify],
+    [splitView, splitTable, splitPlot, commitWorkspace, setSelection, notify],
   );
 
   const critiqueAndFixActivePlot = useCallback(() => {
     const ws = workspaceRef.current;
-    const targetPlot =
-      (section === 'graphs' ? ws.plots.find((p) => p.id === activeId) : undefined) ??
-      splitPlot ??
-      ws.plots[0];
+    const targets = resolveStudioContextTargets({
+      workspace: ws,
+      section: sectionRef.current,
+      activeId: activeIdRef.current,
+      splitView,
+      splitTable,
+      splitPlot,
+    });
+    const targetPlot = targets.plot;
     if (!targetPlot) {
       notify('Create a publication plot first to critique');
       return;
     }
-    const sourceTbl =
-      resolvedTables[targetPlot.sourceId] ??
-      ws.tables.find((t) => t.id === targetPlot.sourceId) ??
-      ws.tables[0];
-    if (!sourceTbl) {
+    const linked = resolvePlotLinkedResults(targetPlot, ws, snapshotRef.current);
+    const scene = buildResolvedPlotScene(targetPlot, ws, snapshotRef.current, resolvedTables, {
+      mode: 'export',
+    });
+    if (!scene) {
       notify('No data table linked to the active plot');
       return;
     }
-    const linked: AnalysisResult[] = [];
-    for (const id of targetPlot.analysisIds) {
-      const res = snapshotRef.current.results[id];
-      if (res) linked.push(res);
-    }
-    if (linked.length === 0) {
-      for (const an of ws.analyses) {
-        if (an.sourceId === targetPlot.sourceId && snapshotRef.current.results[an.id]) {
-          linked.push(snapshotRef.current.results[an.id]);
-        }
-      }
-    }
-    const scene = buildPlotScene(targetPlot, sourceTbl, linked);
     const critique = proposeFigureCritique(targetPlot, scene, linked);
     if (critique.issues.length === 0) {
       openAssistant('reviewer');
@@ -3794,7 +4183,7 @@ export function StudioProvider({
     notify(
       `Fixed ${critique.issues.length} figure issue${critique.issues.length === 1 ? '' : 's'} (was ${critique.score}/100)`,
     );
-  }, [section, activeId, splitPlot, resolvedTables, updatePlot, setSelection, openAssistant, notify]);
+  }, [splitView, splitTable, splitPlot, resolvedTables, updatePlot, setSelection, openAssistant, notify]);
 
   const value = useMemo<StudioContextValue>(
     () => ({

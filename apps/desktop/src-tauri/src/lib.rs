@@ -122,6 +122,21 @@ pub fn validate_sigcurve_release_link(raw_url: &str) -> Result<url::Url, String>
     Ok(parsed)
 }
 
+/// Validates that a SigCurve release link is safe to open externally and enforces
+/// Strict Offline Mode (hard-blocking external browser opens while `strict_offline = true`).
+pub fn validate_open_release_url(
+    state: &IntegrationState,
+    url: &str,
+) -> Result<url::Url, String> {
+    if state.is_strict_offline() {
+        return Err(
+            "Strict Offline Mode is active: opening external release links is blocked. Disable Strict Offline Mode in Settings to open GitHub Releases."
+                .to_string(),
+        );
+    }
+    validate_sigcurve_release_link(url)
+}
+
 /// Normalizes and validates a SemVer release tag (e.g. `v0.2.0`, `0.3.0-rc.1+build.4`).
 pub fn normalize_release_version(raw_tag: &str) -> Result<String, String> {
     let trimmed = raw_tag.trim();
@@ -386,16 +401,63 @@ fn candidate_home_roots_lower() -> Vec<String> {
     roots
 }
 
-/// Checks whether a normalized path string refers to filesystem root, `$HOME`, broad shared roots
-/// (`/Users`, `/tmp`, `/var`), sensitive dotfiles (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`),
-/// or a protected OS directory.
-fn is_forbidden_vault_root_str(raw: &str) -> bool {
-    let lower = match normalize_policy_path(raw) {
-        Some(s) => s,
-        // Empty, NUL, or bare Unix root "/"
-        None => return true,
-    };
+const SIGCURVE_APP_IDENTIFIER: &str = "org.sigcurve.desktop";
 
+fn has_parent_traversal_segment(normalized_lower: &str) -> bool {
+    normalized_lower.split('/').any(|seg| seg == "..")
+}
+
+fn matches_path_or_descendant(lower: &str, base: &str) -> bool {
+    lower == base || lower.starts_with(&format!("{base}/"))
+}
+
+/// Checks whether a normalized lowercase path sits inside SigCurve's own canonical
+/// `app_data_dir().join("vault")` under `home_prefix` (macOS `Library/Application Support/org.sigcurve.desktop/vault`
+/// or Windows `AppData/Roaming/org.sigcurve.desktop/vault` & `AppData/Local/org.sigcurve.desktop/vault`).
+fn is_allowed_sigcurve_app_data_vault_under_home(lower: &str, home_prefix: &str) -> bool {
+    if has_parent_traversal_segment(lower) {
+        return false;
+    }
+    let macos_vault =
+        format!("{home_prefix}/library/application support/{SIGCURVE_APP_IDENTIFIER}/vault");
+    let win_roaming_vault =
+        format!("{home_prefix}/appdata/roaming/{SIGCURVE_APP_IDENTIFIER}/vault");
+    let win_local_vault =
+        format!("{home_prefix}/appdata/local/{SIGCURVE_APP_IDENTIFIER}/vault");
+
+    matches_path_or_descendant(lower, &macos_vault)
+        || matches_path_or_descendant(lower, &win_roaming_vault)
+        || matches_path_or_descendant(lower, &win_local_vault)
+}
+
+/// Extracts a standard OS user-home prefix (`/users/<user>` on macOS or `<drive>:/users/<user>` on Windows)
+/// when `lower` references a subdirectory beneath it, so cross-platform policy checks still catch
+/// sensitive `Library/` and `AppData/` paths for any user profile.
+fn extract_os_user_home_prefix(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix("/users/") {
+        let slash = rest.find('/')?;
+        let user = &rest[..slash];
+        if !user.is_empty() && user != "." && user != ".." {
+            return Some(&lower[.."/users/".len() + slash]);
+        }
+    }
+    if lower.len() >= 10
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && lower[2..].starts_with("/users/")
+    {
+        let prefix_len = 2 + "/users/".len();
+        let rest = &lower[prefix_len..];
+        let slash = rest.find('/')?;
+        let user = &rest[..slash];
+        if !user.is_empty() && user != "." && user != ".." {
+            return Some(&lower[..prefix_len + slash]);
+        }
+    }
+    None
+}
+
+fn is_forbidden_system_or_dotfile_root_lower(lower: &str, home_roots: &[String]) -> bool {
     // Windows bare drive roots like "C:" / "C:/" / "C:\" / "\\?\C:\"
     if lower.len() == 2
         && lower.as_bytes()[0].is_ascii_alphabetic()
@@ -415,28 +477,27 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         "/private",
         "/opt",
     ];
-    if FORBIDDEN_EXACT_ROOTS.contains(&lower.as_str()) {
+    if FORBIDDEN_EXACT_ROOTS.contains(&lower) {
         return true;
     }
 
-    const FORBIDDEN_SENSITIVE_SUBDIRS: &[&str] = &[
+    const FORBIDDEN_DOTFILE_SUBDIRS: &[&str] = &[
         ".ssh", ".gnupg", ".aws", ".config", ".kube", ".docker", ".claude", ".cursor", ".codex",
-        ".gemini", "library", "appdata",
+        ".gemini",
     ];
-    for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+    for sub in FORBIDDEN_DOTFILE_SUBDIRS {
         let tilde_prefix = format!("~/{sub}");
-        if lower == tilde_prefix || lower.starts_with(&format!("{tilde_prefix}/")) {
+        if matches_path_or_descendant(lower, &tilde_prefix) {
             return true;
         }
     }
-
-    for home in candidate_home_roots_lower() {
+    for home in home_roots {
         if lower == home {
             return true;
         }
-        for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+        for sub in FORBIDDEN_DOTFILE_SUBDIRS {
             let sensitive = format!("{home}/{sub}");
-            if lower == sensitive || lower.starts_with(&format!("{sensitive}/")) {
+            if matches_path_or_descendant(lower, &sensitive) {
                 return true;
             }
         }
@@ -480,7 +541,7 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         "/private/var/backups",
     ];
     for prefix in FORBIDDEN_UNIX_PREFIXES {
-        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+        if matches_path_or_descendant(lower, prefix) {
             return true;
         }
     }
@@ -502,7 +563,7 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
             "/system volume information",
         ];
         for prefix in FORBIDDEN_WIN_PREFIXES {
-            if drive_rel == *prefix || drive_rel.starts_with(&format!("{prefix}/")) {
+            if matches_path_or_descendant(drive_rel, prefix) {
                 return true;
             }
         }
@@ -511,12 +572,88 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
     false
 }
 
+/// Checks whether a normalized path string refers to filesystem root, `$HOME`, broad shared roots
+/// (`/Users`, `/tmp`, `/var`), sensitive dotfiles (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`),
+/// other applications' `Library/`/`AppData/` directories, or a protected OS directory.
+///
+/// Permits SigCurve's own canonical `app_data_dir().join("vault")` (both the registered runtime
+/// `allowed_app_vault` and canonical macOS `Library/Application Support/org.sigcurve.desktop/vault`
+/// / Windows `AppData/{Roaming,Local}/org.sigcurve.desktop/vault` paths).
+fn is_forbidden_vault_root_str_with_allowed(raw: &str, allowed_app_vault: Option<&Path>) -> bool {
+    let lower = match normalize_policy_path(raw) {
+        Some(s) => s,
+        // Empty, NUL, or bare Unix root "/"
+        None => return true,
+    };
+
+    let home_roots = candidate_home_roots_lower();
+    if is_forbidden_system_or_dotfile_root_lower(&lower, &home_roots) {
+        return true;
+    }
+
+    // Explicitly pinned runtime `app_data_dir().join("vault")` (and descendants) is permitted
+    // as long as the path contains no `..` traversal segments.
+    if !has_parent_traversal_segment(&lower) {
+        if let Some(av) = allowed_app_vault {
+            if let Some(av_lower) = normalize_policy_path(&av.to_string_lossy()) {
+                if matches_path_or_descendant(&lower, &av_lower) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    const FORBIDDEN_APP_DATA_SUBDIRS: &[&str] = &["library", "appdata"];
+
+    if !is_allowed_sigcurve_app_data_vault_under_home(&lower, "~") {
+        for sub in FORBIDDEN_APP_DATA_SUBDIRS {
+            let tilde_prefix = format!("~/{sub}");
+            if matches_path_or_descendant(&lower, &tilde_prefix) {
+                return true;
+            }
+        }
+    }
+
+    let mut all_homes = home_roots;
+    if let Some(os_home) = extract_os_user_home_prefix(&lower) {
+        if !all_homes.iter().any(|h| h == os_home) {
+            all_homes.push(os_home.to_string());
+        }
+    }
+
+    for home in &all_homes {
+        if is_allowed_sigcurve_app_data_vault_under_home(&lower, home) {
+            continue;
+        }
+        for sub in FORBIDDEN_APP_DATA_SUBDIRS {
+            let sensitive = format!("{home}/{sub}");
+            if matches_path_or_descendant(&lower, &sensitive) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+fn is_forbidden_vault_root_str(raw: &str) -> bool {
+    is_forbidden_vault_root_str_with_allowed(raw, None)
+}
+
 /// Validates that a candidate vault root is an existing canonical directory and is NOT `/` or a
 /// protected OS/system directory.
 pub fn validate_vault_root(path: impl AsRef<Path>) -> Result<PathBuf, String> {
+    validate_vault_root_with_allowed(path, None)
+}
+
+fn validate_vault_root_with_allowed(
+    path: impl AsRef<Path>,
+    allowed_app_vault: Option<&Path>,
+) -> Result<PathBuf, String> {
     let raw = path.as_ref();
     let raw_str = raw.to_string_lossy();
-    if is_forbidden_vault_root_str(&raw_str) {
+    if is_forbidden_vault_root_str_with_allowed(&raw_str, allowed_app_vault) {
         return Err(format!(
             "refusing unsafe or system directory as vault root: {raw_str}"
         ));
@@ -536,7 +673,9 @@ pub fn validate_vault_root(path: impl AsRef<Path>) -> Result<PathBuf, String> {
         ));
     }
 
-    if canon.parent().is_none() || is_forbidden_vault_root_str(&canon.to_string_lossy()) {
+    if canon.parent().is_none()
+        || is_forbidden_vault_root_str_with_allowed(&canon.to_string_lossy(), allowed_app_vault)
+    {
         return Err(format!(
             "refusing unsafe or system directory as vault root: {}",
             canon.display()
@@ -738,6 +877,7 @@ fn export_dialog_filters(filename: &str, mime_type: &str) -> Vec<(&'static str, 
 pub struct DesktopState {
     ws_bridge: Mutex<Option<WsBridgeHandle>>,
     vault_root: Mutex<PathBuf>,
+    allowed_app_data_vault: Mutex<Option<PathBuf>>,
     opened_files: Mutex<Vec<PathBuf>>,
     last_export_dir: Mutex<Option<PathBuf>>,
 }
@@ -747,6 +887,7 @@ impl Default for DesktopState {
         Self {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(default_vault_root()),
+            allowed_app_data_vault: Mutex::new(None),
             opened_files: Mutex::new(Vec::new()),
             last_export_dir: Mutex::new(None),
         }
@@ -759,9 +900,67 @@ impl DesktopState {
         Ok(Self {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(valid),
+            allowed_app_data_vault: Mutex::new(None),
             opened_files: Mutex::new(Vec::new()),
             last_export_dir: Mutex::new(None),
         })
+    }
+
+    fn allowed_app_data_vault(&self) -> Option<PathBuf> {
+        self.allowed_app_data_vault
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Pins the app's own canonical `app_data_dir().join("vault")` during Tauri setup so macOS
+    /// (`~/Library/Application Support/.../vault`) and Windows (`%APPDATA%\...\vault`) succeed
+    /// while arbitrary `Library/`/`AppData/`/system directories remain blocked.
+    pub fn pin_app_data_vault_root(&self, path: impl AsRef<Path>) -> Result<String, String> {
+        let raw = path.as_ref();
+        if !raw.exists() {
+            return Err(format!("app data vault root does not exist: {}", raw.display()));
+        }
+        let canon = fs::canonicalize(raw)
+            .map_err(|e| format!("failed to canonicalize app data vault {}: {e}", raw.display()))?;
+        if !canon.is_dir() || canon.parent().is_none() {
+            return Err(format!(
+                "app data vault root is not a valid directory: {}",
+                canon.display()
+            ));
+        }
+        if !canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("vault"))
+        {
+            return Err(format!(
+                "app data vault root must end with 'vault': {}",
+                canon.display()
+            ));
+        }
+        let lower = normalize_policy_path(&canon.to_string_lossy()).ok_or_else(|| {
+            format!(
+                "refusing unsafe app data vault root: {}",
+                canon.display()
+            )
+        })?;
+        let home_roots = candidate_home_roots_lower();
+        if is_forbidden_system_or_dotfile_root_lower(&lower, &home_roots) {
+            return Err(format!(
+                "refusing unsafe or system directory as app data vault root: {}",
+                canon.display()
+            ));
+        }
+
+        {
+            let mut allow_guard = self
+                .allowed_app_data_vault
+                .lock()
+                .map_err(|_| "failed to lock allowed_app_data_vault state".to_string())?;
+            *allow_guard = Some(canon.clone());
+        }
+        self.set_vault_root(&canon)
     }
 
     pub fn get_last_export_dir(&self) -> Option<PathBuf> {
@@ -789,7 +988,8 @@ impl DesktopState {
     }
 
     pub fn set_vault_root(&self, path: impl AsRef<Path>) -> Result<String, String> {
-        let valid = validate_vault_root(path)?;
+        let allowed_av = self.allowed_app_data_vault();
+        let valid = validate_vault_root_with_allowed(path, allowed_av.as_deref())?;
         let mut guard = self
             .vault_root
             .lock()
@@ -799,6 +999,7 @@ impl DesktopState {
     }
 
     fn open_pinned_vault(&self, create_if_missing: bool) -> Result<WorkspaceVault, String> {
+        let allowed_av = self.allowed_app_data_vault();
         let root = {
             let guard = self
                 .vault_root
@@ -806,7 +1007,8 @@ impl DesktopState {
                 .map_err(|_| "failed to lock vault_root state".to_string())?;
             guard.clone()
         };
-        if is_forbidden_vault_root_str(&root.to_string_lossy()) {
+        if is_forbidden_vault_root_str_with_allowed(&root.to_string_lossy(), allowed_av.as_deref())
+        {
             return Err(format!(
                 "pinned vault root is not allowed: {}",
                 root.display()
@@ -818,7 +1020,10 @@ impl DesktopState {
             WorkspaceVault::open(&root).map_err(|e| e.to_string())?
         };
         if vault.root().parent().is_none()
-            || is_forbidden_vault_root_str(&vault.root().to_string_lossy())
+            || is_forbidden_vault_root_str_with_allowed(
+                &vault.root().to_string_lossy(),
+                allowed_av.as_deref(),
+            )
         {
             return Err(format!(
                 "pinned vault root resolves to a forbidden directory: {}",
@@ -1055,6 +1260,7 @@ pub struct LocalCliPromptResult {
 
 const MAX_LOCAL_CLI_PROMPT_BYTES: usize = 128 * 1024;
 const LOCAL_CLI_TIMEOUT_SECS: u64 = 90;
+pub const MAX_LOCAL_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 fn resolve_local_cli_binary(bin_name: &str) -> Option<PathBuf> {
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
@@ -1154,6 +1360,115 @@ pub fn validate_local_cli_request(
     }
 }
 
+fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let to_copy = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..to_copy]);
+                }
+                if n > remaining {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("\n[output truncated at limit]");
+    }
+    text
+}
+
+pub(crate) fn run_cli_process_with_limits(
+    bin_path: &Path,
+    bin_name: &str,
+    args: &[&str],
+    cli_id: String,
+    prompt: String,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<LocalCliPromptResult, String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin_path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch {bin_name}: {e}"))?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    // Start bounded stdout/stderr reader threads BEFORE writing stdin so the child can never
+    // deadlock on full OS pipe buffers when emitting output while reading large prompts.
+    let stdout_thread = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => read_bounded_stream(r, max_output_bytes),
+        None => String::new(),
+    });
+    let stderr_thread = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => read_bounded_stream(r, max_output_bytes),
+        None => String::new(),
+    });
+
+    // Write stdin on a dedicated thread under the same deadline watchdog so a child that stalls
+    // without draining stdin can never wedge the Tokio blocking thread or bypass timeout kills.
+    let start = Instant::now();
+    let stdin_thread = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(prompt.as_bytes());
+            let _ = stdin.flush();
+            // Explicitly drop stdin so the child observes EOF.
+            drop(stdin);
+        }
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Local CLI '{bin_name}' timed out after {}s.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for {bin_name}: {e}"));
+            }
+        }
+    };
+
+    let _ = stdin_thread.join();
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(LocalCliPromptResult {
+        ok: status.success(),
+        cli_id,
+        stdout,
+        stderr,
+        exit_code: status.code(),
+    })
+}
+
 pub async fn execute_local_cli_prompt(
     state: &IntegrationState,
     cli_id: String,
@@ -1168,67 +1483,15 @@ pub async fn execute_local_cli_prompt(
 
     let cli_id_owned = cli_id.clone();
     tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        let mut child = Command::new(&bin_path)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to launch {bin_name}: {e}"))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes());
-            let _ = stdin.flush();
-        }
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let stdout_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stdout_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
-        });
-        let stderr_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stderr_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
-        });
-
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if start.elapsed() >= Duration::from_secs(LOCAL_CLI_TIMEOUT_SECS) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "Local CLI '{bin_name}' timed out after {LOCAL_CLI_TIMEOUT_SECS}s."
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(80));
-                }
-                Err(e) => return Err(format!("Failed waiting for {bin_name}: {e}")),
-            }
-        };
-
-        let stdout = stdout_thread.join().unwrap_or_default();
-        let stderr = stderr_thread.join().unwrap_or_default();
-        Ok(LocalCliPromptResult {
-            ok: status.success(),
-            cli_id: cli_id_owned,
-            stdout,
-            stderr,
-            exit_code: status.code(),
-        })
+        run_cli_process_with_limits(
+            &bin_path,
+            bin_name,
+            &args,
+            cli_id_owned,
+            prompt,
+            std::time::Duration::from_secs(LOCAL_CLI_TIMEOUT_SECS),
+            MAX_LOCAL_CLI_OUTPUT_BYTES,
+        )
     })
     .await
     .map_err(|e| format!("Local CLI task failed: {e}"))?
@@ -1533,10 +1796,11 @@ pub mod commands {
     #[tauri::command]
     pub fn open_release_url(
         window: tauri::WebviewWindow,
+        state: tauri::State<'_, IntegrationState>,
         url: String,
     ) -> Result<(), String> {
         require_main_window(&window)?;
-        let validated = validate_sigcurve_release_link(&url)?;
+        let validated = validate_open_release_url(&state, &url)?;
         let target = validated.as_str();
 
         #[cfg(target_os = "macos")]
@@ -1636,7 +1900,7 @@ pub fn run() {
                 if let Ok(app_data) = app.path().app_data_dir() {
                     let vault_dir = app_data.join("vault");
                     let _ = fs::create_dir_all(&vault_dir);
-                    let _ = state.set_vault_root(&vault_dir);
+                    let _ = state.pin_app_data_vault_root(&vault_dir);
                 }
 
                 // Start embedded localhost WS bridge on :47841 with authenticated handoff token,
@@ -1975,6 +2239,7 @@ mod tests {
         let raw_etc_state = DesktopState {
             ws_bridge: Mutex::new(None),
             vault_root: Mutex::new(etc_link),
+            allowed_app_data_vault: Mutex::new(None),
             opened_files: Mutex::new(Vec::new()),
             last_export_dir: Mutex::new(None),
         };
@@ -2280,5 +2545,192 @@ mod tests {
         assert!(validate_local_cli_request(&state, "claude", "   ").is_err());
         let huge = "a".repeat(MAX_LOCAL_CLI_PROMPT_BYTES + 1);
         assert!(validate_local_cli_request(&state, "claude", &huge).is_err());
+    }
+
+    #[test]
+    fn allows_macos_and_windows_sigcurve_app_data_vault_while_blocking_other_sensitive_dirs() {
+        // Canonical macOS and Windows SigCurve app_data_dir/vault paths MUST be allowed.
+        let allowed_paths = [
+            "~/Library/Application Support/org.sigcurve.desktop/vault",
+            "~/Library/Application Support/org.sigcurve.desktop/vault/studies",
+            "/Users/alice/Library/Application Support/org.sigcurve.desktop/vault",
+            "/Users/alice/Library/Application Support/org.sigcurve.desktop/vault/exp1",
+            r"C:\Users\alice\AppData\Roaming\org.sigcurve.desktop\vault",
+            r"C:\Users\alice\AppData\Roaming\org.sigcurve.desktop\vault\studies",
+            r"C:\Users\alice\AppData\Local\org.sigcurve.desktop\vault",
+            r"\\?\C:\Users\alice\AppData\Roaming\org.sigcurve.desktop\vault",
+        ];
+        for path in allowed_paths {
+            assert!(
+                !is_forbidden_vault_root_str(path),
+                "SigCurve app_data vault path '{path}' MUST be permitted"
+            );
+        }
+
+        // Arbitrary Library/, AppData/, sibling app dirs, parent app_data_dir without /vault,
+        // traversal escapes, and dotfile dirs MUST remain strictly blocked.
+        let blocked_paths = [
+            "~/Library",
+            "~/Library/Keychains",
+            "~/Library/Application Support",
+            "~/Library/Application Support/org.sigcurve.desktop",
+            "~/Library/Application Support/OtherApp/vault",
+            "~/Library/Application Support/org.sigcurve.desktop/vault/../../Keychains",
+            "/Users/alice/Library/Keychains",
+            "/Users/alice/Library/Application Support/Google/Chrome",
+            "/Users/alice/Library/Application Support/org.sigcurve.desktop",
+            "/Users/alice/Library/Application Support/OtherApp/vault",
+            r"C:\Users\alice\AppData",
+            r"C:\Users\alice\AppData\Local\Google",
+            r"C:\Users\alice\AppData\Local\Google\Chrome",
+            r"C:\Users\alice\AppData\Roaming\Microsoft",
+            r"C:\Users\alice\AppData\Roaming\org.sigcurve.desktop",
+            r"C:\Users\alice\AppData\Roaming\OtherApp\vault",
+            r"\\?\C:\Users\alice\AppData\Local\Google",
+            r"C:\Users\alice\AppData\Roaming\org.sigcurve.desktop\vault\..\..\Local\Google",
+            "~/.ssh",
+            "/etc",
+        ];
+        for path in blocked_paths {
+            assert!(
+                is_forbidden_vault_root_str(path),
+                "sensitive OS/app path '{path}' MUST remain blocked"
+            );
+        }
+
+        // Verify real filesystem pinning via DesktopState::pin_app_data_vault_root on simulated
+        // macOS Library/Application Support/org.sigcurve.desktop/vault directory.
+        let root_tmp = tempfile::tempdir().unwrap();
+        let sim_app_vault = root_tmp
+            .path()
+            .join("Library")
+            .join("Application Support")
+            .join("org.sigcurve.desktop")
+            .join("vault");
+        fs::create_dir_all(&sim_app_vault).unwrap();
+
+        let state = DesktopState::default();
+        let pinned = state.pin_app_data_vault_root(&sim_app_vault).unwrap();
+        assert_eq!(pinned, state.get_vault_root().unwrap());
+
+        let ws = serde_json::json!({ "name": "AppData Vault Roundtrip", "schemaVersion": "1.0.0" });
+        state.write_workspace("assay.sigcurve.json", &ws).unwrap();
+        assert_eq!(state.read_workspace("assay.sigcurve.json").unwrap(), ws);
+
+        // Pinning a non-vault directory or system directory via pin_app_data_vault_root must fail.
+        let non_vault_dir = root_tmp.path().join("Library").join("Keychains");
+        fs::create_dir_all(&non_vault_dir).unwrap();
+        assert!(state.pin_app_data_vault_root(&non_vault_dir).is_err());
+
+        // Switching back to the pinned app_data vault via set_vault_root succeeds,
+        // while arbitrary Library/Keychains fails.
+        assert!(state.set_vault_root(&sim_app_vault).is_ok());
+        assert!(state.set_vault_root("/Users/alice/Library/Keychains").is_err());
+        assert!(state
+            .set_vault_root(r"C:\Users\alice\AppData\Local\Google")
+            .is_err());
+    }
+
+    #[test]
+    fn open_release_url_enforces_strict_offline_mode() {
+        let state = IntegrationState::new();
+        assert!(state.is_strict_offline());
+
+        let err = validate_open_release_url(&state, SIGCURVE_RELEASES_URL)
+            .expect_err("strict offline mode MUST block opening external release URLs");
+        assert!(
+            err.to_ascii_lowercase().contains("strict offline"),
+            "expected strict offline error, got: {err}"
+        );
+        assert!(validate_open_release_url(&state, SIGCURVE_DOWNLOAD_URL).is_err());
+
+        state.set_strict_offline(false);
+        assert!(validate_open_release_url(&state, SIGCURVE_RELEASES_URL).is_ok());
+        assert!(validate_open_release_url(&state, SIGCURVE_DOWNLOAD_URL).is_ok());
+        assert!(
+            validate_open_release_url(&state, "https://evil.example/phishing").is_err(),
+            "untrusted release link must remain blocked when online"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_cli_runner_handles_128kb_prompt_without_deadlock_caps_output_and_enforces_timeout() {
+        use std::time::{Duration, Instant};
+
+        // 1. 128 KB prompt echoed back via `cat` MUST complete without OS pipe buffer deadlock.
+        let large_prompt = "X".repeat(MAX_LOCAL_CLI_PROMPT_BYTES);
+        let echo_res = run_cli_process_with_limits(
+            Path::new("/bin/cat"),
+            "cat",
+            &[],
+            "claude".to_string(),
+            large_prompt.clone(),
+            Duration::from_secs(5),
+            MAX_LOCAL_CLI_OUTPUT_BYTES,
+        )
+        .expect("128 KB prompt must round-trip without deadlocking");
+        assert!(echo_res.ok);
+        assert_eq!(echo_res.exit_code, Some(0));
+        assert_eq!(echo_res.stdout.len(), MAX_LOCAL_CLI_PROMPT_BYTES);
+
+        // 2. Child that emits > max_output_bytes on stdout & stderr MUST have output strictly capped.
+        let cap: usize = 2048;
+        let capped_res = run_cli_process_with_limits(
+            Path::new("/bin/sh"),
+            "sh",
+            &[
+                "-c",
+                "head -c 65536 /dev/zero | tr '\\0' 'A'; head -c 65536 /dev/zero | tr '\\0' 'E' >&2",
+            ],
+            "claude".to_string(),
+            "small".to_string(),
+            Duration::from_secs(5),
+            cap,
+        )
+        .expect("bounded stream reader must succeed on large output");
+        assert!(capped_res.ok);
+        assert!(
+            capped_res.stdout.contains("[output truncated at limit]"),
+            "oversized stdout must be marked truncated"
+        );
+        assert!(
+            capped_res.stdout.len() <= cap + 64,
+            "stdout must stay bounded near cap, got {}",
+            capped_res.stdout.len()
+        );
+        assert!(
+            capped_res.stderr.contains("[output truncated at limit]"),
+            "oversized stderr must be marked truncated"
+        );
+        assert!(
+            capped_res.stderr.len() <= cap + 64,
+            "stderr must stay bounded near cap, got {}",
+            capped_res.stderr.len()
+        );
+
+        // 3. Child that NEVER drains a 128 KB stdin pipe (sleeping instead) MUST NOT deadlock
+        //    or bypass the timeout; watchdog must kill it promptly.
+        let start = Instant::now();
+        let timeout_err = run_cli_process_with_limits(
+            Path::new("/bin/sh"),
+            "sh",
+            &["-c", "sleep 30"],
+            "gemini".to_string(),
+            large_prompt,
+            Duration::from_millis(300),
+            MAX_LOCAL_CLI_OUTPUT_BYTES,
+        )
+        .expect_err("stalled child ignoring 128 KB stdin MUST time out and be killed");
+        let elapsed = start.elapsed();
+        assert!(
+            timeout_err.contains("timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout watchdog must kill child promptly (took {:?})",
+            elapsed
+        );
     }
 }

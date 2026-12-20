@@ -283,8 +283,28 @@ function extractNlregDatasets(
           if (isSummary) {
             const meanVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
             if (typeof meanVal !== 'number' || !Number.isFinite(meanVal)) continue;
-            const errVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
-            const nVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 2, rowIndex: r });
+            const isFourColCi =
+              xy.subcolumnFormat === 'mean_ci_n' &&
+              (xy.subcolumnCount === 4 || s.subcolumns.length >= 4);
+            let errVal: unknown;
+            let nVal: unknown;
+            if (isFourColCi) {
+              const ciLo = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
+              const ciHi = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 2, rowIndex: r });
+              nVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 3, rowIndex: r });
+              if (
+                typeof ciLo === 'number' &&
+                Number.isFinite(ciLo) &&
+                typeof ciHi === 'number' &&
+                Number.isFinite(ciHi)
+              ) {
+                errVal = Math.abs(ciHi - ciLo) / 2;
+              }
+            } else {
+              errVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 1, rowIndex: r });
+              nVal = getEffectiveCellValue(xy, { columnId: s.id, subcolumnIndex: 2, rowIndex: r });
+            }
+            if (typeof nVal === 'number' && nVal <= 0) continue;
             const nRep = typeof nVal === 'number' && nVal >= 1 ? nVal : 1;
             let sd = typeof errVal === 'number' && errVal > 0 ? errVal : 1;
             if (xy.subcolumnFormat === 'mean_sem_n' && nRep > 1) sd *= Math.sqrt(nRep);

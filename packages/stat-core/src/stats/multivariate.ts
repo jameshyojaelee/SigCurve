@@ -60,6 +60,12 @@ export interface PcaOptions {
 // Pearson, Spearman & Kendall Correlation
 // ============================================================================
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
 /**
  * Pearson product-moment correlation r with exact Student-t p-value and Fisher-z CI.
  * Matches R stats::cor.test(..., method = "pearson") and scipy.stats.pearsonr to < 1e-13.
@@ -69,6 +75,7 @@ export function pearsonCorrelation(
   y: ArrayLike<number | null | undefined>,
   alpha = 0.05,
 ): PairwiseCorrelationResult {
+  assertValidAlpha(alpha);
   const { aClean: xc, bClean: yc } = extractFinitePairs(x, y);
   const n = xc.length;
   if (n < 2) {
@@ -157,6 +164,7 @@ export function spearmanCorrelation(
   y: ArrayLike<number | null | undefined>,
   alpha = 0.05,
 ): PairwiseCorrelationResult {
+  assertValidAlpha(alpha);
   const { aClean: xc, bClean: yc } = extractFinitePairs(x, y);
   const n = xc.length;
   if (n < 2) {
@@ -243,6 +251,7 @@ export function kendallTauB(
   y: ArrayLike<number | null | undefined>,
   alpha = 0.05,
 ): PairwiseCorrelationResult {
+  assertValidAlpha(alpha);
   const { aClean: xc, bClean: yc } = extractFinitePairs(x, y);
   const n = xc.length;
   if (n < 2) {
@@ -483,6 +492,7 @@ export function correlationMatrix(
   const method = options.method ?? 'pearson';
   const fdrAdjust = options.fdrAdjust ?? true;
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const p = variables.length;
 
   const variableIds = variables.map((v) => v.id);

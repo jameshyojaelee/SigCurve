@@ -45,17 +45,66 @@ export interface ParsedCsvGrid {
   rows: string[][];
 }
 
-const EURO_DECIMAL_RE = /^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/;
+const EURO_DECIMAL_RE = /^[+-]?(?:\d+,\d+|\d{1,3}(?:\.\d{3})+,\d+)(?:[eE][+-]?\d+)?$/;
 const STD_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Extract up to `maxRecords` non-empty logical CSV records while keeping quoted
+ * multiline fields intact so embedded newlines do not break delimiter detection.
+ */
+function extractQuoteAwareRecords(text: string, maxRecords = 60): string[] {
+  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const records: string[] = [];
+  const len = src.length;
+  let recStart = 0;
+  let inQuotes = false;
+  let atFieldStart = true;
+  let quoteStartPos = -1;
+  const MAX_QUOTED_SPAN = 65_536;
+
+  for (let i = 0; i < len && records.length < maxRecords; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          i++;
+        } else {
+          inQuotes = false;
+          atFieldStart = false;
+        }
+      } else if (i - quoteStartPos > MAX_QUOTED_SPAN) {
+        // Guard against genuinely unclosed quotes in malformed files
+        inQuotes = false;
+        atFieldStart = false;
+      }
+    } else if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+      quoteStartPos = i;
+    } else if (ch === ',' || ch === ';' || ch === '\t') {
+      atFieldStart = true;
+    } else if (ch === ' ') {
+      // Leading spaces before an opening quote keep atFieldStart true
+    } else if (ch === '\r' || ch === '\n') {
+      const rec = src.slice(recStart, i).trim();
+      if (rec.length > 0) records.push(rec);
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      recStart = i + 1;
+      atFieldStart = true;
+    } else {
+      atFieldStart = false;
+    }
+  }
+
+  if (records.length < maxRecords && recStart < len) {
+    const rec = src.slice(recStart).trim();
+    if (rec.length > 0) records.push(rec);
+  }
+  return records;
+}
 
 /** Detect the most likely delimiter from the first non-empty lines of text. */
 export function detectCsvDelimiter(text: string): CsvDelimiter {
-  const sampleLines = text
-    .replace(/^\uFEFF/, '')
-    .split(/\r\n|\r|\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0)
-    .slice(0, 60);
+  const sampleLines = extractQuoteAwareRecords(text, 60);
 
   if (sampleLines.length === 0) return ',';
 
@@ -113,17 +162,26 @@ export function detectCsvDelimiter(text: string): CsvDelimiter {
 
 function countUnquoted(line: string, delim: string): number {
   let inQuotes = false;
+  let atFieldStart = true;
   let count = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        i++;
-      } else {
-        inQuotes = !inQuotes;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          i++;
+        } else {
+          inQuotes = false;
+          atFieldStart = false;
+        }
       }
-    } else if (!inQuotes && ch === delim) {
+    } else if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+    } else if (ch === delim) {
       count++;
+      atFieldStart = true;
+    } else if (ch !== ' ' && (delim === '\t' || ch !== '\t')) {
+      atFieldStart = false;
     }
   }
   return count;
@@ -132,18 +190,27 @@ function countUnquoted(line: string, delim: string): number {
 function splitUnquotedFields(line: string, delim: string): string[] {
   const fields: string[] = [];
   let inQuotes = false;
+  let atFieldStart = true;
   let start = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        i++;
-      } else {
-        inQuotes = !inQuotes;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          i++;
+        } else {
+          inQuotes = false;
+          atFieldStart = false;
+        }
       }
-    } else if (!inQuotes && ch === delim) {
+    } else if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+    } else if (ch === delim) {
       fields.push(line.slice(start, i));
       start = i + 1;
+      atFieldStart = true;
+    } else if (ch !== ' ' && (delim === '\t' || ch !== '\t')) {
+      atFieldStart = false;
     }
   }
   fields.push(line.slice(start));
@@ -213,7 +280,8 @@ export function parseRfc4180(text: string, delimiter: CsvDelimiter): string[][] 
         field += ch;
       }
     } else {
-      if (ch === '"' && field.length === 0) {
+      if (ch === '"' && (field.length === 0 || field.trim() === '')) {
+        field = '';
         inQuotes = true;
       } else if (ch === delimiter) {
         row.push(field);
@@ -269,7 +337,11 @@ export function parseCsvGrid(text: string, options: CsvParseOptions = {}): Parse
   let hasHeader = options.hasHeader;
   if (hasHeader === undefined) {
     if (normalized.length === 1) {
-      hasHeader = false;
+      const nonEmpty = normalized[0].filter((c) => c.trim() !== '');
+      const numCount = nonEmpty.filter(
+        (c) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null,
+      ).length;
+      hasHeader = nonEmpty.length > 0 && numCount === 0;
     } else {
       const firstRowNums = normalized[0].filter((c) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null).length;
       const secondRowNums = normalized[1].filter((c) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null).length;
@@ -314,6 +386,10 @@ export function parseLocaleNumber(
   if (!trimmed || /^(na|n\/a|nan|null|nd|undetermined|ovrflw|-|--)$/i.test(trimmed)) {
     return null;
   }
+  // Guard >15-digit raw integer IDs / barcodes against IEEE 754 float64 precision loss
+  if (/^[+-]?\d+$/.test(trimmed) && trimmed.replace(/^[+-]/, '').length > 15) {
+    return null;
+  }
   let cleaned = trimmed;
   if (decimalSeparator === ',') {
     // Strip thousands dot/space if comma is decimal
@@ -322,16 +398,21 @@ export function parseLocaleNumber(
       cleaned = cleaned.replaceAll('.', '').replace(',', '.');
     } else if (cleaned.includes(',')) {
       cleaned = cleaned.replace(',', '.');
+    } else if (/^[+-]?\d{1,3}(?:\.\d{3}){2,}(?:[eE][+-]?\d+)?$/.test(cleaned)) {
+      // Unambiguous European multi-dot thousands (e.g., 1.234.567 or 1.234.567e2)
+      cleaned = cleaned.replaceAll('.', '');
     }
   } else {
-    // Strip thousands commas (e.g., 1,234.56)
-    if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(cleaned)) {
+    // Strip thousands commas (e.g., 1,234.56 or 1,234.56e2 or 1,234,567)
+    if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(cleaned)) {
       cleaned = cleaned.replaceAll(',', '');
     }
   }
   if (!STD_NUMBER_RE.test(cleaned)) return null;
   const val = Number(cleaned);
-  return Number.isFinite(val) ? val : null;
+  if (!Number.isFinite(val)) return null;
+  if (/^[+-]?\d+$/.test(cleaned) && !Number.isSafeInteger(val)) return null;
+  return val;
 }
 
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
@@ -535,8 +616,24 @@ function makeUniqueIds(names: readonly string[], prefix: string): string[] {
   });
 }
 
-function profileCsvColumns(grid: ParsedCsvGrid): TidyColumnProfile[] {
-  return grid.headers.map((name, index) => {
+function deduplicateTidyHeaders(rawHeaders: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return rawHeaders.map((raw, idx) => {
+    const base = raw.trim() || `Column ${idx + 1}`;
+    const key = base.toLowerCase();
+    const count = (seen.get(key) ?? 0) + 1;
+    seen.set(key, count);
+    return count === 1 ? base : `${base} (${count})`;
+  });
+}
+
+function stripDedupSuffix(name: string): string {
+  return name.replace(/\s+\(\d+\)$/, '');
+}
+
+function profileCsvColumns(grid: ParsedCsvGrid, headersOverride?: readonly string[]): TidyColumnProfile[] {
+  const effectiveHeaders = headersOverride ?? grid.headers;
+  return effectiveHeaders.map((name, index) => {
     let nonEmptyCount = 0;
     let numericCount = 0;
     const uniqueSet = new Set<string>();
@@ -611,8 +708,8 @@ export function autoDetectTidyMapping(
   options: CsvParseOptions = {},
 ): TidyAutoDetectResult {
   const grid = parseCsvGrid(csvText, options);
-  const columns = profileCsvColumns(grid);
-  const headers = grid.headers;
+  const headers = deduplicateTidyHeaders(grid.headers);
+  const columns = profileCsvColumns(grid, headers);
   const rowCount = grid.rows.length;
 
   if (headers.length < 2 || rowCount === 0) {
@@ -635,11 +732,12 @@ export function autoDetectTidyMapping(
   // 1. Pick Value / Response column
   const scoreValueCol = (c: TidyColumnProfile): number => {
     if (c.numericRatio < 0.75) return -100;
+    const baseName = stripDedupSuffix(c.name);
     let s = 10;
-    if (VALUE_NAME_EXACT_RE.test(c.name)) s += 50;
-    else if (VALUE_NAME_PARTIAL_RE.test(c.name)) s += 30;
-    if (X_NUMERIC_NAME_EXACT_RE.test(c.name)) s -= 40;
-    if (BATCH_EXACT_RE.test(c.name)) s -= 35;
+    if (VALUE_NAME_EXACT_RE.test(baseName)) s += 50;
+    else if (VALUE_NAME_PARTIAL_RE.test(baseName)) s += 30;
+    if (X_NUMERIC_NAME_EXACT_RE.test(baseName)) s -= 40;
+    if (BATCH_EXACT_RE.test(baseName)) s -= 35;
     // Prefer higher-cardinality continuous column on the right
     s += (c.index / Math.max(1, columns.length)) * 8;
     if (c.uniqueCount > Math.min(4, rowCount * 0.4)) s += 6;
@@ -666,10 +764,11 @@ export function autoDetectTidyMapping(
   let bestXScore = 0;
   for (const c of remaining) {
     if (c.numericRatio < 0.75) continue;
+    const baseName = stripDedupSuffix(c.name);
     let sc = 0;
-    if (X_NUMERIC_NAME_EXACT_RE.test(c.name)) sc += 60;
-    else if (X_NUMERIC_NAME_PARTIAL_RE.test(c.name)) sc += 40;
-    if (BATCH_EXACT_RE.test(c.name)) sc -= 50;
+    if (X_NUMERIC_NAME_EXACT_RE.test(baseName)) sc += 60;
+    else if (X_NUMERIC_NAME_PARTIAL_RE.test(baseName)) sc += 40;
+    if (BATCH_EXACT_RE.test(baseName)) sc -= 50;
     if (sc > bestXScore) {
       bestXScore = sc;
       xNumCol = c;
@@ -681,9 +780,10 @@ export function autoDetectTidyMapping(
   let bestBatchScore = 0;
   for (const c of remaining) {
     if (xNumCol && c.index === xNumCol.index) continue;
+    const baseName = stripDedupSuffix(c.name);
     let sc = 0;
-    if (BATCH_EXACT_RE.test(c.name)) sc += 55;
-    else if (BATCH_STRONG_NESTED_RE.test(c.name)) sc += 40;
+    if (BATCH_EXACT_RE.test(baseName)) sc += 55;
+    else if (BATCH_STRONG_NESTED_RE.test(baseName)) sc += 40;
     if (sc > bestBatchScore) {
       bestBatchScore = sc;
       batchCol = c;
@@ -696,11 +796,12 @@ export function autoDetectTidyMapping(
   for (const c of remaining) {
     if (xNumCol && c.index === xNumCol.index) continue;
     if (batchCol && c.index === batchCol.index) continue;
+    const baseName = stripDedupSuffix(c.name);
     let sc = 0;
-    if (GROUP_NAME_RE.test(c.name)) sc += 55;
+    if (GROUP_NAME_RE.test(baseName)) sc += 55;
     if (c.numericRatio < 0.5) sc += 25;
     if (c.uniqueCount >= 2 && c.uniqueCount < rowCount) sc += 15;
-    if (ROW_FACTOR_NAME_RE.test(c.name)) sc -= 10;
+    if (ROW_FACTOR_NAME_RE.test(baseName)) sc -= 10;
     if (sc > bestGroupScore) {
       bestGroupScore = sc;
       groupCol = c;
@@ -715,8 +816,9 @@ export function autoDetectTidyMapping(
     if (batchCol && c.index === batchCol.index) continue;
     if (groupCol && c.index === groupCol.index) continue;
     if (c.uniqueCount < 2 || c.uniqueCount >= rowCount) continue;
+    const baseName = stripDedupSuffix(c.name);
     let sc = 0;
-    if (ROW_FACTOR_NAME_RE.test(c.name)) sc += 50;
+    if (ROW_FACTOR_NAME_RE.test(baseName)) sc += 50;
     if (c.numericRatio < 0.5) sc += 20;
     if (sc > bestRowScore) {
       bestRowScore = sc;
@@ -781,7 +883,8 @@ export function autoDetectTidyMapping(
   const hasExplicitTidyX =
     Boolean(xNumCol) &&
     (Boolean(groupCol) ||
-      (VALUE_NAME_EXACT_RE.test(valueCol.name) && X_NUMERIC_NAME_EXACT_RE.test(xNumCol!.name)));
+      (VALUE_NAME_EXACT_RE.test(stripDedupSuffix(valueCol.name)) &&
+        X_NUMERIC_NAME_EXACT_RE.test(stripDedupSuffix(xNumCol!.name))));
   const hasRepeatingCategoricalGroup =
     Boolean(groupCol) &&
     groupCol!.numericRatio < 0.5 &&
@@ -817,12 +920,39 @@ export function autoDetectTidyMapping(
   };
 }
 
-function resolveHeaderIndex(headers: readonly string[], colName: string | null | undefined): number {
+function resolveHeaderIndex(
+  dedupHeaders: readonly string[],
+  rawHeaders: readonly string[],
+  colName: string | null | undefined,
+  profiles?: readonly TidyColumnProfile[],
+  preferNumeric?: boolean,
+): number {
   if (!colName) return -1;
-  const exact = headers.indexOf(colName);
-  if (exact !== -1) return exact;
+  // 1. Exact match on deduplicated headers (handles e.g. "Value (2)")
+  const exactDedup = dedupHeaders.indexOf(colName);
+  // Check whether rawHeaders had multiple columns sharing this exact un-deduplicated name
   const lower = colName.trim().toLowerCase();
-  return headers.findIndex((h) => h.trim().toLowerCase() === lower);
+  const rawMatches: number[] = [];
+  for (let i = 0; i < rawHeaders.length; i++) {
+    if (rawHeaders[i].trim().toLowerCase() === lower) rawMatches.push(i);
+  }
+  if (rawMatches.length > 1 && profiles && preferNumeric !== undefined) {
+    // Disambiguate duplicate raw header by numeric profile when caller passed un-deduplicated name
+    let bestIdx = rawMatches[0];
+    let bestRatio = profiles[bestIdx]?.numericRatio ?? 0;
+    for (const idx of rawMatches.slice(1)) {
+      const r = profiles[idx]?.numericRatio ?? 0;
+      if (preferNumeric ? r > bestRatio : r < bestRatio) {
+        bestRatio = r;
+        bestIdx = idx;
+      }
+    }
+    return bestIdx;
+  }
+  if (exactDedup !== -1) return exactDedup;
+  const ciDedup = dedupHeaders.findIndex((h) => h.trim().toLowerCase() === lower);
+  if (ciDedup !== -1) return ciDedup;
+  return rawMatches.length > 0 ? rawMatches[0] : -1;
 }
 
 /**
@@ -851,20 +981,28 @@ export function pivotTidyCsvToPrismTable(
   };
 
   const grid = parseCsvGrid(csvText, resolved.csvOptions);
-  const valIdx = resolveHeaderIndex(grid.headers, resolved.valueColumn);
+  const dedupHeaders = deduplicateTidyHeaders(grid.headers);
+  const profiles = profileCsvColumns(grid, dedupHeaders);
+  const valIdx = resolveHeaderIndex(dedupHeaders, grid.headers, resolved.valueColumn, profiles, true);
   if (valIdx === -1) {
     throw new Error(
-      `Tidy CSV pivot failed: valueColumn "${resolved.valueColumn}" not found in headers [${grid.headers.join(', ')}]`,
+      `Tidy CSV pivot failed: valueColumn "${resolved.valueColumn}" not found in headers [${dedupHeaders.join(', ')}]`,
     );
   }
 
-  const grpIdx = resolveHeaderIndex(grid.headers, resolved.groupColumn);
-  const xRowIdx = resolveHeaderIndex(grid.headers, resolved.xOrRowColumn);
-  const batchIdx = resolveHeaderIndex(grid.headers, resolved.batchOrReplicateColumn);
+  const grpIdx = resolveHeaderIndex(dedupHeaders, grid.headers, resolved.groupColumn, profiles, false);
+  const xRowIdx = resolveHeaderIndex(
+    dedupHeaders,
+    grid.headers,
+    resolved.xOrRowColumn,
+    profiles,
+    resolved.targetKind === 'xy' ? true : undefined,
+  );
+  const batchIdx = resolveHeaderIndex(dedupHeaders, grid.headers, resolved.batchOrReplicateColumn, profiles);
 
   const tableName =
     resolved.tableName?.trim() ||
-    `${resolved.valueColumn} (${resolved.targetKind === 'nested' ? 'SuperPlot' : resolved.targetKind.toUpperCase()} Pivot)`;
+    `${grid.headers[valIdx] || resolved.valueColumn} (${resolved.targetKind === 'nested' ? 'SuperPlot' : resolved.targetKind.toUpperCase()} Pivot)`;
   const tableId = resolved.tableId?.trim() || `tbl-tidy-${slugifyCsvId(tableName, 'import')}`;
 
   if (resolved.targetKind === 'xy') {
@@ -1019,10 +1157,12 @@ export function pivotTidyCsvToPrismTable(
     const rowSeen = new Set<string>();
     const groupOrder: string[] = [];
     const groupSeen = new Set<string>();
-    const cellMap = new Map<string, CellValue[]>();
+    const cellMap = new Map<string, Array<{ subj?: string; value: number }>>();
     const subjectOrder: string[] = [];
     const subjectSeen = new Set<string>();
     const subjectsByGroup = new Map<string, Set<string>>();
+    const cellSubjectSeen = new Set<string>();
+    let hasDuplicateSubjectInCell = false;
     let usedRows = 0;
 
     for (const row of grid.rows) {
@@ -1045,28 +1185,44 @@ export function pivotTidyCsvToPrismTable(
         list = [];
         cellMap.set(key, list);
       }
-      list.push(yNum);
-      if (batchIdx !== -1) {
-        const subj = row[batchIdx]?.trim();
-        if (subj) {
-          if (!subjectSeen.has(subj)) {
-            subjectSeen.add(subj);
-            subjectOrder.push(subj);
-          }
-          let gSet = subjectsByGroup.get(gName);
-          if (!gSet) {
-            gSet = new Set<string>();
-            subjectsByGroup.set(gName, gSet);
-          }
-          gSet.add(subj);
+      const subj = batchIdx !== -1 ? row[batchIdx]?.trim() || undefined : undefined;
+      if (subj) {
+        const cellSubjKey = `${key}\u0000${subj}`;
+        if (cellSubjectSeen.has(cellSubjKey)) {
+          hasDuplicateSubjectInCell = true;
+        } else {
+          cellSubjectSeen.add(cellSubjKey);
         }
+        if (!subjectSeen.has(subj)) {
+          subjectSeen.add(subj);
+          subjectOrder.push(subj);
+        }
+        let gSet = subjectsByGroup.get(gName);
+        if (!gSet) {
+          gSet = new Set<string>();
+          subjectsByGroup.set(gName, gSet);
+        }
+        gSet.add(subj);
       }
+      list.push({ subj, value: yNum });
       usedRows += 1;
     }
 
+    const alignBySubject =
+      batchIdx !== -1 && subjectOrder.length > 0 && !hasDuplicateSubjectInCell;
+
+    const groupSubjectsMap = new Map<string, string[]>();
     let subcolumnCount = 1;
     for (const list of cellMap.values()) {
       if (list.length > subcolumnCount) subcolumnCount = list.length;
+    }
+    if (alignBySubject) {
+      for (const gName of groupOrder) {
+        const gSet = subjectsByGroup.get(gName);
+        const gSubjects = gSet ? subjectOrder.filter((s) => gSet.has(s)) : [];
+        groupSubjectsMap.set(gName, gSubjects);
+        if (gSubjects.length > subcolumnCount) subcolumnCount = gSubjects.length;
+      }
     }
 
     const groupIds = makeUniqueIds(groupOrder, 'grp');
@@ -1074,26 +1230,55 @@ export function pivotTidyCsvToPrismTable(
       const subcolumns: CellValue[][] = Array.from({ length: subcolumnCount }, () =>
         Array<CellValue>(rowLabels.length).fill(null),
       );
+      const gSubjects = groupSubjectsMap.get(gName) ?? [];
+      const subjToIdx = new Map<string, number>();
+      gSubjects.forEach((s, idx) => subjToIdx.set(s, idx));
+
       for (let ri = 0; ri < rowLabels.length; ri++) {
         const entries = cellMap.get(`${gName}\u0000${rowLabels[ri]}`);
         if (!entries) continue;
-        for (let sc = 0; sc < entries.length && sc < subcolumnCount; sc++) {
-          subcolumns[sc][ri] = entries[sc];
+        if (alignBySubject) {
+          const unlabeled: number[] = [];
+          for (const entry of entries) {
+            if (entry.subj !== undefined && subjToIdx.has(entry.subj)) {
+              subcolumns[subjToIdx.get(entry.subj)!][ri] = entry.value;
+            } else {
+              unlabeled.push(entry.value);
+            }
+          }
+          // Place any rows lacking a subject ID into remaining empty slots
+          let nextFree = 0;
+          for (const val of unlabeled) {
+            while (nextFree < subcolumnCount && subcolumns[nextFree][ri] !== null) nextFree++;
+            if (nextFree < subcolumnCount) {
+              subcolumns[nextFree][ri] = val;
+              nextFree++;
+            }
+          }
+        } else {
+          for (let sc = 0; sc < entries.length && sc < subcolumnCount; sc++) {
+            subcolumns[sc][ri] = entries[sc].value;
+          }
         }
       }
       return {
         id: groupIds[gIdx],
         name: gName,
         subcolumns,
-        subcolumnLabels: Array.from({ length: subcolumnCount }, (_, i) => `Rep ${i + 1}`),
+        subcolumnLabels: Array.from(
+          { length: subcolumnCount },
+          (_, i) => (alignBySubject && gSubjects[i] ? gSubjects[i] : `Rep ${i + 1}`),
+        ),
       };
     });
 
     const isRmCandidate =
-      batchIdx !== -1 &&
+      alignBySubject &&
       subjectOrder.length >= 2 &&
       subjectOrder.length <= subcolumnCount * groupOrder.length &&
       rowLabels.length >= 2;
+
+    const firstGroupSubjects = groupOrder.length > 0 ? (groupSubjectsMap.get(groupOrder[0]) ?? []) : [];
 
     return {
       id: tableId,
@@ -1110,7 +1295,10 @@ export function pivotTidyCsvToPrismTable(
             repeatedMeasures: {
               rowFactor: true,
               columnFactor: false,
-              subjectIds: subjectOrder.slice(0, subcolumnCount),
+              subjectIds: (firstGroupSubjects.length > 0 ? firstGroupSubjects : subjectOrder).slice(
+                0,
+                subcolumnCount,
+              ),
             },
           }
         : {}),
@@ -1231,7 +1419,9 @@ export function serializeTableToTidyCsv(
             const x = table.xValues[r];
             const mean = s.subcolumns[0]?.[r];
             if (x === null || mean === null || mean === undefined) continue;
-            const ex = isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            const ex =
+              isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+              isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
             if (isAsymCi) {
               rows.push([
                 x,
@@ -1264,7 +1454,9 @@ export function serializeTableToTidyCsv(
             const x = table.xValues[r];
             const y = s.subcolumns[sc]?.[r];
             if (x === null || y === null || y === undefined) continue;
-            const ex = isCellExcluded(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
+            const ex =
+              isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
+              isCellExcluded(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
             rows.push([x, s.name, sc + 1, y, ex ? 'true' : 'false']);
           }
         }
@@ -1355,7 +1547,9 @@ export function serializeTableToTidyCsv(
           for (let r = 0; r < rep.values.length; r++) {
             const v = rep.values[r];
             if (v === null || v === undefined) continue;
-            const ex = isCellExcluded(table, { columnId: g.id, subcolumnIndex: ri, rowIndex: r });
+            const ex =
+              isCellExcluded(table, { columnId: g.id, subcolumnIndex: ri, rowIndex: r }) ||
+              isCellExcluded(table, { columnId: rep.id, subcolumnIndex: 0, rowIndex: r });
             rows.push([g.name, rep.batchId ?? rep.name, v, ex ? 'true' : 'false']);
           }
         }
@@ -1370,7 +1564,12 @@ export function serializeTableToTidyCsv(
         const len = Math.min(arm.times.length, arm.status.length);
         for (let r = 0; r < len; r++) {
           if (arm.times[r] === null || arm.status[r] === null) continue;
-          if (isCellExcluded(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: r })) continue;
+          if (
+            isCellExcluded(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: r }) ||
+            isCellExcluded(table, { columnId: arm.id, subcolumnIndex: 1, rowIndex: r })
+          ) {
+            continue;
+          }
           rows.push([arm.name, arm.times[r], arm.status[r]]);
         }
       }
@@ -1382,6 +1581,7 @@ export function serializeTableToTidyCsv(
       const rows: Array<Array<string | number | null>> = [];
       for (const col of table.columns) {
         for (let r = 0; r < table.rowLabels.length; r++) {
+          if (isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })) continue;
           const c = col.counts[r];
           if (c === null || c === undefined) continue;
           rows.push([table.rowLabels[r], col.name, c]);
@@ -1392,7 +1592,17 @@ export function serializeTableToTidyCsv(
 
     case 'parts_of_whole': {
       const headers = ['slice', 'value'];
-      const rows = table.slices.map((s) => [s.label, s.value]);
+      const rows: Array<Array<string | number | null>> = [];
+      for (let r = 0; r < table.slices.length; r++) {
+        const s = table.slices[r];
+        const ex =
+          isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: 0 }) ||
+          isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r }) ||
+          isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r }) ||
+          isCellExcluded(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: r });
+        if (ex) continue;
+        rows.push([s.label, s.value]);
+      }
       return serializeCsvGrid(headers, rows, options);
     }
 
@@ -1401,7 +1611,13 @@ export function serializeTableToTidyCsv(
       const maxRows = table.columns.reduce((m, c) => Math.max(m, c.values.length), 0);
       const rows: Array<Array<string | number | null>> = [];
       for (let r = 0; r < maxRows; r++) {
-        rows.push(table.columns.map((c) => c.values[r] ?? null));
+        rows.push(
+          table.columns.map((c) =>
+            isCellExcluded(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r })
+              ? null
+              : (c.values[r] ?? null),
+          ),
+        );
       }
       return serializeCsvGrid(headers, rows, options);
     }

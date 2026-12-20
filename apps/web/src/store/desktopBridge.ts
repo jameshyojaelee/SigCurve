@@ -66,6 +66,7 @@ export interface VaultFileEntry {
   name: string;
   extension: string;
   sizeBytes: number;
+  modifiedUnixMs: number;
 }
 
 export interface NotionProxyRequest {

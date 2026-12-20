@@ -49,6 +49,16 @@ export interface CochranArmitageResult {
 }
 
 // ============================================================================
+// Validation Helpers
+// ============================================================================
+
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
+// ============================================================================
 // Wilson Score Proportion CI (used for Sensitivity / Specificity)
 // ============================================================================
 
@@ -57,7 +67,10 @@ function wilsonProportionCI(
   n: number,
   alpha = 0.05,
 ): IntervalEstimate {
-  if (n <= 0) return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'wilson' };
+  assertValidAlpha(alpha);
+  if (!Number.isFinite(k) || !Number.isFinite(n) || n <= 0 || k < 0 || k > n) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'wilson' };
+  }
   const p = k / n;
   const z = normalQuantile(1 - alpha / 2);
   const z2 = z * z;
@@ -86,6 +99,14 @@ export function fisherExact2x2(
   c: number,
   d: number,
 ): Fisher2x2Result {
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d)
+  ) {
+    throw new Error('Contingency counts must be finite non-negative integers');
+  }
   const ai = Math.round(a);
   const bi = Math.round(b);
   const ci = Math.round(c);
@@ -197,21 +218,31 @@ export function fisherExactRxC(
   rawTable: readonly (readonly number[])[],
   maxNodes = 2_000_000,
 ): { pValue: number; exact: boolean } {
-  // Sanitize & drop all-zero rows/cols
+  // Sanitize & drop all-zero rows/cols (validate finite non-negative BEFORE Int32Array truncation)
   const R0 = rawTable.length;
   const C0 = R0 > 0 ? rawTable[0]!.length : 0;
-  const rowSums0 = new Int32Array(R0);
-  const colSums0 = new Int32Array(C0);
+  const rowSums0 = new Float64Array(R0);
+  const colSums0 = new Float64Array(C0);
   let totalN = 0;
 
   for (let i = 0; i < R0; i++) {
+    const row = rawTable[i]!;
+    if (row.length !== C0) {
+      throw new Error('Contingency table rows must all have equal length');
+    }
     for (let j = 0; j < C0; j++) {
-      const v = Math.round(rawTable[i]![j]!);
-      if (v < 0) throw new Error('Contingency counts must be non-negative');
+      const raw = row[j]!;
+      if (!Number.isFinite(raw) || raw < 0) {
+        throw new Error('Contingency counts must be finite non-negative numbers');
+      }
+      const v = Math.round(raw);
       rowSums0[i] = rowSums0[i]! + v;
       colSums0[j] = colSums0[j]! + v;
       totalN += v;
     }
+  }
+  if (!Number.isSafeInteger(totalN)) {
+    throw new Error('The total count must be a safe integer');
   }
 
   const activeRows: number[] = [];
@@ -481,6 +512,9 @@ export function pearsonChiSquare(
   for (let i = 0; i < R; i++) {
     for (let j = 0; j < C; j++) {
       const v = table[i]![j]!;
+      if (!Number.isFinite(v) || v < 0) {
+        throw new Error('Contingency counts must be finite non-negative numbers');
+      }
       rowSums[i] = rowSums[i]! + v;
       colSums[j] = colSums[j]! + v;
       N += v;
@@ -552,6 +586,16 @@ export function cochranArmitageTrend(
 ): CochranArmitageResult {
   const R = table.length;
   const C = R > 0 ? table[0]!.length : 0;
+
+  // Validate all cells are finite and non-negative
+  for (let i = 0; i < R; i++) {
+    for (let j = 0; j < C; j++) {
+      const v = table[i]![j]!;
+      if (!Number.isFinite(v) || v < 0) {
+        throw new Error('Contingency counts must be finite non-negative numbers');
+      }
+    }
+  }
 
   // Normalize to 2 x K
   let xRow: number[];
@@ -632,6 +676,19 @@ export function baptistaPikeOrCI(
   d: number,
   alpha = 0.05,
 ): IntervalEstimate & { method: 'baptista_pike' } {
+  assertValidAlpha(alpha);
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    a < 0 ||
+    b < 0 ||
+    c < 0 ||
+    d < 0
+  ) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'baptista_pike' };
+  }
   const ai = Math.round(a);
   const bi = Math.round(b);
   const ci = Math.round(c);
@@ -640,6 +697,10 @@ export function baptistaPikeOrCI(
   const n1 = ai + bi;
   const n2 = ci + di;
   const m1 = ai + ci;
+  const m2 = bi + di;
+  if (n1 <= 0 || n2 <= 0 || m1 <= 0 || m2 <= 0) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'baptista_pike' };
+  }
   const loK = Math.max(0, m1 - n2);
   const hiK = Math.min(n1, m1);
 
@@ -752,6 +813,23 @@ export function woolfOrCI(
   d: number,
   alpha = 0.05,
 ): IntervalEstimate & { method: 'woolf' } {
+  assertValidAlpha(alpha);
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    a < 0 ||
+    b < 0 ||
+    c < 0 ||
+    d < 0 ||
+    a + b <= 0 ||
+    c + d <= 0 ||
+    a + c <= 0 ||
+    b + d <= 0
+  ) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'woolf' };
+  }
   const hasZero = a === 0 || b === 0 || c === 0 || d === 0;
   const aa = hasZero ? a + 0.5 : a;
   const bb = hasZero ? b + 0.5 : b;
@@ -781,6 +859,19 @@ export function relativeRiskCI(
   d: number,
   alpha = 0.05,
 ): IntervalEstimate {
+  assertValidAlpha(alpha);
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    a < 0 ||
+    b < 0 ||
+    c < 0 ||
+    d < 0
+  ) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'katz' };
+  }
   const n1 = a + b;
   const n2 = c + d;
   if (n1 <= 0 || n2 <= 0) {
@@ -817,6 +908,19 @@ export function attributableRiskCI(
   d: number,
   alpha = 0.05,
 ): IntervalEstimate {
+  assertValidAlpha(alpha);
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    a < 0 ||
+    b < 0 ||
+    c < 0 ||
+    d < 0
+  ) {
+    return { estimate: NaN, ciLower: NaN, ciUpper: NaN, method: 'newcombe_wilson' };
+  }
   const n1 = a + b;
   const n2 = c + d;
   if (n1 <= 0 || n2 <= 0) {
@@ -850,6 +954,7 @@ export function runContingencyAnalysis(
   spec: Omit<ContingencyAnalysisSpec, 'kind'>,
 ): ContingencyAnalysisResult {
   const alpha = spec.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const rows = table.length;
   const cols = rows > 0 ? table[0]!.length : 0;
   let totalN = 0;

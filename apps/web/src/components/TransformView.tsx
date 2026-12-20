@@ -145,10 +145,35 @@ function getStepSummary(step: TransformStep): string {
   }
 }
 
+function collectDescendantTransformIds(
+  transforms: readonly TransformNode[],
+  rootId: string,
+): Set<string> {
+  const blocked = new Set<string>([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const tr of transforms) {
+      if (blocked.has(tr.sourceId) && !blocked.has(tr.id)) {
+        blocked.add(tr.id);
+        grew = true;
+      }
+    }
+  }
+  return blocked;
+}
+
 export function TransformView({ transform }: { transform: TransformNode }) {
   const s = useStudio();
   const derivedTable = s.resolvedTables[transform.id];
-  const sourceTable = s.workspace.tables.find((t) => t.id === transform.sourceId);
+  const sourceTable =
+    s.resolvedTables[transform.sourceId] ??
+    s.workspace.tables.find((t) => t.id === transform.sourceId);
+  const isChainedSource = s.workspace.transforms.some((tr) => tr.id === transform.sourceId);
+  const upstreamTransforms = useMemo(() => {
+    const blocked = collectDescendantTransformIds(s.workspace.transforms, transform.id);
+    return s.workspace.transforms.filter((tr) => !blocked.has(tr.id));
+  }, [s.workspace.transforms, transform.id]);
 
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [previewMode, setPreviewMode] = useState<'mini' | 'full' | 'collapsed'>('mini');
@@ -251,7 +276,7 @@ export function TransformView({ transform }: { transform: TransformNode }) {
             minWidth: 'min-content',
           }}
         >
-          {/* Origin Node: Raw Table */}
+          {/* Origin Node: Raw Table or Chained Upstream Transform */}
           <div
             className="sc-pipeline-card source"
             data-testid="transform-source-card"
@@ -259,8 +284,8 @@ export function TransformView({ transform }: { transform: TransformNode }) {
           >
             <div className="sc-pipeline-card-head">
               <span className="sc-row" style={{ gap: 5, fontSize: 11, fontWeight: 600, color: 'var(--mute)' }}>
-                <Icon name="table" size={12} />
-                <span>RAW TABLE</span>
+                <Icon name={isChainedSource ? 'transform' : 'table'} size={12} />
+                <span>{isChainedSource ? 'CHAINED TRANSFORM' : 'RAW TABLE'}</span>
               </span>
               {sourceMeta && (
                 <span className="sc-badge sc-badge-pill sc-mono">
@@ -277,13 +302,26 @@ export function TransformView({ transform }: { transform: TransformNode }) {
                 s.updateTransform(transform.id, (tr) => ({ ...tr, sourceId: e.target.value }))
               }
             >
-              {s.workspace.tables.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
+              <optgroup label="Data Tables">
+                {s.workspace.tables.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </optgroup>
+              {upstreamTransforms.length > 0 && (
+                <optgroup label="Upstream Transforms">
+                  {upstreamTransforms.map((tr) => (
+                    <option key={tr.id} value={tr.id}>
+                      ↳ {tr.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
-            <span className="sc-helper-tip">Reactive upstream source</span>
+            <span className="sc-helper-tip">
+              {isChainedSource ? 'Chained upstream pipeline' : 'Reactive upstream source'}
+            </span>
           </div>
 
           {/* Pipeline Step Cards */}
@@ -507,6 +545,25 @@ export function TransformView({ transform }: { transform: TransformNode }) {
                         <option value="first_row">vs 1st Row</option>
                         <option value="constant">vs Constant</option>
                       </select>
+                      {step.controlSource === 'constant' && (
+                        <input
+                          type="number"
+                          step="any"
+                          className="sc-input sc-mono"
+                          aria-label="Fold-change constant baseline"
+                          data-testid="fold-change-constant-input"
+                          style={{ width: 76 }}
+                          value={step.controlValue ?? 1}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            updateStep(step.id, (st) =>
+                              st.kind === 'fold_change'
+                                ? { ...st, controlValue: Number.isFinite(val) ? val : 1 }
+                                : st,
+                            );
+                          }}
+                        />
+                      )}
                       <button
                         type="button"
                         className={`sc-btn sc-btn-sm ${step.log2Output ? 'sc-btn-active' : ''}`}
@@ -599,6 +656,92 @@ export function TransformView({ transform }: { transform: TransformNode }) {
                             )
                           }
                         />
+                      )}
+                      {step.mode === 'range' && (
+                        <div className="sc-row" style={{ gap: 4, width: '100%' }}>
+                          <input
+                            type="number"
+                            min={1}
+                            className="sc-input sc-mono"
+                            aria-label="Start row (1-based)"
+                            data-testid="prune-start-row-input"
+                            placeholder="From"
+                            style={{ flex: 1, minWidth: 64 }}
+                            value={(step.startRow ?? 0) + 1}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Math.max(0, Math.floor(Number(raw)) - 1);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'prune_rows'
+                                  ? { ...st, startRow: val !== undefined && Number.isFinite(val) ? val : undefined }
+                                  : st,
+                              );
+                            }}
+                          />
+                          <span style={{ fontSize: 11, color: 'var(--mute)' }}>–</span>
+                          <input
+                            type="number"
+                            min={1}
+                            className="sc-input sc-mono"
+                            aria-label="End row (1-based)"
+                            data-testid="prune-end-row-input"
+                            placeholder="To"
+                            style={{ flex: 1, minWidth: 64 }}
+                            value={step.endRow !== undefined ? step.endRow + 1 : ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Math.max(0, Math.floor(Number(raw)) - 1);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'prune_rows'
+                                  ? { ...st, endRow: val !== undefined && Number.isFinite(val) ? val : undefined }
+                                  : st,
+                              );
+                            }}
+                          />
+                        </div>
+                      )}
+                      {step.mode === 'x_range' && (
+                        <div className="sc-row" style={{ gap: 4, width: '100%' }}>
+                          <input
+                            type="number"
+                            step="any"
+                            className="sc-input sc-mono"
+                            aria-label="Minimum X"
+                            data-testid="prune-min-x-input"
+                            placeholder="Min X"
+                            style={{ flex: 1, minWidth: 64 }}
+                            value={step.minX ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Number(raw);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'prune_rows'
+                                  ? { ...st, minX: val !== undefined && Number.isFinite(val) ? val : undefined }
+                                  : st,
+                              );
+                            }}
+                          />
+                          <span style={{ fontSize: 11, color: 'var(--mute)' }}>–</span>
+                          <input
+                            type="number"
+                            step="any"
+                            className="sc-input sc-mono"
+                            aria-label="Maximum X"
+                            data-testid="prune-max-x-input"
+                            placeholder="Max X"
+                            style={{ flex: 1, minWidth: 64 }}
+                            value={step.maxX ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Number(raw);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'prune_rows'
+                                  ? { ...st, maxX: val !== undefined && Number.isFinite(val) ? val : undefined }
+                                  : st,
+                              );
+                            }}
+                          />
+                        </div>
                       )}
                     </>
                   )}
