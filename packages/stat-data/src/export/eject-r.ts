@@ -23,7 +23,7 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
-import { resolveScriptSource } from './script-source.js';
+import { resolveScriptSource, scriptColumnLabels, scriptColumnPair } from './script-source.js';
 
 export interface EjectROptions {
   tableId?: string;
@@ -153,7 +153,7 @@ function buildMethodProvenanceHeaderR(
   return lines;
 }
 
-function buildInlineDataFrameR(table: DataTable): string[] {
+function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): string[] {
   const lines: string[] = [];
   switch (table.kind) {
     case 'xy': {
@@ -246,15 +246,18 @@ function buildInlineDataFrameR(table: DataTable): string[] {
     }
 
     case 'column': {
+      const labels = scriptColumnLabels(table, analysis);
+      const columnIndices: number[] | undefined = analysis?.spec.kind === 'two_sample_test' ? [] : undefined;
       const groups: string[] = [];
       const vals: (number | null)[] = [];
       const rowIds: number[] = [];
       const excluded: boolean[] = [];
-      for (const col of table.columns) {
+      for (const [i, col] of table.columns.entries()) {
         for (let r = 0; r < col.values.length; r++) {
           const v = col.values[r];
           if (v === null || v === undefined) continue;
-          groups.push(col.name);
+          groups.push(labels[i]!);
+          columnIndices?.push(i + 1);
           vals.push(v);
           rowIds.push(r + 1);
           excluded.push(isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r }));
@@ -262,7 +265,8 @@ function buildInlineDataFrameR(table: DataTable): string[] {
       }
       lines.push(
         'df_raw <- data.frame(',
-        `  group = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(table.columns.map((c) => c.name))}),`,
+        ...(columnIndices ? [`  column_index = ${rVecNum(columnIndices)},`] : []),
+        `  group = factor(${rVecStr(groups)}, levels = ${rVecUniqueLevels(labels)}),`,
         `  value = ${rVecNum(vals)},`,
         `  subject = factor(${rVecNum(rowIds)}),`,
         `  excluded = ${rVecBool(excluded)}`,
@@ -2172,16 +2176,18 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         `parity_summary <- list(analysisKind = "one_sample_test", method = ${rStr(method)}, hypotheticalMean = ${mu0}, perGroup = os_results)`,
       );
     } else if (spec?.kind === 'two_sample_test') {
-      const gAName = findColName(spec.groupAId, 0);
-      const gBName = findColName(spec.groupBId, 1);
+      const pair = scriptColumnPair(colTable, spec);
       const alt = mapTailToR(spec.tail);
       const alpha = spec.alpha ?? 0.05;
       const cc = spec.continuityCorrection !== false;
 
-      if (spec.method === 'ratio_paired_t') {
+      if ('error' in pair) {
+        const reason = `Two-sample comparison not exported: ${pair.error}`;
+        lines.push(`message(${rStr(reason)})`);
+      } else if (spec.method === 'ratio_paired_t') {
         lines.push(
-          `g1 <- df[df$group == ${rStr(gAName)}, , drop = FALSE]`,
-          `g2 <- df[df$group == ${rStr(gBName)}, , drop = FALSE]`,
+          `g1 <- df[df$column_index == ${pair.a}, , drop = FALSE]`,
+          `g2 <- df[df$column_index == ${pair.b}, , drop = FALSE]`,
           'paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
           'paired <- paired[paired$value_a > 0 & paired$value_b > 0, , drop = FALSE]',
           'if (nrow(paired) >= 2) {',
@@ -2192,8 +2198,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         );
       } else if (spec.method === 'paired_t') {
         lines.push(
-          `g1 <- df[df$group == ${rStr(gAName)}, , drop = FALSE]`,
-          `g2 <- df[df$group == ${rStr(gBName)}, , drop = FALSE]`,
+          `g1 <- df[df$column_index == ${pair.a}, , drop = FALSE]`,
+          `g2 <- df[df$column_index == ${pair.b}, , drop = FALSE]`,
           'paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
           'if (nrow(paired) >= 2) {',
           `  res_t <- t.test(paired$value_b, paired$value_a, paired = TRUE, alternative = ${rStr(alt)}, conf.level = ${1 - alpha})`,
@@ -2204,8 +2210,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       } else if (spec.method === 'wilcoxon_signed_rank') {
         const zh = spec.zeroHandling ?? 'wilcoxon';
         lines.push(
-          `g1 <- df[df$group == ${rStr(gAName)}, , drop = FALSE]`,
-          `g2 <- df[df$group == ${rStr(gBName)}, , drop = FALSE]`,
+          `g1 <- df[df$column_index == ${pair.a}, , drop = FALSE]`,
+          `g2 <- df[df$column_index == ${pair.b}, , drop = FALSE]`,
           'paired <- merge(g1, g2, by = "subject", suffixes = c("_a", "_b"))',
           'if (nrow(paired) >= 1) {',
           '  diffs <- paired$value_b - paired$value_a',
@@ -2246,8 +2252,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         );
       } else if (spec.method === 'mann_whitney') {
         lines.push(
-          `va <- df$value[df$group == ${rStr(gAName)}]`,
-          `vb <- df$value[df$group == ${rStr(gBName)}]`,
+          `va <- df$value[df$column_index == ${pair.a}]`,
+          `vb <- df$value[df$column_index == ${pair.b}]`,
           'if (length(va) >= 1 && length(vb) >= 1) {',
           '  comb <- c(va, vb)',
           '  has_ties <- length(unique(comb)) < length(comb)',
@@ -2259,8 +2265,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         );
       } else if (spec.method === 'student_t') {
         lines.push(
-          `va <- df$value[df$group == ${rStr(gAName)}]`,
-          `vb <- df$value[df$group == ${rStr(gBName)}]`,
+          `va <- df$value[df$column_index == ${pair.a}]`,
+          `vb <- df$value[df$column_index == ${pair.b}]`,
           'if (length(va) >= 2 && length(vb) >= 2) {',
           `  res_t <- t.test(va, vb, var.equal = TRUE, alternative = ${rStr(alt)}, conf.level = ${1 - alpha})`,
           '  print(res_t)',
@@ -2270,8 +2276,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       } else {
         // welch_t
         lines.push(
-          `va <- df$value[df$group == ${rStr(gAName)}]`,
-          `vb <- df$value[df$group == ${rStr(gBName)}]`,
+          `va <- df$value[df$column_index == ${pair.a}]`,
+          `vb <- df$value[df$column_index == ${pair.b}]`,
           'if (length(va) >= 2 && length(vb) >= 2) {',
           `  res_t <- t.test(va, vb, var.equal = FALSE, alternative = ${rStr(alt)}, conf.level = ${1 - alpha})`,
           '  print(res_t)',
@@ -3553,7 +3559,7 @@ export function ejectToRScript(
     '# --- Inline Reproducible Dataset ---',
   ];
 
-  const dataBlock = buildInlineDataFrameR(table);
+  const dataBlock = buildInlineDataFrameR(table, analysis);
   const analysisBlock = buildAnalysisBlockR(table, analysis);
   const plotBlock = buildPlotBlockR(table, analysis, plot, pal.colors, outFile);
 

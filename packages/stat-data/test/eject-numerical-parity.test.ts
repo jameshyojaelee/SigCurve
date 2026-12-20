@@ -211,6 +211,36 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
+  it.each(['paired_t', 'welch_t'] as const)(
+    '%s keeps the chosen pair when only B is set and labels repeat',
+    async (method) => {
+      const ws = createEmptyWorkspace({ id: 'groups', name: 'Repeated labels' });
+      const table: ColumnTable = {
+        id: 'readings', kind: 'column', name: 'Readings', exclusions: [],
+        columns: [
+          { id: 'a', name: 'Same', values: [2, 4, 7, 10, null] },
+          { id: 'b', name: 'Same', values: [3, 5, 9, 14, 12] },
+          { id: 'c', name: 'Third', values: [8, 9, 13, 15, 19] },
+        ],
+      };
+      ws.tables.push(table);
+      ws.analyses.push({
+        id: 'compare', name: 'Comparison', sourceId: table.id, enabled: true,
+        spec: { kind: 'two_sample_test', method, groupBId: 'a' },
+      });
+      const result = evaluateWorkspace(ws).snapshot.results.compare as TwoSampleTestResult;
+      expect(result).toMatchObject({ groupAId: 'b', groupBId: 'a' });
+      // Paired uses B − A on four complete rows. Welch uses A − B on all readings.
+      expect(result.difference).toBeCloseTo(method === 'paired_t' ? -2 : 2.85, 10);
+      const { pyJson, rJson } = await runEjectedPair(`groups_${method}`, ws, 'compare');
+      for (const out of [pyJson, rJson]) {
+        if (!out) continue;
+        expect(out.meanDiff).toBeCloseTo(result.difference, 8);
+        expect(out.pValue).toBeCloseTo(result.pValue, 8);
+      }
+    },
+  );
+
   it('Family 2: Paired t-test, Ratio Paired t-test & Wilcoxon Signed-Rank (Pratt & Classic with zeros/ties + row exclusion)', async () => {
     // 2A: Paired t-test with an active non-destructive exclusion on row 2 of Baseline
     const wsPaired = createEmptyWorkspace({ id: 'ws-paired', name: 'Paired Parity' });

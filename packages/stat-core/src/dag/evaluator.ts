@@ -1313,18 +1313,35 @@ function evaluateOneSampleSpec(table: DataTable, spec: OneSampleTestSpec): Analy
   });
 }
 
+/** Return zero-based positions. Fill a missing side with the first group distinct from its partner. */
+export function resolveTwoSampleGroupIndices(
+  groups: readonly { id: string }[],
+  { groupAId, groupBId }: Pick<TwoSampleTestSpec, 'groupAId' | 'groupBId'>,
+): { a: number; b: number } | { error: string } {
+  const a = groups.findIndex((g) => groupAId ? g.id === groupAId : g.id !== groupBId);
+  const b = groups.findIndex((g) => groupBId ? g.id === groupBId : g.id !== groups[a]?.id);
+  if (a < 0 && groupAId) {
+    return { error: `Two-sample test group ${JSON.stringify(groupAId)} is not in this table` };
+  }
+  if (b < 0 && groupBId) {
+    return { error: `Two-sample test group ${JSON.stringify(groupBId)} is not in this table` };
+  }
+  if (a < 0 || b < 0) return { error: 'Two-sample test requires at least two groups' };
+  if (a === b) return { error: 'Two-sample test requires two distinct groups' };
+  const duplicate = groups.find((g, i) =>
+    i !== a && i !== b && (g.id === groups[a]!.id || g.id === groups[b]!.id),
+  );
+  if (duplicate) return { error: `Two-sample test group ${JSON.stringify(duplicate.id)} is ambiguous` };
+  return { a, b };
+}
+
 function selectTwoGroups<T extends { id: string }>(
   groups: readonly T[],
   spec: TwoSampleTestSpec,
 ): [T, T] {
-  const gA = spec.groupAId ? groups.find((g) => g.id === spec.groupAId) : groups[0];
-  const gB = spec.groupBId
-    ? groups.find((g) => g.id === spec.groupBId)
-    : groups.find((g) => g.id !== gA?.id);
-  if (!gA || !gB) {
-    throw new Error('Two-sample test requires at least two groups');
-  }
-  return [gA, gB];
+  const pair = resolveTwoSampleGroupIndices(groups, spec);
+  if ('error' in pair) throw new Error(pair.error);
+  return [groups[pair.a]!, groups[pair.b]!];
 }
 
 function pairedColumns(table: DataTable) {
