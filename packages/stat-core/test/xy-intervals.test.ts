@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildXyPlotScene, createDefaultPlotSpec, createEmptyWorkspace, generateWorkspaceMethodsSection,
+  buildXyPlotScene, createDefaultPlotSpec, createEmptyWorkspace, evaluateWorkspace, generateWorkspaceMethodsSection,
   type ErrorBarStyle, type XYTable,
 } from '../src/index.js';
 
@@ -70,10 +70,44 @@ describe('XY replicate intervals in data units', () => {
     table.subcolumnFormat = format;
     for (const style of [undefined, 'sd', 'sem', 'ci95', 'range', 'iqr'] as const) {
       const text = presentation(table, style);
-      expect(text).toContain('supplied means and ' + label);
+      expect(text).toContain('means and ' + label + ' from the plotted table');
       expect(text).not.toMatch(/individual observations|min–max|interquartile/);
     }
-    expect(presentation(table, 'none')).toContain('supplied means without error bars');
+    expect(presentation(table, 'none')).toContain('table means without error bars');
+  });
+
+  it.each(['t', 'log'])('describes the displayed table %s separately from the analysis input', (sourceId) => {
+    const workspace = createEmptyWorkspace({ id: 'w', name: 'Readings' });
+    const table = readings([10, 4, 16]);
+    table.xValues = [1, 2, 3];
+    table.subcolumnFormat = 'mean_sd_n';
+    table.series[0]!.subcolumns = [[10, 20, 40], [4, 8, 16], [16, 16, 16]];
+    workspace.tables.push(table);
+    workspace.transforms.push({
+      id: 'log', name: 'Scaled readings', sourceId: table.id, enabled: true,
+      steps: [{ id: 's', kind: 'log10', target: 'y' }],
+    });
+    workspace.analyses.push({
+      id: 'a', name: 'Correlation', sourceId: 'log', enabled: true, spec: { kind: 'correlation', method: 'pearson' },
+    });
+    workspace.plots.push(createDefaultPlotSpec({
+      id: 'p', name: 'Plot', kind: 'xy', sourceId, errorBar: 'sem', analysisIds: ['a'],
+    }));
+    const { snapshot, resolvedTables } = evaluateWorkspace(workspace);
+    const text = generateWorkspaceMethodsSection(workspace, snapshot.results, resolvedTables).perAnalysis.a;
+    expect(text).toContain('log10');
+    expect(text).toContain('Scaled readings');
+    expect(text).toContain('standard deviations');
+    if (sourceId === 'log') expect(text).not.toContain('supplied');
+  });
+
+  it('uses the renderer default when the error style is absent', () => {
+    const w = createEmptyWorkspace({ id: 'w', name: 'Readings' });
+    w.tables.push(readings([1, 2, 4]));
+    const plot = createDefaultPlotSpec({ id: 'p', name: 'Plot', kind: 'xy', sourceId: 't' });
+    Reflect.deleteProperty(plot, 'errorBar');
+    w.plots.push(plot);
+    expect(generateWorkspaceMethodsSection(w, {}, {}).fullText).toContain('mean ± SD');
   });
 
   it('ignores excluded and missing measurements before finding endpoints', () => {
