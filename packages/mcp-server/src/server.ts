@@ -138,7 +138,7 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SERVER_NAME = 'sigcurve-mcp';
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.3.0';
 
 const ALLOWED_EXPORT_FILE_EXTENSIONS = [
   '.sigcurve.json',

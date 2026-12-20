@@ -307,7 +307,7 @@ export function exportReproducibleCodeBundle(
     methodsWorkspace,
     evalRes.snapshot.results,
     evalRes.resolvedTables,
-    { softwareVersion: '0.2.0' },
+    { softwareVersion: '0.3.0' },
   );
   const methodsText =
     (options.methodsText?.trim() || methodsSection.fullText || 'Statistical analysis performed in SigCurve.') +

@@ -347,15 +347,28 @@ export async function detectLocalAiClis(): Promise<LocalAiCliInfo[]> {
   return invokeDesktop<LocalAiCliInfo[]>('detect_local_ai_clis');
 }
 
+export interface LocalCliPromptOptions {
+  model?: string;
+  effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+}
+
 export async function runLocalCliPrompt(
   cliId: LocalAiCliId,
   prompt: string,
+  options?: LocalCliPromptOptions,
 ): Promise<LocalCliPromptResult> {
   if (!isDesktopRuntime()) {
     throw new Error('Local AI CLI runner is only available in SigCurve Desktop.');
   }
-  return invokeDesktop<LocalCliPromptResult>('run_local_cli_prompt', {
+  const payload: Record<string, unknown> = {
     cliId,
     prompt,
-  });
+  };
+  if (options?.model?.trim()) {
+    payload.model = options.model.trim();
+  }
+  if (options?.effort) {
+    payload.effort = options.effort;
+  }
+  return invokeDesktop<LocalCliPromptResult>('run_local_cli_prompt', payload);
 }

@@ -3271,13 +3271,13 @@ export function evaluateWorkspace(
   const methodsParagraphs =
     options.generateMethods !== false
       ? generateWorkspaceMethodsSection(workspace, results, resolvedTables, {
-          softwareVersion: options.engineVersion ?? '0.2.0',
+          softwareVersion: options.engineVersion ?? '0.3.0',
         }).perAnalysis
       : undefined;
 
   const snapshot: ComputedWorkspaceSnapshot = {
     evaluatedAt: options.now ?? new Date().toISOString(),
-    engineVersion: options.engineVersion ?? '0.2.0',
+    engineVersion: options.engineVersion ?? '0.3.0',
     derivedTables,
     results,
     diagnostics,

@@ -65,6 +65,14 @@ export type AgentTab = 'setup' | 'subscriptions' | 'endpoints';
 
 type AssistantTarget = 'Claude.ai' | 'ChatGPT' | 'Gemini';
 
+const WEB_ASSISTANT_LINKS: Record<AssistantTarget, { url: string; domain: string }> = {
+  'Claude.ai': { url: 'https://claude.ai', domain: 'claude.ai' },
+  ChatGPT: { url: 'https://chatgpt.com', domain: 'chatgpt.com' },
+  Gemini: { url: 'https://gemini.google.com', domain: 'gemini.google.com' },
+};
+
+const SIGCURVE_DESKTOP_DOWNLOAD_URL = 'https://jameshyojaelee.github.io/SigCurve/download/';
+
 interface SubscriptionCard {
   id: 'claude' | 'chatgpt' | 'ide' | 'gemini';
   title: string;
@@ -285,6 +293,18 @@ export function AgentHubModal({
 
   const statusByTarget = useMemo(() => new Map(statuses.map((st) => [st.target, st])), [statuses]);
 
+  const installedMcpLabels = useMemo(() => {
+    const labelMap = new Map(ALL_11_CLIENTS.map((c) => [c.id, c.label]));
+    return reports
+      .filter((r) => !r.dryRun && r.target !== 'chatgpt')
+      .map((r) => labelMap.get(r.target) ?? r.target);
+  }, [reports]);
+
+  const onlyChatgptGuideSaved = useMemo(
+    () => reports.length > 0 && reports.every((r) => !r.dryRun && r.target === 'chatgpt'),
+    [reports],
+  );
+
   const liveBadgeClass =
     s.wsStatus === 'connected'
       ? 'sc-badge sc-badge-success'
@@ -462,47 +482,116 @@ export function AgentHubModal({
             </div>
           </div>
 
+          {/* Web-mode clarity banner so browser users aren't stuck on disabled desktop install tiles */}
+          {!s.isDesktop && (
+            <div
+              className="sc-card"
+              data-testid="agent-web-setup-callout"
+              style={{
+                padding: '10px 12px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 10,
+                background: 'var(--panel)',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 220, flex: 1 }}>
+                <strong style={{ fontSize: 12, color: 'var(--ink)' }}>
+                  1-Click live app setup runs in SigCurve Desktop
+                </strong>
+                <span style={{ fontSize: 11.5, color: 'var(--mute)', lineHeight: '16px' }}>
+                  In your browser, use Claude.ai, ChatGPT, or Gemini right now with zero install—or
+                  download SigCurve Desktop for live 1-click MCP sync.
+                </span>
+              </div>
+              <div className="sc-row" style={{ gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="sc-btn sc-btn-primary sc-btn-sm"
+                  data-testid="agent-web-switch-sub"
+                  onClick={() => setTab('subscriptions')}
+                >
+                  Use Web Chat Now →
+                </button>
+                <a
+                  href={SIGCURVE_DESKTOP_DOWNLOAD_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="sc-btn sc-btn-sm"
+                  style={{ textDecoration: 'none' }}
+                >
+                  Download Desktop ↗
+                </a>
+              </div>
+            </div>
+          )}
+
           {/* 11-Client Auto-Configurator Grid */}
           <div className="sc-card-grid">
             {ALL_11_CLIENTS.map((client) => {
               const st = statusByTarget.get(client.id);
+              const isChatgptGuide = client.id === 'chatgpt';
               const configured = Boolean(st?.configured);
               const detected = Boolean(st?.exists && !st?.configured);
-              const stateLabel = configured
-                ? 'Configured'
-                : detected
-                  ? 'Detected'
+              const stateLabel = isChatgptGuide
+                ? configured
+                  ? 'Guide Ready'
                   : s.isDesktop
-                    ? 'Configure'
-                    : 'Supported';
+                    ? 'Save Guide'
+                    : 'Web Chat'
+                : configured
+                  ? 'Configured'
+                  : detected
+                    ? 'Detected'
+                    : s.isDesktop
+                      ? 'Configure'
+                      : 'Desktop / CLI';
+
+              const canClick = s.isDesktop || isChatgptGuide;
 
               return (
                 <button
                   key={client.id}
                   type="button"
-                  disabled={busy || !s.isDesktop}
+                  data-testid={`agent-client-${client.id}`}
+                  disabled={busy || !canClick}
                   title={
-                    s.isDesktop
-                      ? `Configure SigCurve MCP for ${client.label} with .bak backup`
-                      : `${client.label} is supported via SigCurve Desktop or CLI`
+                    isChatgptGuide
+                      ? s.isDesktop
+                        ? 'Saves a SIGCURVE_CHATGPT.md setup guide (for live ChatGPT web use, open Your AI Chat tab)'
+                        : 'Open Your AI Chat tab to copy your study context into chatgpt.com'
+                      : s.isDesktop
+                        ? `Configure SigCurve MCP for ${client.label} with .bak backup (quit & reopen ${client.label} afterwards)`
+                        : `${client.label} live MCP setup requires SigCurve Desktop or the SigCurve CLI`
                   }
-                  className={`sc-choice-card ${configured ? 'active' : ''}`}
+                  className={`sc-choice-card ${configured && !isChatgptGuide ? 'active' : ''}`}
                   style={{
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     padding: '9px 11px',
-                    cursor: s.isDesktop ? 'pointer' : 'default',
+                    cursor: canClick ? 'pointer' : 'default',
                     opacity: 1,
                   }}
                   onClick={() => {
-                    if (s.isDesktop) void handleInstall([client.id], false);
+                    if (s.isDesktop) {
+                      void handleInstall([client.id], false);
+                    } else if (isChatgptGuide) {
+                      setTargetAssistant('ChatGPT');
+                      setTab('subscriptions');
+                    }
                   }}
                 >
                   <span className="sc-row" style={{ gap: 6, minWidth: 0 }}>
                     <span
-                      className={`sc-status-dot ${configured ? 'online' : ''}`}
-                      style={detected ? { background: 'var(--amber)' } : undefined}
+                      className={`sc-status-dot ${configured && !isChatgptGuide ? 'online' : ''}`}
+                      style={
+                        detected || (configured && isChatgptGuide)
+                          ? { background: 'var(--amber)' }
+                          : undefined
+                      }
                     />
                     <span
                       style={{
@@ -517,7 +606,17 @@ export function AgentHubModal({
                       {client.label}
                     </span>
                   </span>
-                  <span style={{ fontSize: 10, color: configured ? 'var(--success)' : 'var(--mute)' }}>
+                  <span
+                    style={{
+                      fontSize: 10,
+                      color:
+                        configured && !isChatgptGuide
+                          ? 'var(--success)'
+                          : configured && isChatgptGuide
+                            ? 'var(--amber)'
+                            : 'var(--mute)',
+                    }}
+                  >
                     {stateLabel}
                   </span>
                 </button>
@@ -525,10 +624,81 @@ export function AgentHubModal({
             })}
           </div>
 
-          {reports.length > 0 && (
+          {reports.length > 0 && reports[0].dryRun && (
             <div className="sc-badge sc-badge-success" style={{ alignSelf: 'flex-start' }}>
-              {reports[0].dryRun ? 'Dry-run verified' : 'Configured'} {reports.length} client(s)
-              {reports.some((r) => r.backupPath) ? ' with .bak backups' : ''}
+              Dry-run verified {reports.length} client(s) — no files changed yet
+            </div>
+          )}
+
+          {reports.length > 0 && !reports[0].dryRun && (
+            <div
+              className="sc-card"
+              data-testid="agent-post-install-steps"
+              style={{
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                borderColor: 'color-mix(in srgb, var(--success) 45%, var(--edge))',
+                background: 'color-mix(in srgb, var(--success) 6%, var(--panel))',
+              }}
+            >
+              <div className="sc-spread" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: 12, color: 'var(--ink)' }}>
+                  {onlyChatgptGuideSaved
+                    ? 'ChatGPT guide saved — use Web Chat for instant replies'
+                    : `Configured ${reports.length} client(s)${reports.some((r) => r.backupPath) ? ' (with .bak backups)' : ''} — next steps:`}
+                </strong>
+                {onlyChatgptGuideSaved && (
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-primary sc-btn-sm"
+                    onClick={() => {
+                      setTargetAssistant('ChatGPT');
+                      setTab('subscriptions');
+                    }}
+                  >
+                    Open Your AI Chat →
+                  </button>
+                )}
+              </div>
+              {onlyChatgptGuideSaved ? (
+                <div style={{ fontSize: 11.5, color: 'var(--mute)', lineHeight: '16px' }}>
+                  ChatGPT Desktop does not connect to local stdio MCP configs directly. Use the{' '}
+                  <strong style={{ color: 'var(--ink)' }}>Your AI Chat (Zero Setup)</strong> tab to
+                  copy your study context into <code className="sc-mono">chatgpt.com</code> and
+                  paste updates back.
+                </div>
+              ) : (
+                <ol
+                  style={{
+                    margin: 0,
+                    paddingLeft: 18,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 3,
+                    fontSize: 11.5,
+                    color: 'var(--mute)',
+                    lineHeight: '16px',
+                  }}
+                >
+                  <li>
+                    <strong style={{ color: 'var(--ink)' }}>Quit &amp; reopen</strong>{' '}
+                    {installedMcpLabels.length <= 3
+                      ? installedMcpLabels.join(', ')
+                      : `${installedMcpLabels.slice(0, 3).join(', ')} (+${installedMcpLabels.length - 3} more)`}{' '}
+                    so it loads SigCurve&apos;s live tools.
+                  </li>
+                  <li>
+                    <strong style={{ color: 'var(--ink)' }}>Keep SigCurve open</strong>, then copy a
+                    starter prompt above and paste it into your AI app.
+                  </li>
+                  <li>
+                    <strong style={{ color: 'var(--ink)' }}>Watch edits stream live</strong> onto your
+                    canvas—press <code className="sc-mono">⌘Z</code> anytime to undo.
+                  </li>
+                </ol>
+              )}
             </div>
           )}
 
@@ -573,6 +743,27 @@ export function AgentHubModal({
           style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
           data-testid="agent-panel-subscriptions"
         >
+          {/* Plain-English 3-Step Walkthrough */}
+          <div
+            data-testid="agent-web-steps"
+            style={{
+              fontSize: 11.5,
+              lineHeight: '17px',
+              color: 'var(--mute)',
+              background: 'var(--panel)',
+              border: '1px solid var(--edge)',
+              borderRadius: 7,
+              padding: '8px 11px',
+            }}
+          >
+            <strong style={{ color: 'var(--ink)' }}>How it works (no API key or install):</strong>{' '}
+            <strong style={{ color: 'var(--ink)' }}>1.</strong> Copy your study context below{' '}
+            <strong style={{ color: 'var(--ink)' }}>→ 2.</strong> Paste into{' '}
+            <code className="sc-mono">{WEB_ASSISTANT_LINKS[targetAssistant].domain}</code>{' '}
+            <strong style={{ color: 'var(--ink)' }}>→ 3.</strong> Paste the reply into Step 2 to apply
+            changes live (<code className="sc-mono">⌘Z</code> undoes).
+          </div>
+
           {/* 4 Minimalist Subscription Cards */}
           <div className="sc-sub-card-grid">
             {SUBSCRIPTION_CARDS.map((card) => {
@@ -659,14 +850,29 @@ export function AgentHubModal({
                   type="button"
                   className="sc-btn sc-btn-primary"
                   data-testid="agent-copy-context-pack"
-                  title="Copy compact data, stats, Reviewer #2 findings, and patch schema for your AI chat"
+                  title="Copy compact data, stats, Reviewer #2 findings, and reply instructions for your AI chat"
                   onClick={() => void handleCopyContextPack(undefined, 'context-pack')}
                 >
                   <Icon name={copiedKey === 'context-pack' ? 'check' : 'copy'} size={13} />
                   <span>
-                    {copiedKey === 'context-pack' ? 'Copied Context Pack ✓' : 'Copy AI Context Pack'}
+                    {copiedKey === 'context-pack'
+                      ? `Copied for ${targetAssistant} ✓`
+                      : `Copy Context for ${targetAssistant}`}
                   </span>
                 </button>
+                {!s.isDesktop && (
+                  <a
+                    href={WEB_ASSISTANT_LINKS[targetAssistant].url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sc-btn"
+                    data-testid="agent-open-web-ai"
+                    title={`Open ${WEB_ASSISTANT_LINKS[targetAssistant].domain} in a new tab`}
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <span>Open {targetAssistant} ↗</span>
+                  </a>
+                )}
               </div>
 
               {showPackPreview && contextPack && (
@@ -716,7 +922,7 @@ export function AgentHubModal({
                 data-testid="agent-paste-patch-input"
                 aria-label="Paste AI reply JSON patch"
                 rows={4}
-                placeholder={'Paste Claude / ChatGPT / Gemini reply containing a ```json sigcurve-patch-v1 block…'}
+                placeholder={'Paste the full reply from Claude, ChatGPT, or Gemini — SigCurve automatically finds the update block…'}
                 value={patchInput}
                 onChange={(e) => {
                   setPatchInput(e.target.value);

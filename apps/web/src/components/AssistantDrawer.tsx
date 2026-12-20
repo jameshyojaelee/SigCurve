@@ -18,6 +18,23 @@ import {
   safeParseAiPatchResponse,
 } from '@sigcurve/stat-data';
 import {
+  buildByokRequest,
+  buildLocalCliOptions,
+  BYOK_DEFAULT_MODELS,
+  BYOK_EFFORT_OPTIONS,
+  BYOK_MODEL_PRESETS,
+  CUSTOM_MODEL_SENTINEL,
+  extractLlmReplyText,
+  isPresetModel,
+  loadStoredAiPrefs,
+  LOCAL_CLI_EFFORT_OPTIONS,
+  LOCAL_CLI_MODEL_PRESETS,
+  saveStoredAiPrefs,
+  type AiEffortLevel,
+  type ByokProvider,
+  type StoredAiPrefs,
+} from '../store/aiModelConfig';
+import {
   detectLocalAiClis,
   invokeDesktop,
   runLocalCliPrompt,
@@ -37,7 +54,12 @@ import { copyToClipboard, fmtP, Icon } from './UI';
 export type AssistantTab = 'auto-analyze' | 'reviewer' | 'sub-ai' | 'activity';
 
 type SubAiTarget = 'Claude.ai' | 'ChatGPT' | 'Gemini';
-type ByokProvider = 'anthropic' | 'openai' | 'gemini';
+
+const SUB_AI_WEB_LINKS: Record<SubAiTarget, { url: string; domain: string }> = {
+  'Claude.ai': { url: 'https://claude.ai', domain: 'claude.ai' },
+  ChatGPT: { url: 'https://chatgpt.com', domain: 'chatgpt.com' },
+  Gemini: { url: 'https://gemini.google.com', domain: 'gemini.google.com' },
+};
 
 const SAMPLE_DRAWER_PATCH = JSON.stringify(
   {
@@ -52,12 +74,6 @@ const SAMPLE_DRAWER_PATCH = JSON.stringify(
   null,
   2,
 );
-
-const BYOK_DEFAULT_MODELS: Record<ByokProvider, string> = {
-  anthropic: 'claude-sonnet-4-20250514',
-  openai: 'gpt-4.1',
-  gemini: 'gemini-2.5-pro',
-};
 
 export interface AgentFeedEntry {
   id: string;
@@ -248,19 +264,46 @@ export function AssistantDrawer({
   const [patchOutcome, setPatchOutcome] = useState<ApplyAiPatchOutcome | null>(null);
   const [localLlmOpen, setLocalLlmOpen] = useState(false);
   const [llmMode, setLlmMode] = useState<'ollama' | 'cli' | 'byok'>('ollama');
-  const [ollamaModel, setOllamaModel] = useState('llama3.2');
+  const [aiPrefs, setAiPrefs] = useState<StoredAiPrefs>(() => loadStoredAiPrefs());
+  const [cliCustomMode, setCliCustomMode] = useState<Record<LocalAiCliId, boolean>>(() => {
+    const init = loadStoredAiPrefs();
+    return {
+      claude: Boolean(init.cliModels.claude && !isPresetModel(LOCAL_CLI_MODEL_PRESETS.claude, init.cliModels.claude)),
+      codex: Boolean(init.cliModels.codex && !isPresetModel(LOCAL_CLI_MODEL_PRESETS.codex, init.cliModels.codex)),
+      gemini: Boolean(init.cliModels.gemini && !isPresetModel(LOCAL_CLI_MODEL_PRESETS.gemini, init.cliModels.gemini)),
+    };
+  });
+  const [byokCustomMode, setByokCustomMode] = useState<Record<ByokProvider, boolean>>(() => {
+    const init = loadStoredAiPrefs();
+    return {
+      anthropic: !isPresetModel(BYOK_MODEL_PRESETS.anthropic, init.byokModels.anthropic),
+      openai: !isPresetModel(BYOK_MODEL_PRESETS.openai, init.byokModels.openai),
+      gemini: !isPresetModel(BYOK_MODEL_PRESETS.gemini, init.byokModels.gemini),
+    };
+  });
   const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
   const [selectedCli, setSelectedCli] = useState<LocalAiCliId>('claude');
-  const [byokProvider, setByokProvider] = useState<ByokProvider>('anthropic');
-  const [byokModel, setByokModel] = useState(BYOK_DEFAULT_MODELS.anthropic);
   const [byokApiKey, setByokApiKey] = useState('');
   const [llmBusy, setLlmBusy] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ tone: 'success' | 'warn'; text: string } | null>(null);
   const [llmReplyPreview, setLlmReplyPreview] = useState<string | null>(null);
 
+  const ollamaModel = aiPrefs.ollamaModel;
+  const byokProvider = aiPrefs.byokProvider;
+  const byokModel = aiPrefs.byokModels[byokProvider];
+  const byokEffort = aiPrefs.byokEfforts[byokProvider];
+  const cliModel = aiPrefs.cliModels[selectedCli];
+  const cliEffort = aiPrefs.cliEfforts[selectedCli];
+
+  useEffect(() => {
+    saveStoredAiPrefs(aiPrefs);
+  }, [aiPrefs]);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const llmRequestIdRef = useRef(0);
   const llmAbortRef = useRef<AbortController | null>(null);
+  const llmModeTouchedRef = useRef(false);
+  const cliManuallySelectedRef = useRef(false);
 
   const handleCancelLlm = () => {
     llmRequestIdRef.current += 1;
@@ -291,9 +334,9 @@ export function AssistantDrawer({
     return () => window.cancelAnimationFrame(raf);
   }, [open, initialTab]);
 
-  // Detect locally installed AI CLIs on Desktop when Use My AI tab opens
+  // Detect locally installed AI CLIs on Desktop as soon as drawer opens
   useEffect(() => {
-    if (!open || tab !== 'sub-ai' || !s.isDesktop) return;
+    if (!open || !s.isDesktop) return;
     let active = true;
     void detectLocalAiClis()
       .then((list) => {
@@ -301,14 +344,19 @@ export function AssistantDrawer({
         setLocalClis(list);
         const firstAvail = list.find((c) => c.available);
         if (firstAvail) {
-          setSelectedCli(firstAvail.id);
+          if (!cliManuallySelectedRef.current) {
+            setSelectedCli(firstAvail.id);
+          }
+          if (!llmModeTouchedRef.current) {
+            setLlmMode('cli');
+          }
         }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [open, tab, s.isDesktop]);
+  }, [open, s.isDesktop]);
 
   // Close drawer on Escape
   useEffect(() => {
@@ -494,16 +542,20 @@ export function AssistantDrawer({
           targetAssistant: selectedCli,
           userGoal: subGoal.trim() || undefined,
         });
+      const cliOpts = buildLocalCliOptions(selectedCli, cliModel, cliEffort);
+      const cliSpecParts = [cliOpts.model, cliOpts.effort].filter(Boolean);
+      const cliRunLabel =
+        cliSpecParts.length > 0 ? `${selectedCli} CLI (${cliSpecParts.join(', ')})` : `${selectedCli} CLI`;
       const reqId = llmRequestIdRef.current + 1;
       llmRequestIdRef.current = reqId;
       setLlmBusy(true);
       try {
-        const res = await runLocalCliPrompt(selectedCli, pack.prompt);
+        const res = await runLocalCliPrompt(selectedCli, pack.prompt, cliOpts);
         if (llmRequestIdRef.current !== reqId) return;
         if (!res.ok) {
           setLlmStatus({
             tone: 'warn',
-            text: (res.stderr || res.stdout || `${selectedCli} CLI exited with code ${res.exitCode ?? 'unknown'}`).slice(0, 220),
+            text: (res.stderr || res.stdout || `${cliRunLabel} exited with code ${res.exitCode ?? 'unknown'}`).slice(0, 220),
           });
           return;
         }
@@ -515,12 +567,12 @@ export function AssistantDrawer({
           setPatchOutcome(null);
           setLlmStatus({
             tone: 'success',
-            text: `${selectedCli} CLI returned a valid patch (${check.patch.actions.length} op) — review & click Apply below.`,
+            text: `${cliRunLabel} returned a valid patch (${check.patch.actions.length} op) — review & click Apply above.`,
           });
         } else {
           setLlmStatus({
             tone: 'warn',
-            text: `${selectedCli} CLI replied without a sigcurve-patch-v1 block (${check.error}). Inspect the reply below.`,
+            text: `${cliRunLabel} replied without a sigcurve-patch-v1 block (${check.error}). Inspect the reply below.`,
           });
         }
       } catch (err) {
@@ -626,49 +678,8 @@ export function AssistantDrawer({
               messages: [{ role: 'user', content: pack.prompt }],
             }),
           };
-        } else if (byokProvider === 'anthropic') {
-          req = {
-            provider: 'anthropic',
-            url: 'https://api.anthropic.com/v1/messages',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': byokApiKey.trim(),
-              'anthropic-version': '2023-06-01',
-            },
-            body: JSON.stringify({
-              model: activeModel,
-              max_tokens: 4096,
-              messages: [{ role: 'user', content: pack.prompt }],
-            }),
-          };
-        } else if (byokProvider === 'openai') {
-          req = {
-            provider: 'openai',
-            url: 'https://api.openai.com/v1/chat/completions',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${byokApiKey.trim()}`,
-            },
-            body: JSON.stringify({
-              model: activeModel,
-              messages: [{ role: 'user', content: pack.prompt }],
-            }),
-          };
         } else {
-          req = {
-            provider: 'gemini',
-            url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': byokApiKey.trim(),
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: pack.prompt }] }],
-            }),
-          };
+          req = buildByokRequest(byokProvider, activeModel, byokEffort, byokApiKey, pack.prompt);
         }
 
         res = await invokeDesktop<NotionProxyResponse>('llm_api_request', { req });
@@ -692,28 +703,7 @@ export function AssistantDrawer({
         return;
       }
 
-      let replyText = res.text;
-      try {
-        const parsed = JSON.parse(res.text) as Record<string, unknown>;
-        if (llmMode === 'ollama') {
-          const msg = parsed.message as { content?: string } | undefined;
-          replyText = msg?.content ?? (typeof parsed.response === 'string' ? parsed.response : res.text);
-        } else if (byokProvider === 'anthropic') {
-          const content = parsed.content as Array<{ text?: string }> | undefined;
-          replyText = content?.map((c) => c.text ?? '').join('\n').trim() || res.text;
-        } else if (byokProvider === 'openai') {
-          const choices = parsed.choices as Array<{ message?: { content?: string } }> | undefined;
-          replyText = choices?.[0]?.message?.content ?? res.text;
-        } else {
-          const candidates = parsed.candidates as
-            | Array<{ content?: { parts?: Array<{ text?: string }> } }>
-            | undefined;
-          replyText =
-            candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('\n').trim() || res.text;
-        }
-      } catch {
-        // Keep raw text fallback
-      }
+      const replyText = extractLlmReplyText(llmMode, byokProvider, res.text);
 
       setLlmReplyPreview(replyText);
       const check = safeParseAiPatchResponse(replyText);
@@ -1244,7 +1234,7 @@ export function AssistantDrawer({
               className="sc-input"
               data-testid="assistant-nl-input"
               aria-label="Offline natural-language command"
-              placeholder="Try “fit 4PL” or “switch to SuperPlot”"
+              placeholder="Offline quick command (e.g. “fit 4PL” or “Nature 1-col”)"
               value={nlQuery}
               onChange={(e) => setNlQuery(e.target.value)}
               style={{ flex: 1, minWidth: 0 }}
@@ -1276,22 +1266,43 @@ export function AssistantDrawer({
             >
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                  {nlIntent.matched ? nlIntent.title : 'No direct command matched'}
+                  {nlIntent.matched ? nlIntent.title : 'Not an offline quick command'}
                 </div>
                 <div style={{ fontSize: 11, lineHeight: '15px', color: 'var(--mute)', overflowWrap: 'anywhere' }}>
-                  {nlIntent.summary}
+                  {nlIntent.matched
+                    ? nlIntent.summary
+                    : 'This top bar runs built-in offline shortcuts. Send open-ended questions to your own AI instead.'}
                 </div>
               </div>
-              {nlIntent.matched && (
+              <div className="sc-row" style={{ gap: 5, flexShrink: 0 }}>
+                {nlIntent.matched && (
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-primary sc-btn-sm"
+                    onClick={() => executeIntent(nlQuery)}
+                  >
+                    Execute ↵
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="sc-btn sc-btn-primary sc-btn-sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => executeIntent(nlQuery)}
+                  className={`sc-btn ${nlIntent.matched ? 'sc-btn-ghost' : 'sc-btn-primary'} sc-btn-sm`}
+                  data-testid="assistant-nl-ask-ai"
+                  title="Send this question to Use My AI (Claude, ChatGPT, Gemini, or local CLI)"
+                  onClick={() => {
+                    const ask = nlQuery.trim();
+                    setSubGoal(ask);
+                    setTab('sub-ai');
+                    setNlQuery('');
+                    if (s.isDesktop && localClis.some((c) => c.available)) {
+                      setLocalLlmOpen(true);
+                      setLlmMode('cli');
+                    }
+                  }}
                 >
-                  Execute ↵
+                  {nlIntent.matched ? 'Ask AI →' : 'Ask My AI →'}
                 </button>
-              )}
+              </div>
             </div>
           )}
 
@@ -1943,9 +1954,27 @@ export function AssistantDrawer({
               >
                 <div className="sc-spread" style={{ gap: 6 }}>
                   <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
-                    Your AI Subscription
+                    Your AI Subscription (Web Chat)
                   </strong>
-                  <span className="sc-badge sc-badge-success sc-badge-pill">Zero API Key</span>
+                  <span className="sc-badge sc-badge-success sc-badge-pill">Zero Install</span>
+                </div>
+
+                <div
+                  data-testid="assistant-sub-steps"
+                  style={{
+                    fontSize: 11,
+                    lineHeight: '16px',
+                    color: 'var(--mute)',
+                    background: 'var(--panel)',
+                    border: '1px solid var(--line)',
+                    borderRadius: 6,
+                    padding: '6px 8px',
+                  }}
+                >
+                  <strong style={{ color: 'var(--ink)' }}>1.</strong> Copy study context{' '}
+                  <strong style={{ color: 'var(--ink)' }}>2.</strong> Paste in{' '}
+                  <code className="sc-mono">{SUB_AI_WEB_LINKS[subTarget].domain}</code>{' '}
+                  <strong style={{ color: 'var(--ink)' }}>3.</strong> Paste the reply below &amp; click Apply
                 </div>
 
                 <div className="sc-row" style={{ flexWrap: 'wrap', gap: 5 }}>
@@ -1976,21 +2005,36 @@ export function AssistantDrawer({
                   onChange={(e) => setSubGoal(e.target.value)}
                 />
 
-                <button
-                  type="button"
-                  className="sc-btn sc-btn-primary"
-                  data-testid="assistant-copy-context-btn"
-                  title="Copy compact data, stats, Reviewer #2, and patch schema for Claude, ChatGPT, or Gemini"
-                  onClick={() => void handleCopySubContext()}
-                  style={{ width: '100%' }}
-                >
-                  <Icon name={copiedKey === 'sub-context' ? 'check' : 'copy'} size={13} />
-                  <span>
-                    {copiedKey === 'sub-context'
-                      ? `Copied for ${subTarget} ✓`
-                      : 'Copy Context for Claude / ChatGPT / Gemini'}
-                  </span>
-                </button>
+                <div className="sc-row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-primary"
+                    data-testid="assistant-copy-context-btn"
+                    title="Copy compact data, stats, Reviewer #2, and reply instructions for Claude, ChatGPT, or Gemini"
+                    onClick={() => void handleCopySubContext()}
+                    style={{ flex: 1 }}
+                  >
+                    <Icon name={copiedKey === 'sub-context' ? 'check' : 'copy'} size={13} />
+                    <span>
+                      {copiedKey === 'sub-context'
+                        ? `Copied for ${subTarget} ✓`
+                        : `Copy Context for ${subTarget}`}
+                    </span>
+                  </button>
+                  {!s.isDesktop && (
+                    <a
+                      href={SUB_AI_WEB_LINKS[subTarget].url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="sc-btn"
+                      data-testid="assistant-open-web-ai"
+                      title={`Open ${SUB_AI_WEB_LINKS[subTarget].domain} in a new tab`}
+                      style={{ textDecoration: 'none', flexShrink: 0 }}
+                    >
+                      <span>Open ↗</span>
+                    </a>
+                  )}
+                </div>
               </div>
 
               {/* Card 2: Apply AI Reply Patch */}
@@ -2001,7 +2045,7 @@ export function AssistantDrawer({
                 <div className="sc-spread" style={{ gap: 6 }}>
                   <div className="sc-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
-                      Apply AI Reply Patch
+                      Apply AI Reply
                     </strong>
                     {parsedSubPatch &&
                       (parsedSubPatch.ok ? (
@@ -2009,14 +2053,14 @@ export function AssistantDrawer({
                           {parsedSubPatch.patch.actions.length} op
                         </span>
                       ) : (
-                        <span className="sc-badge sc-badge-warn">Invalid JSON</span>
+                        <span className="sc-badge sc-badge-warn">No update block found yet</span>
                       ))}
                   </div>
                   <button
                     type="button"
                     className="sc-chip"
                     data-testid="assistant-patch-sample-btn"
-                    title="Insert a sample sigcurve-patch-v1 JSON block to test Paste-Back"
+                    title="Insert a sample update block to test Paste-Back"
                     onClick={() => {
                       setPatchText(SAMPLE_DRAWER_PATCH);
                       setPatchOutcome(null);
@@ -2031,7 +2075,7 @@ export function AssistantDrawer({
                   data-testid="assistant-paste-patch-input"
                   aria-label="Paste AI reply JSON patch"
                   rows={4}
-                  placeholder={'Paste Claude / ChatGPT / Gemini reply with ```json sigcurve-patch-v1…'}
+                  placeholder={'Paste the full reply from Claude, ChatGPT, or Gemini — SigCurve automatically finds the update block…'}
                   value={patchText}
                   onChange={(e) => {
                     setPatchText(e.target.value);
@@ -2105,15 +2149,25 @@ export function AssistantDrawer({
                 >
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                     <span style={{ fontSize: 12, fontWeight: 600 }}>
-                      Chat Inside SigCurve (Ollama / Local CLI / BYOK)
+                      Chat Inside SigCurve (Local CLI / Ollama / API Key)
                     </span>
                     <div className="sc-row" style={{ gap: 5, flexWrap: 'wrap' }}>
-                      <span className="sc-badge sc-badge-success" style={{ fontSize: 10 }}>
-                        Stay in app
-                      </span>
-                      <span className="sc-badge sc-badge-warn" style={{ fontSize: 10 }}>
-                        Cloud CLI / BYOK blocked when Offline
-                      </span>
+                      {localClis.some((c) => c.available) ? (
+                        <span className="sc-badge sc-badge-success" style={{ fontSize: 10 }}>
+                          {localClis.filter((c) => c.available).length === 1
+                            ? `${localClis.find((c) => c.available)?.label} ready`
+                            : `${localClis.filter((c) => c.available).length} local CLIs ready`}
+                        </span>
+                      ) : (
+                        <span className="sc-badge sc-badge-success" style={{ fontSize: 10 }}>
+                          Stay in app
+                        </span>
+                      )}
+                      {s.strictOffline && (
+                        <span className="sc-badge sc-badge-warn" style={{ fontSize: 10 }}>
+                          Strict Offline on (1-click unlock inside)
+                        </span>
+                      )}
                     </div>
                   </div>
                   <Icon name={localLlmOpen ? 'chevron-down' : 'chevron-right'} size={13} />
@@ -2139,6 +2193,7 @@ export function AssistantDrawer({
                         title="Query local Ollama on 127.0.0.1:11434 (works in Strict Offline Mode)"
                         className={`sc-subtab ${llmMode === 'ollama' ? 'active' : ''}`}
                         onClick={() => {
+                          llmModeTouchedRef.current = true;
                           setLlmMode('ollama');
                           setLlmStatus(null);
                         }}
@@ -2153,6 +2208,7 @@ export function AssistantDrawer({
                         title="Run your installed Claude Code, Codex, or Gemini CLI directly from SigCurve Desktop"
                         className={`sc-subtab ${llmMode === 'cli' ? 'active' : ''}`}
                         onClick={() => {
+                          llmModeTouchedRef.current = true;
                           setLlmMode('cli');
                           setLlmStatus(null);
                         }}
@@ -2167,6 +2223,7 @@ export function AssistantDrawer({
                         title="Use your own cloud API key (memory-only, blocked when Strict Offline)"
                         className={`sc-subtab ${llmMode === 'byok' ? 'active' : ''}`}
                         onClick={() => {
+                          llmModeTouchedRef.current = true;
                           setLlmMode('byok');
                           setLlmStatus(null);
                         }}
@@ -2179,10 +2236,51 @@ export function AssistantDrawer({
                       <>
                         <div className="sc-spread" style={{ gap: 6, flexWrap: 'wrap' }}>
                           <span className="sc-badge sc-badge-accent">Desktop · Your CLI Login</span>
-                          <span style={{ fontSize: 10.5, color: 'var(--mute)' }}>
-                            {s.strictOffline ? 'Offline active (blocked)' : 'No window switching'}
-                          </span>
+                          {s.isDesktop && !s.strictOffline && (
+                            <label
+                              className="sc-row"
+                              style={{ gap: 5, fontSize: 10.5, color: 'var(--mute)', cursor: 'pointer' }}
+                              title="Re-enable Strict Offline Mode to block outbound CLI calls"
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid="assistant-cli-offline-checkbox"
+                                checked={!s.strictOffline}
+                                onChange={(e) => void s.toggleStrictOffline(!e.target.checked)}
+                              />
+                              <span>Allow CLI</span>
+                            </label>
+                          )}
                         </div>
+                        {s.strictOffline && (
+                          <div
+                            data-testid="assistant-cli-offline-guard"
+                            style={{
+                              padding: '7px 9px',
+                              borderRadius: 6,
+                              background: 'var(--subtle-bg)',
+                              border: '1px solid var(--line)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 11, lineHeight: '15px', color: 'var(--mute)' }}>
+                              <strong style={{ color: 'var(--ink)' }}>Strict Offline Mode</strong> is on by
+                              default for lab privacy.
+                            </span>
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm sc-btn-primary"
+                              data-testid="assistant-cli-allow-btn"
+                              style={{ flexShrink: 0 }}
+                              onClick={() => void s.toggleStrictOffline(false)}
+                            >
+                              Allow CLI
+                            </button>
+                          </div>
+                        )}
                         <div className="sc-row" style={{ gap: 5, flexWrap: 'wrap' }}>
                           {(['claude', 'codex', 'gemini'] as const).map((cliId) => {
                             const info = localClis.find((c) => c.id === cliId);
@@ -2192,8 +2290,12 @@ export function AssistantDrawer({
                               <button
                                 key={cliId}
                                 type="button"
+                                data-testid={`assistant-cli-chip-${cliId}`}
                                 className={`sc-chip ${selectedCli === cliId ? 'active' : ''}`}
-                                onClick={() => setSelectedCli(cliId)}
+                                onClick={() => {
+                                  cliManuallySelectedRef.current = true;
+                                  setSelectedCli(cliId);
+                                }}
                               >
                                 {label}
                                 {info?.available ? ' ✓' : ''}
@@ -2201,6 +2303,112 @@ export function AssistantDrawer({
                             );
                           })}
                         </div>
+                        {s.isDesktop && localClis.length > 0 && !localClis.some((c) => c.available) && (
+                          <div style={{ fontSize: 11, lineHeight: '15px', color: 'var(--mute)' }}>
+                            No CLI detected yet — install <code className="sc-mono">claude</code>,{' '}
+                            <code className="sc-mono">codex</code>, or <code className="sc-mono">gemini</code>{' '}
+                            CLI, or use Web Chat above.
+                          </div>
+                        )}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                              Model
+                            </span>
+                            <select
+                              className="sc-select"
+                              data-testid="assistant-cli-model-select"
+                              aria-label="Local CLI model"
+                              value={
+                                cliCustomMode[selectedCli] ||
+                                (cliModel !== '' &&
+                                  !isPresetModel(LOCAL_CLI_MODEL_PRESETS[selectedCli], cliModel))
+                                  ? CUSTOM_MODEL_SENTINEL
+                                  : cliModel
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === CUSTOM_MODEL_SENTINEL) {
+                                  setCliCustomMode((prev) => ({ ...prev, [selectedCli]: true }));
+                                } else {
+                                  setCliCustomMode((prev) => ({ ...prev, [selectedCli]: false }));
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    cliModels: { ...prev.cliModels, [selectedCli]: val },
+                                  }));
+                                }
+                              }}
+                            >
+                              {LOCAL_CLI_MODEL_PRESETS[selectedCli].map((opt) => (
+                                <option key={opt.value || 'default'} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                              <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
+                            </select>
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                              Effort
+                            </span>
+                            {LOCAL_CLI_EFFORT_OPTIONS[selectedCli].length > 0 ? (
+                              <select
+                                className="sc-select"
+                                data-testid="assistant-cli-effort-select"
+                                aria-label="Local CLI reasoning effort"
+                                value={cliEffort}
+                                onChange={(e) => {
+                                  const nextEffort = e.target.value as AiEffortLevel;
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    cliEfforts: { ...prev.cliEfforts, [selectedCli]: nextEffort },
+                                  }));
+                                }}
+                              >
+                                {LOCAL_CLI_EFFORT_OPTIONS[selectedCli].map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <select
+                                className="sc-select"
+                                data-testid="assistant-cli-effort-select"
+                                aria-label="Local CLI reasoning effort"
+                                value="default"
+                                disabled
+                                title="Gemini CLI does not expose a CLI effort flag; use Cloud BYOK for thinking level control"
+                              >
+                                <option value="default">Default (CLI N/A)</option>
+                              </select>
+                            )}
+                          </label>
+                        </div>
+                        {(cliCustomMode[selectedCli] ||
+                          (cliModel !== '' &&
+                            !isPresetModel(LOCAL_CLI_MODEL_PRESETS[selectedCli], cliModel))) && (
+                          <input
+                            type="text"
+                            className="sc-input sc-mono"
+                            data-testid="assistant-cli-model-custom"
+                            aria-label="Custom local CLI model ID"
+                            placeholder={
+                              selectedCli === 'claude'
+                                ? 'Model alias or ID (e.g. fable, opus, claude-opus-5-5)'
+                                : selectedCli === 'codex'
+                                  ? 'Model ID (e.g. gpt-5.4, gpt-5.3-codex)'
+                                  : 'Model ID (e.g. gemini-4-neon, gemini-3.8-flash)'
+                            }
+                            value={cliModel}
+                            onChange={(e) =>
+                              setAiPrefs((prev) => ({
+                                ...prev,
+                                cliModels: { ...prev.cliModels, [selectedCli]: e.target.value },
+                              }))
+                            }
+                          />
+                        )}
                         <input
                           type="text"
                           className="sc-input"
@@ -2209,22 +2417,35 @@ export function AssistantDrawer({
                           value={subGoal}
                           onChange={(e) => setSubGoal(e.target.value)}
                         />
-                        <button
-                          type="button"
-                          className="sc-btn sc-btn-primary sc-btn-sm"
-                          data-testid="assistant-cli-run-btn"
-                          disabled={llmBusy || !s.isDesktop || s.strictOffline}
-                          onClick={() => void handleRunLocalOrByok()}
-                          style={{ width: '100%' }}
-                        >
-                          {!s.isDesktop
-                            ? 'Available in SigCurve Desktop'
-                            : s.strictOffline
-                              ? 'Blocked (Strict Offline)'
-                              : llmBusy
-                                ? `Running ${selectedCli} CLI…`
-                                : `Ask ${selectedCli === 'claude' ? 'Claude' : selectedCli === 'codex' ? 'Codex' : 'Gemini'} CLI Inside SigCurve`}
-                        </button>
+                        <div className="sc-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-primary sc-btn-sm"
+                            data-testid="assistant-cli-run-btn"
+                            disabled={llmBusy || !s.isDesktop || s.strictOffline}
+                            onClick={() => void handleRunLocalOrByok()}
+                            style={{ flex: 1 }}
+                          >
+                            {!s.isDesktop
+                              ? 'Available in SigCurve Desktop'
+                              : s.strictOffline
+                                ? 'Blocked (Strict Offline)'
+                                : llmBusy
+                                  ? `Running ${selectedCli} CLI…`
+                                  : `Ask ${selectedCli === 'claude' ? 'Claude' : selectedCli === 'codex' ? 'Codex' : 'Gemini'} CLI Inside SigCurve`}
+                          </button>
+                          {llmBusy && (
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm"
+                              data-testid="assistant-llm-cancel-btn"
+                              title="Cancel waiting on the in-flight request"
+                              onClick={handleCancelLlm}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </>
                     ) : llmMode === 'ollama' ? (
                       <>
@@ -2240,7 +2461,9 @@ export function AssistantDrawer({
                           aria-label="Local Ollama model name"
                           placeholder="Model (e.g. llama3.2, qwen2.5-coder:7b)"
                           value={ollamaModel}
-                          onChange={(e) => setOllamaModel(e.target.value)}
+                          onChange={(e) =>
+                            setAiPrefs((prev) => ({ ...prev, ollamaModel: e.target.value }))
+                          }
                         />
                         <div className="sc-row" style={{ gap: 6 }}>
                           <button
@@ -2271,36 +2494,154 @@ export function AssistantDrawer({
                       <>
                         <div className="sc-spread" style={{ gap: 6, flexWrap: 'wrap' }}>
                           <span className="sc-badge sc-badge-warn">
-                            Opt-in · Blocked when Offline
+                            Opt-in · Memory-only API Key
                           </span>
-                          <span style={{ fontSize: 10.5, color: 'var(--mute)' }}>
-                            {s.strictOffline ? 'Offline active (blocked)' : 'Memory-only key'}
-                          </span>
+                          {!s.strictOffline ? (
+                            <label
+                              className="sc-row"
+                              style={{ gap: 5, fontSize: 10.5, color: 'var(--mute)', cursor: 'pointer' }}
+                              title="Re-enable Strict Offline Mode to block outbound API requests"
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid="assistant-byok-offline-checkbox"
+                                checked={!s.strictOffline}
+                                onChange={(e) => void s.toggleStrictOffline(!e.target.checked)}
+                              />
+                              <span>Allow API</span>
+                            </label>
+                          ) : (
+                            <span style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                              Offline active
+                            </span>
+                          )}
                         </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                          <select
-                            className="sc-select"
-                            aria-label="Cloud BYOK provider"
-                            value={byokProvider}
-                            onChange={(e) => {
-                              const next = e.target.value as ByokProvider;
-                              setByokProvider(next);
-                              setByokModel(BYOK_DEFAULT_MODELS[next]);
+                        {s.strictOffline && (
+                          <div
+                            data-testid="assistant-byok-offline-guard"
+                            style={{
+                              padding: '7px 9px',
+                              borderRadius: 6,
+                              background: 'var(--subtle-bg)',
+                              border: '1px solid var(--line)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
                             }}
                           >
-                            <option value="anthropic">Anthropic</option>
-                            <option value="openai">OpenAI</option>
-                            <option value="gemini">Gemini</option>
+                            <span style={{ fontSize: 11, lineHeight: '15px', color: 'var(--mute)' }}>
+                              <strong style={{ color: 'var(--ink)' }}>Strict Offline Mode</strong> blocks
+                              cloud API requests.
+                            </span>
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm sc-btn-primary"
+                              data-testid="assistant-byok-allow-btn"
+                              style={{ flexShrink: 0 }}
+                              onClick={() => void s.toggleStrictOffline(false)}
+                            >
+                              Allow API
+                            </button>
+                          </div>
+                        )}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                              Provider
+                            </span>
+                            <select
+                              className="sc-select"
+                              data-testid="assistant-byok-provider-select"
+                              aria-label="Cloud BYOK provider"
+                              value={byokProvider}
+                              onChange={(e) => {
+                                const next = e.target.value as ByokProvider;
+                                setAiPrefs((prev) => ({ ...prev, byokProvider: next }));
+                              }}
+                            >
+                              <option value="anthropic">Anthropic</option>
+                              <option value="openai">OpenAI</option>
+                              <option value="gemini">Gemini</option>
+                            </select>
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                              Effort
+                            </span>
+                            <select
+                              className="sc-select"
+                              data-testid="assistant-byok-effort-select"
+                              aria-label="Cloud BYOK reasoning effort"
+                              value={byokEffort}
+                              onChange={(e) => {
+                                const nextEffort = e.target.value as AiEffortLevel;
+                                setAiPrefs((prev) => ({
+                                  ...prev,
+                                  byokEfforts: { ...prev.byokEfforts, [byokProvider]: nextEffort },
+                                }));
+                              }}
+                            >
+                              {BYOK_EFFORT_OPTIONS[byokProvider].map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                          <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                            Model
+                          </span>
+                          <select
+                            className="sc-select"
+                            data-testid="assistant-byok-model-select"
+                            aria-label="Cloud BYOK model preset"
+                            value={
+                              byokCustomMode[byokProvider] ||
+                              !isPresetModel(BYOK_MODEL_PRESETS[byokProvider], byokModel)
+                                ? CUSTOM_MODEL_SENTINEL
+                                : byokModel
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === CUSTOM_MODEL_SENTINEL) {
+                                setByokCustomMode((prev) => ({ ...prev, [byokProvider]: true }));
+                              } else {
+                                setByokCustomMode((prev) => ({ ...prev, [byokProvider]: false }));
+                                setAiPrefs((prev) => ({
+                                  ...prev,
+                                  byokModels: { ...prev.byokModels, [byokProvider]: val },
+                                }));
+                              }
+                            }}
+                          >
+                            {BYOK_MODEL_PRESETS[byokProvider].map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                            <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
                           </select>
+                        </label>
+                        {(byokCustomMode[byokProvider] ||
+                          !isPresetModel(BYOK_MODEL_PRESETS[byokProvider], byokModel)) && (
                           <input
                             type="text"
                             className="sc-input sc-mono"
-                            aria-label="Cloud BYOK model"
-                            placeholder="Model ID"
+                            data-testid="assistant-byok-model-custom"
+                            aria-label="Custom Cloud BYOK model ID"
+                            placeholder={`Model ID (e.g. ${BYOK_DEFAULT_MODELS[byokProvider]})`}
                             value={byokModel}
-                            onChange={(e) => setByokModel(e.target.value)}
+                            onChange={(e) =>
+                              setAiPrefs((prev) => ({
+                                ...prev,
+                                byokModels: { ...prev.byokModels, [byokProvider]: e.target.value },
+                              }))
+                            }
                           />
-                        </div>
+                        )}
                         <input
                           type="password"
                           className="sc-input sc-mono"

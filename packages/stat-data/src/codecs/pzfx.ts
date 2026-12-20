@@ -1167,7 +1167,7 @@ export function writePzfx(
   const tables = Array.isArray(input) ? input : (input as SigCurveWorkspace).tables;
   const notes = Array.isArray(input) ? [] : ((input as SigCurveWorkspace).notes ?? []);
   const program = options.programName ?? 'SigCurve';
-  const version = options.programVersion ?? '0.2.0';
+  const version = options.programVersion ?? '0.3.0';
 
   const parts: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',

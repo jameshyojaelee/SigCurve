@@ -1109,7 +1109,7 @@ export function extractWorkspaceExperimentSummary(
     integrityLabel = `Verified (${activeExclusions} documented exclusion${activeExclusions === 1 ? '' : 's'})`;
   }
 
-  const softwareVersion = snapshot?.engineVersion ?? '0.2.0';
+  const softwareVersion = snapshot?.engineVersion ?? '0.3.0';
   const software = options.software ?? `SigCurve v${softwareVersion}`;
   const dateIso = (options.createdAt ?? evaluatedWorkspace.updatedAt ?? new Date().toISOString()).slice(
     0,

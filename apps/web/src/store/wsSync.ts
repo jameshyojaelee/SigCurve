@@ -109,7 +109,7 @@ export class SigCurveWsSyncClient {
         this.backoffMs = 1500;
         this.callbacks.onStatusChange('connected');
         this.log('system', 'connected', `Live canvas bridge online at ${this.url}`);
-        this.send({ type: 'hello', client: 'sigcurve-web-studio', version: '0.2.0' });
+        this.send({ type: 'hello', client: 'sigcurve-web-studio', version: '0.3.0' });
       };
 
       ws.onmessage = (ev) => {

@@ -551,12 +551,16 @@ describe('SigCurve Web Studio — SSR Render Smoke Tests (Zero Crashes)', () => 
     expect(analysisAndModalsHtml).toContain('data-testid="eject-download-bundle"');
     expect(analysisAndModalsHtml).toContain('data-testid="sample-tidy-csv"');
     expect(analysisAndModalsHtml).toContain('data-testid="agent-panel-subscriptions"');
+    expect(analysisAndModalsHtml).toContain('data-testid="agent-web-steps"');
+    expect(analysisAndModalsHtml).toContain('data-testid="agent-open-web-ai"');
     expect(analysisAndModalsHtml).toContain('data-testid="agent-sub-card-claude"');
     expect(analysisAndModalsHtml).toContain('data-testid="agent-copy-context-pack"');
     expect(analysisAndModalsHtml).toContain('data-testid="agent-paste-patch-input"');
     expect(analysisAndModalsHtml).toContain('data-testid="agent-apply-patch-btn"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-tab-sub-ai"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-panel-sub-ai"');
+    expect(analysisAndModalsHtml).toContain('data-testid="assistant-sub-steps"');
+    expect(analysisAndModalsHtml).toContain('data-testid="assistant-open-web-ai"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-copy-context-btn"');
     expect(analysisAndModalsHtml).toContain('data-testid="assistant-ollama-toggle"');
     expect(analysisAndModalsHtml.toLowerCase()).not.toContain('prism magic');

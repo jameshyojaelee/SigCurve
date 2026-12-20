@@ -1984,13 +1984,17 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
     await page.keyboard.press('Escape');
     await expect(methodsModal).toBeHidden();
 
-    // 3. Subscription-First AI Hub (Your AI Chat Zero Setup: Copy Context Pack + Paste & Apply Patch)
+    // 3. Subscription-First AI Hub (Web callout + Your AI Chat Zero Setup: Copy Context Pack + Paste & Apply Patch)
     await openToolsMenu(page);
     await page.getByTestId('toolbar-agent-btn').click();
     const agentModal = page.getByTestId('agent-hub-modal');
     await expect(agentModal).toBeVisible();
-    await agentModal.getByTestId('agent-tab-subscriptions').click();
+    await expect(agentModal.getByTestId('agent-web-setup-callout')).toBeVisible();
+    await expect(agentModal.getByTestId('agent-client-chatgpt')).toContainText('Web Chat');
+    await agentModal.getByTestId('agent-web-switch-sub').click();
     await expect(agentModal.getByTestId('agent-panel-subscriptions')).toBeVisible();
+    await expect(agentModal.getByTestId('agent-web-steps')).toBeVisible();
+    await expect(agentModal.getByTestId('agent-open-web-ai')).toBeVisible();
     for (const cardId of ['claude', 'chatgpt', 'ide', 'gemini']) {
       await expect(agentModal.getByTestId(`agent-sub-card-${cardId}`)).toBeVisible();
     }
@@ -2004,12 +2008,19 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
     await page.keyboard.press('Escape');
     await expect(agentModal).toBeHidden();
 
-    // 4. Assistant Drawer 4th Tab ("Use My AI") + Collapsible Local Ollama / Cloud BYOK
+    // 4. Assistant Drawer: Unmatched NL -> "Ask My AI" handoff + Use My AI + Local CLI / Cloud BYOK controls
     await page.getByTestId('toolbar-assistant-btn').click();
     const drawer = page.getByTestId('assistant-drawer');
     await expect(drawer).toBeVisible();
-    await drawer.getByTestId('assistant-tab-sub-ai').click();
+    await drawer.getByTestId('assistant-nl-input').fill('write a figure legend for my manuscript');
+    await expect(drawer.getByTestId('assistant-nl-ask-ai')).toBeVisible();
+    await drawer.getByTestId('assistant-nl-ask-ai').click();
     await expect(drawer.getByTestId('assistant-panel-sub-ai')).toBeVisible();
+    await expect(drawer.getByLabel('Optional ask for your AI chat')).toHaveValue(
+      'write a figure legend for my manuscript',
+    );
+    await expect(drawer.getByTestId('assistant-sub-steps')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-open-web-ai')).toBeVisible();
     await expect(drawer.getByTestId('assistant-copy-context-btn')).toBeVisible();
     await drawer.getByTestId('assistant-patch-sample-btn').click();
     await drawer.getByTestId('assistant-apply-patch-btn').click();
@@ -2019,8 +2030,30 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
     const ollamaPanel = drawer.getByTestId('assistant-ollama-panel');
     await expect(ollamaPanel).toBeVisible();
     await expect(ollamaPanel).toContainText(/Local-only|127\.0\.0\.1:11434/);
+
+    await drawer.getByTestId('assistant-llm-mode-cli').click();
+    await expect(drawer.getByTestId('assistant-cli-model-select')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-cli-effort-select')).toBeEnabled();
+    await drawer.getByTestId('assistant-cli-model-select').selectOption('fable');
+    await drawer.getByTestId('assistant-cli-effort-select').selectOption('xhigh');
+    await drawer.getByTestId('assistant-cli-chip-gemini').click();
+    await expect(drawer.getByTestId('assistant-cli-effort-select')).toBeDisabled();
+
     await drawer.getByTestId('assistant-llm-mode-byok').click();
     await expect(ollamaPanel).toContainText(/Offline|API Key|Anthropic|OpenAI/i);
+    await expect(drawer.getByTestId('assistant-byok-model-select')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-byok-effort-select')).toBeVisible();
+    await drawer.getByTestId('assistant-byok-model-select').selectOption('claude-fable-5-2');
+    await drawer.getByTestId('assistant-byok-effort-select').selectOption('high');
+    await drawer.getByTestId('assistant-byok-model-select').selectOption('__custom__');
+    await expect(drawer.getByTestId('assistant-byok-model-custom')).toBeVisible();
+    // Toggle Strict Offline ON and verify inline unlock restores Allow API right inside the panel
+    await drawer.getByTestId('assistant-byok-offline-checkbox').click();
+    await expect(drawer.getByTestId('assistant-byok-offline-guard')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-byok-run-btn')).toBeDisabled();
+    await drawer.getByTestId('assistant-byok-allow-btn').click();
+    await expect(drawer.getByTestId('assistant-byok-offline-guard')).toBeHidden();
+    await expect(drawer.getByTestId('assistant-byok-run-btn')).toBeEnabled();
 
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden();
@@ -3031,7 +3064,7 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
     const certRaw = fs.readFileSync((await certDownload.path())!, 'utf8');
     const cert = JSON.parse(certRaw) as Record<string, unknown>;
     expect(cert.schema).toBe('sigcurve-validation-certificate-v1');
-    expect(cert.engineVersion).toBe('0.2.0');
+    expect(cert.engineVersion).toBe('0.3.0');
     expect(cert.status).toBe('PASS');
 
     const summary = cert.summary as {
@@ -3088,8 +3121,8 @@ test.describe('25. GitHub Release Update Checker', () => {
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
-            tag_name: 'v0.3.0',
-            html_url: 'https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.0',
+            tag_name: 'v0.4.0',
+            html_url: 'https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.4.0',
             published_at: '2026-04-15T12:00:00Z',
             body: 'New pharmacology curves and desktop refinements.',
           }),
@@ -3109,7 +3142,7 @@ test.describe('25. GitHub Release Update Checker', () => {
     await page.getByTestId('toolbar-help-btn').click();
     const guide = page.getByTestId('help-guide-modal');
     await expect(guide).toBeVisible();
-    await expect(guide.getByTestId('app-version-badge')).toHaveText('v0.2.0');
+    await expect(guide.getByTestId('app-version-badge')).toHaveText('v0.3.0');
     await expect(guide.getByTestId('startup-update-toggle')).not.toBeChecked();
 
     // Enable Strict Offline Mode -> button disabled, status says Offline mode active, 0 API calls
@@ -3118,12 +3151,12 @@ test.describe('25. GitHub Release Update Checker', () => {
     await expect(guide.getByTestId('check-updates-btn')).toBeDisabled();
     expect(releaseApiCalls).toBe(0);
 
-    // Disable Strict Offline Mode -> manual check detects v0.3.0
+    // Disable Strict Offline Mode -> manual check detects v0.4.0
     await guide.getByTestId('updates-strict-offline-toggle').uncheck();
     await expect(guide.getByTestId('check-updates-btn')).toBeEnabled();
     await guide.getByTestId('check-updates-btn').click();
 
-    await expect(guide.getByTestId('update-status-badge')).toHaveText('v0.3.0 available');
+    await expect(guide.getByTestId('update-status-badge')).toHaveText('v0.4.0 available');
     expect(releaseApiCalls).toBe(1);
 
     const downloadLink = guide.getByTestId('update-download-link');
@@ -3140,7 +3173,7 @@ test.describe('25. GitHub Release Update Checker', () => {
     // Compact non-intrusive Update pill appears in TopToolbar and is dismissible per version
     const pill = page.getByTestId('toolbar-update-pill');
     await expect(pill).toBeVisible();
-    await expect(pill.getByTestId('toolbar-update-link')).toContainText('Update v0.3.0');
+    await expect(pill.getByTestId('toolbar-update-link')).toContainText('Update v0.4.0');
     await pill.getByTestId('toolbar-update-dismiss').click();
     await expect(pill).toHaveCount(0);
   });

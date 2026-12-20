@@ -1259,7 +1259,9 @@ pub struct LocalCliPromptResult {
 }
 
 const MAX_LOCAL_CLI_PROMPT_BYTES: usize = 128 * 1024;
+const MAX_LOCAL_CLI_MODEL_BYTES: usize = 128;
 const LOCAL_CLI_TIMEOUT_SECS: u64 = 90;
+const LOCAL_CLI_HIGH_EFFORT_TIMEOUT_SECS: u64 = 180;
 pub const MAX_LOCAL_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 fn resolve_local_cli_binary(bin_name: &str) -> Option<PathBuf> {
@@ -1330,11 +1332,84 @@ pub fn detect_local_ai_clis_list() -> Vec<LocalAiCliInfo> {
         .collect()
 }
 
+fn validate_local_cli_model(model: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = model else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_LOCAL_CLI_MODEL_BYTES {
+        return Err(format!(
+            "Model identifier exceeds {MAX_LOCAL_CLI_MODEL_BYTES} characters."
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err("Model identifier cannot start with '-'.".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
+    {
+        return Err(
+            "Model identifier contains unsupported characters. Use letters, digits, or . _ - : / @."
+                .to_string(),
+        );
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_local_cli_effort(
+    cli_id: &str,
+    effort: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    let Some(raw) = effort else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "default" {
+        return Ok(None);
+    }
+    match cli_id {
+        "claude" => match normalized.as_str() {
+            "low" => Ok(Some("low")),
+            "medium" => Ok(Some("medium")),
+            "high" => Ok(Some("high")),
+            "xhigh" => Ok(Some("xhigh")),
+            "max" => Ok(Some("max")),
+            other => Err(format!(
+                "Unsupported Claude CLI effort '{other}'. Allowed: low, medium, high, xhigh, max."
+            )),
+        },
+        "codex" => match normalized.as_str() {
+            "minimal" => Ok(Some("minimal")),
+            "low" => Ok(Some("low")),
+            "medium" => Ok(Some("medium")),
+            "high" => Ok(Some("high")),
+            "xhigh" => Ok(Some("xhigh")),
+            "max" => Ok(Some("max")),
+            other => Err(format!(
+                "Unsupported Codex CLI effort '{other}'. Allowed: minimal, low, medium, high, xhigh, max."
+            )),
+        },
+        "gemini" => Err(
+            "Gemini CLI does not support a CLI effort flag. Leave effort on Default or use Cloud BYOK."
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Unsupported local AI CLI '{other}'. Allowed: claude, codex, gemini."
+        )),
+    }
+}
+
 pub fn validate_local_cli_request(
     state: &IntegrationState,
     cli_id: &str,
     prompt: &str,
-) -> Result<(&'static str, Vec<&'static str>), String> {
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(&'static str, Vec<String>), String> {
     if state.is_strict_offline() {
         return Err(
             "Strict Offline Mode blocks cloud-backed local AI CLIs. Use Local Ollama (127.0.0.1:11434) or disable Strict Offline Mode."
@@ -1350,10 +1425,48 @@ pub fn validate_local_cli_request(
             MAX_LOCAL_CLI_PROMPT_BYTES / 1024
         ));
     }
+    let validated_model = validate_local_cli_model(model)?;
+    let validated_effort = validate_local_cli_effort(cli_id, effort)?;
     match cli_id {
-        "claude" => Ok(("claude", vec!["-p", "--output-format", "text"])),
-        "codex" => Ok(("codex", vec!["exec", "-"])),
-        "gemini" => Ok(("gemini", vec!["-p", ""])),
+        "claude" => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+            ];
+            if let Some(m) = validated_model {
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            if let Some(e) = validated_effort {
+                args.push("--effort".to_string());
+                args.push(e.to_string());
+            }
+            Ok(("claude", args))
+        }
+        "codex" => {
+            let mut args = vec!["exec".to_string()];
+            if let Some(m) = validated_model {
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            if let Some(e) = validated_effort {
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort=\"{e}\""));
+            }
+            args.push("-".to_string());
+            Ok(("codex", args))
+        }
+        "gemini" => {
+            let mut args = Vec::new();
+            if let Some(m) = validated_model {
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            args.push("-p".to_string());
+            args.push(String::new());
+            Ok(("gemini", args))
+        }
         other => Err(format!(
             "Unsupported local AI CLI '{other}'. Allowed: claude, codex, gemini."
         )),
@@ -1473,23 +1586,39 @@ pub async fn execute_local_cli_prompt(
     state: &IntegrationState,
     cli_id: String,
     prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
 ) -> Result<LocalCliPromptResult, String> {
-    let (bin_name, args) = validate_local_cli_request(state, &cli_id, &prompt)?;
+    let (bin_name, args) = validate_local_cli_request(
+        state,
+        &cli_id,
+        &prompt,
+        model.as_deref(),
+        effort.as_deref(),
+    )?;
     let bin_path = resolve_local_cli_binary(bin_name).ok_or_else(|| {
         format!(
             "Local CLI '{bin_name}' was not found in PATH. Install it or switch to Local Ollama / Copy Context Pack."
         )
     })?;
 
+    let timeout_secs = match effort.as_deref().map(|e| e.trim().to_ascii_lowercase()) {
+        Some(ref e) if matches!(e.as_str(), "high" | "xhigh" | "max") => {
+            LOCAL_CLI_HIGH_EFFORT_TIMEOUT_SECS
+        }
+        _ => LOCAL_CLI_TIMEOUT_SECS,
+    };
+
     let cli_id_owned = cli_id.clone();
     tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_cli_process_with_limits(
             &bin_path,
             bin_name,
-            &args,
+            &arg_refs,
             cli_id_owned,
             prompt,
-            std::time::Duration::from_secs(LOCAL_CLI_TIMEOUT_SECS),
+            std::time::Duration::from_secs(timeout_secs),
             MAX_LOCAL_CLI_OUTPUT_BYTES,
         )
     })
@@ -1788,9 +1917,11 @@ pub mod commands {
         state: tauri::State<'_, IntegrationState>,
         cli_id: String,
         prompt: String,
+        model: Option<String>,
+        effort: Option<String>,
     ) -> Result<LocalCliPromptResult, String> {
         require_main_window(&window)?;
-        execute_local_cli_prompt(&state, cli_id, prompt).await
+        execute_local_cli_prompt(&state, cli_id, prompt, model, effort).await
     }
 
     #[tauri::command]
@@ -2011,7 +2142,7 @@ mod tests {
         let conf: serde_json::Value = serde_json::from_str(raw).unwrap();
 
         assert_eq!(conf["productName"].as_str(), Some("SigCurve"));
-        assert_eq!(conf["version"].as_str(), Some("0.2.0"));
+        assert_eq!(conf["version"].as_str(), Some("0.3.0"));
         assert_eq!(conf["identifier"].as_str(), Some("org.sigcurve.desktop"));
 
         assert_eq!(
@@ -2524,27 +2655,79 @@ mod tests {
     fn local_cli_request_enforces_strict_offline_allowlist_and_size_cap() {
         let state = IntegrationState::new();
         assert!(state.is_strict_offline());
-        let offline_err = validate_local_cli_request(&state, "claude", "Analyze this table")
+        let offline_err = validate_local_cli_request(&state, "claude", "Analyze this table", None, None)
             .expect_err("strict offline mode must block local cloud CLIs");
         assert!(offline_err.to_ascii_lowercase().contains("strict offline"));
 
         state.set_strict_offline(false);
+        let (claude_bin, claude_default_args) =
+            validate_local_cli_request(&state, "claude", "hello", None, None).unwrap();
+        assert_eq!(claude_bin, "claude");
+        assert_eq!(claude_default_args, vec!["-p", "--output-format", "text"]);
+
+        let (_, claude_custom_args) = validate_local_cli_request(
+            &state,
+            "claude",
+            "hello",
+            Some("fable"),
+            Some("xhigh"),
+        )
+        .unwrap();
         assert_eq!(
-            validate_local_cli_request(&state, "claude", "hello").unwrap().0,
-            "claude"
+            claude_custom_args,
+            vec!["-p", "--output-format", "text", "--model", "fable", "--effort", "xhigh"]
         );
+
+        let (codex_bin, codex_default_args) =
+            validate_local_cli_request(&state, "codex", "hello", None, None).unwrap();
+        assert_eq!(codex_bin, "codex");
+        assert_eq!(codex_default_args, vec!["exec", "-"]);
+
+        let (_, codex_custom_args) = validate_local_cli_request(
+            &state,
+            "codex",
+            "hello",
+            Some("gpt-5.4"),
+            Some("high"),
+        )
+        .unwrap();
         assert_eq!(
-            validate_local_cli_request(&state, "codex", "hello").unwrap().0,
-            "codex"
+            codex_custom_args,
+            vec![
+                "exec",
+                "--model",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-"
+            ]
         );
-        assert_eq!(
-            validate_local_cli_request(&state, "gemini", "hello").unwrap().0,
-            "gemini"
-        );
-        assert!(validate_local_cli_request(&state, "sh", "whoami").is_err());
-        assert!(validate_local_cli_request(&state, "claude", "   ").is_err());
+
+        let (gemini_bin, gemini_args) = validate_local_cli_request(
+            &state,
+            "gemini",
+            "hello",
+            Some("gemini-4-neon"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(gemini_bin, "gemini");
+        assert_eq!(gemini_args, vec!["--model", "gemini-4-neon", "-p", ""]);
+
+        // Gemini CLI does not accept a CLI effort flag, while "default"/empty is treated as None.
+        assert!(validate_local_cli_request(&state, "gemini", "hello", None, Some("default")).is_ok());
+        assert!(validate_local_cli_request(&state, "gemini", "hello", None, Some("high")).is_err());
+
+        // Injection & allowlist defenses
+        assert!(validate_local_cli_request(&state, "sh", "whoami", None, None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "   ", None, None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some("--dangerously-skip-permissions"), None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some("opus; rm -rf /"), None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some(&"a".repeat(MAX_LOCAL_CLI_MODEL_BYTES + 1)), None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some("opus"), Some("minimal")).is_err());
+        assert!(validate_local_cli_request(&state, "codex", "hello", Some("gpt-5.4"), Some("turbo")).is_err());
         let huge = "a".repeat(MAX_LOCAL_CLI_PROMPT_BYTES + 1);
-        assert!(validate_local_cli_request(&state, "claude", &huge).is_err());
+        assert!(validate_local_cli_request(&state, "claude", &huge, None, None).is_err());
     }
 
     #[test]

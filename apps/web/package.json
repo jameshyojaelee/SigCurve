@@ -1,6 +1,6 @@
 {
   "name": "@sigcurve/web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -11,8 +11,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@sigcurve/stat-core": "0.2.0",
-    "@sigcurve/stat-data": "0.2.0",
+    "@sigcurve/stat-core": "0.3.0",
+    "@sigcurve/stat-data": "0.3.0",
     "@fontsource/ibm-plex-mono": "^5.3.2",
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@fontsource/source-code-pro": "^5.3.2",
