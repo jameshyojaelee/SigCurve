@@ -39,6 +39,15 @@ describe('Fisher exact probability ordering', () => {
     expect(nonAdjacent.pValue).toBeCloseTo(0.30384743768705874, 14);
   });
 
+  it('does not turn rounded subnormal weights into artificial ties', () => {
+    // For equal margins the two-sided tail is twice the sum of
+    // C(50000,k)^2 / C(100000,50000) from zero through the observed count.
+    const tiny = fisherExact2x2(22000, 28000, 28000, 22000);
+    expect(Math.abs(tiny.pValue - 9.5590241e-316)).toBeLessThanOrEqual(Number.MIN_VALUE);
+    const belowRange = fisherExact2x2(21500, 28500, 28500, 21500);
+    expect(belowRange).toMatchObject({ pValue: 0, pLess: 0, pGreater: 1 });
+  });
+
   it('refuses a total outside safe integer arithmetic', () => {
     expect(() => fisherExact2x2(Number.MAX_SAFE_INTEGER, 1, 1, 0)).toThrow();
     expect(() => fisherExact2x2(Infinity, 2, 1, 0)).toThrow();

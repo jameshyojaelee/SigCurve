@@ -121,9 +121,14 @@ export function fisherExact2x2(
   const down = (k: number) => (k * (r2 - c1 + k)) / ((r1 - k + 1) * (c1 - k + 1));
   const up = (k: number) => ((r1 - k) * (c1 - k)) / ((k + 1) * (r2 - c1 + k + 1));
 
-  let observed = 1;
-  for (let k = mode; k > ai && observed > 0; k--) observed *= down(k);
-  for (let k = mode; k < ai && observed > 0; k++) observed *= up(k);
+  // Power-of-two scaling keeps tiny tails out of the subnormal range during
+  // the recurrence. Even summing every omitted weight would add less than
+  // half of the smallest representable probability after normalization.
+  const scale = 2 ** 512;
+  const cutoff = (scale * Number.MIN_VALUE) / (4 * (hi - lo + 1));
+  let observed = scale;
+  for (let k = mode; k > ai && observed >= cutoff; k--) observed *= down(k);
+  for (let k = mode; k < ai && observed >= cutoff; k++) observed *= up(k);
 
   function inTail(k: number, weight: number): boolean {
     if (k === ai) return true;
@@ -148,20 +153,21 @@ export function fisherExact2x2(
   let less = 0;
   let greater = 0;
   function add(k: number, weight: number) {
+    if (weight < cutoff) return;
     total += weight;
-    if (weight > 0 && inTail(k, weight)) two += weight;
+    if (inTail(k, weight)) two += weight;
     if (k <= ai) less += weight;
     if (k >= ai) greater += weight;
   }
 
-  add(mode, 1);
-  let weight = 1;
-  for (let k = mode; k > lo && weight > 0; k--) {
+  add(mode, scale);
+  let weight = scale;
+  for (let k = mode; k > lo && weight >= cutoff; k--) {
     weight *= down(k);
     add(k - 1, weight);
   }
-  weight = 1;
-  for (let k = mode; k < hi && weight > 0; k++) {
+  weight = scale;
+  for (let k = mode; k < hi && weight >= cutoff; k++) {
     weight *= up(k);
     add(k + 1, weight);
   }
