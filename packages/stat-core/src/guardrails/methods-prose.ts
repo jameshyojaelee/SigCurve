@@ -80,7 +80,7 @@ function describeExclusions(table?: DataTable): string | null {
   return `${n} observation${n === 1 ? ' was' : 's were'} excluded non-destructively prior to analysis (${parts.join(', ')}${ruleSuffix}), preserving all raw source values in the audit trail.`;
 }
 
-function describePlotPresentation(plots: readonly PlotSpec[]): string | null {
+function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable): string | null {
   if (plots.length === 0) return null;
   const primary = plots[0]!;
   if (primary.kind === 'superplot' || primary.representation === 'superplot') {
@@ -88,6 +88,15 @@ function describePlotPresentation(plots: readonly PlotSpec[]): string | null {
   }
   if (primary.kind === 'survival') {
     return 'Survival curves are displayed as Kaplan-Meier product-limit estimates with right-censoring ticks, asymmetric log-log 95% confidence bands, and aligned number-at-risk tables.';
+  }
+  if (primary.kind === 'xy' && (primary.errorBar === 'range' || primary.errorBar === 'iqr')) {
+    if (table?.kind !== 'xy' || table.id !== primary.sourceId) return null;
+    if (table.subcolumnFormat !== 'replicates') {
+      return 'XY plots show the supplied means and error values.';
+    }
+    return primary.errorBar === 'range'
+      ? 'XY replicates are summarized by the mean with min–max range.'
+      : 'XY replicates are summarized by the median with interquartile range (IQR).';
   }
   const errMap: Record<PlotSpec['errorBar'], string> = {
     sd: 'mean ± SD',
@@ -471,7 +480,7 @@ export function generateMethodsParagraph(
   }
 
   if (includePresentation && context.linkedPlots && context.linkedPlots.length > 0) {
-    const pres = describePlotPresentation(context.linkedPlots);
+    const pres = describePlotPresentation(context.linkedPlots, context.table);
     if (pres) sentences.push(pres);
   }
 
@@ -521,7 +530,9 @@ export function generateWorkspaceMethodsSection(
         `${totalExcl} cell observation${totalExcl === 1 ? ' was' : 's were'} excluded non-destructively while preserving all raw source values.`,
       );
     }
-    const pres = describePlotPresentation(workspace.plots);
+    const sourceId = workspace.plots[0]?.sourceId;
+    const table = sourceId ? resolvedTables[sourceId] ?? workspace.tables.find(t => t.id === sourceId) : undefined;
+    const pres = describePlotPresentation(workspace.plots, table);
     if (pres) fallback.push(pres);
     paragraphs.push(fallback.join(' '));
   }

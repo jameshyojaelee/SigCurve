@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { buildXyPlotScene, type ErrorBarStyle, type XYTable } from '../src/index.js';
+import {
+  buildXyPlotScene, createDefaultPlotSpec, createEmptyWorkspace, generateWorkspaceMethodsSection,
+  type ErrorBarStyle, type XYTable,
+} from '../src/index.js';
 
-function interval(values: (number | null)[], errorBar: ErrorBarStyle, exclude?: number) {
-  const table: XYTable = {
+function readings(values: (number | null)[], exclude?: number): XYTable {
+  return {
     id: 't', name: 'Readings', kind: 'xy', xFormat: 'numbers', xValues: [1],
     subcolumnCount: values.length, subcolumnFormat: 'replicates',
     series: [{ id: 'a', name: 'A', subcolumns: values.map(v => [v]) }],
@@ -11,7 +14,10 @@ function interval(values: (number | null)[], errorBar: ErrorBarStyle, exclude?: 
       active: true, source: 'manual', reason: 'excluded', timestamp: '2026-01-01T00:00:00Z',
     }],
   };
-  const doc = buildXyPlotScene({ table, spec: {
+}
+
+function interval(values: (number | null)[], errorBar: ErrorBarStyle, exclude?: number) {
+  const doc = buildXyPlotScene({ table: readings(values, exclude), spec: {
     errorBar, yAxis: { title: 'Reading', min: -5, max: 15, scale: 'linear', tickStep: 5 },
   } });
   const nodes = doc.layers.find(l => l.id === 'error-bars')?.nodes ?? [];
@@ -25,16 +31,38 @@ function interval(values: (number | null)[], errorBar: ErrorBarStyle, exclude?: 
     return tick.y;
   };
   const reading = (mm: number) => 10 * (y('0') - mm) / (y('0') - y('10'));
-  return [reading(stem.y2), reading(stem.y1)];
+  const marker = doc.layers.find(l => l.id === 'data-points')?.nodes.find(n => n.dataAttr?.role === 'data-point');
+  if (marker?.kind !== 'circle') throw new Error('missing center marker');
+  return [reading(stem.y2), reading(stem.y1), reading(marker.cy)];
+}
+
+function presentation(table: XYTable, errorBar: ErrorBarStyle) {
+  const workspace = createEmptyWorkspace({ id: 'w', name: 'Readings' });
+  workspace.tables.push(table);
+  workspace.plots.push(createDefaultPlotSpec({ id: 'p', name: 'Plot', kind: 'xy', sourceId: table.id, errorBar }));
+  return generateWorkspaceMethodsSection(workspace, {}, {}).fullText;
 }
 
 describe('XY replicate intervals in data units', () => {
   it.each([
-    ['range', 1, 10], ['iqr', 1, 5.5], ['sem', 1, 7],
-  ] as const)('draws the actual %s bounds of skewed data', (style, low, high) => {
-    const [lo, hi] = interval([1, 1, 10], style);
+    ['range', 1, 10, 4], ['iqr', 1, 5.5, 1], ['sem', 1, 7, 4],
+  ] as const)('draws the actual %s bounds of skewed data', (style, low, high, center) => {
+    const [lo, hi, marker] = interval([1, 1, 10], style);
     expect(lo).toBeCloseTo(low, 9);
     expect(hi).toBeCloseTo(high, 9);
+    expect(marker).toBeCloseTo(center, 9);
+  });
+
+  it('describes the centers of XY replicate intervals in the methods text', () => {
+    const table = readings([1, 1, 10]);
+    expect(presentation(table, 'range')).toContain('mean with min–max range');
+    expect(presentation(table, 'iqr')).toContain('median with interquartile range');
+  });
+
+  it('does not infer a min–max range from supplied mean and error columns', () => {
+    const table = readings([4, 2, 3]);
+    table.subcolumnFormat = 'mean_sd_n';
+    expect(presentation(table, 'range')).not.toContain('min–max');
   });
 
   it('ignores excluded and missing measurements before finding endpoints', () => {
