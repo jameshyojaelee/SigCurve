@@ -23,6 +23,7 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
+import { resolveScriptSource } from './script-source.js';
 
 export interface EjectROptions {
   tableId?: string;
@@ -81,31 +82,6 @@ function mapTailToR(tail: string | undefined): string {
   if (tail === 'greater') return 'greater';
   if (tail === 'less') return 'less';
   return 'two.sided';
-}
-
-function resolveRelevantAnalysesR(
-  workspace: SigCurveWorkspace,
-  table: DataTable,
-  plot: PlotSpec | undefined,
-  primary: AnalysisNode | undefined,
-): AnalysisNode[] {
-  const out: AnalysisNode[] = [];
-  const seen = new Set<string>();
-  const add = (an: AnalysisNode | undefined): void => {
-    if (!an || seen.has(an.id)) return;
-    seen.add(an.id);
-    out.push(an);
-  };
-  add(primary);
-  if (plot) {
-    for (const id of plot.analysisIds) {
-      add(workspace.analyses.find((a) => a.id === id));
-    }
-  }
-  for (const an of workspace.analyses) {
-    if (an.sourceId === table.id) add(an);
-  }
-  return out;
 }
 
 function resolveProvenanceFromWorkspaceR(
@@ -1928,19 +1904,13 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '  parity_summary <- list(analysisKind = "one_way_anova", method = "welch", f = unname(wt$statistic), df1 = unname(wt$parameter[1]), df2 = unname(wt$parameter[2]), pValue = wt$p.value)',
         '}',
       );
-    } else {
-      const postHocMethod = spec?.kind === 'one_way_anova' ? spec.postHoc?.method : undefined;
-      const postHocFamily =
-        spec?.kind === 'one_way_anova'
-          ? (spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs'))
-          : 'all_pairs';
-      const alpha = spec?.kind === 'one_way_anova' ? (spec.alpha ?? 0.05) : 0.05;
-      const fdrQ = spec?.kind === 'one_way_anova' ? (spec.postHoc?.fdrQ ?? alpha) : alpha;
+    } else if (spec?.kind === 'one_way_anova' && spec.method === 'ordinary') {
+      const postHocMethod = spec.postHoc?.method;
+      const postHocFamily = spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
+      const alpha = spec.alpha ?? 0.05;
+      const fdrQ = spec.postHoc?.fdrQ ?? alpha;
       const effPostHoc = postHocMethod ?? 'tukey';
-      const ctrlName =
-        spec?.kind === 'one_way_anova' && spec.postHoc?.controlGroupId
-          ? findColName(spec.postHoc.controlGroupId, 0)
-          : (colTable.columns[0]?.name ?? '');
+      const ctrlName = findColName(spec.postHoc?.controlGroupId, 0);
 
       if (effPostHoc === 'dunnett') {
         lines.push(
@@ -2095,6 +2065,10 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           '}',
         );
       }
+    } else {
+      lines.push(spec
+        ? 'message("This column analysis is not supported by the R exporter. Plot only.")'
+        : 'message("No analysis exported for this column table. Plot only.")');
     }
     return lines;
   }
@@ -2651,26 +2625,9 @@ export function ejectToRScript(
   workspace: SigCurveWorkspace,
   options: EjectROptions = {},
 ): string {
-  const plot =
-    (options.plotId ? workspace.plots.find((p) => p.id === options.plotId) : undefined) ??
-    workspace.plots[0];
-  const table =
-    (options.tableId ? workspace.tables.find((t) => t.id === options.tableId) : undefined) ??
-    (plot ? workspace.tables.find((t) => t.id === plot.sourceId) : undefined) ??
-    workspace.tables[0];
-  const analysis =
-    (options.analysisId ? workspace.analyses.find((a) => a.id === options.analysisId) : undefined) ??
-    (plot?.analysisIds[0] ? workspace.analyses.find((a) => a.id === plot.analysisIds[0]) : undefined) ??
-    (table ? workspace.analyses.find((a) => a.sourceId === table.id) : undefined) ??
-    workspace.analyses[0];
-
-  if (!table) {
-    throw new Error('Cannot eject R script: workspace contains no data tables');
-  }
-
+  const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
-  const relevantAnalyses = resolveRelevantAnalysesR(workspace, table, plot, analysis);
   const { required, optional } = collectRequiredRPackages(table, analysis);
   const allPkgs = [...required, ...optional];
   const outFile = options.defaultOutputFile ?? 'sigcurve_figure.pdf';
@@ -2679,6 +2636,7 @@ export function ejectToRScript(
     '# =============================================================================',
     `# SigCurve Reproducible R Script — ${rComment(workspace.name)}`,
     `# Table: ${rComment(table.name)} (${table.kind})`,
+    ...(input ? [`# Transformed from: ${rComment(input.name)}`] : []),
     ...(analysis ? [`# Analysis: ${rComment(analysis.name)} (${analysis.spec.kind})`] : []),
     `# Palette: ${rComment(pal.name)} | Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
     `# Packages: ${allPkgs.join(', ')}`,

@@ -24,6 +24,7 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
+import { resolveScriptSource } from './script-source.js';
 
 export interface EjectPythonOptions {
   tableId?: string;
@@ -65,31 +66,6 @@ function mapTailToPython(tail: string | undefined): string {
   if (tail === 'greater') return 'greater';
   if (tail === 'less') return 'less';
   return 'two-sided';
-}
-
-function resolveRelevantAnalyses(
-  workspace: SigCurveWorkspace,
-  table: DataTable,
-  plot: PlotSpec | undefined,
-  primary: AnalysisNode | undefined,
-): AnalysisNode[] {
-  const out: AnalysisNode[] = [];
-  const seen = new Set<string>();
-  const add = (an: AnalysisNode | undefined): void => {
-    if (!an || seen.has(an.id)) return;
-    seen.add(an.id);
-    out.push(an);
-  };
-  add(primary);
-  if (plot) {
-    for (const id of plot.analysisIds) {
-      add(workspace.analyses.find((a) => a.id === id));
-    }
-  }
-  for (const an of workspace.analyses) {
-    if (an.sourceId === table.id) add(an);
-  }
-  return out;
 }
 
 function resolveProvenanceFromWorkspace(
@@ -2465,7 +2441,11 @@ function buildAnalysisAndPlotPython(
           '    except Exception as exc:',
           '        print(f"1-Way RM REML mixed model skipped: {exc}")',
         );
-      } else if (spec?.kind === 'one_way_anova') {
+      } else if (
+        spec?.kind === 'one_way_anova' &&
+        (spec.method === 'ordinary' || spec.method === 'welch' ||
+          spec.method === 'kruskal_wallis' || spec.method === 'rm_one_way')
+      ) {
         const postHocMethod = spec.postHoc?.method;
         const postHocFamily = spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
         const alpha = spec.alpha ?? 0.05;
@@ -2719,19 +2699,9 @@ function buildAnalysisAndPlotPython(
           );
         }
       } else {
-        // Default column analysis when no explicit spec attached
-        lines.push(
-          'valid_groups = [g for g in groups_data if len(g) >= 2]',
-          'if len(valid_groups) == 2:',
-          '    res_t = stats.ttest_ind(valid_groups[0], valid_groups[1], equal_var=False)',
-          '    t_stat, p_val = float(res_t.statistic), float(res_t.pvalue)',
-          '    print(f"Welch t-test: t = {t_stat:.4f}, p = {p_val:.4g}")',
-          '    parity_summary = {"analysisKind": "two_sample_test", "method": "welch_t", "t": t_stat, "pValue": p_val}',
-          'elif len(valid_groups) >= 3:',
-          '    f_stat, p_val = stats.f_oneway(*valid_groups)',
-          '    print(f"1-Way ANOVA: F = {f_stat:.4f}, p = {p_val:.4g}")',
-          '    parity_summary = {"analysisKind": "one_way_anova", "method": "ordinary", "f": float(f_stat), "pValue": float(p_val)}',
-        );
+        lines.push(spec
+          ? 'print("This column analysis is not supported by the Python exporter. Plot only.", file=sys.stderr)'
+          : 'print("No analysis exported for this column table. Plot only.", file=sys.stderr)');
       }
 
       lines.push(
@@ -2804,26 +2774,9 @@ export function ejectToPythonScript(
   workspace: SigCurveWorkspace,
   options: EjectPythonOptions = {},
 ): string {
-  const plot =
-    (options.plotId ? workspace.plots.find((p) => p.id === options.plotId) : undefined) ??
-    workspace.plots[0];
-  const table =
-    (options.tableId ? workspace.tables.find((t) => t.id === options.tableId) : undefined) ??
-    (plot ? workspace.tables.find((t) => t.id === plot.sourceId) : undefined) ??
-    workspace.tables[0];
-  const analysis =
-    (options.analysisId ? workspace.analyses.find((a) => a.id === options.analysisId) : undefined) ??
-    (plot?.analysisIds[0] ? workspace.analyses.find((a) => a.id === plot.analysisIds[0]) : undefined) ??
-    (table ? workspace.analyses.find((a) => a.sourceId === table.id) : undefined) ??
-    workspace.analyses[0];
-
-  if (!table) {
-    throw new Error('Cannot eject Python script: workspace contains no data tables');
-  }
-
+  const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
-  const relevantAnalyses = resolveRelevantAnalyses(workspace, table, plot, analysis);
   const isGroupedNonSummary =
     table.kind === 'grouped' && (!table.subcolumnFormat || table.subcolumnFormat === 'replicates');
   const needsStatsmodels = isGroupedNonSummary || analysis?.spec.kind === 'reml_mixed';
@@ -2843,6 +2796,7 @@ export function ejectToPythonScript(
     '# =============================================================================',
     `# SigCurve Reproducible Python Script — ${pyComment(workspace.name)}`,
     `# Table: ${pyComment(table.name)} (${table.kind})`,
+    ...(input ? [`# Transformed from: ${pyComment(input.name)}`] : []),
     ...(analysis ? [`# Analysis: ${pyComment(analysis.name)} (${analysis.spec.kind})`] : []),
     `# Palette: ${pyComment(pal.name)} | Physical Size: ${plot?.widthMm ?? 89} x ${plot?.heightMm ?? 65} mm`,
     `# pip install ${pipPackages.join(' ')}`,
