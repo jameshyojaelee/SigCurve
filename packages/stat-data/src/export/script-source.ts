@@ -1,5 +1,5 @@
-import { evaluateWorkspace } from '@sigcurve/stat-core';
-import type { DataTable, SigCurveWorkspace } from '@sigcurve/stat-core/schema';
+import { evaluateWorkspace, resolveTwoSampleGroupIndices } from '@sigcurve/stat-core';
+import type { AnalysisNode, ColumnTable, DataTable, SigCurveWorkspace, TwoSampleTestSpec } from '@sigcurve/stat-core/schema';
 
 interface ScriptSelection {
   tableId?: string;
@@ -57,4 +57,20 @@ export function resolveScriptSource(workspace: SigCurveWorkspace, options: Scrip
   const analysis = options.analysisId ? byId.get(options.analysisId) : preferred;
   const relevantAnalyses = analysis ? [...new Set([analysis, ...linked, ...local])] : [];
   return { table, plot, analysis, relevantAnalyses, input };
+}
+
+/** Keep repeated axis labels distinguishable without changing the workspace or the comparison keys. */
+export function scriptColumnLabels(table: ColumnTable, analysis?: AnalysisNode): string[] {
+  const labels = table.columns.map((c) => c.name);
+  if (analysis?.spec.kind !== 'two_sample_test') return labels;
+  // R string literals normalize line endings.
+  if (new Set(labels.map((label) => label.replace(/\r\n?/g, '\n'))).size === labels.length) return labels;
+  return labels.map((label, i) => `${i + 1}. ${label}`);
+}
+
+/** Resolve IDs before serialization. Use the same one-based source column numbers in both languages. */
+export function scriptColumnPair(table: ColumnTable, spec: TwoSampleTestSpec) {
+  const pair = resolveTwoSampleGroupIndices(table.columns, spec);
+  if ('error' in pair) return pair;
+  return { a: pair.a + 1, b: pair.b + 1 };
 }

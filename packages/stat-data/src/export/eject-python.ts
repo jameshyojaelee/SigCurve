@@ -24,7 +24,7 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
-import { resolveScriptSource } from './script-source.js';
+import { resolveScriptSource, scriptColumnLabels, scriptColumnPair } from './script-source.js';
 
 export interface EjectPythonOptions {
   tableId?: string;
@@ -105,7 +105,7 @@ function buildMethodProvenanceHeaderPython(
   return lines;
 }
 
-function buildInlineDataPython(table: DataTable): string[] {
+function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): string[] {
   const lines: string[] = [];
   switch (table.kind) {
     case 'xy': {
@@ -178,14 +178,17 @@ function buildInlineDataPython(table: DataTable): string[] {
     }
 
     case 'column': {
+      const labels = scriptColumnLabels(table, analysis);
+      const columnIndices: number[] | undefined = analysis?.spec.kind === 'two_sample_test' ? [] : undefined;
       const records: string[] = [];
-      for (const col of table.columns) {
+      for (const [i, col] of table.columns.entries()) {
         for (let r = 0; r < col.values.length; r++) {
           const v = col.values[r];
           if (v === null || v === undefined) continue;
           const ex = isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r });
+          columnIndices?.push(i + 1);
           records.push(
-            `    {"group": ${pyStr(col.name)}, "value": ${pyNum(v)}, "subject": ${r + 1}, "excluded": ${ex ? 'True' : 'False'}},`,
+            `    {"group": ${pyStr(labels[i]!)}, "value": ${pyNum(v)}, "subject": ${r + 1}, "excluded": ${ex ? 'True' : 'False'}},`,
           );
         }
       }
@@ -193,9 +196,10 @@ function buildInlineDataPython(table: DataTable): string[] {
         'df_raw = pd.DataFrame([',
         ...records,
         '], columns=["group", "value", "subject", "excluded"])',
+        ...(columnIndices ? [`df_raw["column_index"] = [${columnIndices.join(', ')}]`] : []),
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `group_order = [${uniqueStrings(table.columns.map((c) => c.name)).map(pyStr).join(', ')}]`,
+        `group_order = [${uniqueStrings(labels).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -2295,16 +2299,18 @@ function buildAnalysisAndPlotPython(
       );
 
       if (spec?.kind === 'two_sample_test') {
-        const gAName = findColName(spec.groupAId, 0);
-        const gBName = findColName(spec.groupBId, 1);
+        const pair = scriptColumnPair(colTable, spec);
         const alt = mapTailToPython(spec.tail);
         const alpha = spec.alpha ?? 0.05;
         const cc = spec.continuityCorrection !== false;
 
-        if (spec.method === 'ratio_paired_t') {
+        if ('error' in pair) {
+          const reason = `Two-sample comparison not exported: ${pair.error}`;
+          lines.push(`print(${pyStr(reason)}, file=sys.stderr)`);
+        } else if (spec.method === 'ratio_paired_t') {
           lines.push(
-            `g_a = df[df["group"] == ${pyStr(gAName)}][["subject", "value"]]`,
-            `g_b = df[df["group"] == ${pyStr(gBName)}][["subject", "value"]]`,
+            `g_a = df[df["column_index"] == ${pair.a}][["subject", "value"]]`,
+            `g_b = df[df["column_index"] == ${pair.b}][["subject", "value"]]`,
             'paired = pd.merge(g_a, g_b, on="subject", suffixes=("_a", "_b"))',
             'paired = paired[(paired["value_a"] > 0) & (paired["value_b"] > 0)]',
             'if len(paired) >= 2:',
@@ -2320,8 +2326,8 @@ function buildAnalysisAndPlotPython(
           );
         } else if (spec.method === 'paired_t') {
           lines.push(
-            `g_a = df[df["group"] == ${pyStr(gAName)}][["subject", "value"]]`,
-            `g_b = df[df["group"] == ${pyStr(gBName)}][["subject", "value"]]`,
+            `g_a = df[df["column_index"] == ${pair.a}][["subject", "value"]]`,
+            `g_b = df[df["column_index"] == ${pair.b}][["subject", "value"]]`,
             'paired = pd.merge(g_a, g_b, on="subject", suffixes=("_a", "_b"))',
             'if len(paired) >= 2:',
             '    va = paired["value_a"].to_numpy(dtype=float)',
@@ -2339,8 +2345,8 @@ function buildAnalysisAndPlotPython(
         } else if (spec.method === 'wilcoxon_signed_rank') {
           const zh = spec.zeroHandling ?? 'wilcoxon';
           lines.push(
-            `g_a = df[df["group"] == ${pyStr(gAName)}][["subject", "value"]]`,
-            `g_b = df[df["group"] == ${pyStr(gBName)}][["subject", "value"]]`,
+            `g_a = df[df["column_index"] == ${pair.a}][["subject", "value"]]`,
+            `g_b = df[df["column_index"] == ${pair.b}][["subject", "value"]]`,
             'paired = pd.merge(g_a, g_b, on="subject", suffixes=("_a", "_b"))',
             'if len(paired) >= 1:',
             '    diffs = paired["value_b"].to_numpy(dtype=float) - paired["value_a"].to_numpy(dtype=float)',
@@ -2370,8 +2376,8 @@ function buildAnalysisAndPlotPython(
           );
         } else if (spec.method === 'mann_whitney') {
           lines.push(
-            `va = df[df["group"] == ${pyStr(gAName)}]["value"].to_numpy(dtype=float)`,
-            `vb = df[df["group"] == ${pyStr(gBName)}]["value"].to_numpy(dtype=float)`,
+            `va = df[df["column_index"] == ${pair.a}]["value"].to_numpy(dtype=float)`,
+            `vb = df[df["column_index"] == ${pair.b}]["value"].to_numpy(dtype=float)`,
             'if len(va) >= 1 and len(vb) >= 1:',
             '    comb = np.concatenate([va, vb])',
             '    has_ties = len(np.unique(comb)) < len(comb)',
@@ -2383,8 +2389,8 @@ function buildAnalysisAndPlotPython(
           );
         } else if (spec.method === 'student_t') {
           lines.push(
-            `va = df[df["group"] == ${pyStr(gAName)}]["value"].to_numpy(dtype=float)`,
-            `vb = df[df["group"] == ${pyStr(gBName)}]["value"].to_numpy(dtype=float)`,
+            `va = df[df["column_index"] == ${pair.a}]["value"].to_numpy(dtype=float)`,
+            `vb = df[df["column_index"] == ${pair.b}]["value"].to_numpy(dtype=float)`,
             'if len(va) >= 2 and len(vb) >= 2:',
             `    res_t = stats.ttest_ind(va, vb, equal_var=True, alternative=${pyStr(alt)})`,
             '    t_stat, p_val = float(res_t.statistic), float(res_t.pvalue)',
@@ -2400,8 +2406,8 @@ function buildAnalysisAndPlotPython(
         } else {
           // welch_t
           lines.push(
-            `va = df[df["group"] == ${pyStr(gAName)}]["value"].to_numpy(dtype=float)`,
-            `vb = df[df["group"] == ${pyStr(gBName)}]["value"].to_numpy(dtype=float)`,
+            `va = df[df["column_index"] == ${pair.a}]["value"].to_numpy(dtype=float)`,
+            `vb = df[df["column_index"] == ${pair.b}]["value"].to_numpy(dtype=float)`,
             'if len(va) >= 2 and len(vb) >= 2:',
             `    res_t = stats.ttest_ind(va, vb, equal_var=False, alternative=${pyStr(alt)})`,
             '    t_stat, p_val = float(res_t.statistic), float(res_t.pvalue)',
@@ -2821,7 +2827,7 @@ export function ejectToPythonScript(
     '',
   ];
 
-  const dataBlock = buildInlineDataPython(table);
+  const dataBlock = buildInlineDataPython(table, analysis);
   const analysisPlotBlock = buildAnalysisAndPlotPython(
     table,
     analysis,

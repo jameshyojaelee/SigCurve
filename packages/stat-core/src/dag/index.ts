@@ -6,6 +6,7 @@ export { applyTransformNode, applyTransformStep } from './transforms.js';
 
 export {
   evaluateAnalysisNode,
+  resolveTwoSampleGroupIndices,
   evaluateWorkspace,
   type EvaluateWorkspaceOptions,
   type WorkspaceEvaluationResult,
