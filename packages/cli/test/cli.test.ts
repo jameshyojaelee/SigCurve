@@ -60,6 +60,31 @@ async function execCli(
 }
 
 describe('@sigcurve/cli headless commands & JSON contracts', () => {
+  it('keeps paired readings on the same CSV row when a text ID column is present', async () => {
+    const file = path.join(makeTempDir(), 'readings.csv');
+    fs.writeFileSync(file, [
+      'unit,A,B',
+      'u1,,12',
+      'u2,20,21',
+      'u3,28,30',
+      'u4,36,39',
+      'u5,44,48',
+      'u6,52,57',
+      'u7,60,66',
+      'u8,68,',
+    ].join('\n'));
+
+    const output = await execCli(['analyze', file, '--test', 'paired_t', '--json']);
+    expect(output.code).toBe(EXIT_OK);
+    const { result } = JSON.parse(output.stdout);
+    // Only u2 through u7 are complete. Their B - A differences are 1 through 6.
+    expect(result).toMatchObject({
+      method: 'paired_t', groupAName: 'A', groupBName: 'B', nA: 6, nB: 6, df: 5, difference: 3.5,
+    });
+    expect(result.statistic).toBeCloseTo(Math.sqrt(21), 12);
+    expect(result.pValue).toBeCloseTo(0.005933544517592254, 12);
+  });
+
   it('supports inspect, analyze, fit, compare, eject, verify, notion export, and schema', async () => {
     const dir = makeTempDir();
     const wsPath = path.join(dir, 'ic50.sigcurve.json');

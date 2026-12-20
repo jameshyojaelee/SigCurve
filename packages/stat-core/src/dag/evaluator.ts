@@ -1088,8 +1088,10 @@ function evaluateOneSampleSpec(table: DataTable, spec: OneSampleTestSpec): Analy
   });
 }
 
-function evaluateTwoSampleSpec(table: DataTable, spec: TwoSampleTestSpec): AnalysisResult {
-  const groups = extractNamedNumericGroups(table);
+function selectTwoGroups<T extends { id: string }>(
+  groups: readonly T[],
+  spec: TwoSampleTestSpec,
+): [T, T] {
   const gA = spec.groupAId ? groups.find((g) => g.id === spec.groupAId) : groups[0];
   const gB = spec.groupBId
     ? groups.find((g) => g.id === spec.groupBId)
@@ -1097,32 +1099,76 @@ function evaluateTwoSampleSpec(table: DataTable, spec: TwoSampleTestSpec): Analy
   if (!gA || !gB) {
     throw new Error('Two-sample test requires at least two groups');
   }
+  return [gA, gB];
+}
 
-  // For paired tests on ColumnTable, preserve row alignment so excluded cells drop the matching pair
-  let valsA: ArrayLike<number | null | undefined> = gA.values;
-  let valsB: ArrayLike<number | null | undefined> = gB.values;
+function pairedColumns(table: DataTable) {
+  switch (table.kind) {
+    case 'column':
+    case 'multiple_variables': {
+      const columns = table.kind === 'column'
+        ? table.columns
+        : table.columns.filter((c) => c.kind === 'numeric');
+      return columns.map(({ id, name, values }) => ({ id, name, subcolumns: [values] }));
+    }
+    case 'xy':
+    case 'grouped': {
+      const groups = table.kind === 'xy' ? table.series : table.groups;
+      // For summaries, only the mean is an observation.
+      return table.subcolumnFormat === 'replicates'
+        ? groups
+        : groups.map(({ id, name, subcolumns }) => ({ id, name, subcolumns: subcolumns.slice(0, 1) }));
+    }
+    case 'nested':
+      throw new Error('Paired tests require matched rows. Nested tables do not define pairs across groups.');
+    default:
+      return undefined;
+  }
+}
+
+function extractTwoSampleGroups(
+  table: DataTable,
+  spec: TwoSampleTestSpec,
+): [NamedNumericGroup, NamedNumericGroup] {
   const isPaired =
     spec.method === 'paired_t' ||
     spec.method === 'ratio_paired_t' ||
     spec.method === 'wilcoxon_signed_rank';
-  if (isPaired && table.kind === 'column') {
-    const colA = table.columns.find((c) => c.id === gA.id);
-    const colB = table.columns.find((c) => c.id === gB.id);
-    if (colA && colB) {
-      const nRows = Math.max(colA.values.length, colB.values.length);
-      const pairedA: (number | null)[] = [];
-      const pairedB: (number | null)[] = [];
-      for (let r = 0; r < nRows; r++) {
-        const va = getEffectiveCellValue(table, { columnId: colA.id, subcolumnIndex: 0, rowIndex: r });
-        const vb = getEffectiveCellValue(table, { columnId: colB.id, subcolumnIndex: 0, rowIndex: r });
-        pairedA.push(typeof va === 'number' ? va : null);
-        pairedB.push(typeof vb === 'number' ? vb : null);
+  const groups = isPaired ? pairedColumns(table) : undefined;
+  if (!groups) return selectTwoGroups(extractNamedNumericGroups(table), spec);
+
+  // Match original coordinates before compacting. A gap in just one group must
+  // never shift later rows or pull a value from the next replicate.
+  const [a, b] = selectTwoGroups(groups, spec);
+  const nCols = Math.min(a.subcolumns.length, b.subcolumns.length);
+  const valuesA: number[] = [];
+  const valuesB: number[] = [];
+  for (let sub = 0; sub < nCols; sub++) {
+    const colA = a.subcolumns[sub]!;
+    const colB = b.subcolumns[sub]!;
+    const nRows = Math.min(colA.length, colB.length);
+    for (let r = 0; r < nRows; r++) {
+      const va = colA[r];
+      const vb = colB[r];
+      if (typeof va !== 'number' || !Number.isFinite(va)) continue;
+      if (typeof vb !== 'number' || !Number.isFinite(vb)) continue;
+      if (isCellExcluded(table, { columnId: a.id, subcolumnIndex: sub, rowIndex: r })) continue;
+      if (isCellExcluded(table, { columnId: b.id, subcolumnIndex: sub, rowIndex: r })) continue;
+      if (table.kind === 'xy' && isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r })) {
+        continue;
       }
-      valsA = pairedA;
-      valsB = pairedB;
+      valuesA.push(va);
+      valuesB.push(vb);
     }
   }
+  return [
+    { id: a.id, name: a.name, values: valuesA },
+    { id: b.id, name: b.name, values: valuesB },
+  ];
+}
 
+function evaluateTwoSampleSpec(table: DataTable, spec: TwoSampleTestSpec): AnalysisResult {
+  const [gA, gB] = extractTwoSampleGroups(table, spec);
   const opts = {
     alpha: spec.alpha,
     tail: spec.tail,
@@ -1134,20 +1180,20 @@ function evaluateTwoSampleSpec(table: DataTable, spec: TwoSampleTestSpec): Analy
 
   switch (spec.method) {
     case 'student_t':
-      return studentTTest(valsA as number[], valsB as number[], opts);
+      return studentTTest(gA.values, gB.values, opts);
     case 'welch_t':
-      return welchTTest(valsA as number[], valsB as number[], opts);
+      return welchTTest(gA.values, gB.values, opts);
     case 'paired_t':
-      return pairedTTest(valsA as number[], valsB as number[], opts);
+      return pairedTTest(gA.values, gB.values, opts);
     case 'ratio_paired_t':
-      return ratioPairedTTest(valsA as number[], valsB as number[], opts);
+      return ratioPairedTTest(gA.values, gB.values, opts);
     case 'mann_whitney':
-      return mannWhitneyU(valsA as number[], valsB as number[], {
+      return mannWhitneyU(gA.values, gB.values, {
         ...opts,
         continuityCorrection: spec.continuityCorrection,
       });
     case 'wilcoxon_signed_rank':
-      return wilcoxonSignedRank(valsA as number[], valsB as number[], {
+      return wilcoxonSignedRank(gA.values, gB.values, {
         ...opts,
         continuityCorrection: spec.continuityCorrection,
         zeroHandling: spec.zeroHandling,
