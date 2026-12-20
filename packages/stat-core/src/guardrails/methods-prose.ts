@@ -80,7 +80,7 @@ function describeExclusions(table?: DataTable): string | null {
   return `${n} observation${n === 1 ? ' was' : 's were'} excluded non-destructively prior to analysis (${parts.join(', ')}${ruleSuffix}), preserving all raw source values in the audit trail.`;
 }
 
-function describePlotPresentation(plots: readonly PlotSpec[]): string | null {
+function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable): string | null {
   if (plots.length === 0) return null;
   const primary = plots[0]!;
   if (primary.kind === 'superplot' || primary.representation === 'superplot') {
@@ -88,6 +88,22 @@ function describePlotPresentation(plots: readonly PlotSpec[]): string | null {
   }
   if (primary.kind === 'survival') {
     return 'Survival curves are displayed as Kaplan-Meier product-limit estimates with right-censoring ticks, asymmetric log-log 95% confidence bands, and aligned number-at-risk tables.';
+  }
+  if (primary.kind === 'xy') {
+    if (table?.kind !== 'xy' || table.id !== primary.sourceId) return null;
+    const format = table.subcolumnFormat;
+    if (format !== 'replicates') {
+      if (primary.errorBar === 'none') return 'XY plots show the table means without error bars.';
+      // The renderer uses the supplied half-width directly, regardless of the selected error style.
+      const errors = {
+        mean_sd_n: 'standard deviations',
+        mean_sem_n: 'standard errors',
+        mean_ci_n: 'confidence intervals',
+      };
+      return `XY plots show the means and ${errors[format]} from the plotted table.`;
+    }
+    if (primary.errorBar === 'none') return 'XY plots show individual observations without error bars.';
+    if (primary.errorBar === 'range') return 'XY replicates are summarized by the mean with min–max range.';
   }
   const errMap: Record<PlotSpec['errorBar'], string> = {
     sd: 'mean ± SD',
@@ -97,6 +113,7 @@ function describePlotPresentation(plots: readonly PlotSpec[]): string | null {
     range: 'median with min–max range',
     none: 'summary centers without error bars',
   };
+  if (primary.kind === 'xy') return `XY replicates are summarized by the ${errMap[primary.errorBar ?? 'sd']}.`;
   const showsPoints =
     primary.representation === 'points_mean_sd' ||
     primary.representation === 'points_mean_sem' ||
@@ -122,6 +139,7 @@ export function generateMethodsParagraph(
   context: {
     readonly table?: DataTable;
     readonly linkedPlots?: readonly PlotSpec[];
+    readonly plotTable?: DataTable;
     readonly options?: MethodsProseOptions;
   } = {},
 ): string {
@@ -471,7 +489,7 @@ export function generateMethodsParagraph(
   }
 
   if (includePresentation && context.linkedPlots && context.linkedPlots.length > 0) {
-    const pres = describePlotPresentation(context.linkedPlots);
+    const pres = describePlotPresentation(context.linkedPlots, context.plotTable ?? context.table);
     if (pres) sentences.push(pres);
   }
 
@@ -493,18 +511,29 @@ export function generateWorkspaceMethodsSection(
 } {
   const perAnalysis: Record<string, string> = {};
   const paragraphs: string[] = [];
+  const tableFor = (id: string) => resolvedTables[id] ?? workspace.tables.find((t) => t.id === id);
 
   for (const node of workspace.analyses) {
     if (!node.enabled) continue;
     const res = results[node.id];
     if (!res) continue;
-    const table = resolvedTables[node.sourceId] ?? workspace.tables.find((t) => t.id === node.sourceId);
+    const table = tableFor(node.sourceId);
     const linkedPlots = workspace.plots.filter((p) => p.analysisIds.includes(node.id));
-    const para = generateMethodsParagraph(node, res, {
+    const plotTable = linkedPlots[0] && tableFor(linkedPlots[0].sourceId);
+    let para = generateMethodsParagraph(node, res, {
       ...(table ? { table } : {}),
+      ...(plotTable ? { plotTable } : {}),
       linkedPlots,
       options,
     });
+    if (table?.kind === 'xy') {
+      const transform = workspace.transforms.find((t) => t.enabled && t.id === node.sourceId);
+      if (transform?.steps.length) {
+        const step = transform.steps.length === 1 ? transform.steps[0] : undefined;
+        const kind = step?.kind === 'log10' || step?.kind === 'ln' ? step.kind + ' ' : '';
+        para += ` The analysis used the ${kind}transform “${transform.name}”.`;
+      }
+    }
     perAnalysis[node.id] = para;
     paragraphs.push(para);
   }
@@ -521,7 +550,9 @@ export function generateWorkspaceMethodsSection(
         `${totalExcl} cell observation${totalExcl === 1 ? ' was' : 's were'} excluded non-destructively while preserving all raw source values.`,
       );
     }
-    const pres = describePlotPresentation(workspace.plots);
+    const sourceId = workspace.plots[0]?.sourceId;
+    const table = sourceId ? tableFor(sourceId) : undefined;
+    const pres = describePlotPresentation(workspace.plots, table);
     if (pres) fallback.push(pres);
     paragraphs.push(fallback.join(' '));
   }
