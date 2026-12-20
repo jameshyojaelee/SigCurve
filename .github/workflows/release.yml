@@ -89,7 +89,12 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri
 
-      - name: Install Linux Tauri v2 system dependencies
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux Tauri v2 & R differential oracle dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -101,7 +106,21 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev \
+            r-base-core \
+            r-cran-jsonlite \
+            r-cran-survival \
+            r-cran-nlme \
+            r-cran-car \
+            r-cran-emmeans \
+            r-cran-lme4 \
+            r-cran-proc \
+            r-cran-mvtnorm \
+            r-cran-ggplot2 \
+            r-cran-tibble
+
+      - name: Install Python scientific oracle packages
+        run: python3 -m pip install --quiet numpy scipy pandas matplotlib statsmodels lifelines
 
       - name: Install npm dependencies
         run: npm ci
