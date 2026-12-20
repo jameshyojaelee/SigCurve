@@ -28,12 +28,14 @@ import {
 import {
   countActiveExclusions,
   type DataTable,
+  type PlotSpec,
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { serializeTableToTidyCsv } from '../codecs/csv.js';
 import { serializeWorkspace } from '../codecs/workspace.js';
 import { ejectToRScript } from './eject-r.js';
 import { ejectToPythonScript } from './eject-python.js';
+import { resolveScriptSource } from './script-source.js';
 import { exportSceneToSvg } from './svg.js';
 
 export interface CliBatchSnippetOptions {
@@ -121,6 +123,7 @@ function renderWorkspaceFigureSvg(
   ws: SigCurveWorkspace,
   resolvedTables: Record<string, DataTable>,
   options: ReproducibleBundleOptions,
+  plot: PlotSpec | undefined,
 ): string {
   if (options.figureSvg) return options.figureSvg;
   const results = ws.computedSnapshot?.results ?? {};
@@ -132,8 +135,6 @@ function renderWorkspaceFigureSvg(
     }
   }
 
-  const plot =
-    (options.plotId ? ws.plots.find((p) => p.id === options.plotId) : undefined) ?? ws.plots[0];
   if (plot) {
     const tbl = resolvedTables[plot.sourceId] ?? ws.tables.find((t) => t.id === plot.sourceId);
     if (tbl) {
@@ -255,20 +256,11 @@ export function exportReproducibleCodeBundle(
     computedSnapshot: evalRes.snapshot,
   };
 
-  const plot =
-    (options.plotId ? evaluatedWs.plots.find((p) => p.id === options.plotId) : undefined) ??
-    evaluatedWs.plots[0];
-  const table =
-    (options.tableId ? evaluatedWs.tables.find((t) => t.id === options.tableId) : undefined) ??
-    (plot
-      ? evalRes.resolvedTables[plot.sourceId] ??
-        evaluatedWs.tables.find((t) => t.id === plot.sourceId)
-      : undefined) ??
-    evaluatedWs.tables[0];
-
-  if (!table) {
-    throw new Error('Cannot export reproducible code bundle: workspace contains no data tables');
-  }
+  const scriptWorkspace = {
+    ...evaluatedWs,
+    tables: [...evaluatedWs.tables, ...Object.values(evalRes.snapshot.derivedTables)],
+  };
+  const { plot, table, analysis, relevantAnalyses } = resolveScriptSource(scriptWorkspace, options);
 
   const title = options.title?.trim() || evaluatedWs.name;
   const slug = slugifyBundleName(title);
@@ -277,21 +269,30 @@ export function exportReproducibleCodeBundle(
   const activeExclusions = countActiveExclusions(table);
 
   const dataCsv = serializeTableToTidyCsv(table, { neutralizeFormulas: true });
-  const analysisR = ejectToRScript(evaluatedWs, {
+  const analysisR = ejectToRScript(scriptWorkspace, {
     tableId: table.id,
     analysisId: options.analysisId,
     plotId: plot?.id,
     defaultOutputFile: 'figure_r.pdf',
   });
-  const analysisPy = ejectToPythonScript(evaluatedWs, {
+  const analysisPy = ejectToPythonScript(scriptWorkspace, {
     tableId: table.id,
     analysisId: options.analysisId,
     plotId: plot?.id,
     defaultOutputFile: 'figure_py.svg',
   });
-  const figureSvg = renderWorkspaceFigureSvg(evaluatedWs, evalRes.resolvedTables, options);
+  const figureSvg = renderWorkspaceFigureSvg(evaluatedWs, evalRes.resolvedTables, options, plot);
+  let methodsWorkspace = evaluatedWs;
+  if (!options.layoutId && (options.tableId || options.plotId || options.analysisId)) {
+    // A raw plot can cite a test on transformed values. Keep the annotation and its methods
+    // without re-running that test against the raw rows in the scripts.
+    let analyses = relevantAnalyses;
+    if (options.analysisId) analyses = analysis ? [analysis] : [];
+    else if (plot?.analysisIds.length) analyses = evaluatedWs.analyses.filter((a) => plot.analysisIds.includes(a.id));
+    methodsWorkspace = { ...evaluatedWs, tables: [table], plots: plot ? [plot] : [], analyses };
+  }
   const methodsSection = generateWorkspaceMethodsSection(
-    evaluatedWs,
+    methodsWorkspace,
     evalRes.snapshot.results,
     evalRes.resolvedTables,
     { softwareVersion: '0.2.0' },
@@ -347,6 +348,9 @@ export function exportReproducibleCodeBundle(
     '```',
     '',
     '### SigCurve CLI Batch (Multi-Plate)',
+    ...(evaluatedWs.tables.length > 1
+      ? ['Batch uses the full workspace. It replaces the first table and renders the first plot, which may differ from the selection above.', '']
+      : []),
     '```bash',
     'chmod +x run_batch.sh',
     './run_batch.sh plates/*.csv',

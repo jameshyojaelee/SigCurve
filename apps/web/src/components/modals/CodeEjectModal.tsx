@@ -190,14 +190,17 @@ export function CodeEjectModal({ close }: { close: () => void }) {
   const [copied, setCopied] = useState(false);
   const [copiedDf, setCopiedDf] = useState(false);
 
-  const plot = s.activePlot ?? s.workspace.plots[0];
+  const sourceId = s.activeTable?.id ?? s.activePlot?.sourceId ?? s.activeAnalysis?.sourceId ?? s.activeTransform?.id;
+  const plot = s.activePlot ?? (sourceId
+    ? s.workspace.plots.find((p) => p.sourceId === sourceId)
+    : s.workspace.plots[0]);
   const plotId = plot?.id;
-  const analysisId = s.activeAnalysis?.id ?? s.workspace.analyses[0]?.id;
-  const activeTable =
-    s.activeTable ??
-    (plot ? s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId) : undefined) ??
-    s.workspace.tables[0];
-  const tableId = activeTable?.id;
+  const analysisId = s.activeAnalysis?.id;
+  const selectedId = sourceId ?? plot?.sourceId;
+  const activeTable = selectedId
+    ? s.resolvedTables[selectedId] ?? s.workspace.tables.find((t) => t.id === selectedId)
+    : s.workspace.tables[0];
+  const tableId = selectedId ?? activeTable?.id;
   const widthMm = Math.round(plot?.widthMm ?? 89);
 
   // Lazy bundle synthesis only when inspecting the Repro .zip tab
