@@ -89,14 +89,21 @@ function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable)
   if (primary.kind === 'survival') {
     return 'Survival curves are displayed as Kaplan-Meier product-limit estimates with right-censoring ticks, asymmetric log-log 95% confidence bands, and aligned number-at-risk tables.';
   }
-  if (primary.kind === 'xy' && (primary.errorBar === 'range' || primary.errorBar === 'iqr')) {
+  if (primary.kind === 'xy') {
     if (table?.kind !== 'xy' || table.id !== primary.sourceId) return null;
-    if (table.subcolumnFormat !== 'replicates') {
-      return 'XY plots show the supplied means and error values.';
+    const format = table.subcolumnFormat;
+    if (format !== 'replicates') {
+      if (primary.errorBar === 'none') return 'XY plots show the supplied means without error bars.';
+      // The renderer uses the supplied half-width directly, regardless of the selected error style.
+      const errors = {
+        mean_sd_n: 'standard deviations',
+        mean_sem_n: 'standard errors',
+        mean_ci_n: 'confidence intervals',
+      };
+      return `XY plots show the supplied means and ${errors[format]}.`;
     }
-    return primary.errorBar === 'range'
-      ? 'XY replicates are summarized by the mean with min–max range.'
-      : 'XY replicates are summarized by the median with interquartile range (IQR).';
+    if (primary.errorBar === 'none') return 'XY plots show individual observations without error bars.';
+    if (primary.errorBar === 'range') return 'XY replicates are summarized by the mean with min–max range.';
   }
   const errMap: Record<PlotSpec['errorBar'], string> = {
     sd: 'mean ± SD',
@@ -106,6 +113,7 @@ function describePlotPresentation(plots: readonly PlotSpec[], table?: DataTable)
     range: 'median with min–max range',
     none: 'summary centers without error bars',
   };
+  if (primary.kind === 'xy') return `XY replicates are summarized by the ${errMap[primary.errorBar]}.`;
   const showsPoints =
     primary.representation === 'points_mean_sd' ||
     primary.representation === 'points_mean_sem' ||

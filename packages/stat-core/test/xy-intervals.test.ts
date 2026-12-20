@@ -36,10 +36,12 @@ function interval(values: (number | null)[], errorBar: ErrorBarStyle, exclude?: 
   return [reading(stem.y2), reading(stem.y1), reading(marker.cy)];
 }
 
-function presentation(table: XYTable, errorBar: ErrorBarStyle) {
+function presentation(table: XYTable, errorBar?: ErrorBarStyle) {
   const workspace = createEmptyWorkspace({ id: 'w', name: 'Readings' });
   workspace.tables.push(table);
-  workspace.plots.push(createDefaultPlotSpec({ id: 'p', name: 'Plot', kind: 'xy', sourceId: table.id, errorBar }));
+  workspace.plots.push(createDefaultPlotSpec({
+    id: 'p', name: 'Plot', kind: 'xy', sourceId: table.id, ...(errorBar ? { errorBar } : {}),
+  }));
   return generateWorkspaceMethodsSection(workspace, {}, {}).fullText;
 }
 
@@ -59,10 +61,19 @@ describe('XY replicate intervals in data units', () => {
     expect(presentation(table, 'iqr')).toContain('median with interquartile range');
   });
 
-  it('does not infer a min–max range from supplied mean and error columns', () => {
-    const table = readings([4, 2, 3]);
-    table.subcolumnFormat = 'mean_sd_n';
-    expect(presentation(table, 'range')).not.toContain('min–max');
+  it.each([
+    ['mean_sd_n', 'standard deviations'],
+    ['mean_sem_n', 'standard errors'],
+    ['mean_ci_n', 'confidence intervals'],
+  ] as const)('reports the error values actually supplied in %s tables', (format, label) => {
+    const table = readings([10, 4, 16]);
+    table.subcolumnFormat = format;
+    for (const style of [undefined, 'sd', 'sem', 'ci95', 'range', 'iqr'] as const) {
+      const text = presentation(table, style);
+      expect(text).toContain('supplied means and ' + label);
+      expect(text).not.toMatch(/individual observations|min–max|interquartile/);
+    }
+    expect(presentation(table, 'none')).toContain('supplied means without error bars');
   });
 
   it('ignores excluded and missing measurements before finding endpoints', () => {
