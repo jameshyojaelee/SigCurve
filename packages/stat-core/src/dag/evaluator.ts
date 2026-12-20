@@ -1119,6 +1119,8 @@ function pairedColumns(table: DataTable) {
         ? groups
         : groups.map(({ id, name, subcolumns }) => ({ id, name, subcolumns: subcolumns.slice(0, 1) }));
     }
+    case 'nested':
+      throw new Error('Paired tests require matched rows. Nested tables do not define pairs across groups.');
     default:
       return undefined;
   }

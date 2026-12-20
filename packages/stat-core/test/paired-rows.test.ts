@@ -61,6 +61,25 @@ describe('two-sample row alignment', () => {
     },
   );
 
+  const nested: DataTable = {
+    id: 't', name: 'Readings', kind: 'nested', exclusions: [],
+    groups: [
+      { id: 'a', name: 'A', replicates: [{ id: 'a1', name: '1', values: [null, 20, 28, 36, 44, 52, 60, 68] }] },
+      { id: 'b', name: 'B', replicates: [{ id: 'b1', name: '1', values: [12, 21, 30, 39, 48, 57, 66, null] }] },
+    ],
+  };
+
+  it.each(['paired_t', 'ratio_paired_t', 'wilcoxon_signed_rank'] as const)(
+    'does not infer pairs from the order of nested observations for %s',
+    (method) => {
+      expect(() => compare(nested, method)).toThrow(/nested tables do not define pairs/i);
+    },
+  );
+
+  it('leaves independent group extraction unchanged for nested tables', () => {
+    expect(compare(nested, 'welch_t')).toMatchObject({ nA: 7, nB: 7 });
+  });
+
   it('keeps the original row matches in uneven column tables', () => {
     const table: DataTable = {
       id: 't', name: 'Readings', kind: 'column', exclusions: [exclude('a', 1)],
