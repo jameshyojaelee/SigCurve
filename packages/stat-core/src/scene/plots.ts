@@ -1746,8 +1746,9 @@ function renderDistributionGroup(
     const rectH = Math.abs(baselineY - centerY);
     topYMm = Math.min(topYMm, rectTop, centerY);
 
-    bandLayer.nodes.push({
+    getOrCreateLayer(doc, 'bars').nodes.push({
       kind: 'rect',
+      clipId: registerPlotClip(doc, 'bar-clip', box),
       x: centerX - barW / 2,
       y: rectTop,
       width: barW,
@@ -3679,7 +3680,8 @@ export function buildContingencyPlotScene(
   renderTitle(doc, spec?.title, box, typo);
   renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
 
-  const dataLayer = getOrCreateLayer(doc, 'data-points');
+  const barLayer = getOrCreateLayer(doc, 'bars');
+  const clipId = registerPlotClip(doc, 'bar-clip', box);
   const nCols = Math.max(1, table.columns.length);
   const barW = Math.min((rowSlotW * 0.72) / nCols, 10.0);
   const baseVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
@@ -3692,8 +3694,9 @@ export function buildContingencyPlotScene(
       const topY = val <= 0 && isLogY ? baseY : yAxis.toMm(val);
       const rectTop = Math.min(topY, baseY);
       const rectH = Math.abs(baseY - topY);
-      dataLayer.nodes.push({
+      barLayer.nodes.push({
         kind: 'rect',
+        clipId,
         x: startX + c * barW + 0.2,
         y: rectTop,
         width: Math.max(0.8, barW - 0.4),
