@@ -967,7 +967,8 @@ export function importXlsxToWorkspace(
 
     const rawHeaderRow = sheet.rows[firstNonEmptyRowIdx];
     const dataRows = sheet.rows.slice(firstNonEmptyRowIdx + 1);
-    const totalCols = Math.max(rawHeaderRow.length, ...dataRows.map((r) => r.length));
+    // The worksheet reader pads every row to the width of the widest row.
+    const totalCols = rawHeaderRow.length;
 
     // Ignore completely blank spacer columns (empty header AND all-empty data)
     const activeColIndices: number[] = [];
