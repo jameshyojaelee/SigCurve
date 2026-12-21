@@ -48,6 +48,7 @@ import {
   useStudio,
   type ApplyAiPatchOutcome,
 } from '../store/workspaceStore';
+import { setPendingGuideChapter } from '../guide/GuideBookModal';
 import { setPendingElnTarget, type ElnTabId } from './modals/NotionModal';
 import { copyToClipboard, fmtP, Icon } from './UI';
 
@@ -1919,14 +1920,30 @@ export function AssistantDrawer({
                       ? `Connected: ${s.activeAgentLabel} (MCP)`
                       : 'No external AI connected yet'}
                   </span>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-ghost sc-btn-sm"
-                    style={{ height: 22, fontSize: 11, padding: '0 6px' }}
-                    onClick={() => setTab('activity')}
-                  >
-                    MCP Status
-                  </button>
+                  <div className="sc-row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-ghost sc-btn-sm"
+                      data-testid="assistant-open-ai-guide"
+                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                      title="Open Chapter 5 of the SigCurve Guide Book: Connecting Your AI"
+                      onClick={() => {
+                        onClose();
+                        setPendingGuideChapter('ai-setup');
+                        s.setActiveModal('guide-book');
+                      }}
+                    >
+                      Guide
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-ghost sc-btn-sm"
+                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                      onClick={() => setTab('activity')}
+                    >
+                      MCP Status
+                    </button>
+                  </div>
                 </div>
                 <p style={{ margin: 0, fontSize: 11.5, lineHeight: '16px', color: 'var(--mute)' }}>
                   {s.activeAgentLabel ? (

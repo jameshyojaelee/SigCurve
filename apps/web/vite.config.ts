@@ -14,6 +14,7 @@ export default defineConfig({
       input: {
         main: path.resolve(webDir, 'index.html'),
         download: path.resolve(webDir, 'download/index.html'),
+        guide: path.resolve(webDir, 'guide/index.html'),
       },
     },
   },

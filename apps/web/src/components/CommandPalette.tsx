@@ -24,6 +24,7 @@ import { downloadWorkspaceExport, triggerFileDownload } from '../store/importers
 import { resolveStudioContextTargets, useStudio } from '../store/workspaceStore';
 import { setPendingElnTarget, type ElnTabId, type NotionSubTabId } from './modals/NotionModal';
 import { useToast } from './ToastStack';
+import { setPendingGuideChapter } from '../guide/GuideBookModal';
 import { copyToClipboard, Icon, type IconName } from './UI';
 
 export interface CommandItem {
@@ -931,6 +932,19 @@ export function CommandPalette({
         icon: 'cpu',
         keywords: 'agent hub mcp claude codex cursor live canvas bridge websocket',
         run: () => s.setActiveModal('agent-hub'),
+      },
+      {
+        id: 'tool-guide-book',
+        group: 'Tools & Export',
+        label: 'Open SigCurve Guide Book',
+        subtitle: '8-chapter User Manual, Biostatistics Guide, AI Setup & Printable PDF Cheat Sheet',
+        badge: 'Handbook',
+        icon: 'file-text',
+        keywords: 'guide book manual handbook biostatistics tutorial docs ai setup pdf cheat sheet help',
+        run: () => {
+          setPendingGuideChapter('quickstart');
+          s.setActiveModal('guide-book');
+        },
       },
       {
         id: 'tool-audit-log',

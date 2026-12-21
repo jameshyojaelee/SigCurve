@@ -15,6 +15,7 @@ import {
   useStudio,
   type ApplyAiPatchOutcome,
 } from '../../store/workspaceStore';
+import { setPendingGuideChapter } from '../../guide/GuideBookModal';
 import { copyToClipboard, Icon, Modal, type IconName } from '../UI';
 
 const ALL_11_CLIENTS: Array<{ id: AgentTargetId; label: string }> = [
@@ -341,6 +342,20 @@ export function AgentHubModal({
         <span className="sc-badge sc-badge-accent" data-testid="agent-capabilities-badge">
           37 Tools · 10 Resources · 7 Prompts · PNG Vision
         </span>
+        <button
+          type="button"
+          className="sc-btn sc-btn-ghost sc-btn-sm"
+          data-testid="agent-open-ai-guide"
+          style={{ marginLeft: 'auto', height: 24, fontSize: 11.5 }}
+          title="Open Chapter 5 of the SigCurve Guide Book: Connecting Claude, ChatGPT, Gemini & Local Ollama"
+          onClick={() => {
+            setPendingGuideChapter('ai-setup');
+            s.setActiveModal('guide-book');
+          }}
+        >
+          <Icon name="file-text" size={12} />
+          <span>AI Setup Guide</span>
+        </button>
       </div>
 
       {/* 3-Tab Segmented Switcher */}

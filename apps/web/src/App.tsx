@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { AnalysisView } from './components/AnalysisView';
 import { AssistantDrawer } from './components/AssistantDrawer';
+import { GuideBookModal, setPendingGuideChapter } from './guide/GuideBookModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DataGrid } from './components/DataGrid';
 import { FigureComposer } from './components/FigureComposer';
@@ -400,14 +401,28 @@ function HelpGuideModal({ close }: { close: () => void }) {
       wide
       close={close}
       footer={
-        <div className="sc-spread" style={{ width: '100%' }}>
+        <div className="sc-spread" style={{ width: '100%', flexWrap: 'wrap', gap: 8 }}>
           <span className="sc-section-muted">
             Tip: Press <kbd className="sc-cmdk-kbd">⌘K</kbd> anytime to search every command or{' '}
             <kbd className="sc-cmdk-kbd">?</kbd> to toggle this guide.
           </span>
-          <button type="button" className="sc-btn sc-btn-primary" onClick={close}>
-            Done
-          </button>
+          <div className="sc-row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="sc-btn"
+              data-testid="help-open-guide-book"
+              onClick={() => {
+                setPendingGuideChapter('quickstart');
+                s.setActiveModal('guide-book');
+              }}
+            >
+              <Icon name="file-text" size={13} />
+              <span>Open Guide Book</span>
+            </button>
+            <button type="button" className="sc-btn sc-btn-primary" onClick={close}>
+              Done
+            </button>
+          </div>
         </div>
       }
     >
@@ -1162,6 +1177,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
       {s.activeModal === 'notion' && <NotionModal close={() => s.setActiveModal(null)} />}
       {s.activeModal === 'agent-hub' && <AgentHubModal close={() => s.setActiveModal(null)} />}
       {s.activeModal === 'help-guide' && <HelpGuideModal close={() => s.setActiveModal(null)} />}
+      {s.activeModal === 'guide-book' && <GuideBookModal close={() => s.setActiveModal(null)} />}
 
       {/* Animated Bottom-Right Toast Stack */}
       <ToastViewport />

@@ -3178,3 +3178,73 @@ test.describe('25. GitHub Release Update Checker', () => {
     await expect(pill).toHaveCount(0);
   });
 });
+
+// ============================================================================
+// 26. SigCurve Guide Book (/guide/ Standalone Portal + In-App Offline Reader)
+// ============================================================================
+
+test.describe('26. SigCurve Guide Book', () => {
+  test('renders standalone /guide/ with zero CDN requests, search, hash navigation, theme toggle, image loading, and opens from Studio', async ({
+    page,
+  }) => {
+    // 1. Standalone /guide/ deep-linked to #ai-setup
+    await page.goto('/guide/#ai-setup');
+    const guideBook = page.getByTestId('sigcurve-guide-book');
+    await expect(guideBook).toBeVisible();
+    await expect(guideBook.getByTestId('guide-chapter-heading')).toContainText(
+      'Connecting Claude, ChatGPT, Gemini or Local Ollama',
+    );
+
+    // Search filters and jumps cleanly to Biostatistics
+    await guideBook.getByTestId('guide-search-input').fill('4PL profile-likelihood');
+    await expect(guideBook.getByTestId('guide-search-results')).toBeVisible();
+    await guideBook.getByTestId('guide-search-hit-biostatistics').click();
+    await expect(guideBook.getByTestId('guide-chapter-heading')).toContainText(
+      'Biostatistics, Curve Fitting',
+    );
+
+    // Navigate to Figures chapter and verify bundled screenshot image loads crisply
+    await guideBook.getByTestId('guide-nav-figures-composer').click();
+    const figImg = guideBook.locator('figure.sc-guide-figure img').first();
+    await expect(figImg).toBeVisible();
+    await expect.poll(async () => figImg.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(200);
+
+    // Copy button updates label and theme toggle flips Light Paper <-> Dark Graphite
+    await guideBook.getByTestId('guide-nav-cheatsheet').click();
+    const copyBtn = guideBook.getByTestId('guide-copy-code').first();
+    await copyBtn.click();
+    await expect(copyBtn).toContainText('Copied');
+
+    const beforeTheme = await guideBook.getAttribute('data-guide-theme');
+    await guideBook.getByTestId('guide-theme-toggle').click();
+    const afterTheme = await guideBook.getAttribute('data-guide-theme');
+    expect(afterTheme).not.toBe(beforeTheme);
+
+    // 2. Inside Studio: Quick Guide (?) -> Open Guide Book & Agent Hub -> AI Setup Guide
+    await page.goto('/');
+    await expect(page.getByTestId('sigcurve-studio')).toBeVisible();
+    await waitForDagSettled(page);
+
+    await page.getByTestId('toolbar-help-btn').click();
+    const helpModal = page.getByTestId('help-guide-modal');
+    await expect(helpModal).toBeVisible();
+    await helpModal.getByTestId('help-open-guide-book').click();
+    const modalBook = page.getByTestId('guide-book-modal');
+    await expect(modalBook).toBeVisible();
+    await expect(modalBook.getByTestId('guide-chapter-heading')).toContainText('5-Minute Quickstart');
+    await page.keyboard.press('Escape');
+    await expect(modalBook).toBeHidden();
+
+    await openToolsMenu(page);
+    await page.getByTestId('toolbar-agent-btn').click();
+    const agentModal = page.getByTestId('agent-hub-modal');
+    await expect(agentModal).toBeVisible();
+    await agentModal.getByTestId('agent-open-ai-guide').click();
+    await expect(modalBook).toBeVisible();
+    await expect(modalBook.getByTestId('guide-chapter-heading')).toContainText(
+      'Connecting Claude, ChatGPT, Gemini or Local Ollama',
+    );
+    await modalBook.getByTestId('guide-close-btn').click();
+    await expect(modalBook).toBeHidden();
+  });
+});

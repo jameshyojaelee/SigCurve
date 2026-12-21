@@ -124,7 +124,8 @@ export type ModalId =
   | 'agent-hub'
   | 'audit-log'
   | 'new-table'
-  | 'help-guide';
+  | 'help-guide'
+  | 'guide-book';
 
 export interface CloneFamilyResult {
   tableId: string;
