@@ -28,7 +28,7 @@ import {
   resolveMagneticSnap,
   type SnapTarget,
 } from '../store/geometry';
-import { downloadSceneExport, triggerFileDownload } from '../store/importers';
+import { buildFigureProvenanceMetadata, downloadSceneExport, triggerFileDownload } from '../store/importers';
 import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import { applyPlotStylePatch, extractPlotStyle, useStudio } from '../store/workspaceStore';
 import { Icon } from './UI';
@@ -484,7 +484,15 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
 
   const handleDownloadReproBundle = () => {
     try {
-      const figureSvg = exportSceneToSvg(buildExportLayoutScene(), { includeGeneratorComment: true });
+      const provenanceMetadata = buildFigureProvenanceMetadata(
+        s.workspace,
+        s.snapshotFresh ? s.snapshot : undefined,
+        layout.name || s.workspace.name,
+      );
+      const figureSvg = exportSceneToSvg(buildExportLayoutScene(), {
+        includeGeneratorComment: true,
+        provenanceMetadata,
+      });
       const bundle = exportReproducibleCodeBundle(s.workspace, {
         layoutId: layout.id,
         title: layout.name || s.workspace.name,
@@ -1448,7 +1456,11 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 data-testid="composer-export-svg"
                 title="Download layered publication SVG figure at exact mm dimensions"
                 onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'svg');
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'svg', {
+                    workspace: s.workspace,
+                    snapshot: s.snapshot,
+                    snapshotFresh: s.snapshotFresh,
+                  });
                   s.notify('Exported Multi-Panel SVG');
                   setExportMenuOpen(false);
                 }}
@@ -1465,7 +1477,11 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 data-testid="composer-export-pdf"
                 title="Download print-ready multi-panel Vector PDF 1.4"
                 onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'pdf');
+                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'pdf', {
+                    workspace: s.workspace,
+                    snapshot: s.snapshot,
+                    snapshotFresh: s.snapshotFresh,
+                  });
                   s.notify('Exported Multi-Panel Vector PDF');
                   setExportMenuOpen(false);
                 }}

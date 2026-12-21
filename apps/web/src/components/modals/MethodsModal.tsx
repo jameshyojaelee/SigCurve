@@ -2,6 +2,7 @@ import { useMemo, useState, type CSSProperties } from 'react';
 import {
   generateMethodsParagraph,
   generateWorkspaceMethodsSection,
+  SIGCURVE_ENGINE_VERSION,
 } from '@sigcurve/stat-core';
 import { slugFilename, triggerFileDownload } from '../../store/importers';
 import { useStudio } from '../../store/workspaceStore';
@@ -216,11 +217,10 @@ const METHOD_CITATIONS: readonly CitationEntry[] = [
 const SIGCURVE_CITATION: CitationEntry = {
   key: 'sigcurve',
   match: /.*/,
-  markdown:
-    'SigCurve Scientific Biostatistics & Publication Graphing Studio (v0.1.0). Reproducible local-first statistical analysis and vector figure engine.',
+  markdown: `SigCurve Scientific Biostatistics & Publication Graphing Studio (v${SIGCURVE_ENGINE_VERSION}). Reproducible local-first statistical analysis and vector figure engine.`,
   bibtex: `@software{sigcurve,
   title   = {SigCurve: Scientific Biostatistics and Publication Graphing Studio},
-  version = {0.1.0},
+  version = {${SIGCURVE_ENGINE_VERSION}},
   year    = {2026},
   note    = {Local-first reproducible biostatistics and vector figure engine}
 }`,

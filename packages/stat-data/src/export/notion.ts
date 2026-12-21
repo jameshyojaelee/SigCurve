@@ -23,6 +23,7 @@ import { deflateSync, Inflate, strFromU8, strToU8 } from 'fflate';
 import {
   evaluateWorkspace,
   generateWorkspaceMethodsSection,
+  SIGCURVE_ENGINE_VERSION,
 } from '@sigcurve/stat-core';
 import {
   countActiveExclusions,
@@ -393,7 +394,12 @@ function safeInflateBounded(compressed: Uint8Array, maxBytes: number): Uint8Arra
 }
 
 function stripWorkspaceForEmbed(workspace: SigCurveWorkspace): SigCurveWorkspace {
-  const { computedSnapshot: _omitSnap, notes: _omitNotes, ...rest } = workspace;
+  const {
+    computedSnapshot: _omitSnap,
+    notes: _omitNotes,
+    reproducibilityLock: _omitLock,
+    ...rest
+  } = workspace;
   return {
     ...rest,
     provenance: [],
@@ -1109,7 +1115,7 @@ export function extractWorkspaceExperimentSummary(
     integrityLabel = `Verified (${activeExclusions} documented exclusion${activeExclusions === 1 ? '' : 's'})`;
   }
 
-  const softwareVersion = snapshot?.engineVersion ?? '0.3.0';
+  const softwareVersion = snapshot?.engineVersion ?? SIGCURVE_ENGINE_VERSION;
   const software = options.software ?? `SigCurve v${softwareVersion}`;
   const dateIso = (options.createdAt ?? evaluatedWorkspace.updatedAt ?? new Date().toISOString()).slice(
     0,

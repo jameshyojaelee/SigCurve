@@ -40,6 +40,7 @@ export type ComputeWorkerResponse =
       resolvedTables: Record<string, DataTable>;
       evaluatedTransformIds: readonly string[];
       evaluatedAnalysisIds: readonly string[];
+      errors?: Record<string, string>;
       elapsedMs: number;
     }
   | {
@@ -78,6 +79,7 @@ workerSelf.onmessage = (event: MessageEvent<ComputeWorkerRequest>) => {
         resolvedTables: result.resolvedTables,
         evaluatedTransformIds: result.evaluatedTransformIds,
         evaluatedAnalysisIds: result.evaluatedAnalysisIds,
+        errors: result.errors,
         elapsedMs,
       });
       return;

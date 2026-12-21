@@ -32,8 +32,20 @@ export interface SvgRenderOptions {
   includeEmptyLayers?: boolean;
 }
 
+/**
+ * Replace characters disallowed in XML 1.0 (control chars except TAB/LF/CR, U+FFFE, U+FFFF,
+ * and lone UTF-16 surrogates) with U+FFFD so exported SVGs are always well-formed XML.
+ */
+export function sanitizeXmlString(value: string): string {
+  // Replace lone surrogates and invalid XML 1.0 scalar values cleanly
+  return value.replace(
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD',
+  );
+}
+
 export function escapeXmlAttr(value: string): string {
-  return value
+  return sanitizeXmlString(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -42,7 +54,7 @@ export function escapeXmlAttr(value: string): string {
 }
 
 export function escapeXmlText(value: string): string {
-  return value
+  return sanitizeXmlString(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;');

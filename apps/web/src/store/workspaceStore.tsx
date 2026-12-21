@@ -11,10 +11,16 @@ import {
 import {
   auditStudyIntegrity,
   autoAnalyzeTable,
+  classifyProvenanceEntry,
+  computeRawDataSha256,
+  computeTransformsSha256,
   createDefaultLayoutSpec,
   createDefaultPlotSpec,
   evaluateWorkspace,
+  lockWorkspaceSnapshot,
   proposeFigureCritique,
+  summarizeWorkspaceReproducibility,
+  unlockWorkspaceSnapshot,
   type AnalysisNode,
   type AnalysisSpec,
   type CellExclusion,
@@ -29,12 +35,15 @@ import {
   type LayoutSpec,
   type NestedTable,
   type PlotSpec,
+  type ProvenanceChannel,
   type ProvenanceEntry,
+  type ProvenanceScope,
   type SigCurveWorkspace,
   type StudyIntegrityAudit,
   type SubcolumnFormat,
   type TableKind,
   type TransformNode,
+  type WorkspaceReproducibilitySummary,
 } from '@sigcurve/stat-core';
 import {
   applyAiPatchToWorkspace,
@@ -1636,6 +1645,11 @@ export interface StudioContextValue {
   agentPulseActive: boolean;
   lastReactiveEditAt: number;
   integrityAudit: StudyIntegrityAudit;
+  snapshotFresh: boolean;
+  evaluationFailed: boolean;
+  reproducibilitySummary: WorkspaceReproducibilitySummary;
+  lockStudySnapshot: (note?: string) => void;
+  unlockStudySnapshot: () => void;
   toast: string | null;
   notify: (msg: string) => void;
 
@@ -1690,7 +1704,15 @@ export interface StudioContextValue {
   renameWorkspace: (name: string) => void;
   commitWorkspace: (
     updater: (prev: SigCurveWorkspace) => SigCurveWorkspace,
-    provenance?: { action: string; summary: string; targetId?: string },
+    provenance?: {
+      action: string;
+      summary: string;
+      targetId?: string;
+      actor?: ProvenanceEntry['actor'];
+      scope?: ProvenanceScope;
+      channel?: ProvenanceChannel;
+      details?: Record<string, unknown>;
+    },
     dirtyNodeIds?: string[],
     options?: { coalesceKey?: string },
   ) => void;
@@ -1872,6 +1894,8 @@ function loadInitialWorkspaceWithoutHandoff(
       if (parsed.success && parsed.data.tables.length > 0) {
         return { workspace: parsed.data, fixtureId: 'custom' };
       }
+      // Preserve unreadable workspace JSON in a recovery key before autosave can overwrite STORAGE_WS_KEY
+      writeStorage(`${STORAGE_WS_KEY}:recovery`, saved);
     }
   }
   return { workspace: buildStudioFixture('showcase-multipanel'), fixtureId: 'showcase-multipanel' };
@@ -1897,6 +1921,19 @@ export function StudioProvider({
   const [workspace, setWorkspace] = useState<SigCurveWorkspace>(initial.workspace);
   const [activeFixtureId, setActiveFixtureId] = useState<string>(initial.fixtureId);
   const [snapshot, setSnapshot] = useState<ComputedWorkspaceSnapshot>(initialEval.snapshot);
+  const [snapshotSource, setSnapshotSource] = useState<{
+    tables: SigCurveWorkspace['tables'];
+    transforms: SigCurveWorkspace['transforms'];
+    analyses: SigCurveWorkspace['analyses'];
+  }>(() => ({
+    tables: initial.workspace.tables,
+    transforms: initial.workspace.transforms,
+    analyses: initial.workspace.analyses,
+  }));
+  const [evaluationErrors, setEvaluationErrors] = useState<Record<string, string>>(
+    initialEval.errors,
+  );
+  const [evaluationFailed, setEvaluationFailed] = useState(false);
   const [resolvedTables, setResolvedTables] = useState<Record<string, DataTable>>(initialEval.resolvedTables);
   const [computing, setComputing] = useState(false);
   const [computeMs, setComputeMs] = useState(0);
@@ -2101,6 +2138,7 @@ export function StudioProvider({
       }
 
       setComputing(true);
+      setEvaluationFailed(false);
       void computeClient
         .evaluate(nextWs, {
           previousSnapshot: effectiveDirtyIds ? snapshotRef.current : undefined,
@@ -2111,6 +2149,13 @@ export function StudioProvider({
           pendingDirtyIdsRef.current = new Set<string>();
           snapshotRef.current = res.snapshot;
           setSnapshot(res.snapshot);
+          setSnapshotSource({
+            tables: nextWs.tables,
+            transforms: nextWs.transforms,
+            analyses: nextWs.analyses,
+          });
+          setEvaluationErrors(res.errors ?? {});
+          setEvaluationFailed(false);
           setResolvedTables(res.resolvedTables);
           setComputeMs(res.elapsedMs);
           setComputing(false);
@@ -2118,6 +2163,7 @@ export function StudioProvider({
         .catch((err) => {
           if (seq !== evalSeqRef.current) return;
           pendingDirtyIdsRef.current = null;
+          setEvaluationFailed(true);
           setComputing(false);
           notify(`Compute error: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -2427,21 +2473,88 @@ export function StudioProvider({
           lastUndoCoalesceRef.current = null;
           pendingDirtyIdsRef.current = null;
           const prevWs = workspaceRef.current;
-          pushHistoryAndSetWorkspace(incoming, prevWs);
+
+          // Defensively verify WS sync provenance: preserve prior history & independently record
+          // raw-data or transform changes if incoming payload omitted or downgraded attribution.
+          const nowIso = new Date().toISOString();
+          const sameWorkspace = incoming.id === prevWs.id;
+          const seenIds = new Set<string>();
+          const mergedProv: ProvenanceEntry[] = [];
+          if (sameWorkspace) {
+            for (const p of prevWs.provenance) {
+              if (!seenIds.has(p.id)) {
+                mergedProv.push(p);
+                seenIds.add(p.id);
+              }
+            }
+          }
+          const newlyAddedFromIncoming: ProvenanceEntry[] = [];
+          for (const p of incoming.provenance) {
+            if (!seenIds.has(p.id)) {
+              mergedProv.push(p);
+              newlyAddedFromIncoming.push(p);
+              seenIds.add(p.id);
+            }
+          }
+          const rawDataChanged =
+            sameWorkspace && computeRawDataSha256(prevWs) !== computeRawDataSha256(incoming);
+          const transformsChanged =
+            sameWorkspace && computeTransformsSha256(prevWs) !== computeTransformsSha256(incoming);
+          if (rawDataChanged) {
+            const alreadyLogged = newlyAddedFromIncoming.some(
+              (p) =>
+                p.actor === 'agent' &&
+                (classifyProvenanceEntry(p) === 'raw_data' ||
+                  classifyProvenanceEntry(p) === 'exclusion'),
+            );
+            if (!alreadyLogged) {
+              mergedProv.push({
+                id: `prov-ws-data-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: nowIso,
+                actor: 'agent',
+                action: 'ws_sync_data_change',
+                scope: 'raw_data',
+                channel: 'ai-mcp',
+                summary: `External sync (${source}) modified table data or active exclusions`,
+              });
+            }
+          }
+          if (transformsChanged) {
+            const alreadyLogged = newlyAddedFromIncoming.some(
+              (p) => p.actor === 'agent' && classifyProvenanceEntry(p) === 'transform',
+            );
+            if (!alreadyLogged) {
+              mergedProv.push({
+                id: `prov-ws-tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: nowIso,
+                actor: 'agent',
+                action: 'ws_sync_transform_change',
+                scope: 'transform',
+                channel: 'ai-mcp',
+                summary: `External sync (${source}) modified transform pipeline`,
+              });
+            }
+          }
+          const safeIncoming: SigCurveWorkspace = {
+            ...incoming,
+            provenance: mergedProv,
+          };
+
+          pushHistoryAndSetWorkspace(safeIncoming, prevWs);
           setActiveFixtureId('custom');
-          setResolvedTables(Object.fromEntries(incoming.tables.map((t) => [t.id, t])));
-          if (!selectionExistsInWorkspace(incoming, sectionRef.current, activeIdRef.current)) {
-            const sel = pickInitialSelection(incoming);
+          setResolvedTables(Object.fromEntries(safeIncoming.tables.map((t) => [t.id, t])));
+          if (!selectionExistsInWorkspace(safeIncoming, sectionRef.current, activeIdRef.current)) {
+            const sel = pickInitialSelection(safeIncoming);
             sectionRef.current = sel.section;
             activeIdRef.current = sel.id;
             setSection(sel.section);
             setActiveId(sel.id);
             setSelectedElement(null);
           }
-          runEvaluation(incoming);
-          const latestProv = incoming.provenance[incoming.provenance.length - 1];
+          runEvaluation(safeIncoming);
+          const latestProv = safeIncoming.provenance[safeIncoming.provenance.length - 1];
           const toolLabel = latestProv?.action || source || 'mcp_sync';
-          const feedSummary = latestProv?.summary || `Synced workspace "${incoming.name}" from ${source}`;
+          const feedSummary = latestProv?.summary || `Synced workspace "${safeIncoming.name}" from ${source}`;
           pushAgentFeed(toolLabel, feedSummary, latestProv?.timestamp);
           notify(`Live sync received from ${source}`);
         },
@@ -2543,7 +2656,15 @@ export function StudioProvider({
   const commitWorkspace = useCallback(
     (
       updater: (prev: SigCurveWorkspace) => SigCurveWorkspace,
-      provenance?: { action: string; summary: string; targetId?: string },
+      provenance?: {
+        action: string;
+        summary: string;
+        targetId?: string;
+        actor?: ProvenanceEntry['actor'];
+        scope?: ProvenanceScope;
+        channel?: ProvenanceChannel;
+        details?: Record<string, unknown>;
+      },
       dirtyNodeIds?: string[],
       options?: { coalesceKey?: string },
     ) => {
@@ -2553,13 +2674,19 @@ export function StudioProvider({
       let next = updater(prev);
       if (next === prev) return;
       if (provenance) {
-        const entry: ProvenanceEntry = {
+        const draft: ProvenanceEntry = {
           id: `prov-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
           timestamp: now,
-          actor: 'user',
+          actor: provenance.actor ?? 'user',
           action: provenance.action,
+          channel: provenance.channel ?? 'ui',
           targetId: provenance.targetId,
           summary: provenance.summary,
+          ...(provenance.details ? { details: provenance.details } : {}),
+        };
+        const entry: ProvenanceEntry = {
+          ...draft,
+          scope: provenance.scope ?? classifyProvenanceEntry(draft),
         };
         next = { ...next, updatedAt: now, provenance: [...next.provenance, entry] };
       } else {
@@ -3415,7 +3542,11 @@ export function StudioProvider({
           ...prev,
           analyses: prev.analyses.map((a) => (a.id === analysisId ? updater(a) : a)),
         }),
-        summary ? { action: 'edit_analysis', targetId: analysisId, summary } : undefined,
+        {
+          action: 'edit_analysis',
+          targetId: analysisId,
+          summary: summary || `Updated analysis ${analysisId}`,
+        },
         [analysisId],
         summary ? undefined : { coalesceKey: `analysis:${analysisId}` },
       );
@@ -3963,10 +4094,66 @@ export function StudioProvider({
     return { splitTable: tbl, splitPlot: plt };
   }, [section, activeId, workspace]);
 
+  const snapshotFresh =
+    !computing &&
+    !evaluationFailed &&
+    snapshotSource.tables === workspace.tables &&
+    snapshotSource.transforms === workspace.transforms &&
+    snapshotSource.analyses === workspace.analyses;
+
   const integrityAudit = useMemo<StudyIntegrityAudit>(
     () => auditStudyIntegrity(workspace),
     [workspace],
   );
+
+  // Memoized strictly on scientific/audit sub-references so plot styling, drags, and color
+  // picks cost 0 ms and never re-hash tables on the main thread.
+  const reproducibilitySummary = useMemo<WorkspaceReproducibilitySummary>(
+    () =>
+      summarizeWorkspaceReproducibility(
+        workspace,
+        snapshotFresh ? snapshot : undefined,
+        snapshotFresh ? evaluationErrors : undefined,
+      ),
+    [
+      workspace.id,
+      workspace.name,
+      workspace.schemaVersion,
+      workspace.tables,
+      workspace.transforms,
+      workspace.analyses,
+      workspace.reproducibilityLock,
+      workspace.provenance,
+      snapshot,
+      snapshotFresh,
+      evaluationErrors,
+    ],
+  );
+
+  const lockStudySnapshot = useCallback(
+    (note?: string) => {
+      let lockMsg = 'Locked reproducibility snapshot';
+      const now = new Date().toISOString();
+      commitWorkspace((prev) => {
+        const res = lockWorkspaceSnapshot(prev, {
+          note,
+          now,
+          snapshotOverride: snapshotFresh ? snapshotRef.current : undefined,
+          errorsOverride: snapshotFresh ? evaluationErrors : undefined,
+        });
+        lockMsg = `Locked snapshot v${res.lock.engineVersion} (data ${res.lock.rawDataSha256.slice(0, 12)})`;
+        return res.workspace;
+      });
+      notify(lockMsg);
+    },
+    [commitWorkspace, notify, snapshotFresh, evaluationErrors],
+  );
+
+  const unlockStudySnapshot = useCallback(() => {
+    if (!workspaceRef.current.reproducibilityLock) return;
+    commitWorkspace((prev) => unlockWorkspaceSnapshot(prev));
+    notify('Unlocked reproducibility snapshot');
+  }, [commitWorkspace, notify]);
 
   const handoffMeta = useMemo<WorkspaceHandoffMeta | null>(
     () => getWorkspaceHandoffMeta(workspace),
@@ -4233,6 +4420,11 @@ export function StudioProvider({
       agentPulseActive,
       lastReactiveEditAt,
       integrityAudit,
+      snapshotFresh,
+      evaluationFailed,
+      reproducibilitySummary,
+      lockStudySnapshot,
+      unlockStudySnapshot,
       toast,
       notify,
       canUndo: past.length > 0,
@@ -4353,6 +4545,11 @@ export function StudioProvider({
       agentPulseActive,
       lastReactiveEditAt,
       integrityAudit,
+      snapshotFresh,
+      evaluationFailed,
+      reproducibilitySummary,
+      lockStudySnapshot,
+      unlockStudySnapshot,
       toast,
       notify,
       past.length,

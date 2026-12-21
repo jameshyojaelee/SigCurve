@@ -15,6 +15,7 @@ import {
   generateWorkspaceMethodsSection,
   getMethodSignatureForAnalysis,
 } from '../guardrails/index.js';
+import { SIGCURVE_ENGINE_VERSION } from '../version.js';
 import {
   fSf,
   matZeros,
@@ -845,8 +846,18 @@ function evaluateNonlinearRegressionSpec(
       ? compileCustomEquation(spec.customExpression ?? '')
       : resolveEquation(spec.equationId);
 
-  const { nlregConstraints, initialValues, sharedParameters, constraintModeMap } =
+  const { nlregConstraints, initialValues, sharedParameters: rawSharedParameters, constraintModeMap } =
     convertSchemaConstraints(spec.constraints);
+  // Canonicalize sharedParameters in equation parameter order so JSON key sorting never alters results
+  const eqParamOrder = new Map<string, number>(eq.parameters.map((p, i) => [p.name, i]));
+  const sharedParameters = [...rawSharedParameters].sort((a, b) => {
+    const ia = eqParamOrder.get(a);
+    const ib = eqParamOrder.get(b);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
   const routQFraction =
     spec.routQPercent !== undefined ? spec.routQPercent / 100 : undefined;
 
@@ -3180,8 +3191,11 @@ export function evaluateWorkspace(
   workspace: SigCurveWorkspace,
   options: EvaluateWorkspaceOptions = {},
 ): WorkspaceEvaluationResult {
+  const targetEngineVersion = options.engineVersion ?? SIGCURVE_ENGINE_VERSION;
   const hasIncrementalCache =
-    options.previousSnapshot !== undefined && options.dirtyNodeIds !== undefined;
+    options.previousSnapshot !== undefined &&
+    options.dirtyNodeIds !== undefined &&
+    options.previousSnapshot.engineVersion === targetEngineVersion;
   const dirtySet = hasIncrementalCache
     ? computeDirtyClosure(workspace, options.dirtyNodeIds!)
     : null;
@@ -3271,13 +3285,13 @@ export function evaluateWorkspace(
   const methodsParagraphs =
     options.generateMethods !== false
       ? generateWorkspaceMethodsSection(workspace, results, resolvedTables, {
-          softwareVersion: options.engineVersion ?? '0.3.0',
+          softwareVersion: targetEngineVersion,
         }).perAnalysis
       : undefined;
 
   const snapshot: ComputedWorkspaceSnapshot = {
     evaluatedAt: options.now ?? new Date().toISOString(),
-    engineVersion: options.engineVersion ?? '0.3.0',
+    engineVersion: targetEngineVersion,
     derivedTables,
     results,
     diagnostics,

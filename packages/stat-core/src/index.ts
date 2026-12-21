@@ -13,3 +13,5 @@ export * from './guardrails/index.js';
 export * from './scene/index.js';
 export * from './selftest/index.js';
 export * from './agentic/index.js';
+export * from './version.js';
+export * from './reproducibility.js';

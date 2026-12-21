@@ -1303,8 +1303,10 @@ export function applyAllSafeIntegrityFixes(workspace: SigCurveWorkspace): SafeIn
         {
           id: `prov-r2-fixes-${current.provenance.length + 1}`,
           timestamp: now,
-          actor: 'agent',
+          actor: 'system',
           action: 'apply_safe_integrity_fixes',
+          scope: 'analysis',
+          channel: 'auto-analyze',
           targetId: current.id,
           summary: `Applied ${appliedFixIds.length} Reviewer #2 safe integrity fix${appliedFixIds.length === 1 ? '' : 'es'}: ${appliedFixLabels.join('; ')}`,
           details: { appliedFixIds, appliedFixLabels },

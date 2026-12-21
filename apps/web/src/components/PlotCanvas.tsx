@@ -1678,7 +1678,11 @@ export function PlotCanvas({
       mode: 'export',
     });
     if (!exportDoc) return;
-    downloadSceneExport(exportDoc, plot.name, item.format);
+    downloadSceneExport(exportDoc, plot.name, item.format, {
+      workspace: s.workspace,
+      snapshot: s.snapshot,
+      snapshotFresh: s.snapshotFresh,
+    });
     s.notify(item.toast);
     setExportMenuOpen(false);
   };

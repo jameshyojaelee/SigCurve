@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  classifyProvenanceEntry,
   countActiveExclusions,
-  getEquation,
   listEquations,
   type AnalysisSpec,
   type EquationId,
   type SubcolumnFormat,
   type TableKind,
 } from '@sigcurve/stat-core';
+import { toSchemaEquationId } from '@sigcurve/stat-data';
 import { resolveStudioContextTargets, useStudio } from '../../store/workspaceStore';
-import { Icon, Modal } from '../UI';
+import { copyToClipboard, Icon, Modal } from '../UI';
 
 type AnalysisGroupKey = 'compare' | 'curve' | 'survival_diag';
 
@@ -30,7 +31,7 @@ const ANALYSIS_GROUP_META: Array<{ key: AnalysisGroupKey; title: string }> = [
 ];
 
 function canonicalizeEquationId(id: EquationId): EquationId {
-  return (getEquation(id)?.id ?? id) as EquationId;
+  return toSchemaEquationId(id);
 }
 
 const ANALYSIS_PRESETS: AnalysisPresetOption[] = [
@@ -971,17 +972,185 @@ export function NewTableModal({ close }: { close: () => void }) {
 
 export function AuditLogModal({ close }: { close: () => void }) {
   const s = useStudio();
+  const [lockNote, setLockNote] = useState(s.workspace.reproducibilityLock?.note ?? '');
+  const [copiedDisclosure, setCopiedDisclosure] = useState(false);
+
+  // Keep lock note synced when switching studies or locking/unlocking externally
+  useEffect(() => {
+    setLockNote(s.workspace.reproducibilityLock?.note ?? '');
+  }, [s.workspace.id, s.workspace.reproducibilityLock?.lockedAt, s.workspace.reproducibilityLock?.note]);
+
   const totalEx = s.workspace.tables.reduce((acc, t) => acc + countActiveExclusions(t), 0);
+  const repro = s.reproducibilitySummary;
+  const lock = repro.lockVerification;
+  const hasAiDataRisk =
+    repro.aiDataMutations.length > 0 ||
+    repro.aiExclusionMutations.length > 0 ||
+    repro.aiTransformMutations.length > 0 ||
+    repro.aiUnclassifiedActions.length > 0;
+
+  const isVerifying = s.computing && !s.snapshotFresh;
+  const lockBadgeClass = isVerifying
+    ? ''
+    : s.evaluationFailed
+      ? 'sc-badge-warn'
+      : lock.status === 'verified' || lock.status === 'verified_numeric'
+        ? lock.provenanceIntact
+          ? 'sc-badge-success'
+          : 'sc-badge-warn'
+        : lock.status === 'unlocked'
+          ? ''
+          : 'sc-badge-warn';
+
+  const lockStatusLabel = isVerifying
+    ? 'Verifying snapshot…'
+    : s.evaluationFailed
+      ? 'Unable to verify (compute error)'
+      : lock.status === 'verified'
+        ? `Verified against locked v${lock.lockedEngineVersion}`
+        : lock.status === 'verified_numeric'
+          ? `Numerically equivalent to locked v${lock.lockedEngineVersion}`
+          : lock.status === 'data_modified'
+            ? `Data Modified since v${lock.lockedEngineVersion} lock`
+            : lock.status === 'analysis_modified'
+              ? `Analysis/Transform Modified since v${lock.lockedEngineVersion} lock`
+              : lock.status === 'results_drifted'
+                ? `Results Drifted since v${lock.lockedEngineVersion} lock`
+                : lock.status === 'invalid_lock'
+                  ? 'Invalid / Inconsistent Lock'
+                  : 'Snapshot Unlocked';
+
+  const handleCopyDisclosure = async () => {
+    const ok = await copyToClipboard(repro.disclosureStatement);
+    if (!ok) {
+      s.notify('Clipboard copy blocked — please copy the disclosure text manually');
+      return;
+    }
+    setCopiedDisclosure(true);
+    window.setTimeout(() => setCopiedDisclosure(false), 1800);
+    s.notify('Copied manuscript reproducibility & AI disclosure');
+  };
 
   return (
-    <Modal id="audit-log-modal" title="Audit Trail & Diagnostics" wide close={close}>
+    <Modal id="audit-log-modal" title="Audit Trail & Reproducibility" wide close={close}>
       {/* Compact KPI Header Strip */}
       <div className="sc-row" style={{ flexWrap: 'wrap', gap: 8 }}>
         <span className={`sc-badge ${s.snapshot.diagnostics.length === 0 ? 'sc-badge-success' : 'sc-badge-warn'}`}>
           {s.snapshot.diagnostics.length} guardrail finding(s)
         </span>
+        <span className={`sc-badge ${lockBadgeClass}`} data-testid="audit-lock-status-badge">
+          {lockStatusLabel}
+        </span>
+        <span
+          className={`sc-badge ${hasAiDataRisk ? 'sc-badge-warn' : ''}`}
+          data-testid="audit-ai-integrity-badge"
+        >
+          {hasAiDataRisk
+            ? `AI log: ${repro.aiDataMutations.length} data / ${repro.aiExclusionMutations.length} excl. / ${repro.aiTransformMutations.length} transform / ${repro.aiUnclassifiedActions.length} other`
+            : 'No AI data/transform edits logged'}
+        </span>
         <span className="sc-badge">{s.workspace.provenance.length} audit entries</span>
         <span className="sc-badge sc-badge-fit">{totalEx} active exclusion(s)</span>
+      </div>
+
+      {/* Study Snapshot Lock & Cross-Version Verification */}
+      <div className="sc-card" data-testid="audit-snapshot-lock-card">
+        <div className="sc-card-head">
+          <span className="sc-card-title">Study Snapshot Lock (Unsigned SHA-256 Checksum)</span>
+          <span className="sc-mono" style={{ fontSize: 11, color: 'var(--mute)' }}>
+            Engine v{repro.engineVersion}
+          </span>
+        </div>
+        <div className="sc-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ fontSize: 12, color: 'var(--text)' }}>
+            {isVerifying
+              ? 'Recomputing statistics before verifying snapshot digests…'
+              : s.evaluationFailed
+                ? 'Last evaluation failed — resolve analysis errors before verifying snapshot.'
+                : lock.summary}
+          </div>
+          <div
+            className="sc-row sc-mono"
+            style={{ flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--mute)' }}
+          >
+            <span>Table Digest: {repro.rawDataSha256.slice(0, 16)}…</span>
+            <span>Results Digest: {repro.resultsSha256.slice(0, 16)}…</span>
+            {lock.lockedAt && (
+              <span>Locked: {lock.lockedAt.slice(0, 19).replace('T', ' ')} UTC</span>
+            )}
+          </div>
+          <div style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+            Unsigned integrity checksum (not a 21 CFR Part 11 e-signature). For tamper-evident publishing, anchor the exported Repro .zip SHA-256 in Zenodo, OSF, or your ELN.
+          </div>
+          <div className="sc-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              className="sc-input"
+              aria-label="Snapshot lock note"
+              data-testid="snapshot-lock-note"
+              value={lockNote}
+              onChange={(e) => setLockNote(e.target.value)}
+              placeholder="Optional note (e.g., Nature submission v1, internal review copy)"
+              style={{ flex: '1 1 220px', fontSize: 12 }}
+            />
+            <button
+              type="button"
+              className="sc-btn sc-btn-sm sc-btn-primary"
+              data-testid="snapshot-lock-btn"
+              onClick={() => s.lockStudySnapshot(lockNote)}
+            >
+              {lock.locked ? 'Re-Lock Snapshot' : 'Lock Study Snapshot'}
+            </button>
+            {lock.locked && (
+              <button
+                type="button"
+                className="sc-btn sc-btn-sm"
+                data-testid="snapshot-unlock-btn"
+                onClick={() => s.unlockStudySnapshot()}
+              >
+                Unlock
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* AI vs. User Provenance & Reproducibility Disclosure */}
+      <div className="sc-card" data-testid="audit-repro-integrity-card">
+        <div className="sc-card-head">
+          <span className="sc-card-title">Reproducibility &amp; AI Activity Log Summary</span>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="audit-copy-disclosure-btn"
+            onClick={() => void handleCopyDisclosure()}
+          >
+            <Icon name={copiedDisclosure ? 'check' : 'copy'} size={12} />
+            <span>{copiedDisclosure ? 'Copied ✓' : 'Copy Disclosure'}</span>
+          </button>
+        </div>
+        <div className="sc-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="sc-row" style={{ flexWrap: 'wrap', gap: 8, fontSize: 11 }}>
+            <span className="sc-badge">User: {repro.actorCounts.user}</span>
+            <span className="sc-badge">AI Agent: {repro.actorCounts.agent}</span>
+            <span className="sc-badge">Importer: {repro.actorCounts.importer}</span>
+            <span className="sc-badge">System: {repro.actorCounts.system}</span>
+          </div>
+          <div
+            data-testid="audit-disclosure-statement"
+            style={{
+              fontSize: 11.5,
+              lineHeight: 1.45,
+              padding: '8px 10px',
+              borderRadius: 5,
+              border: '1px solid var(--edge)',
+              background: 'var(--panel)',
+              color: 'var(--text)',
+            }}
+          >
+            {repro.disclosureStatement}
+          </div>
+        </div>
       </div>
 
       <div className="sc-card">
@@ -1021,25 +1190,44 @@ export function AuditLogModal({ close }: { close: () => void }) {
         <div className="sc-card-head">
           <span className="sc-card-title">Provenance History</span>
         </div>
-        <div style={{ maxHeight: '35dvh', overflowY: 'auto' }}>
+        <div style={{ maxHeight: '30dvh', overflowY: 'auto' }}>
           <table className="sc-stat-table">
             <thead>
               <tr>
                 <th>Time</th>
                 <th>Actor</th>
+                <th>Scope</th>
                 <th>Action</th>
                 <th>Summary</th>
               </tr>
             </thead>
             <tbody>
-              {[...s.workspace.provenance].reverse().map((p) => (
-                <tr key={p.id}>
-                  <td className="sc-mono" style={{ fontSize: 11 }}>{p.timestamp.slice(0, 19).replace('T', ' ')}</td>
-                  <td><span className="sc-badge">{p.actor}</span></td>
-                  <td className="sc-mono" style={{ fontSize: 11 }}>{p.action}</td>
-                  <td>{p.summary}</td>
-                </tr>
-              ))}
+              {[...s.workspace.provenance].reverse().map((p) => {
+                const scope = classifyProvenanceEntry(p);
+                const isRisk =
+                  p.actor === 'agent' &&
+                  (scope === 'raw_data' ||
+                    scope === 'exclusion' ||
+                    scope === 'transform' ||
+                    scope === 'unknown');
+                return (
+                  <tr key={p.id}>
+                    <td className="sc-mono" style={{ fontSize: 11 }}>{p.timestamp.slice(0, 19).replace('T', ' ')}</td>
+                    <td>
+                      <span className={`sc-badge ${p.actor === 'agent' ? 'sc-badge-fit' : ''}`}>
+                        {p.actor}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`sc-badge ${isRisk ? 'sc-badge-warn' : ''}`}>
+                        {scope}
+                      </span>
+                    </td>
+                    <td className="sc-mono" style={{ fontSize: 11 }}>{p.action}</td>
+                    <td>{p.summary}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

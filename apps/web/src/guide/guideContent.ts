@@ -780,18 +780,50 @@ export const GUIDE_CHAPTERS: ReadonlyArray<GuideChapter> = [
               },
               {
                 badge: '.zip',
-                title: 'Complete Repro Bundle',
-                detail: 'Downloads one archive containing data.csv, analysis.R, analysis.py, figure.svg, methods.txt, run_batch.sh, and README_REPRODUCE.md.',
+                title: 'Self-Verifying Repro Bundle',
+                detail:
+                  'Downloads one archive with data.csv, analysis.R, analysis.py, results.json, verify_repro.py, requirements.txt, SHA256SUMS.txt, figure.svg, methods.txt, run_batch.sh, README_REPRODUCE.md, and workspace.sigcurve.json.',
               },
             ],
           },
           {
             type: 'code',
-            label: 'Example CLI batch pipeline',
-            code: `sigcurve auto tapestation_qc.csv --apply --out rna_qc.sigcurve.json --json
-sigcurve fit ic50.sigcurve.json --model log_inhibitor_4pl --ci profile --rout 1 --json
-sigcurve plot ic50.sigcurve.json --journal nature-1col --out fig1a.pdf
-sigcurve eject ic50.sigcurve.json --lang python --out reproduce_fig1.py`,
+            label: 'One-command reproducibility verification & CLI batch pipeline',
+            code: `# Unzip a SigCurve Repro Bundle and verify checksums + numerical parity in one command:
+shasum -a 256 -c SHA256SUMS.txt
+python3 verify_repro.py          # SHA-256 manifest + Python parity (add --with-r for R parity)
+
+# Lock & verify study snapshots directly from the CLI:
+sigcurve lock ic50.sigcurve.json --note "Nature submission v1"
+sigcurve verify ic50.sigcurve.json
+sigcurve audit ic50.sigcurve.json --min-score 80 --require-lock`,
+          },
+        ],
+      },
+      {
+        id: 'verify-lock-disclose',
+        title: 'Verify, Lock & Disclose (Reproducibility Toolkit)',
+        blocks: [
+          {
+            type: 'bullets',
+            items: [
+              {
+                lead: 'One-command bundle verification (`verify_repro.py`):',
+                text: 'Checks every file against `SHA256SUMS.txt` (rejecting missing, modified, or unlisted files), verifies `data.csv` matches `results.json`, and re-runs `analysis.py` (plus optional `--with-r` for `analysis.R`) to verify numerical parity against SigCurve’s computed statistics.',
+              },
+              {
+                lead: 'Study Snapshot Lock (Audit Trail modal & `sigcurve lock` / `sigcurve verify <file>`):',
+                text: 'Records unsigned SHA-256 digests of your scientific table data, active exclusions, transforms, analysis specifications, provenance prefix, and computed results—plus numeric summaries so studies locked on Chrome/Node verify cleanly on macOS Desktop (JavaScriptCore) even across tiny transcendental rounding differences.',
+              },
+              {
+                lead: 'Embedded SVG & PDF provenance metadata:',
+                text: 'Exported SVGs carry `<metadata id="sigcurve-provenance">` and PDFs carry a PDF 1.4 `/Info` dictionary linking each figure back to its engine version, canonical table digest, results digest, lock status, and AI activity summary.',
+              },
+              {
+                lead: 'Honest scope & limits:',
+                text: 'Snapshot locks and workspace activity logs are unsigned integrity checksums—not 21 CFR Part 11 electronic signatures—and cannot detect pasted AI-generated inputs or edits made outside SigCurve. For tamper-evident publishing, deposit the exported `.zip` and anchor its SHA-256 hash in Zenodo, OSF, or your institutional ELN.',
+              },
+            ],
           },
         ],
       },

@@ -2142,7 +2142,7 @@ mod tests {
         let conf: serde_json::Value = serde_json::from_str(raw).unwrap();
 
         assert_eq!(conf["productName"].as_str(), Some("SigCurve"));
-        assert_eq!(conf["version"].as_str(), Some("0.3.0"));
+        assert_eq!(conf["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(conf["identifier"].as_str(), Some("org.sigcurve.desktop"));
 
         assert_eq!(

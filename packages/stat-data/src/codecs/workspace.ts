@@ -69,6 +69,44 @@ export function serializeWorkspace(
   return (pretty ? JSON.stringify(canonical, null, 2) : JSON.stringify(canonical)) + '\n';
 }
 
+function repairSerializedSnapshotNonFinite(raw: unknown): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const ws = raw as Record<string, unknown>;
+  const snap = ws.computedSnapshot;
+  if (!snap || typeof snap !== 'object' || Array.isArray(snap)) return;
+  const results = (snap as Record<string, unknown>).results;
+  if (!results || typeof results !== 'object' || Array.isArray(results)) return;
+
+  for (const res of Object.values(results as Record<string, unknown>)) {
+    if (!res || typeof res !== 'object' || Array.isArray(res)) continue;
+    const r = res as Record<string, unknown>;
+    if (r.kind === 'roc' && Array.isArray(r.curves)) {
+      for (const curve of r.curves) {
+        if (!curve || typeof curve !== 'object') continue;
+        const c = curve as Record<string, unknown>;
+        if (c.optimalCutoff && typeof c.optimalCutoff === 'object') {
+          const oc = c.optimalCutoff as Record<string, unknown>;
+          if (oc.threshold === null) oc.threshold = Number.POSITIVE_INFINITY;
+        }
+        if (Array.isArray(c.points)) {
+          for (let i = 0; i < c.points.length; i++) {
+            const pt = c.points[i];
+            if (!pt || typeof pt !== 'object') continue;
+            const p = pt as Record<string, unknown>;
+            if (p.threshold === null) {
+              // Restore +Infinity at upper sensitivity=0 boundary and -Infinity at lower sensitivity=1 boundary
+              p.threshold =
+                typeof p.sensitivity === 'number' && p.sensitivity >= 0.5
+                  ? Number.NEGATIVE_INFINITY
+                  : Number.POSITIVE_INFINITY;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
  * Parse and strictly Zod-validate a `.sigcurve.json` string into a `SigCurveWorkspace`.
  */
@@ -80,6 +118,7 @@ export function deserializeWorkspace(jsonText: string): SigCurveWorkspace {
   } catch (err) {
     throw new Error(`Invalid .sigcurve.json syntax: ${err instanceof Error ? err.message : String(err)}`);
   }
+  repairSerializedSnapshotNonFinite(raw);
   return parseWorkspace(raw);
 }
 
@@ -88,6 +127,7 @@ export function safeDeserializeWorkspace(jsonText: string) {
   const cleaned = jsonText.charCodeAt(0) === 0xfeff ? jsonText.slice(1) : jsonText;
   try {
     const raw: unknown = JSON.parse(cleaned);
+    repairSerializedSnapshotNonFinite(raw);
     return safeParseWorkspace(raw);
   } catch (err) {
     return {
@@ -154,6 +194,8 @@ export interface WorkspaceSemanticDiff {
   analysisDeltas: AnalysisDelta[];
   plotDeltas: PlotDelta[];
   layoutsChanged: Array<{ id: string; name: string; action: 'added' | 'removed' | 'modified' }>;
+  reproducibilityLockChanged?: 'added' | 'removed' | 'modified';
+  provenanceDelta?: { beforeCount: number; afterCount: number };
   summaryLines: string[];
 }
 
@@ -635,6 +677,35 @@ export function diffWorkspaces(
   if (plotDeltas.length > 0) summaryLines.push(`Plots changed: ${plotDeltas.length}`);
   if (layoutsChanged.length > 0) summaryLines.push(`Layouts changed: ${layoutsChanged.length}`);
 
+  let reproducibilityLockChanged: WorkspaceSemanticDiff['reproducibilityLockChanged'];
+  const beforeLockJson = before.reproducibilityLock
+    ? JSON.stringify(canonicalizeJsonValue(before.reproducibilityLock))
+    : null;
+  const afterLockJson = after.reproducibilityLock
+    ? JSON.stringify(canonicalizeJsonValue(after.reproducibilityLock))
+    : null;
+  if (beforeLockJson !== afterLockJson) {
+    reproducibilityLockChanged = !beforeLockJson
+      ? 'added'
+      : !afterLockJson
+        ? 'removed'
+        : 'modified';
+    summaryLines.push(`Reproducibility lock ${reproducibilityLockChanged}`);
+  }
+
+  let provenanceDelta: WorkspaceSemanticDiff['provenanceDelta'];
+  const beforeProvJson = JSON.stringify(canonicalizeJsonValue(before.provenance));
+  const afterProvJson = JSON.stringify(canonicalizeJsonValue(after.provenance));
+  if (beforeProvJson !== afterProvJson) {
+    provenanceDelta = {
+      beforeCount: before.provenance.length,
+      afterCount: after.provenance.length,
+    };
+    summaryLines.push(
+      `Provenance log changed (${before.provenance.length} -> ${after.provenance.length} entries)`,
+    );
+  }
+
   const identical =
     metadataChanged.length === 0 &&
     tablesAdded.length === 0 &&
@@ -645,7 +716,9 @@ export function diffWorkspaces(
     transformsChanged.length === 0 &&
     analysisDeltas.length === 0 &&
     plotDeltas.length === 0 &&
-    layoutsChanged.length === 0;
+    layoutsChanged.length === 0 &&
+    reproducibilityLockChanged === undefined &&
+    provenanceDelta === undefined;
 
   return {
     identical,
@@ -659,6 +732,8 @@ export function diffWorkspaces(
     analysisDeltas,
     plotDeltas,
     layoutsChanged,
+    ...(reproducibilityLockChanged ? { reproducibilityLockChanged } : {}),
+    ...(provenanceDelta ? { provenanceDelta } : {}),
     summaryLines: identical ? ['No semantic differences.'] : summaryLines,
   };
 }

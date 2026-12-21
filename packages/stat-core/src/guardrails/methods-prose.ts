@@ -22,6 +22,7 @@ import {
   type TransformStep,
 } from '../schema/index.js';
 import { getMethodSignatureForAnalysis } from './provenance.js';
+import { SIGCURVE_ENGINE_VERSION } from '../version.js';
 
 export interface MethodsProseOptions {
   readonly softwareVersion?: string;
@@ -307,7 +308,7 @@ export function generateMethodsParagraph(
     readonly options?: MethodsProseOptions;
   } = {},
 ): string {
-  const version = context.options?.softwareVersion ?? '0.3.0';
+  const version = context.options?.softwareVersion ?? SIGCURVE_ENGINE_VERSION;
   const includeExclusions = context.options?.includeExclusions ?? true;
   const includePresentation = context.options?.includeDataPresentation ?? true;
   const includeMethodProvenance = context.options?.includeMethodProvenance ?? true;
@@ -726,7 +727,7 @@ export function generateWorkspaceMethodsSection(
 
   // If no analyses ran yet, still report table exclusions & figure conventions cleanly
   if (paragraphs.length === 0) {
-    const version = options.softwareVersion ?? '0.3.0';
+    const version = options.softwareVersion ?? SIGCURVE_ENGINE_VERSION;
     const fallback: string[] = [
       `Data organization and visualization for "${workspace.name}" were performed using SigCurve (v${version}).`,
     ];

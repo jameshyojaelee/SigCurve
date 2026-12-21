@@ -2170,8 +2170,10 @@ export function autoAnalyzeTable(
         {
           id: `prov-auto-${table.id}-${ws.provenance.length + 1}`,
           timestamp: now,
-          actor: 'agent',
+          actor: 'system',
           action: 'auto_analyze',
+          scope: 'analysis',
+          channel: 'auto-analyze',
           targetId: table.id,
           summary: headlineSummary,
           details: {
