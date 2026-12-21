@@ -146,17 +146,17 @@ function renderNode(
       const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
       return `${indent}<circle${idAttr} cx="${fmt(node.cx)}" cy="${fmt(node.cy)}" r="${fmt(node.r)}" ${serializeStyleAttrs(node, '#111114')}${clip}${dataAttrs}/>`;
     }
-    case 'polyline': {
-      if (node.points.length === 0) return '';
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
-      const pts = node.points.map(([x, y]) => `${fmt(x)},${fmt(y)}`).join(' ');
-      return `${indent}<polyline${idAttr} points="${pts}" ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
-    }
+    case 'polyline':
     case 'polygon': {
       if (node.points.length === 0) return '';
       const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
-      const pts = node.points.map(([x, y]) => `${fmt(x)},${fmt(y)}`).join(' ');
-      return `${indent}<polygon${idAttr} points="${pts}" ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
+      // Rounding X to 0.001 mm can collapse adjacent samples on steep fits.
+      const role = node.dataAttr?.role;
+      const coord = role === 'fit-curve' || role === 'confidence-band'
+        ? (n: number) => Number.isFinite(n) ? String(Number(n.toFixed(6))) : '0'
+        : fmt;
+      const pts = node.points.map(([x, y]) => `${coord(x)},${coord(y)}`).join(' ');
+      return `${indent}<${node.kind}${idAttr} points="${pts}" ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
     }
     case 'path': {
       if (node.commands.length === 0) return '';
