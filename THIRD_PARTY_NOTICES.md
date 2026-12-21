@@ -4,12 +4,14 @@ SigCurve is licensed under the [MIT License](LICENSE). It bundles or links again
 
 ---
 
-## 1. Runtime JavaScript & TypeScript Dependencies (MIT)
+## 1. Runtime JavaScript & TypeScript Dependencies
 
 | Package | License | Role in SigCurve |
 | :--- | :--- | :--- |
 | `zod` (`^3.24.3`) | MIT | Runtime schema validation across `@sigcurve/stat-core`, `@sigcurve/stat-data`, MCP tools, and `sigcurve-patch-v1` AI patches |
 | `fflate` (`^0.8.2`) | MIT | Pure-TypeScript ZIP/DEFLATE compression for `.prism`, `.xlsx`, RO-Crate 1.1 `.eln`, reproducible `.zip` bundles, and lossless PNG/TIFF export |
+| `pptxgenjs` (`^4.0.1`) | MIT | PowerPoint slide generation, loaded only on export |
+| `jszip` | MIT (selected from MIT or GPL-3.0-or-later) | PowerPoint package assembly with `pako` (MIT and Zlib), `lie`, `immediate`, `setimmediate` and `readable-stream` (MIT) |
 | `react` / `react-dom` (`^19.1.0`) | MIT | SigCurve Studio UI rendering (`apps/web` & Desktop WebView) |
 
 ---

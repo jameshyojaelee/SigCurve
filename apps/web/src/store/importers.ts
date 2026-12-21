@@ -710,53 +710,49 @@ function triggerAnchorDownload(
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+// Open the browser picker during the click, before an expensive render can
+// consume user activation. A browser download only confirms the request.
+export async function saveGeneratedFile(
+  filename: string,
+  generate: () => Promise<Uint8Array>,
+  mimeType: string,
+): Promise<'saved' | 'cancelled' | 'requested'> {
+  if (isDesktopRuntime()) {
+    const path = await saveFileWithDesktopDialog(filename, await generate(), mimeType);
+    return path === null ? 'cancelled' : 'saved';
+  }
+  const pickerWin = window as WindowWithSaveFilePicker;
+  if (typeof pickerWin.showSaveFilePicker === 'function' && !navigator.webdriver) {
+    let handle: SaveFilePickerHandle;
+    try {
+      handle = await pickerWin.showSaveFilePicker({
+        suggestedName: filename,
+        types: buildSaveFilePickerTypes(filename, mimeType),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return 'cancelled';
+      throw err;
+    }
+    const bytes = await generate();
+    const writable = await handle.createWritable();
+    await writable.write(bytes);
+    await writable.close();
+    return 'saved';
+  }
+  triggerAnchorDownload(filename, await generate(), mimeType);
+  return 'requested';
+}
+
 export function triggerFileDownload(
   filename: string,
   content: string | Uint8Array,
   mimeType: string,
 ): void {
   if (typeof window === 'undefined') return;
-
-  // 1. Tauri Desktop runtime -> true native OS "Save As..." folder picker (remembers last folder)
-  if (isDesktopRuntime()) {
-    const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
-    void saveFileWithDesktopDialog(filename, bytes, mimeType).catch(() => {
-      triggerAnchorDownload(filename, content, mimeType);
-    });
-    return;
-  }
-
-  // 2. Real non-automated browser with File System Access API -> native Save As picker
-  const pickerWin = window as WindowWithSaveFilePicker;
-  const isAutomated = typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
-  if (typeof pickerWin.showSaveFilePicker === 'function' && !isAutomated) {
-    const types = buildSaveFilePickerTypes(filename, mimeType);
-    const blobPart: BlobPart =
-      typeof content === 'string' ? content : new Uint8Array(content).buffer;
-    const blob = new Blob([blobPart], { type: mimeType });
-    void (async () => {
-      try {
-        const handle = await pickerWin.showSaveFilePicker!({
-          suggestedName: filename,
-          types,
-        });
-        const writable = await handle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-      } catch (err) {
-        // User clicked Cancel -> abort silently without dumping into ~/Downloads
-        if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'AbortError') {
-          return;
-        }
-        // SecurityError or unsupported picker fallback -> standard <a download>
-        triggerAnchorDownload(filename, content, mimeType);
-      }
-    })();
-    return;
-  }
-
-  // 3. Fallback for Safari, Firefox, and headless Playwright E2E tests
-  triggerAnchorDownload(filename, content, mimeType);
+  const generate = async () => typeof content === 'string' ? new TextEncoder().encode(content) : content;
+  void saveGeneratedFile(filename, generate, mimeType).catch(() => {
+    triggerAnchorDownload(filename, content, mimeType);
+  });
 }
 
 export function slugFilename(name: string, ext: string): string {
