@@ -20,10 +20,15 @@ import {
   getSummarySubcolumnLayout,
   isSummarySubcolumnFormat,
   listAlgorithmRegistry,
+  lockWorkspaceSnapshot,
   normalQuantile,
   runScientificSelfTest,
   shapiroWilk,
+  SIGCURVE_ENGINE_VERSION,
+  summarizeWorkspaceReproducibility,
   tQuantile,
+  unlockWorkspaceSnapshot,
+  verifyWorkspaceLock,
   welchTTest,
   type AnalysisNode,
   type AnalysisSpec,
@@ -49,6 +54,7 @@ import {
 import {
   autoDetectTidyMapping,
   buildAiSubscriptionContextPack,
+  buildFigureProvenanceMetadata,
   buildNotionDatabaseRowPayload,
   diffWorkspaces,
   ejectToPythonScript,
@@ -93,7 +99,7 @@ import {
   type AgentTarget,
 } from './agent-configs.js';
 
-export const CLI_VERSION = '0.3.0';
+export const CLI_VERSION = SIGCURVE_ENGINE_VERSION;
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
@@ -1270,14 +1276,20 @@ function renderFigureBytes(
     layoutId: options.layoutId,
     journalPreset: options.journalPreset,
   });
+  const provenanceMetadata =
+    options.format === 'svg' || options.format === 'pdf'
+      ? buildFigureProvenanceMetadata(freshWorkspace, freshWorkspace.computedSnapshot, {
+          figureTitle: scene.metadata?.title ?? targetId,
+        })
+      : undefined;
 
   let bytes: Uint8Array | string;
   switch (options.format) {
     case 'svg':
-      bytes = exportSceneToSvg(scene);
+      bytes = exportSceneToSvg(scene, { provenanceMetadata });
       break;
     case 'pdf':
-      bytes = exportSceneToPdf(scene);
+      bytes = exportSceneToPdf(scene, { provenanceMetadata });
       break;
     case 'eps':
       bytes = exportSceneToEps(scene);
@@ -1308,7 +1320,7 @@ function printHelp(io: CliIo): void {
       'Commands:',
       '  inspect <file>                         Inspect .sigcurve.json, Prism .pzfx/.prism tables, .xlsx, CSV/TSV, or lab instrument files',
       '  auto <file> [--apply] [--out <ws>]     Auto-detect lab instrument or run assumption-aware analysis + publication plot',
-      '  audit <file> [--min-score 80]          Reviewer #2 integrity CI gate (exit 0 pass / 3 critical or < threshold)',
+      '  audit <file> [--min-score 80] [--require-lock] Reviewer #2 integrity & reproducibility CI gate (exit 0 pass / 3 fail)',
       '  analyze <file> --test <spec>           Run statistical tests, REML mixed models, survival, ROC, PCA + methods',
       '  fit <file> --model <eq>                Fit nonlinear regression (4PL/5PL/kinetics/global + profile CIs)',
       '  compare <file> --null <e1> --alt <e2>  Compare nonlinear models via extra-SS F-test and AICc',
@@ -1316,10 +1328,11 @@ function printHelp(io: CliIo): void {
       '  batch <template.sigcurve.json> <in...> Apply template analyses & plots across multiple input files',
       '  convert <in> <out>                     Convert lab instrument exports, .sigcurve.json, Prism .pzfx/.prism tables, .xlsx, .csv',
       '  eject <file> --lang r|python           Export standalone reproducible R or Python script',
-      '  bundle <file> --out <repro.zip>        Export reproducible .zip (data.csv, R, Python, SVG, methods, batch, README)',
+      '  bundle <file> --out <repro.zip>        Export self-verifying .zip (data.csv, R, Python, results.json, verify_repro.py, SHA256SUMS.txt, SVG, methods)',
       '  pivot <tidy.csv> [--target <kind>]     Auto-pivot tidy R/pandas CSV to Prism xy|column|grouped|nested workspace',
       '  ai-context <file> [--out <prompt.md>]  Build zero-API-key context pack for Claude.ai / ChatGPT / Gemini web',
-      '  verify [--certificate <p>] [--parity]  Run NIST StRD self-test, SHA-256 GxP certificate & live Python/R parity',
+      '  lock <file> [--note <txt>] [--unlock]  Freeze or unlock unsigned SHA-256 study snapshot digests in a workspace',
+      '  verify [file] [--certificate <p>]      Verify a locked workspace snapshot, OR run NIST StRD self-test & parity check',
       '  diff <a.sigcurve.json> <b.sigcurve.json> Semantic workspace diff (cells, exclusions, parameter/p deltas)',
       '  git-init [dir]                         Configure Git semantic diff driver for .sigcurve.json/.pzfx/.prism',
       '  eln export <file> --format <fmt>       Export to notion|obsidian|benchling|elabftw|ro-crate|quarto|jupyter|latex',
@@ -1364,6 +1377,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     case 'inspect': {
       const { workspace, sourceLabel, detectedFormat, warnings, instrument } = loadInputWorkspace(parsed);
       const evalRes = evaluateWorkspace(workspace);
+      const repro = summarizeWorkspaceReproducibility(workspace, evalRes.snapshot, evalRes.errors);
       const out = {
         source: sourceLabel,
         detectedFormat,
@@ -1389,6 +1403,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         })),
         layouts: workspace.layouts.length,
         diagnostics: evalRes.snapshot.diagnostics,
+        reproducibility: {
+          engineVersion: repro.engineVersion,
+          lockStatus: repro.lockVerification.status,
+          rawDataSha256: repro.rawDataSha256,
+          resultsSha256: repro.resultsSha256,
+          provenanceIntact: repro.lockVerification.provenanceIntact,
+          aiDataMutations: repro.aiDataMutations.length,
+          aiExclusionMutations: repro.aiExclusionMutations.length,
+          aiTransformMutations: repro.aiTransformMutations.length,
+          aiUnclassifiedActions: repro.aiUnclassifiedActions.length,
+        },
         warnings,
       };
       emit(
@@ -1402,7 +1427,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               }\n`
             : '') +
           `  Tables (${workspace.tables.length}): ${workspace.tables.map((t) => `${t.name} [${t.kind}]`).join(', ')}\n` +
-          `  Analyses: ${workspace.analyses.length} | Plots: ${workspace.plots.length} | Layouts: ${workspace.layouts.length} | Diagnostics: ${evalRes.snapshot.diagnostics.length}`,
+          `  Analyses: ${workspace.analyses.length} | Plots: ${workspace.plots.length} | Layouts: ${workspace.layouts.length} | Diagnostics: ${evalRes.snapshot.diagnostics.length}\n` +
+          `  Reproducibility: lock=${repro.lockVerification.status} | data=${repro.rawDataSha256.slice(0, 12)} | AI log: ${repro.aiDataMutations.length} data, ${repro.aiExclusionMutations.length} excl, ${repro.aiTransformMutations.length} transform, ${repro.aiUnclassifiedActions.length} unclassified`,
       );
       return EXIT_OK;
     }
@@ -1527,12 +1553,38 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       const audit = auditStudyIntegrity(targetWs);
-      const passed = audit.criticalCount === 0 && audit.score >= minScore;
+      const repro = summarizeWorkspaceReproducibility(targetWs, targetWs.computedSnapshot);
+      const requireLock = Boolean(parsed.flags['require-lock']);
+      const lockOk =
+        repro.lockVerification.status === 'verified' ||
+        repro.lockVerification.status === 'verified_numeric';
+      const passed =
+        audit.criticalCount === 0 &&
+        audit.score >= minScore &&
+        (!requireLock || lockOk);
+      const reproNotes: string[] = [];
+      if (repro.lockVerification.locked && !lockOk) {
+        reproNotes.push(`Snapshot lock status: ${repro.lockVerification.status}`);
+      } else if (requireLock && !lockOk) {
+        reproNotes.push('Snapshot lock required (--require-lock) but workspace is unlocked');
+      }
+      if (
+        repro.aiDataMutations.length > 0 ||
+        repro.aiExclusionMutations.length > 0 ||
+        repro.aiTransformMutations.length > 0 ||
+        repro.aiUnclassifiedActions.length > 0
+      ) {
+        reproNotes.push(
+          `AI log flags: ${repro.aiDataMutations.length} data, ${repro.aiExclusionMutations.length} excl, ${repro.aiTransformMutations.length} transform, ${repro.aiUnclassifiedActions.length} unclassified`,
+        );
+      }
+
       const out = {
         ok: passed,
         passed,
         source: sourceLabel,
         minScore,
+        requireLock,
         score: audit.score,
         grade: audit.grade,
         criticalCount: audit.criticalCount,
@@ -1540,6 +1592,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         infoCount: audit.infoCount,
         passedChecks: audit.passedChecks,
         ...(beforeScore !== undefined ? { beforeScore, appliedFixIds } : {}),
+        reproducibility: {
+          engineVersion: repro.engineVersion,
+          lockStatus: repro.lockVerification.status,
+          rawDataSha256: repro.rawDataSha256,
+          resultsSha256: repro.resultsSha256,
+          provenanceIntact: repro.lockVerification.provenanceIntact,
+          aiDataMutations: repro.aiDataMutations.length,
+          aiExclusionMutations: repro.aiExclusionMutations.length,
+          aiTransformMutations: repro.aiTransformMutations.length,
+          aiUnclassifiedActions: repro.aiUnclassifiedActions.length,
+        },
         criteria: audit.criteria,
         issues: audit.issues.map(({ applyFix, ...rest }) => ({
           ...rest,
@@ -1550,7 +1613,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       emit(
         out,
-        `SigCurve Reviewer #2 Audit: ${passed ? 'PASS' : 'FAIL'} — Score ${audit.score}/100 (Grade ${audit.grade}, threshold ${minScore}, critical: ${audit.criticalCount}, warnings: ${audit.warningCount})\n\n${audit.summaryMarkdown}`,
+        `SigCurve Reviewer #2 Audit: ${passed ? 'PASS' : 'FAIL'} — Score ${audit.score}/100 (Grade ${audit.grade}, threshold ${minScore}, critical: ${audit.criticalCount}, warnings: ${audit.warningCount})` +
+          (reproNotes.length > 0 ? `\nReproducibility notice: ${reproNotes.join(' | ')}` : '') +
+          `\n\n${audit.summaryMarkdown}`,
       );
       return passed ? EXIT_OK : EXIT_VERIFY_FAIL;
     }
@@ -2045,15 +2110,31 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           }))
           .filter((lay) => lay.panels.length > 0);
 
+        const batchNow = new Date().toISOString();
         const remappedWs: SigCurveWorkspace = {
           ...templateWs,
           id: `batch-${stem}`,
           name: `${templateWs.name} — ${path.basename(inputPath)}`,
+          updatedAt: batchNow,
           tables: loaded.workspace.tables,
           transforms: keptTransforms,
           analyses: keptAnalyses,
           plots: keptPlots,
           layouts: keptLayouts,
+          // Never copy template's snapshot lock or template AI provenance into batch plate outputs
+          reproducibilityLock: undefined,
+          provenance: [
+            ...loaded.workspace.provenance,
+            {
+              id: `prov-batch-${crypto.randomBytes(4).toString('hex')}`,
+              timestamp: batchNow,
+              actor: 'system',
+              action: 'apply_batch_template',
+              scope: 'analysis',
+              channel: 'cli',
+              summary: `Applied template "${templateWs.name}" to "${path.basename(inputPath)}" via sigcurve batch`,
+            },
+          ],
           computedSnapshot: undefined,
         };
         const evalRes = evaluateWorkspace(remappedWs);
@@ -2216,7 +2297,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         };
         emit(
           out,
-          `Exported reproducible bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes) -> ${absOut}`,
+          `Exported reproducible bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes) -> ${absOut}\n` +
+            `  Engine v${bundle.summary.engineVersion} | data.csv SHA-256: ${bundle.summary.dataCsvSha256.slice(0, 12)} | Canonical Table Digest: ${bundle.summary.rawDataSha256.slice(0, 12)} | Lock: ${bundle.summary.lockStatus}\n` +
+            `  AI log: ${bundle.summary.aiDataMutationCount} data, ${bundle.summary.aiExclusionMutationCount} excl, ${bundle.summary.aiTransformMutationCount} transform, ${bundle.summary.aiUnclassifiedActionCount} unclassified\n` +
+            `  Verify after unzipping: python3 verify_repro.py`,
         );
         return EXIT_OK;
       }
@@ -2294,6 +2378,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         name: table.name,
       });
       ws.tables.push(table);
+      ws.provenance.push({
+        id: `prov-pivot-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        actor: 'importer',
+        action: 'pivot_tidy_csv',
+        scope: 'raw_data',
+        channel: 'cli',
+        targetId: table.id,
+        summary: `Pivoted tidy CSV "${path.basename(inPath)}" (${detected.rowCount} rows) into ${table.kind} table "${table.name}"`,
+      });
       const evalRes = evaluateWorkspace(ws);
       const evaluatedWs: SigCurveWorkspace = { ...ws, computedSnapshot: evalRes.snapshot };
 
@@ -2406,7 +2500,72 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       return EXIT_OK;
     }
 
+    case 'lock': {
+      const { workspace, sourceLabel } = loadInputWorkspace(parsed);
+      const unlock = Boolean(parsed.flags.unlock);
+      const note = flagStr(parsed.flags, 'note');
+      const outPath = flagStr(parsed.flags, 'out') ?? (parsed.positionals[0] ? path.resolve(parsed.positionals[0]) : undefined);
+      if (unlock) {
+        const unlocked = unlockWorkspaceSnapshot(workspace, { channel: 'cli' });
+        if (outPath) {
+          saveWorkspaceToPath(unlocked, outPath, { stripComputedSnapshot: true });
+        }
+        emit(
+          { ok: true, source: sourceLabel, action: 'unlocked', ...(outPath ? { outPath } : {}) },
+          `Unlocked reproducibility snapshot${outPath ? ` -> ${outPath}` : ''}`,
+        );
+        return EXIT_OK;
+      }
+      const res = lockWorkspaceSnapshot(workspace, { note, channel: 'cli' });
+      if (outPath) {
+        saveWorkspaceToPath(res.workspace, outPath, { stripComputedSnapshot: true });
+      }
+      emit(
+        {
+          ok: true,
+          source: sourceLabel,
+          action: 'locked',
+          ...(outPath ? { outPath } : {}),
+          lock: res.lock,
+          verification: res.verification,
+        },
+        `Locked study snapshot (v${res.lock.engineVersion}, data=${res.lock.rawDataSha256.slice(0, 12)}, results=${res.lock.resultsSha256.slice(0, 12)})${outPath ? ` -> ${outPath}` : ''}`,
+      );
+      return EXIT_OK;
+    }
+
     case 'verify': {
+      // If a workspace file argument is passed, verify its study snapshot lock!
+      if (parsed.positionals[0]) {
+        const { workspace, sourceLabel } = loadInputWorkspace(parsed);
+        const evalRes = evaluateWorkspace(workspace);
+        const verification = verifyWorkspaceLock(workspace, evalRes.snapshot, evalRes.errors);
+        const repro = summarizeWorkspaceReproducibility(workspace, evalRes.snapshot, evalRes.errors);
+        const passed =
+          verification.status === 'verified' ||
+          verification.status === 'verified_numeric' ||
+          verification.status === 'unlocked';
+        emit(
+          {
+            ok: passed,
+            passed,
+            source: sourceLabel,
+            verification,
+            aiIntegrity: {
+              aiDataMutations: repro.aiDataMutations.length,
+              aiExclusionMutations: repro.aiExclusionMutations.length,
+              aiTransformMutations: repro.aiTransformMutations.length,
+              aiUnclassifiedActions: repro.aiUnclassifiedActions.length,
+              disclosureStatement: repro.disclosureStatement,
+            },
+          },
+          `SigCurve Snapshot Verify (${sourceLabel}): ${verification.status.toUpperCase()}\n` +
+            `  ${verification.summary}\n` +
+            `  Canonical Table Digest: ${verification.currentRawDataSha256.slice(0, 16)}... | Results Digest: ${verification.currentResultsSha256.slice(0, 16)}...`,
+        );
+        return passed ? EXIT_OK : EXIT_VERIFY_FAIL;
+      }
+
       const report = runScientificSelfTest({ engineVersion: CLI_VERSION });
       const format = (flagStr(parsed.flags, 'format') ?? 'json').toLowerCase();
       const outPath = flagStr(parsed.flags, 'out');

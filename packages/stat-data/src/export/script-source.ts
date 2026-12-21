@@ -1,15 +1,91 @@
-import { evaluateWorkspace, resolveTwoSampleGroupIndices } from '@sigcurve/stat-core';
-import type { AnalysisNode, ColumnTable, DataTable, SigCurveWorkspace, TwoSampleTestSpec } from '@sigcurve/stat-core/schema';
+import {
+  evaluateWorkspace,
+  getEquation,
+  resolveTwoSampleGroupIndices,
+} from '@sigcurve/stat-core';
+import {
+  EquationIdSchema,
+  type AnalysisNode,
+  type ColumnTable,
+  type DataTable,
+  type EquationId,
+  type SigCurveWorkspace,
+  type TwoSampleTestSpec,
+} from '@sigcurve/stat-core/schema';
 
 interface ScriptSelection {
   tableId?: string;
   plotId?: string;
   analysisId?: string;
+  layoutId?: string;
+}
+
+let catalogToSchemaEqMap: Map<string, EquationId> | null = null;
+
+function getCatalogToSchemaEqMap(): Map<string, EquationId> {
+  if (catalogToSchemaEqMap) return catalogToSchemaEqMap;
+  const map = new Map<string, EquationId>();
+  for (const schemaId of EquationIdSchema.options) {
+    map.set(schemaId, schemaId);
+    map.set(schemaId.toLowerCase(), schemaId);
+    if (schemaId === 'custom') continue;
+    const def = getEquation(schemaId);
+    if (def?.id && !map.has(def.id)) {
+      map.set(def.id, schemaId);
+      map.set(def.id.toLowerCase(), schemaId);
+    }
+  }
+  catalogToSchemaEqMap = map;
+  return map;
+}
+
+/**
+ * Normalize either a schema EquationId (e.g. `log_inhibitor_4pl`) or a catalog ID
+ * (e.g. `dose_response_4pl_log_inhibitor`) into the canonical `EquationIdSchema` value.
+ */
+export function toSchemaEquationId(rawId: string): EquationId {
+  const map = getCatalogToSchemaEqMap();
+  const direct = map.get(rawId) ?? map.get(rawId.toLowerCase());
+  if (direct) return direct;
+  const def = getEquation(rawId);
+  if (def?.id) {
+    const viaCatalog = map.get(def.id) ?? map.get(def.id.toLowerCase());
+    if (viaCatalog) return viaCatalog;
+  }
+  return rawId as EquationId;
+}
+
+/**
+ * Disambiguate duplicate display labels deterministically without modifying unique labels.
+ * Uses `\r\n?` -> `\n` normalization because R string literals normalize line endings.
+ */
+export function disambiguateScriptLabels(labels: readonly string[]): string[] {
+  const normalized = labels.map((label) => label.replace(/\r\n?/g, '\n'));
+  if (new Set(normalized).size === labels.length) {
+    return [...labels];
+  }
+  return labels.map((label, i) => `${i + 1}. ${label}`);
 }
 
 export function resolveScriptSource(workspace: SigCurveWorkspace, options: ScriptSelection) {
-  const requestedPlot = workspace.plots.find((p) => p.id === options.plotId);
-  if (options.plotId && !requestedPlot) throw new Error('Cannot export script: selected plot not found');
+  let effectivePlotId = options.plotId;
+  if (options.layoutId) {
+    const layout = workspace.layouts.find((l) => l.id === options.layoutId);
+    if (!layout) {
+      throw new Error('Cannot export script: selected layout not found');
+    }
+    if (!effectivePlotId && !options.tableId && !options.analysisId) {
+      const firstPanelPlotId = layout.panels.find((p) =>
+        workspace.plots.some((pl) => pl.id === p.plotId),
+      )?.plotId;
+      if (firstPanelPlotId) {
+        effectivePlotId = firstPanelPlotId;
+      }
+    }
+  }
+
+  const requestedPlot = workspace.plots.find((p) => p.id === effectivePlotId);
+  if (effectivePlotId && !requestedPlot) throw new Error('Cannot export script: selected plot not found');
   const requestedAnalysis = workspace.analyses.find((a) => a.id === options.analysisId);
   if (options.analysisId && !requestedAnalysis) {
     throw new Error('Cannot export script: selected analysis not found');
@@ -60,12 +136,8 @@ export function resolveScriptSource(workspace: SigCurveWorkspace, options: Scrip
 }
 
 /** Keep repeated axis labels distinguishable without changing the workspace or the comparison keys. */
-export function scriptColumnLabels(table: ColumnTable, analysis?: AnalysisNode): string[] {
-  const labels = table.columns.map((c) => c.name);
-  if (analysis?.spec.kind !== 'two_sample_test') return labels;
-  // R string literals normalize line endings.
-  if (new Set(labels.map((label) => label.replace(/\r\n?/g, '\n'))).size === labels.length) return labels;
-  return labels.map((label, i) => `${i + 1}. ${label}`);
+export function scriptColumnLabels(table: ColumnTable, _analysis?: AnalysisNode): string[] {
+  return disambiguateScriptLabels(table.columns.map((c) => c.name));
 }
 
 /** Resolve IDs before serialization. Use the same one-based source column numbers in both languages. */

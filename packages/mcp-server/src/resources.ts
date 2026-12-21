@@ -2,6 +2,7 @@ import {
   auditStudyIntegrity,
   countActiveExclusions,
   listEquations,
+  summarizeWorkspaceReproducibility,
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core';
 import {
@@ -187,7 +188,8 @@ export function readMcpResource(
         ],
       };
 
-    case 'sigcurve://workspace/provenance':
+    case 'sigcurve://workspace/provenance': {
+      const repro = summarizeWorkspaceReproducibility(workspace, workspace.computedSnapshot);
       return {
         contents: [
           {
@@ -195,6 +197,21 @@ export function readMcpResource(
             mimeType: 'application/json',
             text: JSON.stringify(
               {
+                reproducibilityLock: workspace.reproducibilityLock ?? null,
+                reproducibilitySummary: {
+                  engineVersion: repro.engineVersion,
+                  rawDataSha256: repro.rawDataSha256,
+                  transformsSha256: repro.transformsSha256,
+                  analysisSpecsSha256: repro.analysisSpecsSha256,
+                  resultsSha256: repro.resultsSha256,
+                  lockVerification: repro.lockVerification,
+                  actorCounts: repro.actorCounts,
+                  aiDataMutationIds: repro.aiDataMutations.map((e) => e.id),
+                  aiExclusionMutationIds: repro.aiExclusionMutations.map((e) => e.id),
+                  aiTransformMutationIds: repro.aiTransformMutations.map((e) => e.id),
+                  aiUnclassifiedActionIds: repro.aiUnclassifiedActions.map((e) => e.id),
+                  disclosureStatement: repro.disclosureStatement,
+                },
                 provenance: workspace.provenance,
                 exclusionsByTable: workspace.tables.map((t) => ({
                   tableId: t.id,
@@ -208,6 +225,7 @@ export function readMcpResource(
           },
         ],
       };
+    }
 
     case 'sigcurve://workspace/peer-review': {
       const audit = auditStudyIntegrity(workspace);

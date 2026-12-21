@@ -1,14 +1,24 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { strFromU8, unzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import {
   buildPlotScene,
+  createEmptyWorkspace,
   evaluateWorkspace,
+  lockWorkspaceSnapshot,
+  SIGCURVE_ENGINE_VERSION,
+  type ColumnTable,
   type ContingencyAnalysisResult,
   type NonlinearRegressionResult,
   type TwoSampleTestResult,
 } from '@sigcurve/stat-core';
 import {
   applyAiPatchToWorkspace,
+  auditPublicationSvg,
   autoDetectTidyMapping,
   buildAiSubscriptionContextPack,
   BUILTIN_FIXTURES,
@@ -20,19 +30,27 @@ import {
   createNestedSuperPlotWorkspace,
   createPkClearanceWorkspace,
   createReceptorBindingWorkspace,
+  decodeNotionEmbedPayload,
+  deserializeWorkspace,
+  diffWorkspaces,
   ejectToPythonScript,
   ejectToRScript,
+  encodeNotionEmbedPayload,
   exportReproducibleCodeBundle,
+  exportSceneToPdf,
   exportSceneToSvg,
   exportTidyDataFrameSnippet,
+  extractSvgProvenanceMetadata,
   generateCliBatchSnippet,
   getFixtureWorkspace,
+  hexToRgb,
   parseAiPatchResponse,
   pivotTidyCsvToPrismTable,
   safeParseAiPatchResponse,
   SAMPLE_TIDY_CSV_DOSE_RESPONSE,
   SAMPLE_TIDY_CSV_SUPERPLOT,
   serializeTableToTidyCsv,
+  serializeWorkspace,
 } from '../src/index.js';
 
 describe('R & Python Bioinformatician Code Polish + Tidy Snippets + CLI Batch', () => {
@@ -467,5 +485,313 @@ describe('6 New Pharmacology & Clinical Showcase Workspaces', () => {
     expect(baRes.kind).toBe('two_sample_test');
     expect(baRes.method).toBe('ratio_paired_t');
     expect(baRes.pValue).toBeLessThan(0.0001);
+  });
+});
+
+describe('Self-Verifying Repro Bundle, Embedded SVG/PDF Provenance & Live verify_repro.py', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+  const venvPython = path.join(repoRoot, '.venv', 'bin', 'python');
+  const pythonBin = existsSync(venvPython) ? venvPython : 'python3';
+
+  it('includes results.json, verify_repro.py, requirements.txt, SHA256SUMS.txt, current version header, and SVG metadata', () => {
+    const locked = lockWorkspaceSnapshot(createDoseResponseWorkspace(), {
+      note: 'Manuscript Fig 1B <final> & "verified"',
+    });
+    const bundle = exportReproducibleCodeBundle(locked.workspace, { author: 'Dr. Jane Bio' });
+    const unzipped = unzipSync(bundle.bytes);
+    const names = Object.keys(unzipped);
+
+    for (const file of ['results.json', 'verify_repro.py', 'requirements.txt', 'SHA256SUMS.txt']) {
+      expect(names).toContain(file);
+    }
+
+    const readme = strFromU8(unzipped['README_REPRODUCE.md']!);
+    expect(readme).toContain(`SigCurve v${SIGCURVE_ENGINE_VERSION}`);
+    expect(readme).not.toContain('SigCurve v0.1.0');
+    expect(readme).toContain(locked.lock.rawDataSha256);
+    expect(readme).toContain('python3 verify_repro.py');
+
+    const resultsJson = JSON.parse(strFromU8(unzipped['results.json']!)) as Record<string, unknown>;
+    expect(resultsJson.schemaVersion).toBe('sigcurve-repro-results-v1');
+    expect(resultsJson.engineVersion).toBe(SIGCURVE_ENGINE_VERSION);
+    expect(resultsJson.rawDataSha256).toBe(locked.lock.rawDataSha256);
+    expect(resultsJson.resultsSha256).toBe(locked.lock.resultsSha256);
+
+    const svg = strFromU8(unzipped['figure.svg']!);
+    expect(auditPublicationSvg(svg).valid).toBe(true);
+    const meta = extractSvgProvenanceMetadata(svg);
+    expect(meta).not.toBeNull();
+    expect(meta?.rawDataSha256).toBe(locked.lock.rawDataSha256);
+    expect(meta?.lockStatus).toBe('verified');
+    expect(meta?.aiDataMutationCount).toBe(0);
+
+    expect(bundle.summary.engineVersion).toBe(SIGCURVE_ENGINE_VERSION);
+    expect(bundle.summary.lockStatus).toBe('verified');
+    expect(bundle.summary.aiDataMutationCount).toBe(0);
+  });
+
+  it('runs verify_repro.py end-to-end on real bundles and catches tampered files & path traversal', () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), 'sigcurve-repro-verify-'));
+    try {
+      for (const [label, ws] of [
+        ['dose', createDoseResponseWorkspace()],
+        ['before_after', createBeforeAfterWorkspace()],
+      ] as const) {
+        const dir = path.join(workDir, label);
+        mkdirSync(dir, { recursive: true });
+        const bundle = exportReproducibleCodeBundle(ws);
+        const unzipped = unzipSync(bundle.bytes);
+        // Write every file in the unzipped bundle
+        for (const [fname, bytes] of Object.entries(unzipped)) {
+          writeFileSync(path.join(dir, fname), bytes);
+        }
+
+        const out = execFileSync(pythonBin, [path.join(dir, 'verify_repro.py')], {
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 60_000,
+        });
+        expect(out).toContain('[PASS] SHA256SUMS.txt verified');
+        expect(out).toContain('[PASS] Numerical parity verified');
+      }
+
+      // Tamper test: alter 1 byte in data.csv -> verify_repro.py MUST fail
+      const tamperDir = path.join(workDir, 'dose');
+      const csvPath = path.join(tamperDir, 'data.csv');
+      writeFileSync(csvPath, readFileSync(csvPath, 'utf8') + '\n', 'utf8');
+      let tamperFailed = false;
+      try {
+        execFileSync(pythonBin, [path.join(tamperDir, 'verify_repro.py'), '--skip-run'], {
+          cwd: tamperDir,
+          encoding: 'utf8',
+        });
+      } catch (err) {
+        tamperFailed = true;
+        const stdout = (err as { stdout?: string }).stdout ?? '';
+        expect(stdout).toContain('SHA-256 mismatch for data.csv');
+      }
+      expect(tamperFailed).toBe(true);
+
+      // Path traversal test in SHA256SUMS.txt -> verify_repro.py MUST fail
+      const sumsPath = path.join(tamperDir, 'SHA256SUMS.txt');
+      writeFileSync(
+        sumsPath,
+        `${'a'.repeat(64)}  ../outside.txt\n` + readFileSync(sumsPath, 'utf8'),
+        'utf8',
+      );
+      let traversalFailed = false;
+      try {
+        execFileSync(pythonBin, [path.join(tamperDir, 'verify_repro.py'), '--skip-run'], {
+          cwd: tamperDir,
+          encoding: 'utf8',
+        });
+      } catch (err) {
+        traversalFailed = true;
+        const stdout = (err as { stdout?: string }).stdout ?? '';
+        expect(stdout).toContain('unsafe filename');
+      }
+      expect(traversalFailed).toBe(true);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('embeds escaped provenance metadata in both SVG and PDF 1.4 without breaking validation', () => {
+    const ws = createDoseResponseWorkspace();
+    const ev = evaluateWorkspace(ws);
+    const tbl = ws.tables[0]!;
+    const plt = ws.plots[0]!;
+    const scene = buildPlotScene(plt, tbl, Object.values(ev.snapshot.results));
+    const specialMeta = {
+      software: 'SigCurve',
+      engineVersion: SIGCURVE_ENGINE_VERSION,
+      workspaceId: ws.id,
+      workspaceName: 'Dose (IC50) <test> & "quoted" \\ slash',
+      rawDataSha256: 'a'.repeat(64),
+      resultsSha256: 'b'.repeat(64),
+      exportedAt: '2026-06-01T12:00:00.000Z',
+      lockStatus: 'verified' as const,
+      aiDataMutationCount: 0,
+      aiExclusionMutationCount: 0,
+      disclosure: '0 LLM-generated numbers (verified) <ok> & clean',
+    };
+
+    const svg = exportSceneToSvg(scene, { provenanceMetadata: specialMeta });
+    expect(auditPublicationSvg(svg).valid).toBe(true);
+    const parsedMeta = extractSvgProvenanceMetadata(svg);
+    expect(parsedMeta?.workspaceName).toBe(specialMeta.workspaceName);
+    expect(parsedMeta?.disclosure).toBe(specialMeta.disclosure);
+
+    // R05 adversarial checks: literal XML entities never double-unescape, invalid XML 1.0 chars sanitized, ElementTree ns1: prefix & comment decoy ignored
+    const entityMeta = {
+      ...specialMeta,
+      workspaceName: 'p &lt; 0.05 say &quot;hi&quot; &#39;ok&#39; a\uFFFEb\uD800c\x0bd',
+      figureTitle: 'Figure 1B',
+    };
+    const entitySvg = exportSceneToSvg(scene, { provenanceMetadata: entityMeta });
+    expect(auditPublicationSvg(entitySvg).valid).toBe(true);
+    expect(entitySvg).not.toContain('\uFFFE');
+    expect(entitySvg).not.toContain('\x0b');
+    const extractedEntity = extractSvgProvenanceMetadata(entitySvg);
+    expect(extractedEntity?.workspaceName).toBe('p &lt; 0.05 say &quot;hi&quot; &#39;ok&#39; a\uFFFDb\uFFFDc\uFFFDd');
+    expect(extractedEntity?.figureTitle).toBe('Figure 1B');
+
+    // ElementTree re-save with ns1: prefix + decoy inside XML comment
+    const reencodedSvg = `<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" xmlns:ns1="https://sigcurve.org/ns/provenance/1"><!-- <sigcurve:provenance engine-version="9.9.9" lock-status="verified"/> --><metadata><ns1:provenance engine-version="0.3.0" workspace='a /> b' lock-status="data_modified"></ns1:provenance></metadata></svg>`;
+    const parsedReencoded = extractSvgProvenanceMetadata(reencodedSvg);
+    expect(parsedReencoded?.engineVersion).toBe('0.3.0');
+    expect(parsedReencoded?.workspaceName).toBe('a /> b');
+    expect(parsedReencoded?.lockStatus).toBe('data_modified');
+
+    // Self-closing <metadata/> must NOT swallow an overflowing rect in auditPublicationSvg
+    const sneakySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="89mm" height="65mm" viewBox="0 0 89 65"><metadata id="empty"/><g id="layer-data"><rect x="0" y="0" width="500" height="20" fill="#000"/></g><metadata>end</metadata></svg>`;
+    expect(auditPublicationSvg(sneakySvg).valid).toBe(false);
+
+    // R06 PDF /Info checks: pure ASCII escaped literal AND lossless UTF-16BE <FEFF...> for Unicode accents
+    const pdfBytes = exportSceneToPdf(scene, { provenanceMetadata: specialMeta });
+    const pdfStr = Buffer.from(pdfBytes).toString('latin1');
+    expect(pdfStr.startsWith('%PDF-1.4')).toBe(true);
+    expect(pdfStr).toContain('/Info ');
+    expect(pdfStr).toContain('/Producer (SigCurve');
+    expect(pdfStr).toContain(`rawDataSha256=${specialMeta.rawDataSha256}`);
+    expect(pdfStr).toContain('Dose \\(IC50\\)');
+    expect(pdfStr).toContain('\\\\ slash');
+    expect(pdfStr.trimEnd().endsWith('%%EOF')).toBe(true);
+
+    const unicodePdfBytes = exportSceneToPdf(scene, {
+      provenanceMetadata: {
+        ...specialMeta,
+        figureTitle: 'Müller café Å – 5’-UTR',
+      },
+    });
+    const unicodePdfStr = Buffer.from(unicodePdfBytes).toString('latin1');
+    expect(unicodePdfStr).toContain('/Title <FEFF');
+    expect(unicodePdfStr).not.toContain('NaN');
+
+    // hexToRgb 3-char non-hex guard (R06 P1 #2)
+    expect(hexToRgb('red')).toEqual([17, 17, 20]);
+    expect(hexToRgb('tan')).toEqual([17, 17, 20]);
+    expect(hexToRgb('#f0a')).toEqual([255, 0, 170]);
+  });
+
+  it('passes hardened verify_repro.py on outliers, catalog 4PL IDs, duplicate column names, and rejects unlisted/molar-tampered bundles', () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), 'sigcurve-repro-adv-'));
+    try {
+      // 1. Deterministic byte-identical zip for identical inputs
+      const wsFixed = createDoseResponseWorkspace();
+      const b1 = exportReproducibleCodeBundle(wsFixed, { createdAt: '2026-06-01T00:00:00.000Z' });
+      const b2 = exportReproducibleCodeBundle(wsFixed, { createdAt: '2026-06-01T00:00:00.000Z' });
+      expect(Buffer.compare(Buffer.from(b1.bytes), Buffer.from(b2.bytes))).toBe(0);
+
+      // 2. Outliers bundle must check > 0 metrics (not empty 0-check PASS!)
+      const wsOut = createEmptyWorkspace({ id: 'ws-out', name: 'Outlier Check' });
+      const outTbl: ColumnTable = {
+        id: 'tbl-out',
+        name: 'Assay',
+        kind: 'column',
+        columns: [
+          { id: 'c1', name: 'Ctrl', values: [10.1, 10.2, 9.8, 10.0, 9.9, 10.1, 99.0] },
+          { id: 'c2', name: 'Treat', values: [5.0, 5.1, 4.9, 5.2, 4.8, 5.0] },
+        ],
+        exclusions: [],
+      };
+      wsOut.tables.push(outTbl);
+      wsOut.analyses.push({
+        id: 'an-rout',
+        name: 'ROUT Outliers',
+        sourceId: outTbl.id,
+        enabled: true,
+        spec: { kind: 'outliers', method: 'rout', qPercent: 1 },
+      });
+      const outDir = path.join(workDir, 'outliers');
+      mkdirSync(outDir, { recursive: true });
+      const outBundle = exportReproducibleCodeBundle(wsOut);
+      for (const [f, bytes] of Object.entries(unzipSync(outBundle.bytes))) {
+        writeFileSync(path.join(outDir, f), bytes);
+      }
+      const outStdout = execFileSync(pythonBin, [path.join(outDir, 'verify_repro.py')], {
+        cwd: outDir,
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+      expect(outStdout).toContain('[PASS] Numerical parity verified');
+      expect(outStdout).toContain('2 metric(s)');
+
+      // 3. Duplicate column names in 1-way ANOVA ("A", "A", "B") must verify accurately!
+      const wsDup = createEmptyWorkspace({ id: 'ws-dup', name: 'Dup Names ANOVA' });
+      const dupTbl: ColumnTable = {
+        id: 'tbl-dup',
+        name: 'Groups',
+        kind: 'column',
+        columns: [
+          { id: 'g1', name: 'A', values: [1.0, 1.2, 1.1, 0.9] },
+          { id: 'g2', name: 'A', values: [4.0, 4.2, 3.9, 4.1] },
+          { id: 'g3', name: 'B', values: [2.5, 2.6, 2.4, 2.5] },
+        ],
+        exclusions: [],
+      };
+      wsDup.tables.push(dupTbl);
+      wsDup.analyses.push({
+        id: 'an-dup-aov',
+        name: '1-Way ANOVA',
+        sourceId: dupTbl.id,
+        enabled: true,
+        spec: { kind: 'one_way_anova', method: 'ordinary' },
+      });
+      const dupDir = path.join(workDir, 'dup-anova');
+      mkdirSync(dupDir, { recursive: true });
+      for (const [f, bytes] of Object.entries(unzipSync(exportReproducibleCodeBundle(wsDup).bytes))) {
+        writeFileSync(path.join(dupDir, f), bytes);
+      }
+      const dupStdout = execFileSync(pythonBin, [path.join(dupDir, 'verify_repro.py')], {
+        cwd: dupDir,
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+      expect(dupStdout).toContain('[PASS] Numerical parity verified');
+
+      // 4. Planted hashlib.py in bundle directory MUST be rejected (unlisted file + module shadowing blocked!)
+      writeFileSync(path.join(dupDir, 'hashlib.py'), 'raise RuntimeError("shadowed")\n', 'utf8');
+      let shadowFailed = false;
+      try {
+        execFileSync(pythonBin, [path.join(dupDir, 'verify_repro.py'), '--skip-run'], {
+          cwd: dupDir,
+          encoding: 'utf8',
+        });
+      } catch (err) {
+        shadowFailed = true;
+        const stdout = (err as { stdout?: string }).stdout ?? '';
+        expect(stdout).toContain('Unlisted file present');
+      }
+      expect(shadowFailed).toBe(true);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('strips reproducibilityLock from Notion embeds, roundtrips ROC snapshots, and diffs locks/provenance', () => {
+    const locked = lockWorkspaceSnapshot(createDoseResponseWorkspace(), {
+      note: 'CONFIDENTIAL_REVIEW_NOTE',
+    });
+    const encoded = encodeNotionEmbedPayload(locked.workspace);
+    const decoded = decodeNotionEmbedPayload(encoded);
+    expect(decoded.reproducibilityLock).toBeUndefined();
+    expect(JSON.stringify(decoded)).not.toContain('CONFIDENTIAL_REVIEW_NOTE');
+
+    // diffWorkspaces detects lock & provenance delta
+    const baseWs = createDoseResponseWorkspace();
+    const diff = diffWorkspaces(baseWs, locked.workspace);
+    expect(diff.identical).toBe(false);
+    expect(diff.reproducibilityLockChanged).toBe('added');
+    expect(diff.provenanceDelta).toBeDefined();
+
+    // ROC workspace serialized WITH computedSnapshot reloads cleanly despite ±Infinity thresholds
+    const rocFixture = BUILTIN_FIXTURES.find((f) => f.id.includes('roc'));
+    expect(rocFixture).toBeDefined();
+    const rocWs = getFixtureWorkspace(rocFixture!.id)!;
+    const ev = evaluateWorkspace(rocWs);
+    const withSnap = { ...rocWs, computedSnapshot: ev.snapshot };
+    const reloaded = deserializeWorkspace(serializeWorkspace(withSnap));
+    expect(reloaded.computedSnapshot?.results).toBeDefined();
   });
 });

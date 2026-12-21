@@ -12,6 +12,7 @@
  */
 
 import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
+import { SIGCURVE_ENGINE_VERSION } from '@sigcurve/stat-core';
 import {
   createEmptyWorkspace,
   type CellExclusion,
@@ -1558,7 +1559,7 @@ export function writePrismArchive(input: SigCurveWorkspace | readonly DataTable[
 
   const docJson: PrismDocumentJson = {
     formatVersion: '1.0',
-    application: 'SigCurve 0.1.0 (Prism 10 Compatible)',
+    application: `SigCurve ${SIGCURVE_ENGINE_VERSION} (Prism 10 Compatible)`,
     title,
     sheets: sheetRefs,
   };

@@ -1653,6 +1653,27 @@ export interface GuardrailDiagnostic {
 
 export type ProvenanceActor = 'user' | 'agent' | 'system' | 'importer';
 
+export type ProvenanceScope =
+  | 'raw_data'
+  | 'exclusion'
+  | 'transform'
+  | 'analysis'
+  | 'styling'
+  | 'layout'
+  | 'export'
+  | 'snapshot'
+  | 'metadata'
+  | 'unknown';
+
+export type ProvenanceChannel =
+  | 'ui'
+  | 'ai-patch'
+  | 'ai-mcp'
+  | 'auto-analyze'
+  | 'cli'
+  | 'importer'
+  | 'handoff';
+
 export interface ProvenanceEntry {
   id: string;
   /** ISO-8601 timestamp. */
@@ -1661,7 +1682,47 @@ export interface ProvenanceEntry {
   action: string;
   targetId?: string;
   summary: string;
+  /** Optional explicit mutation scope for AI vs. user data-integrity auditing. */
+  scope?: ProvenanceScope;
+  /** Optional origin channel (UI, AI patch, MCP client, CLI, etc.). */
+  channel?: ProvenanceChannel;
   details?: Record<string, unknown>;
+}
+
+export interface ReproducibilityLock {
+  schemaVersion: 'sigcurve-repro-lock-v1';
+  /** ISO-8601 timestamp when the study snapshot was frozen. */
+  lockedAt: string;
+  /** SigCurve statistical engine version that produced the locked results. */
+  engineVersion: string;
+  /** SHA-256 hex digest of canonicalized scientific table data and active exclusions. */
+  rawDataSha256: string;
+  /** SHA-256 hex digest of canonicalized transforms (`transforms[]`). */
+  transformsSha256?: string;
+  /** SHA-256 hex digest of canonicalized analysis specifications (`id`, `sourceId`, `enabled`, `spec`). */
+  analysisSpecsSha256?: string;
+  /** Per-analysis spec SHA-256 digests keyed by analysis ID. */
+  analysisSpecDigests?: Record<string, string>;
+  /** SHA-256 hex digest of canonicalized computed analysis results. */
+  resultsSha256: string;
+  /** Per-analysis SHA-256 digests keyed by analysis node ID for drift pinpointing. */
+  analysisDigests: Record<string, string>;
+  /**
+   * Compact canonical numeric summaries per analysis (fitted params, test stats, p-values)
+   * enabling cross-JS-engine numeric-equivalence verification (V8 vs JavaScriptCore) when
+   * transcendental math ULP differences alter bit-exact hashes.
+   */
+  numericSummaries?: Record<string, Record<string, number | null>>;
+  /** IDs of enabled analyses that errored at lock time (explicitly recorded, never silently verified). */
+  erroredAnalysisIds?: string[];
+  /** IDs of disabled analyses at lock time. */
+  disabledAnalysisIds?: string[];
+  /** Count of provenance entries at lock time (excluding the lock entry itself). */
+  provenanceCountAtLock?: number;
+  /** SHA-256 hex digest of the provenance log prefix at lock time to detect post-lock log deletion/tampering. */
+  provenancePrefixSha256?: string;
+  /** Optional manuscript / revision note (e.g. "Nature Methods Fig 2 internal review copy"). */
+  note?: string;
 }
 
 export interface WorkspaceNote {
@@ -1695,6 +1756,8 @@ export interface SigCurveWorkspace {
   plots: PlotSpec[];
   layouts: LayoutSpec[];
   provenance: ProvenanceEntry[];
+  /** Optional cryptographic snapshot lock for cross-version reproducibility verification. */
+  reproducibilityLock?: ReproducibilityLock;
   /** Optional cached DAG output kept strictly separate from raw data for clean Git diffs. */
   computedSnapshot?: ComputedWorkspaceSnapshot;
 }

@@ -173,10 +173,14 @@ const BUNDLE_FILE_ROLES: Readonly<Record<string, string>> = {
   'data.csv': 'Tidy long-format dataset',
   'analysis.R': 'ggplot2 / ggprism R script',
   'analysis.py': 'scipy / matplotlib script',
-  'figure.svg': 'Publication vector figure',
-  'methods.txt': 'Manuscript Methods prose',
+  'results.json': 'Canonical results & SHA-256 digests',
+  'verify_repro.py': 'One-command checksum + parity verifier',
+  'requirements.txt': 'Minimum Python package versions',
+  'SHA256SUMS.txt': 'Cryptographic SHA-256 manifest',
+  'figure.svg': 'Publication vector figure + metadata',
+  'methods.txt': 'Manuscript Methods & AI disclosure',
   'run_batch.sh': 'CLI batch & Snakemake',
-  'README_REPRODUCE.md': 'Reproduction guide',
+  'README_REPRODUCE.md': 'Reproduction & verification guide',
   'workspace.sigcurve.json': 'Lossless project template',
 };
 
@@ -213,13 +217,21 @@ export function CodeEjectModal({ close }: { close: () => void }) {
     }
   }, [tab, s.workspace, plotId, analysisId, tableId]);
 
+  const scriptWorkspace = useMemo(
+    () => ({
+      ...s.workspace,
+      computedSnapshot: s.snapshotFresh ? s.snapshot : undefined,
+    }),
+    [s.workspace, s.snapshot, s.snapshotFresh],
+  );
+
   const code = useMemo(() => {
     try {
       if (tab === 'r') {
-        return ejectToRScript(s.workspace, { plotId, analysisId, tableId });
+        return ejectToRScript(scriptWorkspace, { plotId, analysisId, tableId });
       }
       if (tab === 'python') {
-        return ejectToPythonScript(s.workspace, { plotId, analysisId, tableId });
+        return ejectToPythonScript(scriptWorkspace, { plotId, analysisId, tableId });
       }
       if (tab === 'cli') {
         return generateCliBatchSnippet(s.workspace, {
@@ -231,6 +243,10 @@ export function CodeEjectModal({ close }: { close: () => void }) {
         'data.csv',
         'analysis.R',
         'analysis.py',
+        'results.json',
+        'verify_repro.py',
+        'requirements.txt',
+        'SHA256SUMS.txt',
         'figure.svg',
         'methods.txt',
         'run_batch.sh',
@@ -244,26 +260,30 @@ export function CodeEjectModal({ close }: { close: () => void }) {
         ...(summary
           ? [
               `# Table: ${summary.tableName} (${summary.tableKind}) | Reviewer #2: ${summary.reviewerScore}/100 (Grade ${summary.reviewerGrade}) | Size: ${formatKb(summary.byteLength)}`,
+              `# Engine v${summary.engineVersion} | Data SHA-256: ${summary.rawDataSha256.slice(0, 16)}... | Lock: ${summary.lockStatus}`,
             ]
           : []),
         '',
         '# Included files:',
         ...files.map((f) => `#   - ${f.padEnd(24)} ${BUNDLE_FILE_ROLES[f] ?? 'Bundle artifact'}`),
         '',
-        '# 1. Reproduce figure in R (ggplot2 + ggprism):',
+        '# 1. Verify SHA-256 checksums & Python numerical parity in one command:',
+        'python3 verify_repro.py',
+        '',
+        '# 2. Reproduce figure in R (ggplot2 + ggprism):',
         'Rscript analysis.R figure_r.pdf',
         '',
-        '# 2. Reproduce figure in Python (numpy + scipy + matplotlib):',
+        '# 3. Reproduce figure in Python (numpy + scipy + matplotlib):',
         'python3 analysis.py figure_py.svg',
         '',
-        '# 3. Run multi-plate batch pipeline via SigCurve CLI:',
+        '# 4. Run multi-plate batch pipeline via SigCurve CLI:',
         'chmod +x run_batch.sh',
         './run_batch.sh plates/*.csv',
       ].join('\n');
     } catch (err) {
       return `# Unable to generate script: ${err instanceof Error ? err.message : String(err)}`;
     }
-  }, [tab, s.workspace, plotId, analysisId, tableId, bundlePreview]);
+  }, [tab, scriptWorkspace, s.workspace, plotId, analysisId, tableId, bundlePreview]);
 
   const highlightedCode = useMemo(() => highlightCode(code, tab), [code, tab]);
 
@@ -277,7 +297,11 @@ export function CodeEjectModal({ close }: { close: () => void }) {
   const ext = tab === 'r' ? 'R' : tab === 'python' ? 'py' : 'sh';
 
   const handleCopyCode = async () => {
-    await copyToClipboard(code);
+    const ok = await copyToClipboard(code);
+    if (!ok) {
+      s.notify('Clipboard copy blocked — please copy the code manually');
+      return;
+    }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
     const label =
@@ -298,7 +322,11 @@ export function CodeEjectModal({ close }: { close: () => void }) {
     }
     try {
       const snippet = exportTidyDataFrameSnippet(activeTable, dfLang);
-      await copyToClipboard(snippet);
+      const ok = await copyToClipboard(snippet);
+      if (!ok) {
+        s.notify('Clipboard copy blocked — please copy the DataFrame manually');
+        return;
+      }
       setCopiedDf(true);
       window.setTimeout(() => setCopiedDf(false), 1800);
       s.notify(

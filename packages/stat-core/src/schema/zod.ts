@@ -21,6 +21,7 @@ import {
   type PostHocResult,
   type PostHocSpec,
   type ProvenanceEntry,
+  type ReproducibilityLock,
   type SigCurveWorkspace,
   type TransformNode,
   type TransformStep,
@@ -1676,6 +1677,29 @@ export const GuardrailDiagnosticSchema = z.object({
     .optional(),
 }) satisfies z.ZodType<GuardrailDiagnostic>;
 
+export const ProvenanceScopeSchema = z.enum([
+  'raw_data',
+  'exclusion',
+  'transform',
+  'analysis',
+  'styling',
+  'layout',
+  'export',
+  'snapshot',
+  'metadata',
+  'unknown',
+]);
+
+export const ProvenanceChannelSchema = z.enum([
+  'ui',
+  'ai-patch',
+  'ai-mcp',
+  'auto-analyze',
+  'cli',
+  'importer',
+  'handoff',
+]);
+
 export const ProvenanceEntrySchema = z.object({
   id: z.string().min(1),
   timestamp: z.string().min(1),
@@ -1683,8 +1707,66 @@ export const ProvenanceEntrySchema = z.object({
   action: z.string().min(1),
   targetId: z.string().optional(),
   summary: z.string(),
+  scope: ProvenanceScopeSchema.optional(),
+  channel: ProvenanceChannelSchema.optional(),
   details: z.record(z.string(), z.unknown()).optional(),
 }) satisfies z.ZodType<ProvenanceEntry>;
+
+const SHA256_HEX_SCHEMA = z.string().regex(/^[0-9a-f]{64}$/);
+const RESERVED_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeDigestRecordSchema() {
+  return z
+    .record(z.string().min(1).max(200), SHA256_HEX_SCHEMA)
+    .refine(
+      (obj) => {
+        const keys = Object.keys(obj);
+        return keys.length <= 500 && keys.every((k) => !RESERVED_RECORD_KEYS.has(k));
+      },
+      { message: 'Invalid or oversized digest map in reproducibilityLock' },
+    );
+}
+
+const NumericSummaryMapSchema = z
+  .record(
+    z.string().min(1).max(200),
+    z
+      .record(z.string().min(1).max(200), z.number().nullable())
+      .refine((inner) => Object.keys(inner).length <= 500, {
+        message: 'Oversized numeric summary entry in reproducibilityLock',
+      }),
+  )
+  .refine(
+    (obj) => {
+      const keys = Object.keys(obj);
+      return keys.length <= 500 && keys.every((k) => !RESERVED_RECORD_KEYS.has(k));
+    },
+    { message: 'Invalid or oversized numericSummaries in reproducibilityLock' },
+  );
+
+export const ReproducibilityLockSchema = z
+  .object({
+    schemaVersion: z.literal('sigcurve-repro-lock-v1'),
+    lockedAt: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((s) => !Number.isNaN(Date.parse(s)), { message: 'lockedAt must be a valid ISO timestamp' }),
+    engineVersion: z.string().min(1).max(64),
+    rawDataSha256: SHA256_HEX_SCHEMA,
+    transformsSha256: SHA256_HEX_SCHEMA.optional(),
+    analysisSpecsSha256: SHA256_HEX_SCHEMA.optional(),
+    analysisSpecDigests: safeDigestRecordSchema().optional(),
+    resultsSha256: SHA256_HEX_SCHEMA,
+    analysisDigests: safeDigestRecordSchema(),
+    numericSummaries: NumericSummaryMapSchema.optional(),
+    erroredAnalysisIds: z.array(z.string().min(1).max(200)).max(500).optional(),
+    disabledAnalysisIds: z.array(z.string().min(1).max(200)).max(500).optional(),
+    provenanceCountAtLock: z.number().int().min(0).max(100000).optional(),
+    provenancePrefixSha256: SHA256_HEX_SCHEMA.optional(),
+    note: z.string().max(500).optional(),
+  })
+  .strict() satisfies z.ZodType<ReproducibilityLock>;
 
 export const WorkspaceNoteSchema = z.object({
   id: z.string().min(1),
@@ -1717,5 +1799,6 @@ export const SigCurveWorkspaceSchema = z.object({
   plots: z.array(PlotSpecSchema),
   layouts: z.array(LayoutSpecSchema),
   provenance: z.array(ProvenanceEntrySchema),
+  reproducibilityLock: ReproducibilityLockSchema.optional(),
   computedSnapshot: ComputedWorkspaceSnapshotSchema.optional(),
 }) satisfies z.ZodType<SigCurveWorkspace>;

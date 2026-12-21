@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   formatSelfTestCertificateMarkdown,
   listAlgorithmRegistry,
+  SIGCURVE_ENGINE_VERSION,
   type MethodSignature,
   type ParityStatus,
   type ScientificSelfTestReport,
@@ -163,7 +164,7 @@ function buildValidationCertificatePayload(
   return {
     schema: 'sigcurve-validation-certificate-v1' as const,
     engineName: report.engineName,
-    engineVersion: report.engineVersion || '0.3.0',
+    engineVersion: report.engineVersion || SIGCURVE_ENGINE_VERSION,
     schemaVersion: report.schemaVersion,
     generatedAt: report.timestamp,
     status: report.passed ? ('PASS' as const) : ('FAIL' as const),
@@ -214,7 +215,7 @@ export function VerifyMathModal({ close }: { close: () => void }) {
     setError(null);
     setCertCache(null);
     try {
-      const res = await computeClient.runSelfTest({ engineVersion: '0.3.0' });
+      const res = await computeClient.runSelfTest({ engineVersion: SIGCURVE_ENGINE_VERSION });
       setReport(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

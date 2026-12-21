@@ -711,7 +711,8 @@ export function pca(
     for (let j = 0; j < nVariables; j++) {
       const v = V.data[j * maxK + c]!;
       const av = Math.abs(v);
-      if (av > maxAbs) {
+      // Tie-break deterministically in favor of lowest variable index across JS engines
+      if (av > maxAbs * (1 + 1e-9)) {
         maxAbs = av;
         sign = v >= 0 ? 1 : -1;
       }

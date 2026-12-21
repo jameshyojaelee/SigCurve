@@ -581,7 +581,8 @@ export function fitRemlRandomIntercept(
     if (Number.isFinite(gLo) && Number.isFinite(gHi) && gLo * gHi <= 0) {
       const polished = brentRoot(evalProfileGrad, rLo, rHi, 1e-14, 80);
       const polEval = evalProfile(polished);
-      if (polEval.valid && polEval.nll <= bestNll + 1e-15) {
+      const polTol = 1e-10 * (1 + Math.abs(bestNll));
+      if (polEval.valid && polEval.nll <= bestNll + polTol) {
         bestTheta = polished;
         bestNll = polEval.nll;
       }

@@ -23,8 +23,15 @@ import {
   exportSceneToSvg,
   JOURNAL_PRESETS,
   SCIENTIFIC_PALETTES,
+  toSchemaEquationId,
 } from '@sigcurve/stat-data';
-import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
+import {
+  buildFigureProvenanceMetadata,
+  downloadSceneExport,
+  downloadWorkspaceExport,
+  slugFilename,
+  triggerFileDownload,
+} from '../store/importers';
 import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import {
   useStudio,
@@ -856,10 +863,23 @@ function PlotInspector({
   const handleExport = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
     const doc = buildCurrentScene();
     if (!doc) return;
+    const exportMeta = {
+      workspace: s.workspace,
+      snapshot: s.snapshot,
+      snapshotFresh: s.snapshotFresh,
+    };
     if (fmt === 'svg') {
-      const svg = exportSceneToSvg(doc);
+      const provenanceMetadata = buildFigureProvenanceMetadata(
+        s.workspace,
+        s.snapshotFresh ? s.snapshot : undefined,
+        plot.name,
+      );
+      const svg = exportSceneToSvg(doc, {
+        includeGeneratorComment: true,
+        provenanceMetadata,
+      });
       const audit = auditPublicationSvg(svg);
-      downloadSceneExport(doc, plot.name, 'svg');
+      triggerFileDownload(slugFilename(plot.name, 'svg'), svg, 'image/svg+xml;charset=utf-8');
       s.notify(
         audit.valid
           ? `Exported layered SVG (${audit.layerIds.length} layers, ${audit.textElementCount} texts)`
@@ -867,7 +887,7 @@ function PlotInspector({
       );
       return;
     }
-    downloadSceneExport(doc, plot.name, fmt);
+    downloadSceneExport(doc, plot.name, fmt, exportMeta);
     s.notify(`Exported ${fmt.toUpperCase()} (${plot.widthMm}×${plot.heightMm} mm)`);
   };
 
@@ -2182,7 +2202,8 @@ function PlotInspector({
                       getEquation(linkedNlAnalysis.spec.equationId)?.id ??
                       linkedNlAnalysis.spec.equationId
                     }
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const schemaEqId = toSchemaEquationId(e.target.value);
                       s.updateAnalysis(
                         linkedNlAnalysis.id,
                         (a) =>
@@ -2191,13 +2212,13 @@ function PlotInspector({
                                 ...a,
                                 spec: {
                                   ...a.spec,
-                                  equationId: e.target.value as typeof a.spec.equationId,
+                                  equationId: schemaEqId,
                                 },
                               }
                             : a,
-                        `Switched curve equation to ${e.target.value}`,
-                      )
-                    }
+                        `Switched curve equation to ${schemaEqId}`,
+                      );
+                    }}
                   >
                     {equations.map((eq) => (
                       <option key={eq.id} value={eq.id}>
@@ -2735,7 +2756,11 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
     const doc = buildResolvedLayoutScene(layout, s.workspace, s.snapshot, s.resolvedTables, {
       mode: 'export',
     });
-    downloadSceneExport(doc, layout.name, fmt);
+    downloadSceneExport(doc, layout.name, fmt, {
+      workspace: s.workspace,
+      snapshot: s.snapshot,
+      snapshotFresh: s.snapshotFresh,
+    });
     s.notify(`Exported Multi-Panel ${fmt.toUpperCase()}`);
   };
 

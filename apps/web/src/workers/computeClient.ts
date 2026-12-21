@@ -22,6 +22,7 @@ export interface EvaluateJobResult {
   resolvedTables: Record<string, DataTable>;
   evaluatedTransformIds: readonly string[];
   evaluatedAnalysisIds: readonly string[];
+  errors?: Record<string, string>;
   elapsedMs: number;
 }
 
@@ -82,6 +83,7 @@ export class SigCurveComputeClient {
           resolvedTables: msg.resolvedTables,
           evaluatedTransformIds: msg.evaluatedTransformIds,
           evaluatedAnalysisIds: msg.evaluatedAnalysisIds,
+          errors: msg.errors,
           elapsedMs: msg.elapsedMs,
         } satisfies EvaluateJobResult);
       } else if (msg.type === 'selftest_done') {
@@ -162,6 +164,7 @@ export class SigCurveComputeClient {
         resolvedTables: res.resolvedTables,
         evaluatedTransformIds: res.evaluatedTransformIds,
         evaluatedAnalysisIds: res.evaluatedAnalysisIds,
+        errors: res.errors,
         elapsedMs,
       };
     }

@@ -12,7 +12,10 @@
  */
 
 import {
+  computeRawDataSha256,
   getMethodSignatureForAnalysis,
+  SIGCURVE_ENGINE_VERSION,
+  type AnalysisResult,
   type MethodSignature,
 } from '@sigcurve/stat-core';
 import {
@@ -24,7 +27,245 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
-import { resolveScriptSource, scriptColumnLabels, scriptColumnPair } from './script-source.js';
+import {
+  disambiguateScriptLabels,
+  resolveScriptSource,
+  scriptColumnLabels,
+  scriptColumnPair,
+  toSchemaEquationId,
+} from './script-source.js';
+
+export interface PythonParitySupport {
+  supported: boolean;
+  reason?: string;
+  normalizedEquationId?: string;
+  minPointsPerSeries?: number;
+}
+
+const PYTHON_SUPPORTED_EQUATIONS_MIN_PTS: Readonly<Record<string, number>> = {
+  linear: 2,
+  deming: 3,
+  passing_bablok: 3,
+  quadratic: 3,
+  cubic: 4,
+  michaelis_menten: 3,
+  one_site_specific: 3,
+  one_phase_decay: 4,
+  one_phase_association: 4,
+  exponential_growth: 3,
+  gaussian_peak: 4,
+  log_inhibitor_4pl: 4,
+  log_agonist_4pl: 4,
+  log_inhibitor_3pl: 3,
+  log_agonist_3pl: 3,
+  log_inhibitor_4pl_norm: 3,
+  log_agonist_4pl_norm: 3,
+  log_inhibitor_3pl_norm: 2,
+  log_agonist_3pl_norm: 2,
+  agonist_4pl: 4,
+  inhibitor_4pl: 4,
+  asymmetric_5pl: 5,
+};
+
+/**
+ * Single source of truth indicating whether `ejectToPythonScript` emits a verifiable
+ * `SIGCURVE_PARITY_JSON` summary matching `@sigcurve/stat-core` for `(table, analysis, result)`.
+ */
+export function getPythonParitySupport(
+  table: DataTable,
+  analysis: AnalysisNode | undefined,
+  result: AnalysisResult | undefined,
+): PythonParitySupport {
+  if (!analysis || !result) {
+    return { supported: false, reason: 'No enabled analysis linked to the selected table' };
+  }
+  const spec = analysis.spec;
+  switch (table.kind) {
+    case 'xy': {
+      if (spec.kind !== 'nonlinear_regression' || result.kind !== 'nonlinear_regression') {
+        return {
+          supported: false,
+          reason: `XY table analysis kind "${spec.kind}" is plotted without standalone curve-fit parity`,
+        };
+      }
+      if (result.isGlobalFit) {
+        return {
+          supported: false,
+          reason: 'Global shared-parameter nonlinear fits are not yet verified in standalone Python parity',
+        };
+      }
+      const normEq = toSchemaEquationId(spec.equationId);
+      const minPts = PYTHON_SUPPORTED_EQUATIONS_MIN_PTS[normEq];
+      if (!minPts) {
+        return {
+          supported: false,
+          reason: `Equation "${spec.equationId}" is plotted only in standalone Python export`,
+        };
+      }
+      const verifiableFits = result.fits.filter((f) => f.converged && f.nPoints >= minPts);
+      if (verifiableFits.length === 0) {
+        return {
+          supported: false,
+          reason: `No converged series has at least ${minPts} points for "${normEq}"`,
+        };
+      }
+      return { supported: true, normalizedEquationId: normEq, minPointsPerSeries: minPts };
+    }
+
+    case 'contingency': {
+      if (spec.kind !== 'contingency' || result.kind !== 'contingency') {
+        return {
+          supported: false,
+          reason: `Contingency table analysis "${spec.kind}" has no Python parity target`,
+        };
+      }
+      if (result.method === 'fisher_exact' && !result.exact) {
+        return {
+          supported: false,
+          reason: 'Monte Carlo RxC Fisher exact test differs from Python chi-square fallback',
+        };
+      }
+      if (result.method === 'chi_square_trend' && result.rows !== 2 && result.cols !== 2) {
+        return {
+          supported: false,
+          reason: 'Cochran-Armitage trend test requires a 2xK or Rx2 table',
+        };
+      }
+      return { supported: true };
+    }
+
+    case 'survival': {
+      if (spec.kind !== 'survival' || result.kind !== 'survival') {
+        return { supported: false, reason: `Survival table analysis "${spec.kind}" has no parity target` };
+      }
+      if (!result.comparison || result.curves.length < 2) {
+        return {
+          supported: false,
+          reason: 'Single-arm survival curve has no multi-arm log-rank comparison statistic to verify',
+        };
+      }
+      return { supported: true };
+    }
+
+    case 'nested': {
+      if (spec.kind !== 'nested_model' || result.kind !== 'nested_model') {
+        return { supported: false, reason: `Nested table analysis "${spec.kind}" has no parity target` };
+      }
+      const validGroups = result.groupSummaries.filter((g) => g.bioMeans.length > 0);
+      const totalBio = validGroups.reduce((acc, g) => acc + g.bioMeans.length, 0);
+      if (validGroups.length < 2 || totalBio <= validGroups.length) {
+        return {
+          supported: false,
+          reason: 'Insufficient biological replicates for nested bio-mean ANOVA parity check',
+        };
+      }
+      return { supported: true };
+    }
+
+    case 'grouped': {
+      const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
+      if (isSummary) {
+        return {
+          supported: false,
+          reason: `Pre-summarized grouped table (${table.subcolumnFormat}) is plotted without Python parity`,
+        };
+      }
+      if (spec.kind === 'reml_mixed' && result.kind === 'reml_mixed') {
+        if (result.design === 'two_way_rm_both') {
+          return {
+            supported: false,
+            reason: 'Two-way crossed RM REML (subject + subject×row + subject×col) is not modeled by statsmodels single-intercept MixedLM',
+          };
+        }
+        return { supported: true };
+      }
+      if (spec.kind === 'two_way_anova' && result.kind === 'two_way_anova') {
+        if (result.cellSummaries.some((c) => c.summary.n === 0)) {
+          return {
+            supported: false,
+            reason: 'Two-way ANOVA with empty design cells is excluded from standalone Python parity',
+          };
+        }
+        const totalN = result.cellSummaries.reduce((acc, c) => acc + c.summary.n, 0);
+        if (totalN <= result.cellSummaries.length) {
+          return {
+            supported: false,
+            reason: 'Two-way ANOVA with 1 replicate per cell has zero residual df in standalone OLS',
+          };
+        }
+        return { supported: true };
+      }
+      return {
+        supported: false,
+        reason: `Grouped table analysis "${spec.kind}" has no standalone Python parity target`,
+      };
+    }
+
+    case 'multiple_variables': {
+      if (
+        (spec.kind === 'correlation' && result.kind === 'correlation') ||
+        (spec.kind === 'pca' && result.kind === 'pca') ||
+        (spec.kind === 'outliers' && result.kind === 'outliers')
+      ) {
+        return { supported: true };
+      }
+      return {
+        supported: false,
+        reason: `Multiple-variables analysis "${spec.kind}" has no standalone Python parity target`,
+      };
+    }
+
+    case 'column': {
+      if (spec.kind === 'two_sample_test' && result.kind === 'two_sample_test') {
+        if (!Number.isFinite(result.pValue)) {
+          return { supported: false, reason: 'Two-sample test produced non-finite p-value' };
+        }
+        return { supported: true };
+      }
+      if (spec.kind === 'one_sample_test' && result.kind === 'one_sample_test') {
+        const hasFinite = result.results.some((r) => Number.isFinite(r.pValue));
+        return hasFinite
+          ? { supported: true }
+          : { supported: false, reason: 'One-sample test had no groups with finite p-values' };
+      }
+      if (spec.kind === 'one_way_anova' && result.kind === 'one_way_anova') {
+        if (result.method === 'friedman' || result.method === 'brown_forsythe') {
+          return {
+            supported: false,
+            reason: `One-way ANOVA method "${result.method}" is not supported by standalone Python parity`,
+          };
+        }
+        if (!Number.isFinite(result.omnibus.pValue)) {
+          return { supported: false, reason: 'One-way ANOVA produced non-finite omnibus p-value' };
+        }
+        return { supported: true };
+      }
+      if (spec.kind === 'reml_mixed' && result.kind === 'reml_mixed') {
+        return { supported: true };
+      }
+      if (spec.kind === 'roc' && result.kind === 'roc') {
+        return result.curves.length > 0
+          ? { supported: true }
+          : { supported: false, reason: 'ROC analysis produced no curves' };
+      }
+      if (spec.kind === 'outliers' && result.kind === 'outliers') {
+        return result.perGroup.length > 0
+          ? { supported: true }
+          : { supported: false, reason: 'Outliers analysis produced no groups' };
+      }
+      return {
+        supported: false,
+        reason: `Column table analysis "${spec.kind}" has no standalone Python parity target`,
+      };
+    }
+
+    default:
+      return {
+        supported: false,
+        reason: `Table kind "${table.kind}" is plotted without standalone Python parity`,
+      };
+  }
+}
 
 export interface EjectPythonOptions {
   tableId?: string;
@@ -140,13 +381,16 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
   const lines: string[] = [];
   switch (table.kind) {
     case 'xy': {
+      const seriesLabels = disambiguateScriptLabels(table.series.map((s) => s.name));
       const isSummary = Boolean(table.subcolumnFormat && table.subcolumnFormat !== 'replicates');
       if (isSummary) {
         const isAsymCi =
           table.subcolumnFormat === 'mean_ci_n' &&
           table.series.some((s) => s.subcolumns.length >= 4);
         const records: string[] = [];
-        for (const s of table.series) {
+        for (let si = 0; si < table.series.length; si++) {
+          const s = table.series[si]!;
+          const sLabel = seriesLabels[si]!;
           for (let r = 0; r < table.xValues.length; r++) {
             const x = table.xValues[r];
             const mean = s.subcolumns[0]?.[r];
@@ -156,11 +400,11 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
               isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
             if (isAsymCi) {
               records.push(
-                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "ci_lower": ${pyNum(s.subcolumns[1]?.[r])}, "ci_upper": ${pyNum(s.subcolumns[2]?.[r])}, "n": ${pyNum(s.subcolumns[3]?.[r])}, "series": ${pyStr(s.name)}, "excluded": ${ex ? 'True' : 'False'}},`,
+                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "ci_lower": ${pyNum(s.subcolumns[1]?.[r])}, "ci_upper": ${pyNum(s.subcolumns[2]?.[r])}, "n": ${pyNum(s.subcolumns[3]?.[r])}, "series": ${pyStr(sLabel)}, "excluded": ${ex ? 'True' : 'False'}},`,
               );
             } else {
               records.push(
-                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "err": ${pyNum(s.subcolumns[1]?.[r])}, "n": ${pyNum(s.subcolumns[2]?.[r])}, "series": ${pyStr(s.name)}, "excluded": ${ex ? 'True' : 'False'}},`,
+                `    {"x": ${pyNum(x)}, "y": ${pyNum(mean)}, "err": ${pyNum(s.subcolumns[1]?.[r])}, "n": ${pyNum(s.subcolumns[2]?.[r])}, "series": ${pyStr(sLabel)}, "excluded": ${ex ? 'True' : 'False'}},`,
               );
             }
           }
@@ -175,13 +419,15 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
           `], columns=${cols})`,
           ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
           'df = df_raw[~df_raw["excluded"]].copy()',
-          `series_order = [${uniqueStrings(table.series.map((s) => s.name)).map(pyStr).join(', ')}]`,
+          `series_order = [${uniqueStrings(seriesLabels).map(pyStr).join(', ')}]`,
         );
         break;
       }
 
       const records: string[] = [];
-      for (const s of table.series) {
+      for (let si = 0; si < table.series.length; si++) {
+        const s = table.series[si]!;
+        const sLabel = seriesLabels[si]!;
         for (let sc = 0; sc < s.subcolumns.length; sc++) {
           const vals = s.subcolumns[sc];
           for (let r = 0; r < table.xValues.length; r++) {
@@ -192,7 +438,7 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
               isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
               isCellExcluded(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
             records.push(
-              `    {"x": ${pyNum(x)}, "y": ${pyNum(y)}, "series": ${pyStr(s.name)}, "replicate": ${sc + 1}, "excluded": ${ex ? 'True' : 'False'}},`,
+              `    {"x": ${pyNum(x)}, "y": ${pyNum(y)}, "series": ${pyStr(sLabel)}, "replicate": ${sc + 1}, "excluded": ${ex ? 'True' : 'False'}},`,
             );
           }
         }
@@ -203,7 +449,7 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
         '], columns=["x", "y", "series", "replicate", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
-        `series_order = [${uniqueStrings(table.series.map((s) => s.name)).map(pyStr).join(', ')}]`,
+        `series_order = [${uniqueStrings(seriesLabels).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -330,8 +576,11 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
     }
 
     case 'survival': {
+      const armLabels = disambiguateScriptLabels(table.arms.map((a) => a.name));
       const records: string[] = [];
-      for (const arm of table.arms) {
+      for (let ai = 0; ai < table.arms.length; ai++) {
+        const arm = table.arms[ai]!;
+        const armLabel = armLabels[ai]!;
         const len = Math.min(arm.times.length, arm.status.length);
         for (let r = 0; r < len; r++) {
           if (arm.times[r] === null || arm.status[r] === null) continue;
@@ -342,7 +591,7 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
             continue;
           }
           records.push(
-            `    {"arm": ${pyStr(arm.name)}, "time": ${pyNum(arm.times[r])}, "status": ${pyNum(arm.status[r])}},`,
+            `    {"arm": ${pyStr(armLabel)}, "time": ${pyNum(arm.times[r])}, "status": ${pyNum(arm.status[r])}},`,
           );
         }
       }
@@ -350,7 +599,7 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
         'df = pd.DataFrame([',
         ...records,
         '], columns=["arm", "time", "status"])',
-        `arm_order = [${uniqueStrings(table.arms.map((a) => a.name)).map(pyStr).join(', ')}]`,
+        `arm_order = [${uniqueStrings(armLabels).map(pyStr).join(', ')}]`,
       );
       break;
     }
@@ -483,12 +732,17 @@ function emitProfileLikelihoodHelperPython(): string[] {
     '                t_q = np.where(n_vec > 1.0, stats.t.ppf(0.975, np.maximum(1.0, n_vec - 1.0)), 1.959963984540054)',
     '                sd_vec = (hw / t_q) * np.sqrt(n_vec)',
     '        else:',
+    '            sd_vec = np.full(n_obs, np.nan, dtype=float)',
+    '            pos_sds = []',
     '            for xv in np.unique(x):',
     '                idx = np.where(x == xv)[0]',
     '                if len(idx) >= 2:',
     '                    sx = float(np.std(y[idx], ddof=1))',
     '                    if np.isfinite(sx) and sx > 0.0:',
     '                        sd_vec[idx] = sx',
+    '                        pos_sds.append(sx)',
+    '            fallback_sd = float(np.median(pos_sds)) if len(pos_sds) > 0 else 1.0',
+    '            sd_vec = np.where(np.isfinite(sd_vec) & (sd_vec > 0.0), sd_vec, fallback_sd)',
     '        safe_sd = np.maximum(np.where(np.isfinite(sd_vec) & (sd_vec > 0.0), sd_vec, 1.0), 1e-30)',
     '        return n_vec / (safe_sd ** 2)',
     '    return np.ones_like(y)',
@@ -1435,11 +1689,11 @@ function buildAnalysisAndPlotPython(
         '    ax.legend(frameon=False)',
       );
     } else {
-    const eqId = spec.equationId;
+    const eqId = toSchemaEquationId(spec.equationId);
     const alpha = spec.alpha ?? 0.05;
     const ciPct = formatCiPctPy(alpha);
     const weighting = spec.weighting ?? 'none';
-    const robustLoss = spec.robustLoss ?? 'none';
+    const robustLoss = spec.robustLoss ?? (spec.routQPercent !== undefined ? 'lorentzian' : 'none');
     const constraints = spec.constraints;
     const hasFixedOrBounded = Boolean(
       constraints &&
@@ -2138,6 +2392,12 @@ function buildAnalysisAndPlotPython(
             'if ct.shape == (2, 2):',
             '    a, b, c, d = float(mat[0, 0]), float(mat[0, 1]), float(mat[1, 0]), float(mat[1, 1])',
             '    odds_ratio, p_fisher = stats.fisher_exact(mat)',
+            ...(spec?.kind === 'contingency' && spec.ciMethod === 'woolf'
+              ? [
+                  '    if a == 0 or b == 0 or c == 0 or d == 0:',
+                  '        odds_ratio = ((a + 0.5) * (d + 0.5)) / ((b + 0.5) * (c + 0.5))',
+                ]
+              : []),
             `    bp_lo, bp_hi = _baptista_pike_or_ci(a, b, c, d, alpha=${alpha})`,
             `    woolf_lo, woolf_hi = _woolf_or_ci(a, b, c, d, alpha=${alpha})`,
             '    print(f"Fisher exact test: OR = {odds_ratio:.4f}, p = {p_fisher:.6g}")',
@@ -2507,7 +2767,7 @@ function buildAnalysisAndPlotPython(
                   ]),
             ]),
       );
-    } else if (!isSummary) {
+    } else if (!isSummary && (!spec || spec.kind === 'two_way_anova')) {
       lines.push(
         '',
         '# Exact Type III Sums of Squares 2-Way ANOVA using sum-to-zero contrasts (matches SigCurve, Prism & R car::Anova(type=3))',
@@ -2516,23 +2776,24 @@ function buildAnalysisAndPlotPython(
         '    import statsmodels.api as sm',
         '    import statsmodels.formula.api as smf',
         '    ols_fit = smf.ols("value ~ C(row_factor, Sum) * C(col_factor, Sum)", data=df).fit()',
-        '    aov3 = sm.stats.anova_lm(ols_fit, typ=3)',
-        '    print("2-Way ANOVA (Type III SS, sum-to-zero contrasts):")',
-        '    print(aov3)',
-        '    def _row_dict(key):',
-        '        r = aov3.loc[key]',
-        '        return {"ss": float(r["sum_sq"]), "df": float(r["df"]), "f": float(r["F"]) if np.isfinite(r["F"]) else None, "pValue": float(r["PR(>F)"]) if np.isfinite(r["PR(>F)"]) else None}',
-        '    parity_summary = {',
-        '        "analysisKind": "two_way_anova",',
-        '        "method": "ordinary_type3",',
-        '        "ssType": "III",',
-        '        "effects": {',
-        '            "row_factor": _row_dict("C(row_factor, Sum)"),',
-        '            "column_factor": _row_dict("C(col_factor, Sum)"),',
-        '            "interaction": _row_dict("C(row_factor, Sum):C(col_factor, Sum)"),',
-        '            "residual": {"ss": float(aov3.loc["Residual", "sum_sq"]), "df": float(aov3.loc["Residual", "df"])},',
-        '        },',
-        '    }',
+        '    if ols_fit.df_resid > 0:',
+        '        aov3 = sm.stats.anova_lm(ols_fit, typ=3)',
+        '        print("2-Way ANOVA (Type III SS, sum-to-zero contrasts):")',
+        '        print(aov3)',
+        '        def _row_dict(key):',
+        '            r = aov3.loc[key]',
+        '            return {"ss": float(r["sum_sq"]), "df": float(r["df"]), "f": float(r["F"]) if np.isfinite(r["F"]) else None, "pValue": float(r["PR(>F)"]) if np.isfinite(r["PR(>F)"]) else None}',
+        '        parity_summary = {',
+        '            "analysisKind": "two_way_anova",',
+        '            "method": "ordinary_type3",',
+        '            "ssType": "III",',
+        '            "effects": {',
+        '                "row_factor": _row_dict("C(row_factor, Sum)"),',
+        '                "column_factor": _row_dict("C(col_factor, Sum)"),',
+        '                "interaction": _row_dict("C(row_factor, Sum):C(col_factor, Sum)"),',
+        '                "residual": {"ss": float(aov3.loc["Residual", "sum_sq"]), "df": float(aov3.loc["Residual", "df"])},',
+        '            },',
+        '        }',
       );
     }
 
@@ -2876,13 +3137,20 @@ function buildAnalysisAndPlotPython(
   } else {
     // Column table: ROC, two-sample tests, one-sample tests, or 1-way ANOVA + Post-hoc
     const colTable = table as ColumnTable;
+    const colLabels = scriptColumnLabels(colTable, analysis);
     const findColName = (id: string | undefined, fallbackIdx: number): string => {
       if (id) {
-        const hit = colTable.columns.find((c) => c.id === id);
-        if (hit) return hit.name;
+        const idx = colTable.columns.findIndex((c) => c.id === id);
+        if (idx >= 0) return colLabels[idx] ?? colTable.columns[idx]!.name;
       }
-      return colTable.columns[fallbackIdx]?.name ?? '';
+      return colLabels[fallbackIdx] ?? colTable.columns[fallbackIdx]?.name ?? '';
     };
+    const selectColLabels = (columnIds?: readonly string[]): string[] =>
+      columnIds && columnIds.length > 0
+        ? colTable.columns
+            .map((c, idx) => (columnIds.includes(c.id) ? colLabels[idx]! : null))
+            .filter((v): v is string => v !== null)
+        : uniqueStrings(colLabels);
 
     if (spec?.kind === 'roc') {
       const seMethod = spec.seMethod ?? 'delong';
@@ -2941,10 +3209,7 @@ function buildAnalysisAndPlotPython(
       const outMethod = spec.method ?? 'rout';
       const qPercent = spec.qPercent ?? 1.0;
       const alpha = spec.alpha ?? 0.05;
-      const targetGroups =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : uniqueStrings(colTable.columns.map((c) => c.name));
+      const targetGroups = selectColLabels(spec.columnIds);
       lines.push(
         ...emitOutliersHelpersPython(),
         '',
@@ -3011,10 +3276,7 @@ function buildAnalysisAndPlotPython(
         const alt = mapTailToPython(tail);
         const cc = spec.continuityCorrection !== false;
         const zh = spec.zeroHandling ?? 'wilcoxon';
-        const targetGroups =
-          spec.columnIds && spec.columnIds.length > 0
-            ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-            : uniqueStrings(colTable.columns.map((c) => c.name));
+        const targetGroups = selectColLabels(spec.columnIds);
 
         lines.push(
           `os_groups = [${targetGroups.map(pyStr).join(', ')}]`,
@@ -3245,10 +3507,7 @@ function buildAnalysisAndPlotPython(
         const postHocFamily = spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
         const alpha = spec.alpha ?? 0.05;
         const fdrQ = spec.postHoc?.fdrQ ?? alpha;
-        const selectedAnovaCols =
-          spec.columnIds && spec.columnIds.length > 0
-            ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-            : uniqueStrings(colTable.columns.map((c) => c.name));
+        const selectedAnovaCols = selectColLabels(spec.columnIds);
         if (spec.method === 'kruskal_wallis') {
           const ctrlName = spec.postHoc?.controlGroupId
             ? findColName(spec.postHoc.controlGroupId, 0)
@@ -3514,13 +3773,14 @@ function buildAnalysisAndPlotPython(
                 ]
               : effPostHoc === 'tukey'
                 ? [
-                    '    tk = stats.tukey_hsd(*v_arrs)',
-                    '    for i in range(k_grp):',
-                    '        for j in range(i + 1, k_grp):',
-                    '            diff = float(np.mean(v_arrs[i]) - np.mean(v_arrs[j]))',
-                    '            adj_p = float(tk.pvalue[i, j])',
-                    '            posthoc_out.append({"groupA": v_names[i], "groupB": v_names[j], "meanDiff": diff, "adjustedPValue": adj_p})',
-                    '            print(f"  Tukey HSD {v_names[i]} vs {v_names[j]}: diff = {diff:.4f}, adj.p = {adj_p:.6g}")',
+                    '    if all(len(v) >= 2 for v in v_arrs):',
+                    '        tk = stats.tukey_hsd(*v_arrs)',
+                    '        for i in range(k_grp):',
+                    '            for j in range(i + 1, k_grp):',
+                    '                diff = float(np.mean(v_arrs[i]) - np.mean(v_arrs[j]))',
+                    '                adj_p = float(tk.pvalue[i, j])',
+                    '                posthoc_out.append({"groupA": v_names[i], "groupB": v_names[j], "meanDiff": diff, "adjustedPValue": adj_p})',
+                    '                print(f"  Tukey HSD {v_names[i]} vs {v_names[j]}: diff = {diff:.4f}, adj.p = {adj_p:.6g}")',
                     `    parity_summary = {"analysisKind": "one_way_anova", "method": "ordinary", "f": float(f_stat), "df1": int(df1), "df2": int(df2), "pValue": float(p_val), "postHocMethod": "tukey", "alpha": ${alpha}, "postHoc": posthoc_out}`,
                   ]
                 : effPostHoc === 'games_howell'
@@ -3680,10 +3940,12 @@ export function ejectToPythonScript(
     table.kind === 'contingency' ||
     (analysis?.spec.kind === 'one_way_anova' && analysis.spec.postHoc?.method === 'dunnett');
 
+  const dataDigestShort = computeRawDataSha256(workspace).slice(0, 12);
   const header: string[] = [
     '#!/usr/bin/env python3',
     '# =============================================================================',
     `# SigCurve Reproducible Python Script — ${pyComment(workspace.name)}`,
+    `# Engine: SigCurve v${SIGCURVE_ENGINE_VERSION} | Canonical Table Digest: ${dataDigestShort}`,
     `# Table: ${pyComment(table.name)} (${table.kind})`,
     ...(input ? [`# Transformed from: ${pyComment(input.name)}`] : []),
     ...(analysis ? [`# Analysis: ${pyComment(analysis.name)} (${analysis.spec.kind})`] : []),

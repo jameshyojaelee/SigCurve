@@ -10,6 +10,7 @@ import {
   autoAnalyzeTable,
   buildLayoutScene,
   buildPlotScene,
+  classifyProvenanceEntry,
   ColumnRepresentationSchema,
   compareModels,
   compileCustomEquation,
@@ -39,6 +40,7 @@ import {
   proposeFigureCritique,
   RobustLossModeSchema,
   runScientificSelfTest,
+  SIGCURVE_ENGINE_VERSION,
   tQuantile,
   TransformStepSchema,
   WeightingModeSchema,
@@ -79,6 +81,7 @@ import {
 import {
   applyAiPatchToWorkspace,
   autoDetectTidyMapping,
+  buildFigureProvenanceMetadata,
   buildNotionDatabaseRowPayload,
   createDoseResponseWorkspace,
   dataTableToXlsxSheet,
@@ -138,7 +141,7 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SERVER_NAME = 'sigcurve-mcp';
-export const SERVER_VERSION = '0.3.0';
+export const SERVER_VERSION = SIGCURVE_ENGINE_VERSION;
 
 const ALLOWED_EXPORT_FILE_EXTENSIONS = [
   '.sigcurve.json',
@@ -1082,7 +1085,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'export_repro_bundle',
     description:
-      'Export a self-contained reproducible .zip archive (data.csv, analysis.R, analysis.py, figure.svg, methods.txt, run_batch.sh, README_REPRODUCE.md, workspace.sigcurve.json) safely inside workspace root or as base64.',
+      'Export a self-contained, self-verifying reproducible .zip archive (data.csv, analysis.R, analysis.py, results.json, verify_repro.py, requirements.txt, SHA256SUMS.txt, figure.svg, methods.txt, run_batch.sh, README_REPRODUCE.md, workspace.sigcurve.json) safely inside workspace root or as base64.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1634,14 +1637,31 @@ export class SigCurveMcpEngine {
     });
   }
 
-  private appendProvenance(action: string, summary: string, targetId?: string): void {
-    this.workspace.provenance.push({
+  private appendProvenance(
+    action: string,
+    summary: string,
+    targetId?: string,
+    extraDetails?: Record<string, unknown>,
+  ): void {
+    const mergedDetails: Record<string, unknown> = {
+      ...(extraDetails ?? {}),
+      ...(this.connectedClient
+        ? { clientDisplayName: this.connectedClient.displayName }
+        : {}),
+    };
+    const draft = {
       id: `prov-${crypto.randomBytes(4).toString('hex')}`,
       timestamp: new Date().toISOString(),
-      actor: 'agent',
+      actor: 'agent' as const,
       action,
+      channel: 'ai-mcp' as const,
       ...(targetId ? { targetId } : {}),
       summary,
+      ...(Object.keys(mergedDetails).length > 0 ? { details: mergedDetails } : {}),
+    };
+    this.workspace.provenance.push({
+      ...draft,
+      scope: classifyProvenanceEntry(draft),
     });
   }
 
@@ -2045,6 +2065,14 @@ export class SigCurveMcpEngine {
         else this.workspace.tables.push(table);
         const summary = `Created ${table.kind} table "${table.name}"`;
         this.appendProvenance('create_table', summary, table.id);
+        const prefilledExclCount = countActiveExclusions(table);
+        if (prefilledExclCount > 0) {
+          this.appendProvenance(
+            'toggle_exclusion',
+            `Created table "${table.name}" with ${prefilledExclCount} prefilled active exclusion(s)`,
+            table.id,
+          );
+        }
         this.recompute();
         this.emitBridge('table:update', {
           agentAction: 'create_table',
@@ -2067,8 +2095,9 @@ export class SigCurveMcpEngine {
               value: number | string | null;
             }>)
           : [];
-        const table = this.workspace.tables.find((t) => t.id === tableId);
-        if (!table) throw new Error(`Table "${tableId}" not found`);
+        const tableIdx = this.workspace.tables.findIndex((t) => t.id === tableId);
+        if (tableIdx < 0) throw new Error(`Table "${tableId}" not found`);
+        const liveTable = this.workspace.tables[tableIdx]!;
         for (const u of updates) {
           const subIdx = u.subcolumnIndex ?? 0;
           if (!Number.isInteger(subIdx) || subIdx < 0 || subIdx > MAX_UPDATE_SUBCOLUMN_INDEX) {
@@ -2082,11 +2111,15 @@ export class SigCurveMcpEngine {
             );
           }
         }
+        // Apply all cell edits atomically on a clone so partial failures never leave unlogged mutations
+        const stagedTable = structuredClone(liveTable);
         let updatedCount = 0;
         for (const u of updates) {
-          applyCellUpdate(table, u.columnId, u.subcolumnIndex ?? 0, u.rowIndex, u.value);
+          applyCellUpdate(stagedTable, u.columnId, u.subcolumnIndex ?? 0, u.rowIndex, u.value);
           updatedCount++;
         }
+        this.workspace.tables[tableIdx] = stagedTable;
+        const table = stagedTable;
         const summary = `Updated ${updatedCount} cell(s) in "${table.name}"`;
         this.appendProvenance('update_cells', summary, table.id);
         this.recompute();
@@ -2126,6 +2159,7 @@ export class SigCurveMcpEngine {
           throw new Error('import_file requires either filePath or fixtureId');
         }
 
+        const prevProvenance = [...this.workspace.provenance];
         if (merge) {
           const deduped = deduplicateImportedWorkspaceIds(this.workspace, importedWs, instrumentInfo);
           importedWs = deduped.workspace;
@@ -2135,8 +2169,24 @@ export class SigCurveMcpEngine {
           this.workspace.analyses.push(...importedWs.analyses);
           this.workspace.plots.push(...importedWs.plots);
           this.workspace.layouts.push(...importedWs.layouts);
+          const seenIds = new Set(this.workspace.provenance.map((p) => p.id));
+          for (const p of importedWs.provenance) {
+            if (!seenIds.has(p.id)) {
+              this.workspace.provenance.push(p);
+              seenIds.add(p.id);
+            }
+          }
         } else {
-          this.workspace = importedWs;
+          // Carry forward prior provenance history so replacing a workspace never erases prior AI audit entries
+          const seenIds = new Set(prevProvenance.map((p) => p.id));
+          const mergedProv = [...prevProvenance];
+          for (const p of importedWs.provenance) {
+            if (!seenIds.has(p.id)) {
+              mergedProv.push(p);
+              seenIds.add(p.id);
+            }
+          }
+          this.workspace = { ...importedWs, provenance: mergedProv };
         }
         const summary = instrumentInfo
           ? `Imported ${instrumentInfo.displayName} (${instrumentInfo.recipeLabel}, ${importedWs.tables.length} table(s), ${importedWs.plots.length} plot(s))`
@@ -2234,7 +2284,8 @@ export class SigCurveMcpEngine {
           id: existing?.id ?? `excl-${crypto.randomBytes(3).toString('hex')}`,
           cellRef: ref,
           active: desiredActive,
-          source: (args.source as CellExclusion['source'] | undefined) ?? existing?.source ?? 'manual',
+          // Agent-toggled exclusions are always recorded as 'manual' (only statistical detect_outliers sets 'rout'/'grubbs')
+          source: 'manual',
           reason:
             (args.reason as string | undefined) ??
             existing?.reason ??
@@ -2390,6 +2441,9 @@ export class SigCurveMcpEngine {
         let excludedCount = 0;
         if (Boolean(args.autoExclude) && result.kind === 'outliers') {
           const rawTable = this.resolveMutableRawTableForExclusion(table.id);
+          const rawIdx = this.workspace.tables.findIndex((t) => t.id === rawTable.id);
+          // Stage exclusions on a clone so partial failure never leaves unlogged exclusion mutations
+          const stagedTable = structuredClone(rawTable);
           for (const grp of result.perGroup) {
             for (const det of grp.detected) {
               if (!det.flagged) continue;
@@ -2398,12 +2452,12 @@ export class SigCurveMcpEngine {
                 subcolumnIndex: det.subcolumnIndex,
                 rowIndex: det.rowIndex,
               };
-              if (!isCellRefInBounds(rawTable, cellRef)) {
+              if (!isCellRefInBounds(stagedTable, cellRef)) {
                 throw new Error(
-                  `Outlier coordinate (${cellRef.columnId}, sub ${cellRef.subcolumnIndex}, row ${cellRef.rowIndex}) is out of bounds for table "${rawTable.id}"`,
+                  `Outlier coordinate (${cellRef.columnId}, sub ${cellRef.subcolumnIndex}, row ${cellRef.rowIndex}) is out of bounds for table "${stagedTable.id}"`,
                 );
               }
-              const existingExcl = rawTable.exclusions.find(
+              const existingExcl = stagedTable.exclusions.find(
                 (e) =>
                   e.cellRef.columnId === cellRef.columnId &&
                   e.cellRef.subcolumnIndex === cellRef.subcolumnIndex &&
@@ -2420,7 +2474,7 @@ export class SigCurveMcpEngine {
                   excludedCount++;
                 }
               } else {
-                rawTable.exclusions.push({
+                stagedTable.exclusions.push({
                   id: `excl-out-${crypto.randomBytes(3).toString('hex')}`,
                   cellRef,
                   active: true,
@@ -2433,18 +2487,19 @@ export class SigCurveMcpEngine {
               }
             }
           }
-          if (excludedCount > 0) {
-            const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${rawTable.name}"`;
-            this.appendProvenance('detect_outliers', summary, rawTable.id);
+          if (excludedCount > 0 && rawIdx >= 0) {
+            this.workspace.tables[rawIdx] = stagedTable;
+            const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${stagedTable.name}"`;
+            this.appendProvenance('detect_outliers', summary, stagedTable.id);
             this.recompute();
             this.emitBridge('exclusion:toggle', {
               agentAction: 'detect_outliers',
               summary,
-              tableId: rawTable.id,
+              tableId: stagedTable.id,
               excludedCount,
               workspace: this.workspace,
             });
-            this.emitAgentActivity('detect_outliers', summary, { tableId: rawTable.id });
+            this.emitAgentActivity('detect_outliers', summary, { tableId: stagedTable.id });
           }
         }
         return { methodSignature, result: enrichedResult, autoExcludedCount: excludedCount };
@@ -3171,14 +3226,20 @@ export class SigCurveMcpEngine {
           plotId: args.plotId as string | undefined,
           layoutId: args.layoutId as string | undefined,
         });
+        const provenanceMetadata =
+          format === 'svg' || format === 'pdf'
+            ? buildFigureProvenanceMetadata(this.workspace, this.workspace.computedSnapshot, {
+                figureTitle: scene.metadata?.title ?? targetId,
+              })
+            : undefined;
 
         let payload: Uint8Array | string;
         switch (format) {
           case 'svg':
-            payload = exportSceneToSvg(scene);
+            payload = exportSceneToSvg(scene, { provenanceMetadata });
             break;
           case 'pdf':
-            payload = exportSceneToPdf(scene);
+            payload = exportSceneToPdf(scene, { provenanceMetadata });
             break;
           case 'eps':
             payload = exportSceneToEps(scene);
@@ -3865,11 +3926,13 @@ export class SigCurveMcpEngine {
         });
 
         if (Boolean(args.replaceWorkspace)) {
+          const prevProv = [...this.workspace.provenance];
           const fresh = createEmptyWorkspace({
             id: `ws-notion-${crypto.randomBytes(3).toString('hex')}`,
             name: table.name,
           });
           fresh.tables.push(table);
+          fresh.provenance = [...prevProv, ...fresh.provenance];
           this.workspace = fresh;
         } else {
           const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
@@ -4070,11 +4133,13 @@ export class SigCurveMcpEngine {
 
         const table = pivotTidyCsvToPrismTable(csvText, mappingOverride);
         if (Boolean(args.replaceWorkspace)) {
+          const prevProv = [...this.workspace.provenance];
           const fresh = createEmptyWorkspace({
             id: `ws-tidy-${crypto.randomBytes(3).toString('hex')}`,
             name: table.name,
           });
           fresh.tables.push(table);
+          fresh.provenance = [...prevProv, ...fresh.provenance];
           this.workspace = fresh;
         } else {
           const idx = this.workspace.tables.findIndex((t) => t.id === table.id);
@@ -4193,10 +4258,29 @@ export class SigCurveMcpEngine {
         const parsedPatch = parseAiPatchResponse(rawPatchText);
         validateAiPatchTargets(this.workspace, parsedPatch);
         const existingAnalysisIds = new Set(this.workspace.analyses.map((a) => a.id));
+        const prevProvLen = this.workspace.provenance.length;
         const applied = applyAiPatchToWorkspace(this.workspace, parsedPatch);
         this.workspace = normalizeAiPatchRunFitIds(applied.workspace, existingAnalysisIds);
         const summary = applied.summary;
-        this.appendProvenance('apply_ai_patch', summary);
+        const lastProv =
+          this.workspace.provenance.length > prevProvLen
+            ? this.workspace.provenance[this.workspace.provenance.length - 1]
+            : undefined;
+        if (lastProv && lastProv.action === 'apply_ai_patch') {
+          lastProv.channel = 'ai-mcp';
+          if (this.connectedClient) {
+            lastProv.details = {
+              ...(lastProv.details ?? {}),
+              clientDisplayName: this.connectedClient.displayName,
+            };
+          }
+          lastProv.scope = classifyProvenanceEntry(lastProv);
+        } else {
+          this.appendProvenance('apply_ai_patch', summary, undefined, {
+            actionCount: parsedPatch.actions.length,
+            ops: parsedPatch.actions.map((a) => a.op),
+          });
+        }
         this.recompute();
         this.emitBridge('workspace:update', {
           agentAction: 'apply_ai_patch',

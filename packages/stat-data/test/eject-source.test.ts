@@ -158,7 +158,9 @@ describe('script analysis sources', () => {
     const svg = exportSceneToSvg(buildPlotScene(plot, table, [ev.snapshot.results.test!]));
     expect(svg.match(/>p = /g)).toHaveLength(2);
     const files = unzipSync(exportReproducibleCodeBundle(w, { plotId: plot.id }).bytes);
-    expect(strFromU8(files['figure.svg']!)).toBe(svg);
+    const bundleSvg = strFromU8(files['figure.svg']!);
+    expect(bundleSvg).toContain('<metadata id="sigcurve-provenance">');
+    expect(bundleSvg.replace(/\n  <metadata id="sigcurve-provenance">[\s\S]*?<\/metadata>\n/, '')).toBe(svg);
     expect(strFromU8(files['methods.txt']!)).toContain('On log scale');
     expectPlotOnly(strFromU8(files['analysis.R']!), strFromU8(files['analysis.py']!));
   });

@@ -21,6 +21,7 @@ import {
   type CellExclusion,
   type CellValue,
   type ColumnTable,
+  type ComputedWorkspaceSnapshot,
   type DataTable,
   type GroupedTable,
   type PlotKind,
@@ -29,6 +30,7 @@ import {
   type XYTable,
 } from '@sigcurve/stat-core';
 import {
+  buildFigureProvenanceMetadata as buildSharedFigureProvenanceMetadata,
   computeLivakDdCt,
   detectInstrumentFormat,
   exportSceneToEps,
@@ -51,6 +53,7 @@ import {
   SuiteHandoffPayloadSchema,
   writePrismArchive,
   writePzfx,
+  type FigureProvenanceMetadata,
   type InstrumentImportResult,
   type LivakDdCtOptions,
   type ParsedQuantStudioQpcr,
@@ -765,19 +768,50 @@ export function slugFilename(name: string, ext: string): string {
   return `${base}.${ext.replace(/^\./, '')}`;
 }
 
+export function buildFigureProvenanceMetadata(
+  workspace: SigCurveWorkspace,
+  snapshot?: ComputedWorkspaceSnapshot,
+  figureTitle?: string,
+): FigureProvenanceMetadata {
+  return buildSharedFigureProvenanceMetadata(workspace, snapshot, {
+    figureTitle,
+  });
+}
+
 export function downloadSceneExport(
   scene: SceneDocument,
   baseName: string,
   format: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600',
+  options?: {
+    provenanceMetadata?: FigureProvenanceMetadata;
+    workspace?: SigCurveWorkspace;
+    snapshot?: ComputedWorkspaceSnapshot;
+    snapshotFresh?: boolean;
+  },
 ): void {
+  const needsProvenance = format === 'svg' || format === 'pdf';
+  const effectiveSnapshot = options?.snapshotFresh === false ? undefined : options?.snapshot;
+  const provenanceMetadata = needsProvenance
+    ? (options?.provenanceMetadata ??
+      (options?.workspace
+        ? buildFigureProvenanceMetadata(options.workspace, effectiveSnapshot, baseName)
+        : undefined))
+    : undefined;
+
   switch (format) {
     case 'svg': {
-      const svg = exportSceneToSvg(scene, { includeGeneratorComment: true });
+      const svg = exportSceneToSvg(scene, {
+        includeGeneratorComment: true,
+        ...(provenanceMetadata ? { provenanceMetadata } : {}),
+      });
       triggerFileDownload(slugFilename(baseName, 'svg'), svg, 'image/svg+xml;charset=utf-8');
       break;
     }
     case 'pdf': {
-      const pdf = exportSceneToPdf(scene);
+      const pdf = exportSceneToPdf(
+        scene,
+        provenanceMetadata ? { provenanceMetadata } : undefined,
+      );
       triggerFileDownload(slugFilename(baseName, 'pdf'), pdf, 'application/pdf');
       break;
     }

@@ -186,7 +186,11 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
       s.notify('Create a graph or layout to export a figure');
       return;
     }
-    downloadSceneExport(target.build(), target.label, format);
+    downloadSceneExport(target.build(), target.label, format, {
+      workspace: s.workspace,
+      snapshot: s.snapshot,
+      snapshotFresh: s.snapshotFresh,
+    });
     const label =
       format === 'png300'
         ? 'PNG (300 DPI)'

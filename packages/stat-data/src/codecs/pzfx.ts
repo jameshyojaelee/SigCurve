@@ -12,6 +12,7 @@
  *   (`PrismXMLVersion="5.00"`, `CreatedByProgram="FlowCyto"`, padded `<YColumn Subcolumns="N">`)
  */
 
+import { SIGCURVE_ENGINE_VERSION } from '@sigcurve/stat-core';
 import {
   createEmptyWorkspace,
   isCellExcluded,
@@ -1167,7 +1168,7 @@ export function writePzfx(
   const tables = Array.isArray(input) ? input : (input as SigCurveWorkspace).tables;
   const notes = Array.isArray(input) ? [] : ((input as SigCurveWorkspace).notes ?? []);
   const program = options.programName ?? 'SigCurve';
-  const version = options.programVersion ?? '0.3.0';
+  const version = options.programVersion ?? SIGCURVE_ENGINE_VERSION;
 
   const parts: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',

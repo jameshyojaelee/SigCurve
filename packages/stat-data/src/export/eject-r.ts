@@ -11,7 +11,9 @@
  */
 
 import {
+  computeRawDataSha256,
   getMethodSignatureForAnalysis,
+  SIGCURVE_ENGINE_VERSION,
   type MethodSignature,
 } from '@sigcurve/stat-core';
 import {
@@ -23,7 +25,13 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
-import { resolveScriptSource, scriptColumnLabels, scriptColumnPair } from './script-source.js';
+import {
+  disambiguateScriptLabels,
+  resolveScriptSource,
+  scriptColumnLabels,
+  scriptColumnPair,
+  toSchemaEquationId,
+} from './script-source.js';
 
 export interface EjectROptions {
   tableId?: string;
@@ -170,7 +178,10 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
           table.subcolumnFormat === 'mean_ci_n' &&
           table.series.some((s) => s.subcolumns.length >= 4);
 
-        for (const s of table.series) {
+        const seriesLabels = disambiguateScriptLabels(table.series.map((s) => s.name));
+        for (let si = 0; si < table.series.length; si++) {
+          const s = table.series[si]!;
+          const sLabel = seriesLabels[si]!;
           for (let r = 0; r < table.xValues.length; r++) {
             const x = table.xValues[r];
             const mean = s.subcolumns[0]?.[r];
@@ -184,7 +195,7 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
             } else {
               ns.push(s.subcolumns[2]?.[r] ?? null);
             }
-            seriesNames.push(s.name);
+            seriesNames.push(sLabel);
             excluded.push(
               isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
                 isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r }),
@@ -200,7 +211,7 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
             ? [`  ci_lower = ${rVecNum(errs)},`, `  ci_upper = ${rVecNum(errUppers)},`]
             : [`  err = ${rVecNum(errs)},`]),
           `  n = ${rVecNum(ns)},`,
-          `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(table.series.map((s) => s.name))}),`,
+          `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(seriesLabels)}),`,
           `  excluded = ${rVecBool(excluded)}`,
           ')',
           'df <- df_raw[!df_raw$excluded, , drop = FALSE]',
@@ -208,13 +219,16 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
         break;
       }
 
+      const seriesLabels = disambiguateScriptLabels(table.series.map((s) => s.name));
       const xs: (number | null)[] = [];
       const ys: (number | null)[] = [];
       const seriesNames: string[] = [];
       const reps: number[] = [];
       const excluded: boolean[] = [];
 
-      for (const s of table.series) {
+      for (let si = 0; si < table.series.length; si++) {
+        const s = table.series[si]!;
+        const sLabel = seriesLabels[si]!;
         for (let sc = 0; sc < s.subcolumns.length; sc++) {
           const vals = s.subcolumns[sc];
           for (let r = 0; r < table.xValues.length; r++) {
@@ -223,7 +237,7 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
             if (x === null || y === null || y === undefined) continue;
             xs.push(x);
             ys.push(y);
-            seriesNames.push(s.name);
+            seriesNames.push(sLabel);
             reps.push(sc + 1);
             excluded.push(
               isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
@@ -236,7 +250,7 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
         'df_raw <- data.frame(',
         `  x = ${rVecNum(xs)},`,
         `  y = ${rVecNum(ys)},`,
-        `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(table.series.map((s) => s.name))}),`,
+        `  series = factor(${rVecStr(seriesNames)}, levels = ${rVecUniqueLevels(seriesLabels)}),`,
         `  replicate = ${rVecNum(reps)},`,
         `  excluded = ${rVecBool(excluded)}`,
         ')',
@@ -394,10 +408,13 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
     }
 
     case 'survival': {
+      const armLabels = disambiguateScriptLabels(table.arms.map((a) => a.name));
       const arms: string[] = [];
       const times: (number | null)[] = [];
       const statuses: (number | null)[] = [];
-      for (const arm of table.arms) {
+      for (let ai = 0; ai < table.arms.length; ai++) {
+        const arm = table.arms[ai]!;
+        const armLabel = armLabels[ai]!;
         const len = Math.min(arm.times.length, arm.status.length);
         for (let r = 0; r < len; r++) {
           if (arm.times[r] === null || arm.status[r] === null) continue;
@@ -407,14 +424,14 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
           ) {
             continue;
           }
-          arms.push(arm.name);
+          arms.push(armLabel);
           times.push(arm.times[r]);
           statuses.push(arm.status[r]);
         }
       }
       lines.push(
         'df <- data.frame(',
-        `  arm = factor(${rVecStr(arms)}, levels = ${rVecUniqueLevels(table.arms.map((a) => a.name))}),`,
+        `  arm = factor(${rVecStr(arms)}, levels = ${rVecUniqueLevels(armLabels)}),`,
         `  time = ${rVecNum(times)},`,
         `  status = ${rVecNum(statuses)}`,
         ')',
@@ -875,11 +892,11 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       return lines;
     }
 
-    const eqId = spec.equationId;
+    const eqId = toSchemaEquationId(spec.equationId);
     const alpha = spec.alpha ?? 0.05;
     const ciPct = formatCiPctR(alpha);
     const weighting = spec.weighting ?? 'none';
-    const robustLoss = spec.robustLoss ?? 'none';
+    const robustLoss = spec.robustLoss ?? (spec.routQPercent !== undefined ? 'lorentzian' : 'none');
     const subcolFmt = table.subcolumnFormat ?? 'replicates';
     const constraints = spec.constraints;
     const hasFixedOrBounded = Boolean(
@@ -2004,13 +2021,20 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
 
   if (table.kind === 'column') {
     const colTable = table as ColumnTable;
+    const colLabels = scriptColumnLabels(colTable, analysis);
     const findColName = (id: string | undefined, fallbackIdx: number): string => {
       if (id) {
-        const hit = colTable.columns.find((c) => c.id === id);
-        if (hit) return hit.name;
+        const idx = colTable.columns.findIndex((c) => c.id === id);
+        if (idx >= 0) return colLabels[idx] ?? colTable.columns[idx]!.name;
       }
-      return colTable.columns[fallbackIdx]?.name ?? '';
+      return colLabels[fallbackIdx] ?? colTable.columns[fallbackIdx]?.name ?? '';
     };
+    const selectColLabels = (columnIds?: readonly string[]): string[] =>
+      columnIds && columnIds.length > 0
+        ? colTable.columns
+            .map((c, idx) => (columnIds.includes(c.id) ? colLabels[idx]! : null))
+            .filter((v): v is string => v !== null)
+        : [...colLabels];
 
     if (spec?.kind === 'roc') {
       const seMethod = spec.seMethod ?? 'delong';
@@ -2586,10 +2610,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const kwPostHoc = spec.postHoc?.method;
       const kwFamily = spec.postHoc?.family ?? 'all_pairs';
       const ctrlName = findColName(spec.postHoc?.controlGroupId, 0);
-      const selectedCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const selectedCols = selectColLabels(spec.columnIds);
       lines.push(
         `kw_cols <- ${rVecStr(selectedCols)}`,
         'df_kw <- df[as.character(df$group) %in% kw_cols, , drop = FALSE]',
@@ -2626,10 +2647,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       );
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'welch') {
       const welchPostHoc = spec.postHoc?.method;
-      const selectedCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const selectedCols = selectColLabels(spec.columnIds);
       lines.push(
         `welch_cols <- ${rVecStr(selectedCols)}`,
         'df_w <- df[as.character(df$group) %in% welch_cols, , drop = FALSE]',
@@ -2663,10 +2681,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const fdrQ = spec.postHoc?.fdrQ ?? alpha;
       const effPostHoc = postHocMethod ?? 'tukey';
       const ctrlName = findColName(spec.postHoc?.controlGroupId, 0);
-      const selectedCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const selectedCols = selectColLabels(spec.columnIds);
       lines.push(
         `aov_cols <- ${rVecStr(selectedCols)}`,
         'df_aov <- df[as.character(df$group) %in% aov_cols, , drop = FALSE]',
@@ -3207,6 +3222,7 @@ function buildPlotBlockR(
     '',
     '# --- Publication Figure (ggplot2 + ggprism) ---',
     'library(ggplot2)',
+    'set.seed(42)',
     `palette_hex <- ${palVec}`,
     'expand_palette <- function(pal, n) {',
     '  n <- max(1L, as.integer(n))',
@@ -3517,7 +3533,7 @@ function buildPlotBlockR(
     '}',
     '',
     '# --- Reproducibility Session Info ---',
-    'sessionInfo()',
+    'print(sessionInfo())',
   );
   return lines;
 }
@@ -3536,9 +3552,11 @@ export function ejectToRScript(
   const allPkgs = [...required, ...optional];
   const outFile = options.defaultOutputFile ?? 'sigcurve_figure.pdf';
 
+  const dataDigestShort = computeRawDataSha256(workspace).slice(0, 12);
   const header: string[] = [
     '# =============================================================================',
     `# SigCurve Reproducible R Script — ${rComment(workspace.name)}`,
+    `# Engine: SigCurve v${SIGCURVE_ENGINE_VERSION} | Canonical Table Digest: ${dataDigestShort}`,
     `# Table: ${rComment(table.name)} (${table.kind})`,
     ...(input ? [`# Transformed from: ${rComment(input.name)}`] : []),
     ...(analysis ? [`# Analysis: ${rComment(analysis.name)} (${analysis.spec.kind})`] : []),

@@ -26,6 +26,7 @@ import {
   studentizedRangeSf,
   tQuantile,
 } from '../math/index.js';
+import { SIGCURVE_ENGINE_VERSION, SIGCURVE_SCHEMA_VERSION_CONST } from '../version.js';
 import {
   compileCustomEquation,
   compareModels,
@@ -833,8 +834,8 @@ export function runScientificSelfTest(
 
   return {
     engineName: 'SigCurve @sigcurve/stat-core',
-    engineVersion: options.engineVersion ?? '0.3.0',
-    schemaVersion: '1.0.0',
+    engineVersion: options.engineVersion ?? SIGCURVE_ENGINE_VERSION,
+    schemaVersion: SIGCURVE_SCHEMA_VERSION_CONST,
     timestamp: options.now ?? new Date().toISOString(),
     passed: passedChecks === checks.length,
     totalChecks: checks.length,

@@ -13,6 +13,7 @@ import {
   applyAllSafeIntegrityFixes,
   auditStudyIntegrity,
   autoAnalyzeTable,
+  classifyProvenanceEntry,
   createDefaultPlotSpec,
   evaluateWorkspace,
   type AnalysisNode,
@@ -24,6 +25,7 @@ import {
   type JournalPresetId,
   type PaletteId,
   type PlotSpec,
+  type ProvenanceEntry,
   type RobustLossMode,
   type SigCurveWorkspace,
   type WeightingMode,
@@ -1059,23 +1061,27 @@ export function applyAiPatchToWorkspace(
     validated.summary?.trim() ||
     `Applied ${appliedActions.length} AI patch action${appliedActions.length === 1 ? '' : 's'}: ${appliedActions.join('; ')}`;
 
+  const provDraft: ProvenanceEntry = {
+    id: `prov-ai-patch-${next.provenance.length + 1}`,
+    timestamp: now,
+    actor: 'agent',
+    action: 'apply_ai_patch',
+    channel: 'ai-patch',
+    summary,
+    details: {
+      actionCount: validated.actions.length,
+      ops: validated.actions.map((a) => a.op),
+    },
+  };
+  const provEntry: ProvenanceEntry = {
+    ...provDraft,
+    scope: classifyProvenanceEntry(provDraft),
+  };
+
   const withProv: SigCurveWorkspace = {
     ...next,
     updatedAt: now,
-    provenance: [
-      ...next.provenance,
-      {
-        id: `prov-ai-patch-${next.provenance.length + 1}`,
-        timestamp: now,
-        actor: 'agent',
-        action: 'apply_ai_patch',
-        summary,
-        details: {
-          actionCount: validated.actions.length,
-          ops: validated.actions.map((a) => a.op),
-        },
-      },
-    ],
+    provenance: [...next.provenance, provEntry],
   };
 
   const evaluated = evaluateWorkspace(withProv);
