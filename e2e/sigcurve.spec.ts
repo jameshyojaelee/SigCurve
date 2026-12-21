@@ -3281,6 +3281,9 @@ test('PowerPoint pairs the exported PNG with a reopenable copy of the current wo
   };
   await open();
   const files = unzipSync(await download('powerpoint-download'));
+  await expect(page.getByTestId('toolbar-export-btn')).toBeFocused();
+  await expect(page.getByTestId('powerpoint-progress')).toHaveText('');
+  await expect(page.getByTestId('toolbar-export-btn').locator('[role=status]')).toHaveCount(0);
   expect(Object.keys(files)).toHaveLength(2);
   const source = Object.keys(files).find((name) => name.endsWith('.sigcurve'))!;
   const deck = unzipSync(files[source.replace(/\.sigcurve$/, '.pptx')]);

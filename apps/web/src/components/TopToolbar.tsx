@@ -224,6 +224,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
 
   const handlePowerPointExport = async (includeProject: boolean) => {
     if (!powerPoint || preparing) return;
+    exportButton.current?.focus();
     setPreparing(true);
     setOpenMenu(null);
     try {
@@ -500,19 +501,23 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           <button
             type="button"
             ref={exportButton}
-            disabled={preparing}
+            aria-disabled={preparing}
             className={`sc-btn ${exportOpen ? 'sc-btn-active' : ''}`}
             data-testid="toolbar-export-btn"
             aria-label={preparing ? 'Preparing PowerPoint…' : 'Export figure or workspace'}
             title="Export SVG, PDF, PNG, TIFF 600 DPI, PowerPoint with project, Prism .pzfx / .prism tables, or SigCurve JSON"
             aria-haspopup="menu"
             aria-expanded={exportOpen}
-            onClick={() => setOpenMenu(exportOpen ? null : 'export')}
+            onClick={() => !preparing && setOpenMenu(exportOpen ? null : 'export')}
           >
             <Icon name="download" size={13} />
-            <span className="sc-toolbar-label-secondary" role="status">{preparing ? 'Preparing…' : 'Export'}</span>
+            <span className="sc-toolbar-label-secondary">{preparing ? 'Preparing…' : 'Export'}</span>
           </button>
 
+          <span role="status" data-testid="powerpoint-progress"
+            style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)' }}>
+            {preparing ? 'Preparing PowerPoint…' : ''}
+          </span>
           {powerPoint && (
             <div className="sc-popover-menu" role="dialog" aria-label="PowerPoint export"
               aria-describedby="powerpoint-summary">

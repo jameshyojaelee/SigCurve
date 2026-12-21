@@ -61,3 +61,13 @@ it('asks for the destination before rendering and reports cancellation and write
   await expect(save()).rejects.toThrow('Disk full');
   await expect(save()).resolves.toBe('saved');
 });
+
+it('leaves the destination unopened if the slide cannot be generated', async () => {
+  const createWritable = vi.fn();
+  vi.stubGlobal('navigator', { webdriver: false });
+  vi.stubGlobal('window', { showSaveFilePicker: async () => ({ createWritable }) });
+  await expect(saveGeneratedFile('figure.zip', async () => {
+    throw new Error('Could not render');
+  }, 'application/zip')).rejects.toThrow('Could not render');
+  expect(createWritable).not.toHaveBeenCalled();
+});
