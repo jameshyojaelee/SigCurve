@@ -8,6 +8,7 @@
 
 export * from './types.js';
 export * from './layout.js';
+export * from './bracket-links.js';
 export * from './superplot.js';
 export * from './survival-plot.js';
 export * from './multi-panel.js';
