@@ -48,6 +48,11 @@ import {
   type XYTable,
 } from '@sigcurve/stat-core';
 import { useStudio } from '../store/workspaceStore';
+import {
+  describeTwoSampleGroupProblem,
+  listTwoSampleGroups,
+  TwoSampleGroupPicker,
+} from './TwoSampleGroupPicker';
 import { copyToClipboard, fmtNum, fmtP, Icon } from './UI';
 
 type AnalysisSubTab = 'results' | 'diagnostics' | 'settings';
@@ -1525,8 +1530,12 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
 
   // Live diagnostics (normality, homoscedasticity, ROUT outliers) computed on the source table
   const liveDiagnostics = useMemo<LiveDiagnosticsSummary>(() => {
-    const groupEntries = extractDiagnosticGroups(sourceTable);
-    const activeExclusionCount = rawTable ? rawTable.exclusions.filter((e) => e.active).length : 0;
+    const allGroups = extractDiagnosticGroups(sourceTable);
+    const pair = result?.kind === 'two_sample_test' ? [result.groupAId, result.groupBId] : null;
+    const groupEntries = pair ? allGroups.filter((group) => pair.includes(group.id)) : allGroups;
+    const activeExclusionCount = rawTable?.exclusions.filter(
+      (e) => e.active && (!pair || pair.includes(e.cellRef.columnId)),
+    ).length ?? 0;
 
     if (result?.kind === 'assumptions') {
       const sw = result.perGroup.filter((g) => g.shapiroWilk);
@@ -1627,6 +1636,12 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
     s.notify(ok ? 'Copied Methods paragraph to clipboard' : 'Opened Methods modal');
     if (!ok) s.setActiveModal('methods');
   };
+
+  const twoSampleGroups = useMemo(() => listTwoSampleGroups(sourceTable), [sourceTable]);
+  const twoSampleGroupProblem =
+    analysis.spec.kind === 'two_sample_test' && twoSampleGroups.length > 0
+      ? describeTwoSampleGroupProblem(twoSampleGroups, analysis.spec)
+      : null;
 
   const canonicalEqId =
     analysis.spec.kind === 'nonlinear_regression'
@@ -1751,6 +1766,20 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
             </select>
           )}
 
+          {analysis.spec.kind === 'two_sample_test' && (
+            <TwoSampleGroupPicker
+              spec={analysis.spec}
+              groups={twoSampleGroups}
+              onChange={(spec, description) =>
+                s.updateAnalysis(
+                  analysis.id,
+                  (a) => (a.spec.kind === 'two_sample_test' ? { ...a, spec } : a),
+                  description,
+                )
+              }
+            />
+          )}
+
           {analysis.spec.kind === 'survival' && (
             <select
               className="sc-select"
@@ -1861,7 +1890,8 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
           <div className="sc-empty-state">
             <div className="sc-empty-state-title">Analysis Pending</div>
             <div className="sc-empty-state-sub">
-              Source table is empty or incompatible with the selected statistical model.
+              {twoSampleGroupProblem ??
+                'Source table is empty or incompatible with the selected statistical model.'}
             </div>
           </div>
         ) : (
