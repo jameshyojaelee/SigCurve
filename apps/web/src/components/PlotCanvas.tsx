@@ -629,6 +629,8 @@ export function PlotCanvas({
   reactivePulseKey?: number;
 }) {
   const s = useStudio();
+  // Split View and the iPhone/iPad shell keep the whole sheet on screen until the user zooms.
+  const autoFit = compactSplit || s.isOsiMobile;
   const stageRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
@@ -645,7 +647,7 @@ export function PlotCanvas({
   const [livePulseTick, setLivePulseTick] = useState(0);
   const lastPulseKeyRef = useRef<number>(reactivePulseKey);
   const livePulseTimerRef = useRef<number | null>(null);
-  const followSplitSize = useRef(compactSplit);
+  const followStageSize = useRef(autoFit);
 
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const panOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -730,7 +732,7 @@ export function PlotCanvas({
   }, []);
 
   const setZoomImmediate = useCallback((nextOrUpdater: number | ((prev: number) => number)) => {
-    followSplitSize.current = false;
+    followStageSize.current = false;
     if (zoomRafRef.current !== null) {
       window.cancelAnimationFrame(zoomRafRef.current);
       zoomRafRef.current = null;
@@ -750,7 +752,7 @@ export function PlotCanvas({
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      followSplitSize.current = false;
+      followStageSize.current = false;
       const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
       const factor = Math.exp(-clampedDelta * 0.0024);
       targetZoomRef.current = Math.max(0.4, Math.min(3.5, targetZoomRef.current * factor));
@@ -781,7 +783,7 @@ export function PlotCanvas({
     stage.addEventListener('wheel', onWheel, { passive: false });
     const detachTouchGestures = attachCanvasGestures(stage, {
       onPinchZoom: ({ scaleDelta, panDeltaX, panDeltaY }) => {
-        followSplitSize.current = false;
+        followStageSize.current = false;
         setZoomImmediate((prev) => prev * scaleDelta);
         const nextPan = {
           x: panOffsetRef.current.x + panDeltaX,
@@ -924,28 +926,34 @@ export function PlotCanvas({
   const fitToStage = useCallback(() => {
     const el = stageRef.current;
     if (!el) return;
-    const availW = el.clientWidth - (compactSplit ? 32 : 64);
-    const availH = el.clientHeight - (compactSplit ? 128 : 104);
+    let availW = el.clientWidth - (compactSplit ? 32 : 64);
+    let availH = el.clientHeight - (compactSplit ? 128 : 104);
+    if (s.isOsiMobile) {
+      // Mobile stage padding varies by breakpoint, so measure the real content box.
+      const cs = window.getComputedStyle(el);
+      availW = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      availH = el.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    }
     const scaleW = availW / (plot.widthMm * BASE_PX_PER_MM);
     const scaleH = availH / (plot.heightMm * BASE_PX_PER_MM);
     const maxZoom = compactSplit ? 1.45 : 2.5;
     const scale = Math.min(scaleW, scaleH, maxZoom);
-    setZoomImmediate(compactSplit ? Math.floor(scale * 100) / 100 : Math.max(0.5, Math.round(scale * 20) / 20));
-    followSplitSize.current = compactSplit;
+    setZoomImmediate(autoFit ? Math.floor(scale * 100) / 100 : Math.max(0.5, Math.round(scale * 20) / 20));
+    followStageSize.current = autoFit;
     resetPan();
-  }, [compactSplit, plot.widthMm, plot.heightMm, resetPan, setZoomImmediate]);
+  }, [autoFit, compactSplit, s.isOsiMobile, plot.widthMm, plot.heightMm, resetPan, setZoomImmediate]);
 
-  // Follow the divider until the user explicitly zooms or pans. Fit resumes tracking.
+  // Follow the divider (or device rotation) until the user explicitly zooms or pans. Fit resumes tracking.
   useEffect(() => {
     const stage = stageRef.current;
-    if (!compactSplit || !stage) return;
+    if (!autoFit || !stage) return;
     fitToStage();
     const observer = new ResizeObserver(() => {
-      if (followSplitSize.current) fitToStage();
+      if (followStageSize.current) fitToStage();
     });
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [compactSplit, fitToStage]);
+  }, [autoFit, fitToStage]);
 
   useEffect(() => {
     return () => {
@@ -978,7 +986,7 @@ export function PlotCanvas({
   // Stage pointer handlers for Spacebar+Drag / middle-button pan
   const handleStagePointerDownCapture = (e: PointerEvent<HTMLDivElement>) => {
     if ((spaceHeldRef.current && e.button === 0) || e.button === 1) {
-      followSplitSize.current = false;
+      followStageSize.current = false;
       e.preventDefault();
       e.stopPropagation();
       try {

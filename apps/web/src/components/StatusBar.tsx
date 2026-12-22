@@ -137,6 +137,7 @@ export function StatusBar({ onOpenCommandPalette }: StatusBarProps = {}) {
           <span
             className="sc-row"
             data-testid="status-sync-btn"
+            data-offline={s.strictOffline}
             style={{ height: 20, padding: '0 6px', fontSize: 11, gap: 5, color: 'var(--mute)' }}
             title="Local on-device compute"
           >

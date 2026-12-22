@@ -69,11 +69,12 @@ export function MobileHostBar() {
           type="button"
           className="sc-osi-host-btn"
           data-testid="osi-send-figsmith-btn"
+          aria-label="Send to FigSmith"
           disabled={sending}
           title="Send active figure SVG straight to FigSmith"
           onClick={() => void handleSendToFigSmith()}
         >
-          {sending ? 'Sending…' : 'Send to FigSmith'}
+          {sending ? 'Sending…' : 'FigSmith'}
         </button>
 
         <button

@@ -157,6 +157,11 @@ function GridGlyph({ kind }: { kind: '1x2' | '2x1' | '2x2' | 'fit' }) {
 export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   const s = useStudio();
   const [zoom, setZoom] = useState(1.0);
+  // Phones fit the artboard below the desktop floor, so zooming out must reach just as far.
+  const minZoom = s.isOsiMobile ? 0.2 : 0.45;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const fittedZoomRef = useRef<number | null>(null);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const [showGrid, setShowGrid] = useState(true);
@@ -207,7 +212,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
     return attachCanvasGestures(stage, {
       onPinchZoom: ({ scaleDelta, panDeltaX, panDeltaY }) => {
         clearPanelLongPress();
-        setZoom((prev) => Math.max(0.45, Math.min(2.2, Math.round(prev * scaleDelta * 100) / 100)));
+        setZoom((prev) => Math.max(minZoom, Math.min(2.2, Math.round(prev * scaleDelta * 100) / 100)));
         const nextPan = {
           x: panRef.current.x + panDeltaX,
           y: panRef.current.y + panDeltaY,
@@ -216,7 +221,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
         setPan(nextPan);
       },
     });
-  }, [clearPanelLongPress]);
+  }, [clearPanelLongPress, minZoom]);
 
   useEffect(() => {
     if (!panelContextMenu) return;
@@ -283,6 +288,8 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   const pxPerMm = BASE_PX_PER_MM * zoom;
   const boardW = Math.round(layout.widthMm * pxPerMm);
   const boardH = Math.round(layout.heightMm * pxPerMm);
+  // Phones fit the artboard below the desktop minimum zoom, where 10 mm labels would collide.
+  const rulerLabelMm = s.isOsiMobile ? ([10, 20].find((mm) => mm * pxPerMm >= 22) ?? 50) : 10;
 
   const fitZoomToStage = useCallback(() => {
     panRef.current = { x: 0, y: 0 };
@@ -292,19 +299,40 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
       setZoom(1.0);
       return;
     }
-    const availW = Math.max(240, el.clientWidth - 72);
-    const availH = Math.max(200, el.clientHeight - 116);
+    let availW = Math.max(240, el.clientWidth - 72);
+    let availH = Math.max(200, el.clientHeight - 116);
+    if (s.isOsiMobile) {
+      // Mobile stage padding varies by breakpoint: measure it, then leave room for the 20px rulers.
+      const cs = window.getComputedStyle(el);
+      availW = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 22;
+      availH = el.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 22;
+    }
     const fitW = availW / (layout.widthMm * BASE_PX_PER_MM);
     const fitH = availH / (layout.heightMm * BASE_PX_PER_MM);
-    const next = Math.max(0.45, Math.min(2.0, Math.floor(Math.min(fitW, fitH) * 20) / 20));
+    const next = s.isOsiMobile
+      ? Math.max(minZoom, Math.min(2.0, Math.floor(Math.min(fitW, fitH) * 100) / 100))
+      : Math.max(minZoom, Math.min(2.0, Math.floor(Math.min(fitW, fitH) * 20) / 20));
+    fittedZoomRef.current = next;
     setZoom(next);
-  }, [layout.widthMm, layout.heightMm]);
+  }, [layout.widthMm, layout.heightMm, minZoom, s.isOsiMobile]);
+
+  // iPhone/iPad: open with the whole artboard visible, and refit on rotation until the user zooms.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!s.isOsiMobile || !el) return;
+    fitZoomToStage();
+    const observer = new ResizeObserver(() => {
+      if (zoomRef.current === fittedZoomRef.current) fitZoomToStage();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [s.isOsiMobile, fitZoomToStage]);
 
   const handleStageWheel = (ev: WheelEvent<HTMLDivElement>) => {
     if (!ev.ctrlKey && !ev.metaKey) return;
     ev.preventDefault();
     const step = ev.deltaY < 0 ? 0.1 : -0.1;
-    setZoom((z) => Math.max(0.45, Math.min(2.2, Math.round((z + step) * 20) / 20)));
+    setZoom((z) => Math.max(minZoom, Math.min(2.2, Math.round((z + step) * 20) / 20)));
   };
 
   // Build live panel SceneDocuments (honoring non-destructive CVD simulation preview and auto-linked analyses!)
@@ -1086,7 +1114,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                     stroke="var(--control)"
                     strokeWidth={1}
                   />
-                  {t.mm % 10 === 0 && (
+                  {t.mm % rulerLabelMm === 0 && (
                     <text x={x + 2} y={9} fontSize={9} fill="var(--mute)">
                       {t.mm}
                     </text>
@@ -1111,7 +1139,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                     stroke="var(--control)"
                     strokeWidth={1}
                   />
-                  {t.mm % 10 === 0 && t.mm > 0 && (
+                  {t.mm % rulerLabelMm === 0 && t.mm > 0 && (
                     <text
                       x={8}
                       y={y + 3}
@@ -1414,7 +1442,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
             className="sc-float-btn"
             aria-label="Zoom out"
             title="Zoom out"
-            onClick={() => setZoom((z) => Math.max(0.45, Math.round((z - 0.15) * 20) / 20))}
+            onClick={() => setZoom((z) => Math.max(minZoom, Math.round((z - 0.15) * 20) / 20))}
             style={{ padding: '0 6px' }}
           >
             <Icon name="zoom-out" size={13} />

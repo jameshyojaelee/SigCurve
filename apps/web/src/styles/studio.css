@@ -4678,14 +4678,19 @@ body.osi-mobile-host {
 
 .sc-osi-host-bar {
   grid-column: 1 / -1;
-  display: flex;
+  grid-row: 1;
+  box-sizing: border-box;
+  height: var(--osi-host-bar-h);
+  min-width: 0;
+  /* Equal side tracks keep the studio title optically centered. */
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  padding-top: max(var(--osi-sat), 8px);
+  padding-top: max(var(--osi-sat), var(--osi-host-pad));
   padding-left: max(var(--osi-sal), 12px);
   padding-right: max(var(--osi-sar), 12px);
-  padding-bottom: 8px;
+  padding-bottom: var(--osi-host-pad);
   background: rgba(11, 13, 18, 0.94);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -4715,13 +4720,19 @@ body.osi-mobile-host {
   flex-shrink: 0;
 }
 
+.sc-osi-host-hub {
+  justify-self: start;
+}
+
 .sc-osi-host-actions {
+  justify-self: end;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
 .sc-osi-host-btn {
+  position: relative;
   min-height: 36px;
   min-width: 44px;
   padding: 0 11px;
@@ -4751,10 +4762,116 @@ body.osi-mobile-host {
 }
 
 .app.osi-mobile-shell {
-  --osi-host-bar-h: calc(max(var(--osi-sat), 8px) + 45px);
+  /* The host bar and toolbar tokens are the real row heights: drawers and menus offset from them. */
+  --osi-host-pad: 6px;
+  --osi-host-row: 44px;
+  --osi-host-bar-h: calc(max(var(--osi-sat), var(--osi-host-pad)) + var(--osi-host-row) + var(--osi-host-pad) + 1px);
+  --toolbar: 52px;
   height: 100dvh;
   max-height: 100dvh;
-  grid-template-rows: auto var(--toolbar) minmax(0, 1fr) calc(var(--status) + var(--osi-sab));
+  grid-template-rows: var(--osi-host-bar-h) var(--toolbar) minmax(0, 1fr) calc(var(--status) + var(--osi-sab));
+}
+
+/* Base chrome pins itself to rows 1-3. The host bar takes row 1, so everything moves down one. */
+/* Above open drawers (45) and the Assistant (55) so Tools and Export menus never open behind them */
+.app.osi-mobile-shell .sc-toolbar {
+  grid-row: 2;
+  z-index: 56;
+}
+
+.app.osi-mobile-shell :is(.sc-navigator, .sc-center, .sc-inspector) {
+  grid-row: 3;
+}
+
+.app.osi-mobile-shell .sc-status {
+  grid-row: 4;
+}
+
+/* Offsets only take effect while a panel is a fixed drawer (iPad landscape included).
+   Closed drawers must not cast their shadow back onto the screen edge. */
+.app.osi-mobile-shell :is(.sc-navigator, .sc-inspector) {
+  box-shadow: none;
+  top: calc(var(--osi-host-bar-h) + var(--toolbar));
+  bottom: calc(var(--status) + var(--osi-sab));
+}
+
+.app.osi-mobile-shell .sc-drawer-backdrop {
+  inset: calc(var(--osi-host-bar-h) + var(--toolbar)) 0 calc(var(--status) + var(--osi-sab)) 0;
+}
+
+/* The Assistant positions itself inline from the desktop two-bar layout */
+.app.osi-mobile-shell .sc-assistant-drawer {
+  top: calc(var(--osi-host-bar-h) + var(--toolbar)) !important;
+  bottom: calc(var(--status) + var(--osi-sab)) !important;
+}
+
+.app.osi-mobile-shell .sc-assistant-backdrop {
+  inset: calc(var(--osi-host-bar-h) + var(--toolbar)) 0 calc(var(--status) + var(--osi-sab)) 0 !important;
+}
+
+.app.osi-mobile-shell .sc-toolbar .sc-popover-menu {
+  max-height: calc(100dvh - var(--osi-host-bar-h) - var(--toolbar) - var(--status) - var(--osi-sab) - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Plot Export menu: anchored to the canvas pane, so it can neither leave it nor outgrow it */
+.app.osi-mobile-shell [data-testid='plot-canvas'] .sc-canvas-bar .sc-popover-wrap {
+  position: static;
+}
+
+.app.osi-mobile-shell [data-testid='plot-canvas'] .sc-canvas-bar .sc-popover-menu {
+  top: 50px;
+  right: 10px;
+  max-height: calc(100% - 58px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Composer Export opens upward from the float bar: cap it at the space below the guardrail ribbon */
+.app.osi-mobile-shell [data-testid='composer-export-menu'] {
+  max-height: calc(100dvh - var(--osi-host-bar-h) - var(--toolbar) - var(--status) - var(--osi-sab) - 140px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Plot tools stay on one swipeable row, so the fitted sheet above them is never covered */
+.app.osi-mobile-shell [data-testid='canvas-float-bar'] {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  border-radius: var(--radius-pill);
+}
+
+.app.osi-mobile-shell [data-testid='canvas-float-bar'] > * {
+  flex-shrink: 0;
+}
+
+/* Fades the last visible control so the row reads as swipeable */
+@container (max-width: 450px) {
+  .app.osi-mobile-shell [data-testid='canvas-float-bar']::after {
+    content: '';
+    position: sticky;
+    right: -6px;
+    flex: 0 0 18px;
+    align-self: stretch;
+    background: linear-gradient(to right, transparent, var(--elev));
+    pointer-events: none;
+  }
+}
+
+.sc-osi-tools,
+.sc-osi-tools-glyph,
+.app.osi-mobile-shell [data-testid='canvas-micro-hint'] {
+  display: none;
+}
+
+.sc-osi-tools-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
 }
 
 .app.osi-mobile-shell .sc-status {
@@ -4813,6 +4930,25 @@ body.osi-mobile-host {
     min-height: 44px;
   }
 
+  /* Toolbar pills stay visually compact; ::after grows the touch target to the 44px row. */
+  .app.osi-mobile-shell .sc-toolbar .sc-btn {
+    position: relative;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .app.osi-mobile-shell .sc-workflow-step {
+    position: relative;
+    min-height: 36px;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-btn::after,
+  .app.osi-mobile-shell .sc-workflow-step::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+
   .sc-grid-cell,
   .sc-grid-row-idx,
   .sc-grid-th-group,
@@ -4833,11 +4969,17 @@ body.osi-mobile-host {
   }
 }
 
-/* iPad Portrait & Split View (640px - 1023px) inside OSI Mobile Host:
-   Both Navigator and Inspector collapse into swipe-clean slide-over drawers */
+/* iPad portrait, iPad Split View & iPhone landscape inside the OSI Mobile Host:
+   Navigator and Inspector collapse into drawers, secondary toolbar actions move into Tools */
 @media (max-width: 1023px) {
   .app.osi-mobile-shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Side insets keep row numbers and warnings clear of the notch in iPhone landscape */
+  .app.osi-mobile-shell .sc-center {
+    grid-column: 1;
+    padding-inline: var(--osi-sal) var(--osi-sar);
   }
 
   .app.osi-mobile-shell .sc-drawer-btn-navigator,
@@ -4847,74 +4989,361 @@ body.osi-mobile-host {
 
   .app.osi-mobile-shell .sc-navigator {
     position: fixed;
-    top: calc(var(--osi-host-bar-h) + var(--toolbar));
     left: 0;
-    bottom: calc(var(--status) + var(--osi-sab));
     width: min(300px, 86vw);
     padding-left: var(--osi-sal);
     z-index: 45;
     transform: translateX(-100%);
     transition: transform var(--dur-med) var(--ease-spring);
-    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.18);
   }
 
   .app.osi-mobile-shell.drawer-navigator .sc-navigator {
     transform: translateX(0);
+    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.18);
   }
 
   .app.osi-mobile-shell .sc-inspector {
     position: fixed;
-    top: calc(var(--osi-host-bar-h) + var(--toolbar));
     right: 0;
-    bottom: calc(var(--status) + var(--osi-sab));
     width: min(350px, 92vw);
     padding-right: var(--osi-sar);
     z-index: 45;
     transform: translateX(100%);
     transition: transform var(--dur-med) var(--ease-spring);
-    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.18);
   }
 
   .app.osi-mobile-shell.drawer-inspector .sc-inspector {
     transform: translateX(0);
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.18);
   }
 
-  .app.osi-mobile-shell .sc-drawer-backdrop {
-    inset: calc(var(--osi-host-bar-h) + var(--toolbar)) 0 calc(var(--status) + var(--osi-sab)) 0;
-  }
-}
-
-/* iPhone (< 640px): compact single-row toolbar & focused full-bleed canvas/grid */
-@media (max-width: 639px) {
-  .sc-osi-host-bar {
-    gap: 5px;
-    padding-left: max(var(--osi-sal), 8px);
-    padding-right: max(var(--osi-sar), 8px);
-  }
-
-  .sc-osi-host-btn {
-    padding: 0 9px;
-    font-size: 12px;
-  }
-
-  .app.osi-mobile-shell .sc-toolbar-switcher,
-  .app.osi-mobile-shell .sc-toolbar-split-btn,
-  .app.osi-mobile-shell .sc-toolbar-label-secondary {
+  .app.osi-mobile-shell .sc-toolbar :is(
+    .sc-toolbar-switcher,
+    .sc-handoff-pill,
+    [data-testid='toolbar-import-btn'],
+    [data-testid='toolbar-help-btn'],
+    [data-testid='theme-toggle']
+  ) {
     display: none;
   }
 
+  .app.osi-mobile-shell .sc-osi-tools {
+    display: block;
+  }
+
+  .app.osi-mobile-shell .sc-osi-phone-only {
+    display: none;
+  }
+
+  .app.osi-mobile-shell :is(.sc-toolbar-left, .sc-toolbar-right) {
+    flex: none;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar-center {
+    flex: 1 1 0;
+  }
+
+  /* The integrity score becomes a status dot so it cannot widen the row. */
+  .app.osi-mobile-shell .sc-toolbar .sc-assistant-score-badge {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 8px;
+    min-width: 0;
+    height: 8px;
+    padding: 0;
+    overflow: hidden;
+    border: 0;
+    background: var(--amber);
+    font-size: 0;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-assistant-score-badge.critical {
+    background: var(--error);
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-assistant-score-badge.good {
+    background: var(--fit);
+  }
+}
+
+/* Step labels need the full iPad portrait width */
+@media (max-width: 743px) {
   .app.osi-mobile-shell .sc-workflow-step span {
     display: none;
   }
 
-  .app.osi-mobile-shell .sc-float-bar {
-    bottom: calc(10px + var(--osi-sab));
-    max-width: calc(100vw - 16px);
+  .app.osi-mobile-shell .sc-workflow-step {
+    min-width: 36px;
+  }
+
+  .app.osi-mobile-shell [data-testid='composer-float-bar'] {
+    width: max-content;
+    flex-wrap: wrap;
+    justify-content: center;
+    border-radius: 24px;
+  }
+
+  .app.osi-mobile-shell .sc-composer-stage {
+    padding-bottom: 116px !important;
+  }
+}
+
+/* iPhone (< 640px): single-row toolbar & focused full-bleed canvas/grid */
+@media (max-width: 639px) {
+  .app.osi-mobile-shell {
+    --osi-host-pad: 5px;
+    --osi-host-row: 40px;
+  }
+
+  .sc-osi-host-bar {
+    gap: 6px;
+    padding-left: max(var(--osi-sal), 10px);
+    padding-right: max(var(--osi-sar), 10px);
+  }
+
+  .sc-osi-host-btn {
+    min-height: 36px;
+    padding: 0 10px;
+  }
+
+  .sc-osi-host-btn::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+
+  .sc-osi-host-dot {
+    display: none;
+  }
+
+  /* On-device compute is the normal state; the narrow status bar only flags Offline */
+  .app.osi-mobile-shell [data-testid='status-sync-btn'][data-offline='false'] {
+    display: none;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar {
+    gap: 6px;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-btn {
+    width: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    height: 36px;
+    padding: 0;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-toolbar-split-btn,
+  .app.osi-mobile-shell .sc-toolbar [data-testid='redo-btn'],
+  .app.osi-mobile-shell .sc-toolbar [data-testid='toolbar-export-btn']:not([data-busy='true']),
+  .app.osi-mobile-shell .sc-toolbar .sc-btn .sc-toolbar-label-secondary,
+  .app.osi-mobile-shell .sc-toolbar-tools-label {
+    display: none !important;
+  }
+
+  .app.osi-mobile-shell .sc-osi-tools-glyph {
+    display: inline-flex;
+  }
+
+  .app.osi-mobile-shell .sc-osi-phone-only {
+    display: flex;
+  }
+
+  .app.osi-mobile-shell .sc-osi-tools-pair {
+    display: grid;
+  }
+
+  .app.osi-mobile-shell .sc-workflow-seg {
+    width: 100%;
+    max-width: 240px;
+  }
+
+  .app.osi-mobile-shell .sc-workflow-step {
+    min-width: 0;
+  }
+
+  /* Anchored to the screen edge, not to a 36px pill */
+  .app.osi-mobile-shell .sc-toolbar .sc-popover-menu {
+    position: fixed;
+    top: calc(var(--osi-host-bar-h) + var(--toolbar) + 4px);
+    right: 8px;
+    width: min(300px, calc(100vw - 16px));
+  }
+
+  .app.osi-mobile-shell .sc-guardrail-ribbon {
+    flex-wrap: nowrap;
     overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .app.osi-mobile-shell .sc-guardrail-pill {
+    flex-shrink: 0;
+    max-width: none;
+  }
+
+  /* One-line plot header: the sheet size already lives in the status bar */
+  .app.osi-mobile-shell [data-testid='plot-canvas'] .sc-canvas-bar {
+    flex-wrap: nowrap;
+    padding-inline: 10px;
+  }
+
+  .app.osi-mobile-shell [data-testid='canvas-size-badge'] {
+    display: none;
+  }
+
+  .app.osi-mobile-shell [data-testid='canvas-plot-title'] {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: 36px !important;
+    font-size: 16px !important; /* Prevents iOS WKWebView auto-zoom on focus */
+  }
+
+  .app.osi-mobile-shell .sc-canvas-bar .sc-btn {
+    min-height: 36px;
+  }
+
+  .app.osi-mobile-shell :is(.sc-canvas-stage, .sc-composer-stage) {
+    padding-inline: 12px;
+    padding-top: 12px;
+  }
+
+  /* Composer header: swipeable presets on one line, layout actions on the next */
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar {
+    padding-inline: 10px;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row {
+    display: flex;
+    width: 100%;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row:first-child {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row:first-child > * {
+    flex-shrink: 0;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row:last-child {
+    justify-content: space-between;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar .sc-popover-wrap {
+    position: static;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar .sc-popover-menu {
+    top: 84px;
+    right: 10px;
+    max-width: calc(100% - 20px);
+    max-height: calc(100% - 92px);
+    overflow-y: auto;
+  }
+
+  .app.osi-mobile-shell [data-testid^='composer-layout-'] svg {
+    display: none;
+  }
+
+  .app.osi-mobile-shell .sc-composer-stage {
+    padding-bottom: 108px !important; /* clears the two-row float bar */
+  }
+
+  .app.osi-mobile-shell .sc-float-bar {
+    bottom: 10px;
+    padding: 4px 6px;
+    max-width: calc(100% - 16px);
+  }
+
+  .app.osi-mobile-shell .sc-float-bar :is(.sc-float-btn, .sc-btn) {
+    min-height: 36px;
+  }
+
+  /* Live Split View stacks: grid above, plot below */
+  .app.osi-mobile-shell .sc-split-shell {
+    flex-direction: column;
+  }
+
+  .app.osi-mobile-shell .sc-split-resizer {
+    display: none;
   }
 
   .app.osi-mobile-shell .sc-modal {
     width: calc(100vw - 16px);
     max-height: calc(100dvh - var(--osi-sat) - var(--osi-sab) - 24px);
+  }
+}
+
+@media (max-width: 359px) {
+  .app.osi-mobile-shell .sc-toolbar [data-testid='undo-btn'] {
+    display: none;
+  }
+}
+
+/* iPhone landscape: trade chrome for plot height. Active guardrail warnings stay visible. */
+@media (max-width: 1023px) and (max-height: 480px) {
+  .app.osi-mobile-shell {
+    --osi-host-pad: 3px;
+    --osi-host-row: 36px;
+    --toolbar: 46px;
+    --status: 24px;
+  }
+
+  .sc-osi-host-btn {
+    min-height: 34px;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar .sc-btn,
+  .app.osi-mobile-shell .sc-workflow-step {
+    min-height: 34px;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar {
+    flex-wrap: nowrap;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row {
+    flex: none;
+    flex-wrap: nowrap !important;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row:first-child {
+    flex: 1 1 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .app.osi-mobile-shell [data-testid='figure-composer'] .sc-canvas-bar > .sc-row:first-child > * {
+    flex-shrink: 0;
+  }
+
+  .app.osi-mobile-shell .sc-canvas-bar .sc-btn {
+    min-height: 34px;
+  }
+
+  .app.osi-mobile-shell [data-testid='composer-export-menu'] {
+    max-height: calc(100dvh - var(--osi-host-bar-h) - var(--toolbar) - var(--status) - var(--osi-sab) - 98px);
+  }
+
+  .app.osi-mobile-shell .sc-guardrail-ribbon.empty,
+  .app.osi-mobile-shell [data-testid='plot-canvas'] .sc-canvas-bar {
+    display: none;
+  }
+
+  .app.osi-mobile-shell :is(.sc-canvas-stage, .sc-composer-stage) {
+    padding-top: 8px;
+    padding-bottom: 58px !important;
+  }
+
+  .app.osi-mobile-shell .sc-float-bar {
+    bottom: 6px;
+  }
+
+  .app.osi-mobile-shell .sc-float-bar :is(.sc-float-btn, .sc-btn) {
+    min-height: 34px;
   }
 }

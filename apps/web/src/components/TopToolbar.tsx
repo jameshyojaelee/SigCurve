@@ -302,6 +302,25 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     (s.section === 'layouts' && s.activeLayout) || contextTargets.plot,
   );
 
+  const fixtureOptions = (
+    <>
+      {s.activeFixtureId === 'custom' && <option value="custom">{s.workspace.name}</option>}
+      {STUDIO_FIXTURE_CATEGORIES.map((category) => {
+        const group = STUDIO_FIXTURES.filter((f) => f.category === category);
+        if (group.length === 0) return null;
+        return (
+          <optgroup key={category} label={category}>
+            {group.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.name}
+              </option>
+            ))}
+          </optgroup>
+        );
+      })}
+    </>
+  );
+
   return (
     <header className="sc-toolbar" data-testid="top-toolbar">
       {/* Left: Brand, Workspace/Sample Switcher Pill, Undo/Redo */}
@@ -333,20 +352,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             }
           }}
         >
-          {s.activeFixtureId === 'custom' && <option value="custom">{s.workspace.name}</option>}
-          {STUDIO_FIXTURE_CATEGORIES.map((category) => {
-            const group = STUDIO_FIXTURES.filter((f) => f.category === category);
-            if (group.length === 0) return null;
-            return (
-              <optgroup key={category} label={category}>
-                {group.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </optgroup>
-            );
-          })}
+          {fixtureOptions}
         </select>
 
         {s.handoffMeta && (
@@ -806,8 +812,14 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             aria-expanded={openMenu === 'tools'}
             onClick={() => setOpenMenu((prev) => (prev === 'tools' ? null : 'tools'))}
           >
-            <span>Tools</span>
+            {s.isOsiMobile && (
+              <span className="sc-osi-tools-glyph" aria-hidden="true">
+                <Icon name="more-horizontal" size={16} />
+              </span>
+            )}
+            <span className="sc-toolbar-tools-label">Tools</span>
             <span
+              className="sc-toolbar-tools-label"
               style={{
                 display: 'inline-flex',
                 transform: openMenu === 'tools' ? 'rotate(-90deg)' : 'rotate(90deg)',
@@ -854,6 +866,143 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
               </div>
 
               <div className="sc-popover-sep" />
+
+              {/* Actions the compact iPhone/iPad toolbar has no room for (visibility set in studio.css) */}
+              {s.isOsiMobile && (
+                <div className="sc-osi-tools" data-testid="toolbar-compact-tools">
+                  <div className="sc-osi-tools-pair sc-osi-phone-only">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sc-popover-item"
+                      data-testid="tools-undo-btn"
+                      disabled={!s.canUndo}
+                      onClick={s.undo}
+                    >
+                      <span className="sc-row" style={{ gap: 7 }}>
+                        <Icon name="undo" size={14} />
+                        <span>Undo</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sc-popover-item"
+                      data-testid="tools-redo-btn"
+                      disabled={!s.canRedo}
+                      onClick={s.redo}
+                    >
+                      <span className="sc-row" style={{ gap: 7 }}>
+                        <Icon name="redo" size={14} />
+                        <span>Redo</span>
+                      </span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="tools-import-btn"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      s.setActiveModal('import-wizard');
+                    }}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="upload" size={14} />
+                      <span>Import…</span>
+                    </span>
+                    <span className="sc-section-muted">Files</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item sc-osi-phone-only"
+                    data-testid="tools-export-btn"
+                    disabled={preparing}
+                    onClick={() => setOpenMenu('export')}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="download" size={14} />
+                      <span>Export…</span>
+                    </span>
+                    <span className="sc-section-muted">{preparing ? 'Preparing…' : 'Figure / tables'}</span>
+                  </button>
+
+                  {(activeStep === 'data' || activeStep === 'plot') && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={s.splitView}
+                      className={`sc-popover-item sc-osi-phone-only ${s.splitView ? 'active' : ''}`}
+                      data-testid="tools-split-btn"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        s.toggleSplitView();
+                      }}
+                    >
+                      <span className="sc-row" style={{ gap: 7 }}>
+                        <Icon name="layout" size={14} />
+                        <span>Live Split View</span>
+                      </span>
+                      <span className="sc-section-muted">{s.splitView ? 'On' : 'Off'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="tools-help-btn"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      s.setActiveModal('help-guide');
+                    }}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="help" size={14} />
+                      <span>Quick Guide</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="tools-theme-btn"
+                    onClick={() => s.setTheme(s.theme === 'light' ? 'dark' : 'light')}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name={s.theme === 'light' ? 'moon' : 'sun'} size={14} />
+                      <span>{s.theme === 'light' ? 'Dark Mode' : 'Light Mode'}</span>
+                    </span>
+                  </button>
+
+                  <div className="sc-spread" style={{ padding: '4px 8px' }}>
+                    <span className="sc-section-muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                      Sample Study
+                    </span>
+                    <select
+                      className="sc-select"
+                      aria-label="Workspace or sample study"
+                      data-testid="tools-fixture-switcher"
+                      style={{ width: 128, height: 32 }}
+                      value={s.activeFixtureId}
+                      onChange={(e) => {
+                        if (e.target.value === 'custom') return;
+                        setOpenMenu(null);
+                        s.loadFixture(e.target.value);
+                      }}
+                    >
+                      {fixtureOptions}
+                    </select>
+                  </div>
+
+                  <div className="sc-popover-sep" />
+                </div>
+              )}
 
               <button
                 type="button"
