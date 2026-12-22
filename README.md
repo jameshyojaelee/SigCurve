@@ -53,6 +53,17 @@
 
 ---
 
+## Share a figure in PowerPoint
+
+In Web or Desktop Studio, select a graph or layout and choose **Export → PowerPoint**. Check the figure name before downloading. The slide contains a static PNG. Export again after editing the data.
+
+- **Slide only (.pptx)** shares the figure and its title without a project or file link.
+- **Slide + project (.zip)** includes an editable copy of the **entire workspace**. Review all tables, excluded observations, notes, provenance, metadata and source file paths before sharing.
+
+Extract both files into one folder. Keep the project filename unchanged. In a desktop PowerPoint Slide Show, click the figure to open the project if local file links are permitted and SigCurve Desktop handles `.sigcurve` files. In SigCurve Desktop, Undo can restore the previous workspace in the same session.
+
+Links may break when you copy a slide into another deck, open it from inside the ZIP or use a cloud viewer. If the link is blocked or unavailable, find the filename in the speaker notes, then choose **Import** in SigCurve and select that file.
+
 ## What's Included
 
 | Domain | Capabilities |

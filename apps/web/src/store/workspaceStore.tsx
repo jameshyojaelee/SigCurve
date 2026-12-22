@@ -1786,6 +1786,13 @@ function pickInitialSelection(ws: SigCurveWorkspace): { section: StudioSection; 
       if (ws.plots[0]) return { section: 'graphs', id: ws.plots[0].id };
     }
   }
+  const figure = ws.metadata?.powerPointFigure;
+  if (typeof figure === 'string') {
+    const layout = ws.layouts.find((l) => figure === `layout:${l.id}`);
+    if (layout) return { section: 'layouts', id: layout.id };
+    const plot = ws.plots.find((p) => figure === `graph:${p.id}`);
+    if (plot) return { section: 'graphs', id: plot.id };
+  }
   if (ws.plots[0]) return { section: 'graphs', id: ws.plots[0].id };
   if (ws.tables[0]) return { section: 'tables', id: ws.tables[0].id };
   if (ws.analyses[0]) return { section: 'analyses', id: ws.analyses[0].id };
@@ -2376,7 +2383,14 @@ export function StudioProvider({
             }
             const preview = previewImportFile(name, bytes);
             const ws = buildWorkspaceFromPreview(preview);
-            resetHistoryAndSetWorkspace(ws);
+            // A slide link can open a project while another study is being edited.
+            // Match Import and let Undo restore the previous workspace.
+            if (preview.detectedFormat === 'sigcurve') {
+              lastUndoCoalesceRef.current = null;
+              pushHistoryAndSetWorkspace(ws, workspaceRef.current);
+            } else {
+              resetHistoryAndSetWorkspace(ws);
+            }
             setActiveFixtureId('custom');
             setResolvedTables(Object.fromEntries(ws.tables.map((t) => [t.id, t])));
             const sel = pickInitialSelection(ws);
@@ -2386,13 +2400,15 @@ export function StudioProvider({
             setActiveId(sel.id);
             setSelectedElement(null);
             runEvaluation(ws);
-            notify(`Opened ${name}`);
+            notify(preview.detectedFormat === 'sigcurve'
+              ? `Opened ${name}. Undo to return to the previous workspace.`
+              : `Opened ${name}`);
           }
         })().catch((e) => notify(`Failed to open file: ${String(e)}`));
       },
       (warn) => notify(warn),
     );
-  }, [isDesktop, notify, runEvaluation]);
+  }, [isDesktop, notify, pushHistoryAndSetWorkspace, resetHistoryAndSetWorkspace, runEvaluation]);
 
   // Live localhost :47841 WS canvas sync client (disabled in frameless Notion embed).
   // Auto-connect ONLY inside Tauri Desktop runtime; in standalone browser mode, stay silent

@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { strFromU8, unzipSync } from 'fflate';
 import { test as base, expect, type Page } from '@playwright/test';
 import {
+  deserializeWorkspace,
   BIOSUITE_BROADCAST_CHANNEL,
   encodeSuiteHandoffHash,
   SUITE_HANDOFF_PROTOCOL,
@@ -3247,4 +3249,118 @@ test.describe('26. SigCurve Guide Book', () => {
     await modalBook.getByTestId('guide-close-btn').click();
     await expect(modalBook).toBeHidden();
   });
+});
+
+test('PowerPoint pairs the exported PNG with a reopenable copy of the current workspace', async ({ page }) => {
+  await page.goto('/');
+  await waitForDagSettled(page);
+  await selectFixture(page, 'showcase-multipanel');
+  await page.getByTestId('nav-graphs-plot-superplot').click();
+  const open = async () => {
+    await page.getByTestId('toolbar-export-btn').click();
+    await page.getByTestId('export-menu-powerpoint').click();
+  };
+  await open();
+  const prompt = page.getByRole('dialog', { name: 'PowerPoint export' });
+  await expect(prompt).toContainText('Migration SuperPlot');
+  await expect(prompt).toContainText('entire workspace');
+  await expect(prompt).toContainText('private file paths');
+  await expect(page.getByTestId('powerpoint-slide')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('toolbar-export-btn')).toBeFocused();
+  await open();
+  await prompt.getByText('Cancel').click();
+  await expect(prompt).toBeHidden();
+
+  const download = async (id: string) => {
+    const [file] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId(id).click(),
+    ]);
+    return fs.readFileSync((await file.path())!);
+  };
+  await open();
+  const files = unzipSync(await download('powerpoint-download'));
+  await expect(page.getByTestId('toolbar-export-btn')).toBeFocused();
+  await expect(page.getByTestId('powerpoint-progress')).toHaveText('');
+  await expect(page.getByTestId('toolbar-export-btn').locator('[role=status]')).toHaveCount(0);
+  expect(Object.keys(files)).toHaveLength(2);
+  const source = Object.keys(files).find((name) => name.endsWith('.sigcurve'))!;
+  const deck = unzipSync(files[source.replace(/\.sigcurve$/, '.pptx')]);
+  const slide = strFromU8(deck['ppt/slides/slide1.xml']);
+  const links = strFromU8(deck['ppt/slides/_rels/slide1.xml.rels']);
+  expect(Object.keys(deck)[0]).toBe('[Content_Types].xml');
+  expect(Object.keys(deck).some((name) => name.endsWith('/'))).toBe(false);
+  expect(strFromU8(deck['docProps/core.xml'])).toContain('<dc:title>Migration SuperPlot</dc:title>');
+  expect(strFromU8(deck['docProps/app.xml'])).toContain('<Company>SigCurve</Company>');
+  const notes = strFromU8(deck['ppt/notesSlides/notesSlide1.xml']);
+  expect(notes).toContain(source);
+  expect(notes).toContain('Import');
+  expect(slide).toContain(source);
+  const id = slide.match(/<a:hlinkClick r:id="([^"]+)"/)?.[1];
+  expect(id).toBeTruthy();
+  const link = links.split('<Relationship ').find((r) => r.includes(`Id="${id}"`));
+  expect(link).toContain(`Target="${source}"`);
+  expect(link).toContain('TargetMode="External"');
+
+  await page.getByTestId('toolbar-export-btn').click();
+  const png = await download('export-menu-png');
+  const media = Object.keys(deck).find((name) => name.endsWith('.png'))!;
+  expect(Buffer.from(deck[media]).equals(png)).toBe(true);
+  await page.getByTestId('toolbar-export-btn').click();
+  const project = await download('export-menu-sigcurve');
+  const original = deserializeWorkspace(project.toString());
+  const paired = deserializeWorkspace(strFromU8(files[source]));
+  expect(paired).toEqual({
+    ...original,
+    metadata: { ...original.metadata, powerPointFigure: 'graph:plot-superplot' },
+  });
+
+  await page.getByTestId('nav-layouts-layout-fig1').click();
+  await open();
+  await expect(prompt).toContainText('Figure 1 — Pharmacology & Cell Migration');
+  const standalone = unzipSync(await download('powerpoint-slide'));
+  expect(strFromU8(standalone['ppt/slides/slide1.xml'])).not.toContain('hlinkClick');
+  expect(strFromU8(standalone['ppt/slides/_rels/slide1.xml.rels'])).not.toContain('External');
+  expect(strFromU8(standalone['ppt/notesSlides/notesSlide1.xml'])).not.toContain('.sigcurve');
+  await page.getByTestId('toolbar-export-btn').click();
+  const layout = await download('export-menu-png');
+  expect(Buffer.from(standalone[media]).equals(layout)).toBe(true);
+
+  // Reopen the saved project and exercise the browser ZIP encoder on malformed UTF-16.
+  paired.plots[1].name = 'A&B <trial> 🧪\ud800\u0007\ufffe';
+  paired.plots.shift();
+  paired.layouts = [];
+  await page.evaluate((json) => localStorage.setItem('sigcurve:workspace:v1', json), JSON.stringify(paired));
+  await page.reload();
+  await waitForDagSettled(page);
+  await open();
+  const hostile = unzipSync(await download('powerpoint-slide'));
+  const xml = new TextDecoder('utf-8', { fatal: true }).decode(hostile['ppt/slides/slide1.xml']);
+  expect(xml).toContain('A&amp;B &lt;trial&gt; 🧪');
+  expect(xml).not.toMatch(/[\u0007\ufffe]/);
+  await page.getByTestId('nav-tables-tbl-dose-response').click();
+  await page.getByTestId('toolbar-export-btn').click();
+  await expect(page.getByTestId('export-menu-powerpoint')).toBeDisabled();
+
+  // Simulate Desktop receiving the paired file while a different study is open.
+  await page.addInitScript(({ source, json }) => {
+    Object.assign(window, {
+      __TAURI__: {
+        core: {
+          async invoke(command: string) {
+            if (command === 'get_opened_files') return [{ name: source, path: source }];
+            if (command === 'read_opened_file') return Array.from(new TextEncoder().encode(json));
+            if (command === 'get_strict_offline') return true;
+            return null;
+          },
+        },
+      },
+    });
+  }, { source, json: strFromU8(files[source]) });
+  await page.goto('/?fixture=dose-response-4pl');
+  await expect(page.getByTestId('nav-graphs-plot-superplot')).toHaveClass(/active/);
+  await page.getByTestId('undo-btn').click();
+  await expect(page.getByTestId('nav-graphs-plot-superplot')).toHaveCount(0);
+  await expect(page.getByTestId('nav-graphs-plot-ic50')).toBeVisible();
 });

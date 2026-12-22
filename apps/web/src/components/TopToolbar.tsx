@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { STUDIO_FIXTURES, STUDIO_FIXTURE_CATEGORIES } from '../store/fixtures';
-import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
+import { downloadSceneExport, downloadWorkspaceExport, saveGeneratedFile, slugFilename } from '../store/importers';
+import type { PowerPointTarget } from '../store/powerpoint';
 import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import { resolveStudioContextTargets, useStudio, type FontPreset } from '../store/workspaceStore';
 import { Icon, SigCurveLogoMark, type IconName } from './UI';
@@ -10,7 +11,7 @@ export interface TopToolbarProps {
 }
 
 type WorkflowStepId = 'data' | 'analyze' | 'plot' | 'compose';
-type OpenMenu = null | 'export' | 'tools';
+type OpenMenu = null | 'export' | 'tools' | PowerPointTarget;
 
 const WORKFLOW_STEPS: ReadonlyArray<{
   id: WorkflowStepId;
@@ -58,6 +59,10 @@ function formatHandoffSyncTime(iso: string): string {
 export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
   const s = useStudio();
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const exportButton = useRef<HTMLButtonElement>(null);
+  const [preparing, setPreparing] = useState(false);
+  const powerPoint = typeof openMenu === 'object' ? openMenu : null;
+  const exportOpen = openMenu === 'export' || !!powerPoint;
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const menusRef = useRef<HTMLDivElement | null>(null);
 
@@ -70,6 +75,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (openMenu !== 'tools') exportButton.current?.focus();
         setOpenMenu(null);
       }
     };
@@ -192,6 +198,54 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
           ? 'TIFF (600 DPI)'
           : format.toUpperCase();
     s.notify(`Exported ${target.label} as ${label}`);
+  };
+
+  // Navigation can fall back to an unrelated first plot. Only offer an
+  // active figure or a graph linked to the current selection for PowerPoint.
+  const linked = contextTargets.linkedPlot;
+  const powerPointTarget: PowerPointTarget | null =
+    s.section === 'layouts'
+      ? s.activeLayout?.id === s.activeId && s.activeLayout.panels.length
+        ? { kind: 'layout', id: s.activeId, name: s.activeLayout.name }
+        : null
+      : linked && (
+          (s.section === 'graphs' && linked.id === s.activeId) ||
+          (s.section === 'tables' && s.activeTable?.id === s.activeId) ||
+          (s.section === 'transforms' && linked.sourceId === s.activeId) ||
+          (s.section === 'analyses' && linked.analysisIds.includes(s.activeId))
+        )
+        ? { kind: 'graph', id: linked.id, name: linked.name }
+        : null;
+
+  useEffect(() => {
+    // A keyboard shortcut or external file can change the selection mid-dialog.
+    setOpenMenu((menu) => typeof menu === 'object' ? null : menu);
+  }, [s.activeId, s.section, s.workspace]);
+
+  const handlePowerPointExport = async (includeProject: boolean) => {
+    if (!powerPoint || preparing) return;
+    exportButton.current?.focus();
+    setPreparing(true);
+    setOpenMenu(null);
+    try {
+      const filename = slugFilename(powerPoint.name.slice(0, 90), includeProject ? 'powerpoint.zip' : 'pptx');
+      const mime = includeProject ? 'application/zip'
+        : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+      const result = await saveGeneratedFile(filename, async () => {
+        const { buildPowerPointExport } = await import('../store/powerpoint');
+        return buildPowerPointExport(s.workspace, powerPoint, includeProject);
+      }, mime);
+      if (result === 'cancelled') {
+        s.notify('PowerPoint export cancelled');
+      } else {
+        const status = result === 'saved' ? 'PowerPoint export saved' : 'Download requested';
+        s.notify(includeProject ? `${status}. Unzip and keep both files together.` : status);
+      }
+    } catch (error) {
+      s.notify(`PowerPoint export failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setPreparing(false);
+    }
   };
 
   const handleWorkspaceExport = (format: 'sigcurve' | 'pzfx' | 'prism') => {
@@ -446,17 +500,48 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
         <div className="sc-popover-wrap">
           <button
             type="button"
-            className={`sc-btn ${openMenu === 'export' ? 'sc-btn-active' : ''}`}
+            ref={exportButton}
+            aria-disabled={preparing}
+            className={`sc-btn ${exportOpen ? 'sc-btn-active' : ''}`}
             data-testid="toolbar-export-btn"
-            aria-label="Export figure or workspace"
-            title="Export SVG, PDF, PNG, TIFF 600 DPI, Prism .pzfx / .prism tables, or SigCurve JSON"
+            aria-label={preparing ? 'Preparing PowerPoint…' : 'Export figure or workspace'}
+            title="Export SVG, PDF, PNG, TIFF 600 DPI, PowerPoint with project, Prism .pzfx / .prism tables, or SigCurve JSON"
             aria-haspopup="menu"
-            aria-expanded={openMenu === 'export'}
-            onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
+            aria-expanded={exportOpen}
+            onClick={() => !preparing && setOpenMenu(exportOpen ? null : 'export')}
           >
             <Icon name="download" size={13} />
-            <span className="sc-toolbar-label-secondary">Export</span>
+            <span className="sc-toolbar-label-secondary">{preparing ? 'Preparing…' : 'Export'}</span>
           </button>
+
+          <span role="status" data-testid="powerpoint-progress"
+            style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)' }}>
+            {preparing ? 'Preparing PowerPoint…' : ''}
+          </span>
+          {powerPoint && (
+            <div className="sc-popover-menu" role="dialog" aria-label="PowerPoint export"
+              aria-describedby="powerpoint-summary">
+              <div id="powerpoint-summary" style={{ padding: '8px 12px', maxWidth: 320, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                Static slide of {powerPoint.kind} <strong>{powerPoint.name}</strong>
+                <p>The ZIP includes the <strong>entire workspace</strong>, including all
+                  tables, excluded data, notes, history and potentially private file paths.</p>
+                Unzip both files together. Click the figure in Slide Show or choose Import
+                in SigCurve to open the .sigcurve file.
+              </div>
+              <button type="button" className="sc-popover-item" data-testid="powerpoint-slide"
+                autoFocus onClick={() => handlePowerPointExport(false)}>
+                Slide only (.pptx)
+              </button>
+              <button type="button" className="sc-popover-item" data-testid="powerpoint-download"
+                onClick={() => handlePowerPointExport(true)}>
+                Slide + project (.zip)
+              </button>
+              <button type="button" className="sc-popover-item"
+                onClick={() => { setOpenMenu(null); exportButton.current?.focus(); }}>
+                Cancel
+              </button>
+            </div>
+          )}
 
           {openMenu === 'export' && (
             <div
@@ -519,6 +604,21 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                       <span>TIFF Print</span>
                     </span>
                     <span className="sc-section-muted">600 DPI</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="export-menu-powerpoint"
+                    disabled={!powerPointTarget}
+                    title={powerPointTarget ? undefined : 'Select a graph or a non-empty layout first'}
+                    onClick={() => setOpenMenu(powerPointTarget)}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="graph" size={13} />
+                      <span>PowerPoint…</span>
+                    </span>
+                    <span className="sc-section-muted">PPTX / ZIP</span>
                   </button>
                   <div className="sc-popover-sep" />
                 </>
