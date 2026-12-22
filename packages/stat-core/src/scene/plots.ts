@@ -18,7 +18,7 @@
  */
 
 import { tQuantile } from '../math/index.js';
-import { resolveEquation, type EquationDefinition } from '../nlreg/index.js';
+import { interpolateYFromX, resolveEquation, type EquationDefinition, type NonlinearFitResult } from '../nlreg/index.js';
 import {
   DEFAULT_COLUMN_REPRESENTATION,
   getEffectiveCellValue,
@@ -39,6 +39,7 @@ import {
   type LegendSpec,
   type NestedTable,
   type NonlinearRegressionResult,
+  type NonlinearSeriesFitResult,
   type PaletteId,
   type PartsOfWholeTable,
   type PcaAnalysisResult,
@@ -941,6 +942,137 @@ export interface XyPlotRenderInput {
   typography?: Partial<TypographySpec>;
 }
 
+type CurvePoint = NonlinearSeriesFitResult['curvePoints'][number];
+
+function sampleVisibleCurve(
+  result: NonlinearRegressionResult,
+  fit: NonlinearSeriesFitResult,
+  equation: EquationDefinition,
+  params: number[],
+  xAxis: AxisMapper,
+  yToMm: AxisMapper['toMm'],
+  showBands: boolean,
+): CurvePoint[] {
+  const stored = fit.curvePoints;
+  if (!stored.every((p, i) => Number.isFinite(p.x) && (!i || p.x > stored[i - 1]!.x))) return stored;
+  const start = Math.max(stored[0]!.x, xAxis.domainMin);
+  const end = Math.min(stored[stored.length - 1]!.x, xAxis.domainMax);
+  if (start >= end) return [];
+
+  const logX = isLogScale(xAxis.scale);
+  const project = logX ? Math.log : (x: number) => x;
+  const unproject = logX ? Math.exp : (x: number) => x;
+  const left = project(start);
+  const right = project(end);
+  if (!Number.isFinite(right - left) || right <= left) return stored;
+
+  // Covariance rows follow the equation's free parameters, excluding fixed constants.
+  const hasBand = showBands && stored.some(p => Number.isFinite(p.ciLower) && Number.isFinite(p.ciUpper));
+  const freeParameterNames = equation.parameters.flatMap(({ name }) => {
+    const p = fit.parameters.find(p => p.name === name);
+    return p && p.constraint !== 'fixed' && p.ciStatus !== 'fixed' ? [name] : [];
+  });
+  const covariance = fit.covarianceMatrix;
+  const confidenceLevel = 1 - result.alpha;
+  const canEvaluateBand = hasBand && !result.isGlobalFit && Number.isFinite(fit.df) && fit.df > 0 &&
+    confidenceLevel > 0 && confidenceLevel < 1 && covariance && freeParameterNames.length > 0 &&
+    covariance.length === freeParameterNames.length &&
+    covariance.every((row, i) => Array.isArray(row) && row.length === freeParameterNames.length &&
+      row[i] >= 0 && row.every(Number.isFinite));
+
+  // Reuse the analysis's delta-method intervals. Observation weights are already in the
+  // covariance. Local weighting affects only prediction intervals, which we don't draw.
+  type PredictionInput = Pick<NonlinearFitResult, 'parameters' | 'freeParameterNames' | 'covarianceMatrix' |
+    'df' | 'confidenceLevel' | 'syx' | 'weighting' | 'fittedY' | 'weights'>;
+  const prediction: PredictionInput | null = canEvaluateBand ? {
+    parameters: Object.fromEntries(equation.parameters.map((p, i) => [p.name, params[i]!])),
+    freeParameterNames, covarianceMatrix: covariance, df: fit.df, confidenceLevel,
+    syx: fit.syx, weighting: 'none', fittedY: [], weights: [],
+  } : null;
+
+  // Older results may only carry sampled limits. Preserve their offsets from the
+  // fitted line instead of inventing a covariance or extrapolating beyond the fit.
+  const limits = hasBand && !prediction
+    ? stored.filter(p => Number.isFinite(p.y) && Number.isFinite(p.ciLower) && Number.isFinite(p.ciUpper))
+    : [];
+  function sample(xs: number[]): CurvePoint[] {
+    if (prediction) {
+      return interpolateYFromX(xs, equation, prediction as NonlinearFitResult)
+        .map(p => ({ x: p.input, y: p.interpolated, ciLower: p.ciLower, ciUpper: p.ciUpper }));
+    }
+    let i = 0;
+    return xs.map(x => {
+      const y = equation.evaluate(x, params);
+      if (limits.length < 2 || x < limits[0]!.x || x > limits[limits.length - 1]!.x) return { x, y };
+      while (i + 2 < limits.length && limits[i + 1]!.x < x) i++;
+      const a = limits[i]!;
+      const b = limits[i + 1]!;
+      const t = logX && a.x > 0
+        ? (project(x) - project(a.x)) / (project(b.x) - project(a.x))
+        : (x - a.x) / (b.x - a.x);
+      const edge = (key: 'ciLower' | 'ciUpper') => y + (1 - t) * (a[key]! - a.y) + t * (b[key]! - b.y);
+      return { x, y, ciLower: edge('ciLower'), ciUpper: edge('ciUpper') };
+    });
+  }
+
+  // Check all three chords in page coordinates, including on log Y. A separate
+  // relative check catches narrow bands even when both edges barely move on paper.
+  const maxErrorMm = 0.01;
+  function needsSplit(a: CurvePoint, m: CurvePoint, b: CurvePoint): boolean {
+    const t = (project(m.x) - project(a.x)) / (project(b.x) - project(a.x));
+    const miss = (u: number, v: number, w: number) => yToMm(v) - ((1 - t) * yToMm(u) + t * yToMm(w));
+    if (Math.abs(miss(a.y, m.y, b.y)) > maxErrorMm) return true;
+    if (a.ciLower === undefined || a.ciUpper === undefined || m.ciLower === undefined ||
+        m.ciUpper === undefined || b.ciLower === undefined || b.ciUpper === undefined) return false;
+    const width = Math.abs(yToMm(m.ciUpper) - yToMm(m.ciLower));
+    const upper = miss(a.ciUpper, m.ciUpper, b.ciUpper);
+    const lower = miss(a.ciLower, m.ciLower, b.ciLower);
+    return Math.max(Math.abs(upper), Math.abs(lower)) > maxErrorMm ||
+      Math.abs(upper - lower) > Math.max(1e-6, width * 0.0025);
+  }
+
+  const intervals = 128;
+  const maxPoints = 768;
+  const xs = new Set([start, end]);
+  for (let i = 1; i < intervals; i++) xs.add(unproject(left + (right - left) * (i / intervals)));
+  // A narrow peak can lie entirely between a segment's endpoints and midpoint.
+  if (equation.category === 'peaks') {
+    const center = fit.parameters.find(p => p.name === 'Mean' || p.name === 'Center')?.value;
+    if (center !== undefined && start < center && center < end) xs.add(center);
+  }
+  for (const p of [limits[0], limits[limits.length - 1]]) {
+    if (p && start < p.x && p.x < end) xs.add(p.x);
+  }
+  const points = sample([...xs].sort((a, b) => a - b));
+  type Segment = [CurvePoint, CurvePoint];
+  // PDF and EPS store coordinates to 0.001 pt. Evaluate at a representable X
+  // before drawing steep segments. Keep finer subdivisions for SVG and screen.
+  const step = PT_TO_MM / 1000;
+  function midpoint([a, b]: Segment): number {
+    const x0 = xAxis.toMm(a.x);
+    const x1 = xAxis.toMm(b.x);
+    const middle = Math.round((x0 + x1) / (2 * step)) * step;
+    const t = !xAxis.axisBreak && Math.abs(x1 - x0) >= 2 * step ? (middle - x0) / (x1 - x0) : 0.5;
+    return unproject(project(a.x) * (1 - t) + project(b.x) * t);
+  }
+  let pending: Segment[] = points.slice(1).map((b, i) => [points[i]!, b]);
+  // Batch each level so the t quantile is calculated once, and only revisit split segments.
+  for (let depth = 0; depth < 20 && pending.length && points.length < maxPoints; depth++) {
+    const mids = sample(pending.map(midpoint));
+    const next: Segment[] = [];
+    for (let i = 0; i < pending.length && points.length < maxPoints; i++) {
+      const [a, b] = pending[i]!;
+      const m = mids[i]!;
+      if (m.x > a.x && m.x < b.x && needsSplit(a, m, b)) {
+        points.push(m);
+        next.push([a, m], [m, b]);
+      }
+    }
+    pending = next;
+  }
+  return points.sort((a, b) => a.x - b.x);
+}
+
 export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
   const spec = input.spec;
   const table = input.table;
@@ -1380,7 +1512,12 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
     }
   }
 
-  // Render nonlinear regression curves, 95% confidence bands & EC50/IC50 callout nodes
+  // Clip nonpositive fits below the log Y axis to avoid drawing a false baseline.
+  const curveY = (y: number) => isLogY && y <= 0
+    ? yAxis.rangeStartMm + (yAxis.rangeStartMm - yAxis.rangeEndMm)
+    : yAxis.toMm(y);
+
+  // Render nonlinear regression curves, confidence bands & EC50/IC50 callout nodes
   for (const nl of input.fits ?? []) {
     let resolvedEq: EquationDefinition | null = null;
     try {
@@ -1404,7 +1541,7 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
             ? [0.4, 0.7]
             : undefined;
 
-      // Build parameter vector for exact evaluation (used for log-X resampling and EC50 callout Y)
+      // Build parameter vector for exact evaluation (used for visible curve sampling and EC50 callout Y)
       let pVec: number[] | null = null;
       if (resolvedEq) {
         const pMap = new Map(fit.parameters.map((p) => [p.name, p.value]));
@@ -1414,70 +1551,21 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
         }
       }
 
-      // On log X axes, resample dense log-spaced curve points across the positive X domain so
-      // linear-concentration models (e.g., agonist_4pl/inhibitor_4pl) never skip 4+ log decades!
-      let activeCurvePoints: Array<{ x: number; y: number; ciLower?: number; ciUpper?: number }> = fit.curvePoints;
-      if (isLogX && resolvedEq && pVec) {
-        const posCurveXs = fit.curvePoints.map((p) => p.x).filter((x) => Number.isFinite(x) && x > 0);
-        const posDataXs = table.xValues.filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0);
-        const allPosXs = posCurveXs.length > 0 ? [...posCurveXs, ...posDataXs] : posDataXs;
-        if (allPosXs.length >= 2) {
-          const minPosX = Math.min(...allPosXs);
-          const maxPosX = Math.max(...allPosXs);
-          if (minPosX > 0 && maxPosX > minPosX) {
-            const lnMin = Math.log(minPosX);
-            const lnMax = Math.log(maxPosX);
-            const nGrid = 160;
-            const hasCi = fit.curvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined);
-            const ciSource = hasCi
-              ? fit.curvePoints
-                  .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y))
-                  .map((p) => ({
-                    lnX: Math.log(p.x),
-                    loOff: (p.ciLower ?? p.y) - p.y,
-                    hiOff: (p.ciUpper ?? p.y) - p.y,
-                  }))
-                  .sort((a, b) => a.lnX - b.lnX)
-              : [];
+      const activeCurvePoints = resolvedEq && pVec
+        ? sampleVisibleCurve(nl, fit, resolvedEq, pVec, xAxis, curveY, showBands)
+        : fit.curvePoints;
 
-            const resampled: Array<{ x: number; y: number; ciLower?: number; ciUpper?: number }> = [];
-            for (let g = 0; g < nGrid; g++) {
-              const lnX = lnMin + (g / (nGrid - 1)) * (lnMax - lnMin);
-              const gx = Math.exp(lnX);
-              const gy = resolvedEq.evaluate(gx, pVec);
-              if (!Number.isFinite(gy)) continue;
-              if (ciSource.length >= 2) {
-                let idx = 0;
-                while (idx < ciSource.length - 2 && ciSource[idx + 1]!.lnX < lnX) idx++;
-                const a = ciSource[idx]!;
-                const b = ciSource[idx + 1]!;
-                const denom = b.lnX - a.lnX;
-                const frac = denom > 1e-12 ? Math.max(0, Math.min(1, (lnX - a.lnX) / denom)) : 0;
-                const loOff = a.loOff + frac * (b.loOff - a.loOff);
-                const hiOff = a.hiOff + frac * (b.hiOff - a.hiOff);
-                resampled.push({ x: gx, y: gy, ciLower: gy + loOff, ciUpper: gy + hiOff });
-              } else {
-                resampled.push({ x: gx, y: gy });
-              }
-            }
-            if (resampled.length >= 2) {
-              activeCurvePoints = resampled;
-            }
-          }
-        }
-      }
-
-      // Translucent 95% confidence band (14% opacity per VISUAL_DESIGN_SPEC §3)
-      if (showBands && activeCurvePoints.some((p) => p.ciLower !== undefined && p.ciUpper !== undefined)) {
+      // Translucent confidence band (14% opacity per VISUAL_DESIGN_SPEC §3)
+      if (showBands) {
         const upper: Array<[number, number]> = [];
         const lower: Array<[number, number]> = [];
         for (const p of activeCurvePoints) {
           if (!Number.isFinite(p.x) || (isLogX && p.x <= 0)) continue;
-          const hi = p.ciUpper ?? p.y;
-          const lo = p.ciLower ?? p.y;
-          if (!Number.isFinite(hi) || !Number.isFinite(lo)) continue;
-          upper.push([xAxis.toMm(p.x), yAxis.toMm(hi)]);
-          lower.push([xAxis.toMm(p.x), yAxis.toMm(lo)]);
+          const hi = p.ciUpper;
+          const lo = p.ciLower;
+          if (hi === undefined || lo === undefined || !Number.isFinite(hi) || !Number.isFinite(lo)) continue;
+          upper.push([xAxis.toMm(p.x), curveY(hi)]);
+          lower.push([xAxis.toMm(p.x), curveY(lo)]);
         }
         if (upper.length >= 2) {
           bandLayer.nodes.push({
@@ -1496,7 +1584,7 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
       const curvePts: Array<[number, number]> = [];
       for (const p of activeCurvePoints) {
         if (Number.isFinite(p.x) && Number.isFinite(p.y) && (!isLogX || p.x > 0)) {
-          curvePts.push([xAxis.toMm(p.x), yAxis.toMm(p.y)]);
+          curvePts.push([xAxis.toMm(p.x), curveY(p.y)]);
         }
       }
       if (curvePts.length >= 2) {
