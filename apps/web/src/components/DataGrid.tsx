@@ -975,6 +975,11 @@ export function DataGrid({
   const editHandledRef = useRef(false);
   const headerEditHandledRef = useRef(false);
   const isDraggingRangeRef = useRef(false);
+  const isDraggingRowsRef = useRef(false);
+  const rowDragAnchorRef = useRef<number | null>(null);
+  const rowDraggedMultiRef = useRef(false);
+  const colAnchorSpanRef = useRef<{ start: number; end: number } | null>(null);
+  const skipScrollTargetRef = useRef<string | null>(null);
   const editFlashTimerRef = useRef<number | null>(null);
 
   const [scrollTop, setScrollTop] = useState(0);
@@ -1001,12 +1006,17 @@ export function DataGrid({
     setSelectionAnchor(null);
     setEditingHeader(null);
     setParseErrors({});
+    colAnchorSpanRef.current = null;
+    rowDragAnchorRef.current = null;
+    isDraggingRowsRef.current = false;
+    rowDraggedMultiRef.current = false;
   }, [table.id]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onMouseUp = () => {
       isDraggingRangeRef.current = false;
+      isDraggingRowsRef.current = false;
     };
     window.addEventListener('mouseup', onMouseUp);
     return () => {
@@ -1034,11 +1044,20 @@ export function DataGrid({
   const safeRow = Math.min(selected.row, Math.max(0, rowCount - 1));
   const safeCol = Math.min(selected.col, Math.max(0, columns.length - 1));
   const selectionBounds = useMemo(() => {
+    if (rowCount === 0 || columns.length === 0) {
+      return {
+        minRow: 0,
+        maxRow: -1,
+        minCol: 0,
+        maxCol: -1,
+        cellCount: 0,
+      };
+    }
     const aRow = selectionAnchor
-      ? Math.min(selectionAnchor.row, Math.max(0, rowCount - 1))
+      ? Math.min(selectionAnchor.row, rowCount - 1)
       : safeRow;
     const aCol = selectionAnchor
-      ? Math.min(selectionAnchor.col, Math.max(0, columns.length - 1))
+      ? Math.min(selectionAnchor.col, columns.length - 1)
       : safeCol;
     const minRow = Math.min(aRow, safeRow);
     const maxRow = Math.max(aRow, safeRow);
@@ -1053,6 +1072,31 @@ export function DataGrid({
     };
   }, [selectionAnchor, safeRow, safeCol, rowCount, columns.length]);
 
+  const groupRanges = useMemo(() => {
+    let cursor = 0;
+    return groups.map((g) => {
+      const span = Math.max(1, g.span);
+      const startCol = cursor;
+      const endCol = Math.min(Math.max(0, columns.length - 1), cursor + span - 1);
+      cursor += span;
+      return { startCol, endCol };
+    });
+  }, [groups, columns.length]);
+
+  const allRowsSelected =
+    rowCount > 0 &&
+    selectionBounds.cellCount > 0 &&
+    selectionBounds.minRow === 0 &&
+    selectionBounds.maxRow === rowCount - 1 &&
+    (rowCount > 1 || selectionAnchor !== null);
+  const allColsSelected =
+    columns.length > 0 &&
+    selectionBounds.cellCount > 0 &&
+    selectionBounds.minCol === 0 &&
+    selectionBounds.maxCol === columns.length - 1 &&
+    (columns.length > 1 || selectionAnchor !== null);
+  const isAllSelected = allRowsSelected && allColsSelected;
+
   const activeColDesc = columns[safeCol];
   const activeRaw = activeColDesc ? getRawCellValue(table, activeColDesc, safeRow) : null;
   const activeCellRef: CellRef | null = activeColDesc?.excludable
@@ -1066,8 +1110,102 @@ export function DataGrid({
     viewportRef.current?.focus({ preventScroll: true });
   }, []);
 
+  const selectAllCells = useCallback(() => {
+    if (rowCount === 0 || columns.length === 0) return;
+    colAnchorSpanRef.current = null;
+    setContextMenu(null);
+    setMoreMenuPos(null);
+    setSubcolMenuPos(null);
+    const targetRow = rowCount - 1;
+    const targetCol = columns.length - 1;
+    skipScrollTargetRef.current = `${targetRow}:${targetCol}`;
+    setSelectionAnchor({ row: 0, col: 0 });
+    setSelected({ row: targetRow, col: targetCol });
+    focusViewport();
+  }, [rowCount, columns.length, focusViewport]);
+
+  const selectColumnRange = useCallback(
+    (startCol: number, endCol: number, shiftKey: boolean) => {
+      if (rowCount === 0 || columns.length === 0) return;
+      const lastRow = rowCount - 1;
+      const lastCol = columns.length - 1;
+      const clampedStart = Math.max(0, Math.min(lastCol, startCol));
+      const clampedEnd = Math.max(clampedStart, Math.min(lastCol, endCol));
+      setContextMenu(null);
+      setMoreMenuPos(null);
+      setSubcolMenuPos(null);
+      if (shiftKey) {
+        const rawSpan = colAnchorSpanRef.current;
+        if (rawSpan) {
+          const spanStart = Math.max(0, Math.min(lastCol, rawSpan.start));
+          const spanEnd = Math.max(spanStart, Math.min(lastCol, rawSpan.end));
+          const minC = Math.min(spanStart, clampedStart);
+          const maxC = Math.max(spanEnd, clampedEnd);
+          const targetCol = clampedEnd < spanStart ? minC : maxC;
+          const anchorCol = clampedEnd < spanStart ? maxC : minC;
+          skipScrollTargetRef.current = `${lastRow}:${targetCol}`;
+          setSelectionAnchor({ row: 0, col: anchorCol });
+          setSelected({ row: lastRow, col: targetCol });
+        } else {
+          const anchorCol = Math.max(0, Math.min(lastCol, selectionAnchor?.col ?? safeCol));
+          if (clampedEnd < anchorCol) {
+            skipScrollTargetRef.current = `${lastRow}:${clampedStart}`;
+            setSelectionAnchor({ row: 0, col: anchorCol });
+            setSelected({ row: lastRow, col: clampedStart });
+          } else if (clampedStart > anchorCol) {
+            skipScrollTargetRef.current = `${lastRow}:${clampedEnd}`;
+            setSelectionAnchor({ row: 0, col: anchorCol });
+            setSelected({ row: lastRow, col: clampedEnd });
+          } else {
+            skipScrollTargetRef.current = `${lastRow}:${clampedEnd}`;
+            setSelectionAnchor({ row: 0, col: clampedStart });
+            setSelected({ row: lastRow, col: clampedEnd });
+          }
+        }
+      } else {
+        colAnchorSpanRef.current = { start: clampedStart, end: clampedEnd };
+        skipScrollTargetRef.current = `${lastRow}:${clampedEnd}`;
+        setSelectionAnchor({ row: 0, col: clampedStart });
+        setSelected({ row: lastRow, col: clampedEnd });
+      }
+      focusViewport();
+    },
+    [rowCount, columns.length, selectionAnchor, safeCol, focusViewport],
+  );
+
+  const selectRowRange = useCallback(
+    (rowIdx: number, shiftKey: boolean) => {
+      if (rowCount === 0 || columns.length === 0) return;
+      const lastRow = rowCount - 1;
+      const lastCol = columns.length - 1;
+      const clampedRow = Math.max(0, Math.min(lastRow, rowIdx));
+      colAnchorSpanRef.current = null;
+      setContextMenu(null);
+      setMoreMenuPos(null);
+      setSubcolMenuPos(null);
+      if (shiftKey) {
+        const anchorRow = Math.max(0, Math.min(lastRow, selectionAnchor?.row ?? safeRow));
+        skipScrollTargetRef.current = `${clampedRow}:${lastCol}`;
+        setSelectionAnchor({ row: anchorRow, col: 0 });
+        setSelected({ row: clampedRow, col: lastCol });
+      } else {
+        skipScrollTargetRef.current = `${clampedRow}:${lastCol}`;
+        setSelectionAnchor({ row: clampedRow, col: 0 });
+        setSelected({ row: clampedRow, col: lastCol });
+      }
+      focusViewport();
+    },
+    [rowCount, columns.length, selectionAnchor, safeRow, focusViewport],
+  );
+
   // Keep keyboard-selected cell smoothly scrolled into view
   useEffect(() => {
+    const curKey = `${safeRow}:${safeCol}`;
+    if (skipScrollTargetRef.current === curKey) {
+      skipScrollTargetRef.current = null;
+      return;
+    }
+    skipScrollTargetRef.current = null;
     const vp = viewportRef.current;
     if (!vp) return;
     const cellEl = vp.querySelector<HTMLElement>(`td[data-cell="${safeRow}:${safeCol}"]`);
@@ -1252,7 +1390,7 @@ export function DataGrid({
 
   // Prism-style 1-keystroke Cmd/Ctrl+E non-destructive exclude/restore for single or range selection
   const instantToggleExclusionForSelection = useCallback(() => {
-    if (readOnly) return;
+    if (readOnly || columns.length === 0 || rowCount === 0) return;
     const refs: CellRef[] = [];
     for (let r = selectionBounds.minRow; r <= selectionBounds.maxRow; r++) {
       for (let c = selectionBounds.minCol; c <= selectionBounds.maxCol; c++) {
@@ -1320,7 +1458,7 @@ export function DataGrid({
         ? `Excluded ${refs.length} cells non-destructively (⌘E to restore)`
         : `Restored ${refs.length} cells`,
     );
-  }, [readOnly, selectionBounds, columns, table, s]);
+  }, [readOnly, columns, rowCount, selectionBounds, table, s]);
 
   const commitHeaderRename = useCallback(() => {
     if (!editingHeader) return;
@@ -1350,16 +1488,21 @@ export function DataGrid({
 
       if (matrix.length === 1 && matrix[0].length === 1) {
         e.preventDefault();
-        commitCellEdit(safeRow, safeCol, matrix[0][0]);
+        commitCellEdit(selectionBounds.minRow, selectionBounds.minCol, matrix[0][0]);
         return;
       }
 
       e.preventDefault();
-      const maxPasteCols = Math.max(...matrix.map((r) => r.length));
-      const neededTotalCols = safeCol + maxPasteCols;
+      const pasteStartRow = selectionBounds.minRow;
+      const pasteStartCol = selectionBounds.minCol;
+      let maxPasteCols = 0;
+      for (let i = 0; i < matrix.length; i++) {
+        if (matrix[i].length > maxPasteCols) maxPasteCols = matrix[i].length;
+      }
+      const neededTotalCols = pasteStartCol + maxPasteCols;
       let nextTable =
         neededTotalCols > columns.length
-          ? expandTableForPasteCols(table, neededTotalCols, Math.max(rowCount, safeRow + matrix.length))
+          ? expandTableForPasteCols(table, neededTotalCols, Math.max(rowCount, pasteStartRow + matrix.length))
           : table;
       const targetColumns = buildGridColumns(nextTable).columns;
 
@@ -1368,8 +1511,8 @@ export function DataGrid({
       const addedErrorEntries: Array<[string, string]> = [];
       for (let rOff = 0; rOff < matrix.length; rOff++) {
         for (let cOff = 0; cOff < matrix[rOff].length; cOff++) {
-          const targetColIdx = safeCol + cOff;
-          const targetRowIdx = safeRow + rOff;
+          const targetColIdx = pasteStartCol + cOff;
+          const targetRowIdx = pasteStartRow + rOff;
           const targetCol = targetColumns[targetColIdx];
           if (!targetCol) continue;
           const cellKey = `${targetRowIdx}:${targetColIdx}`;
@@ -1437,6 +1580,8 @@ export function DataGrid({
       if (rowCount > 0 && columns.length > 0) {
         e.preventDefault();
         e.stopPropagation();
+        colAnchorSpanRef.current = null;
+        skipScrollTargetRef.current = `${rowCount - 1}:${columns.length - 1}`;
         setSelectionAnchor({ row: 0, col: 0 });
         setSelected({ row: rowCount - 1, col: columns.length - 1 });
       }
@@ -1455,6 +1600,7 @@ export function DataGrid({
       if (extend) {
         setSelectionAnchor((prev) => prev ?? { row: safeRow, col: safeCol });
       } else {
+        colAnchorSpanRef.current = null;
         setSelectionAnchor(null);
       }
       setSelected({ row: nextRow, col: nextCol });
@@ -1474,6 +1620,7 @@ export function DataGrid({
       moveSelection(safeRow, Math.max(0, safeCol - 1), e.shiftKey);
     } else if (e.key === 'Tab') {
       e.preventDefault();
+      colAnchorSpanRef.current = null;
       setSelectionAnchor(null);
       advanceTab(safeRow, safeCol, e.shiftKey);
     } else if (e.key === 'Home') {
@@ -1485,13 +1632,20 @@ export function DataGrid({
     } else if (e.key === 'Enter' || e.key === 'F2') {
       if (!readOnly) {
         e.preventDefault();
+        const editRow = selectionBounds.cellCount > 1 ? selectionBounds.minRow : safeRow;
+        const editCol = selectionBounds.cellCount > 1 ? selectionBounds.minCol : safeCol;
+        const targetCol = columns[editCol];
+        const targetRaw = targetCol ? getRawCellValue(table, targetCol, editRow) : activeRaw;
+        colAnchorSpanRef.current = null;
         setSelectionAnchor(null);
-        beginEdit(safeRow, safeCol, activeRaw === null ? '' : String(activeRaw));
+        setSelected({ row: editRow, col: editCol });
+        beginEdit(editRow, editCol, targetRaw === null ? '' : String(targetRaw));
       }
     } else if ((e.key === 'Backspace' || e.key === 'Delete') && !readOnly) {
       e.preventDefault();
       clearSelectedRange();
     } else if (e.key === 'Escape') {
+      colAnchorSpanRef.current = null;
       setSelectionAnchor(null);
       setContextMenu(null);
       setMoreMenuPos(null);
@@ -1503,14 +1657,18 @@ export function DataGrid({
       !e.altKey &&
       e.key.length === 1
     ) {
-      // Direct type-to-edit on focused cell (stopPropagation prevents '?' opening HelpGuideModal)
+      // Direct type-to-edit on focused cell (starts at top-left when a range/column/row is selected)
       e.preventDefault();
       e.stopPropagation();
+      const editRow = selectionBounds.cellCount > 1 ? selectionBounds.minRow : safeRow;
+      const editCol = selectionBounds.cellCount > 1 ? selectionBounds.minCol : safeCol;
+      colAnchorSpanRef.current = null;
       setSelectionAnchor(null);
+      setSelected({ row: editRow, col: editCol });
       if (e.key === '=') {
         setFormulaOpen(true);
       }
-      beginEdit(safeRow, safeCol, e.key);
+      beginEdit(editRow, editCol, e.key);
     }
   };
 
@@ -1879,6 +2037,7 @@ export function DataGrid({
       return next;
     });
     setSelected((prev) => ({ row: Math.max(0, Math.min(prev.row, rowCount - 2)), col: prev.col }));
+    colAnchorSpanRef.current = null;
     setSelectionAnchor(null);
     s.notify(`Deleted row R${rowIdx + 1}`);
   };
@@ -1943,6 +2102,7 @@ export function DataGrid({
       `Deleted column/group "${label ?? columnId}"`,
     );
     setParseErrors({});
+    colAnchorSpanRef.current = null;
     setSelectionAnchor(null);
     s.notify(`Deleted "${label ?? columnId}" — ⌘Z to undo`);
   };
@@ -2404,24 +2564,64 @@ export function DataGrid({
         <table className="sc-grid-table" role="grid" aria-label={table.name}>
           <thead>
             <tr>
-              <th className="sc-grid-th-corner" rowSpan={2}>
+              <th
+                className="sc-grid-th-corner"
+                data-testid="grid-select-all-header"
+                data-selected={isAllSelected ? 'true' : undefined}
+                rowSpan={2}
+                title="Click to select all cells (⌘A)"
+                aria-label="Select all cells"
+                style={{
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                  color: isAllSelected ? 'var(--accent)' : undefined,
+                  background: isAllSelected ? 'var(--active)' : undefined,
+                  fontWeight: isAllSelected ? 700 : undefined,
+                }}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  selectAllCells();
+                }}
+              >
                 #
               </th>
               {shouldVirtCols && approxColStart > 0 && (
                 <th style={{ width: approxColStart * DEFAULT_COL_WIDTH }} />
               )}
               {!shouldVirtCols
-                ? groups.map((g) => {
+                ? groups.map((g, gIdx) => {
                     const isEditingGrp =
                       editingHeader?.level === 'group' && editingHeader.key === g.key;
+                    const range = groupRanges[gIdx];
+                    const startCol = range?.startCol ?? 0;
+                    const endCol = range?.endCol ?? startCol;
+                    const isGroupSelected =
+                      allRowsSelected &&
+                      selectionBounds.minCol <= startCol &&
+                      selectionBounds.maxCol >= endCol;
                     return (
                       <th
                         key={g.key}
                         className="sc-grid-th-group"
                         colSpan={g.span}
                         data-testid={`grid-group-header-${g.groupId}`}
-                        title={!readOnly && g.editable ? `${g.title} — double-click to rename` : g.title}
-                        style={!readOnly && g.editable ? { cursor: 'text' } : undefined}
+                        data-selected={isGroupSelected ? 'true' : undefined}
+                        title={
+                          !readOnly && g.editable
+                            ? `${g.title} — Click to select column · Double-click to rename`
+                            : `${g.title} — Click to select column (Shift+click to extend)`
+                        }
+                        style={{
+                          cursor: isEditingGrp ? 'text' : 'pointer',
+                          userSelect: isEditingGrp ? undefined : 'none',
+                          color: isGroupSelected ? 'var(--accent)' : undefined,
+                          background: isGroupSelected ? 'var(--active)' : undefined,
+                        }}
+                        onClick={(ev) => {
+                          if (isEditingGrp) return;
+                          ev.stopPropagation();
+                          selectColumnRange(startCol, endCol, ev.shiftKey);
+                        }}
                         onDoubleClick={(ev) => {
                           if (readOnly || !g.editable) return;
                           ev.stopPropagation();
@@ -2442,6 +2642,9 @@ export function DataGrid({
                             aria-label={`Rename ${g.title}`}
                             value={editingHeader.draft}
                             style={{ width: '100%', height: 20, fontSize: 11.5, fontWeight: 600, textAlign: 'center' }}
+                            onClick={(ev) => ev.stopPropagation()}
+                            onMouseDown={(ev) => ev.stopPropagation()}
+                            onDoubleClick={(ev) => ev.stopPropagation()}
                             onChange={(ev) =>
                               setEditingHeader({ ...editingHeader, draft: ev.target.value })
                             }
@@ -2471,11 +2674,34 @@ export function DataGrid({
                       </th>
                     );
                   })
-                : columns.slice(approxColStart, approxColEnd).map((c) => (
-                    <th key={`vg-${c.key}`} className="sc-grid-th-group">
-                      {c.groupTitle}
-                    </th>
-                  ))}
+                : columns.slice(approxColStart, approxColEnd).map((c, idxOffset) => {
+                    const colIdx = approxColStart + idxOffset;
+                    const isVirtColSelected =
+                      allRowsSelected &&
+                      colIdx >= selectionBounds.minCol &&
+                      colIdx <= selectionBounds.maxCol;
+                    return (
+                      <th
+                        key={`vg-${c.key}`}
+                        className="sc-grid-th-group"
+                        data-testid={`grid-group-header-${c.key}`}
+                        data-selected={isVirtColSelected ? 'true' : undefined}
+                        title={`${c.groupTitle} — Click to select column (Shift+click to extend)`}
+                        style={{
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                          color: isVirtColSelected ? 'var(--accent)' : undefined,
+                          background: isVirtColSelected ? 'var(--active)' : undefined,
+                        }}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          selectColumnRange(colIdx, colIdx, ev.shiftKey);
+                        }}
+                      >
+                        {c.groupTitle}
+                      </th>
+                    );
+                  })}
               {shouldVirtCols && approxColEnd < columns.length && (
                 <th style={{ width: (columns.length - approxColEnd) * DEFAULT_COL_WIDTH }} />
               )}
@@ -2485,6 +2711,7 @@ export function DataGrid({
               {columns.slice(approxColStart, approxColEnd).map((col, idxOffset) => {
                 const colIdx = approxColStart + idxOffset;
                 const isActiveCol = colIdx >= selectionBounds.minCol && colIdx <= selectionBounds.maxCol;
+                const isSubColSelected = allRowsSelected && isActiveCol;
                 const canRenameSub =
                   !readOnly &&
                   supportsReplicateSubcols &&
@@ -2497,13 +2724,25 @@ export function DataGrid({
                     key={col.key}
                     className="sc-grid-th-sub"
                     data-testid={`grid-sub-header-${col.key}`}
-                    title={canRenameSub ? `${col.subTitle} — double-click to rename` : col.subTitle}
+                    data-selected={isSubColSelected ? 'true' : undefined}
+                    title={
+                      canRenameSub
+                        ? `${col.subTitle} — Click to select column · Double-click to rename`
+                        : `${col.subTitle} — Click to select column (Shift+click to extend)`
+                    }
                     style={{
                       width: col.width,
                       minWidth: col.width,
                       color: isActiveCol ? 'var(--accent)' : undefined,
                       background: isActiveCol ? 'var(--active)' : undefined,
-                      cursor: canRenameSub ? 'text' : undefined,
+                      fontWeight: isSubColSelected ? 600 : undefined,
+                      cursor: isEditingSub ? 'text' : 'pointer',
+                      userSelect: isEditingSub ? undefined : 'none',
+                    }}
+                    onClick={(ev) => {
+                      if (isEditingSub) return;
+                      ev.stopPropagation();
+                      selectColumnRange(colIdx, colIdx, ev.shiftKey);
                     }}
                     onDoubleClick={(ev) => {
                       if (!canRenameSub) return;
@@ -2526,6 +2765,9 @@ export function DataGrid({
                         aria-label={`Rename subcolumn ${col.subTitle}`}
                         value={editingHeader.draft}
                         style={{ width: '100%', height: 18, fontSize: 11, textAlign: 'center' }}
+                        onClick={(ev) => ev.stopPropagation()}
+                        onMouseDown={(ev) => ev.stopPropagation()}
+                        onDoubleClick={(ev) => ev.stopPropagation()}
                         onChange={(ev) =>
                           setEditingHeader({ ...editingHeader, draft: ev.target.value })
                         }
@@ -2569,9 +2811,60 @@ export function DataGrid({
             {Array.from({ length: Math.max(0, visibleRowEnd - visibleRowStart) }, (_, offset) => {
               const r = visibleRowStart + offset;
               const isActiveRow = r === safeRow;
+              const isRowSelected =
+                allColsSelected &&
+                r >= selectionBounds.minRow &&
+                r <= selectionBounds.maxRow;
               return (
                 <tr key={`row-${r}`} className={isActiveRow ? 'sc-grid-row-active' : undefined}>
-                  <td className="sc-grid-row-idx">
+                  <td
+                    className="sc-grid-row-idx"
+                    data-testid={`grid-row-header-${r}`}
+                    data-selected={isRowSelected ? 'true' : undefined}
+                    title="Click to select row (Shift+click to extend)"
+                    style={{
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                      ...(isRowSelected
+                        ? {
+                            color: 'var(--accent)',
+                            background: 'var(--active)',
+                            fontWeight: 600,
+                            boxShadow: 'inset 2px 0 0 var(--accent)',
+                          }
+                        : undefined),
+                    }}
+                    onMouseDown={(ev) => {
+                      if (ev.button !== 0) return;
+                      ev.stopPropagation();
+                      rowDraggedMultiRef.current = false;
+                      selectRowRange(r, ev.shiftKey);
+                      if (!ev.shiftKey) {
+                        isDraggingRowsRef.current = true;
+                        rowDragAnchorRef.current = r;
+                      }
+                    }}
+                    onMouseEnter={() => {
+                      if (!isDraggingRowsRef.current || rowDragAnchorRef.current === null || editing) return;
+                      if (rowCount === 0 || columns.length === 0) return;
+                      const lastRow = rowCount - 1;
+                      const lastCol = columns.length - 1;
+                      const anchorRow = Math.max(0, Math.min(lastRow, rowDragAnchorRef.current));
+                      if (r !== anchorRow) rowDraggedMultiRef.current = true;
+                      skipScrollTargetRef.current = `${r}:${lastCol}`;
+                      setSelectionAnchor({ row: anchorRow, col: 0 });
+                      setSelected({ row: r, col: lastCol });
+                    }}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      if (rowDraggedMultiRef.current) {
+                        rowDraggedMultiRef.current = false;
+                        focusViewport();
+                        return;
+                      }
+                      selectRowRange(r, ev.shiftKey);
+                    }}
+                  >
                     {r + 1}
                   </td>
                   {shouldVirtCols && approxColStart > 0 && <td />}
@@ -2641,6 +2934,7 @@ export function DataGrid({
                         }
                         onMouseDown={(ev) => {
                           if (isEdit || ev.button !== 0) return;
+                          colAnchorSpanRef.current = null;
                           if (ev.shiftKey) {
                             setSelectionAnchor((prev) => prev ?? { row: safeRow, col: safeCol });
                             setSelected({ row: r, col: c });

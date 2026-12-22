@@ -46,28 +46,87 @@ it('rejects missing layout panels instead of exporting a partial figure', async 
   await expect(buildPowerPointExport(ws, { kind: 'layout', id, name }, true)).rejects.toThrow(/Missing graph/);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
-it('asks for the destination before rendering and reports cancellation and write failure', async () => {
-  const picker = vi.fn().mockRejectedValueOnce(new DOMException('Cancelled', 'AbortError'));
+function stubAnchorDownloadEnv() {
+  const click = vi.fn();
+  const anchor = { href: '', download: '', click };
+  const appendChild = vi.fn();
+  const removeChild = vi.fn();
+  const createElement = vi.fn(() => anchor);
+  vi.stubGlobal('document', {
+    createElement,
+    body: { appendChild, removeChild },
+  });
+  const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:sigcurve-test');
+  const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  return { anchor, click, appendChild, removeChild, createElement, createObjectURL, revokeObjectURL };
+}
+
+it('never opens the file picker when generation fails so Chromium cannot truncate an existing file', async () => {
+  const picker = vi.fn();
   vi.stubGlobal('navigator', { webdriver: false });
-  vi.stubGlobal('window', { showSaveFilePicker: picker });
+  vi.stubGlobal('window', { showSaveFilePicker: picker, setTimeout: vi.fn() });
+  await expect(
+    saveGeneratedFile(
+      'figure.zip',
+      async () => {
+        throw new Error('Could not render');
+      },
+      'application/zip',
+    ),
+  ).rejects.toThrow('Could not render');
+  expect(picker).not.toHaveBeenCalled();
+});
+
+it('falls back to anchor download when showSaveFilePicker throws a non-AbortError (e.g. SecurityError)', async () => {
+  const picker = vi.fn().mockRejectedValueOnce(new DOMException('Cross-origin iframe blocked', 'SecurityError'));
+  vi.stubGlobal('navigator', { webdriver: false });
+  vi.stubGlobal('window', { showSaveFilePicker: picker, setTimeout: vi.fn() });
+  const dom = stubAnchorDownloadEnv();
+
+  await expect(
+    saveGeneratedFile(
+      'figure.pptx',
+      async () => new Uint8Array([80, 75, 3, 4]),
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ),
+  ).resolves.toBe('requested');
+
+  expect(picker).toHaveBeenCalledWith(
+    expect.objectContaining({
+      suggestedName: 'figure.pptx',
+      types: [
+        expect.objectContaining({
+          description: 'PowerPoint Presentation',
+        }),
+      ],
+    }),
+  );
+  expect(dom.click).toHaveBeenCalledTimes(1);
+  expect(dom.anchor.download).toBe('figure.pptx');
+});
+
+it('returns cancelled on AbortError without triggering anchor download and propagates write failures', async () => {
+  const picker = vi
+    .fn()
+    .mockRejectedValueOnce(new DOMException('Cancelled', 'AbortError'))
+    .mockRejectedValueOnce({ name: 'AbortError' });
+  vi.stubGlobal('navigator', { webdriver: false });
+  vi.stubGlobal('window', { showSaveFilePicker: picker, setTimeout: vi.fn() });
+  const dom = stubAnchorDownloadEnv();
   const generate = vi.fn(async () => new Uint8Array([1]));
   const save = () => saveGeneratedFile('figure.zip', generate, 'application/zip');
+
   await expect(save()).resolves.toBe('cancelled');
-  expect(generate).not.toHaveBeenCalled();
+  await expect(save()).resolves.toBe('cancelled');
+  expect(dom.click).not.toHaveBeenCalled();
+
   const close = vi.fn().mockRejectedValueOnce(new Error('Disk full')).mockResolvedValueOnce(undefined);
   picker.mockResolvedValue({ createWritable: async () => ({ write: vi.fn(), close }) });
   await expect(save()).rejects.toThrow('Disk full');
   await expect(save()).resolves.toBe('saved');
-});
-
-it('leaves the destination unopened if the slide cannot be generated', async () => {
-  const createWritable = vi.fn();
-  vi.stubGlobal('navigator', { webdriver: false });
-  vi.stubGlobal('window', { showSaveFilePicker: async () => ({ createWritable }) });
-  await expect(saveGeneratedFile('figure.zip', async () => {
-    throw new Error('Could not render');
-  }, 'application/zip')).rejects.toThrow('Could not render');
-  expect(createWritable).not.toHaveBeenCalled();
 });

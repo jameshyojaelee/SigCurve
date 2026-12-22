@@ -9,6 +9,7 @@ import {
   type PointerEvent,
 } from 'react';
 import {
+  canonicalBracketPairKey,
   linkTwoSampleBrackets,
   renderSceneToSvg,
   twoSampleComparisonId,
@@ -27,7 +28,11 @@ import {
   resolveMagneticSnap,
   type SnapTarget,
 } from '../store/geometry';
-import { downloadSceneExport, downloadWorkspaceExport } from '../store/importers';
+import {
+  downloadSceneExport,
+  downloadWorkspaceExport,
+  type SceneExportFormat,
+} from '../store/importers';
 import {
   buildResolvedPlotScene,
   resolvePlotLinkedResults,
@@ -50,10 +55,8 @@ const QUICK_REPS: Array<{ id: ColumnRepresentation; label: string; tip: string }
   { id: 'violin_points', label: 'Violin', tip: 'Plot kernel density distribution with overlaid data points' },
 ];
 
-type ExportFormat = 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600';
-
 const EXPORT_ITEMS: Array<{
-  format: ExportFormat;
+  format: SceneExportFormat;
   group: 'vector' | 'raster';
   label: string;
   hint: string;
@@ -101,12 +104,28 @@ const EXPORT_ITEMS: Array<{
     testId: 'canvas-export-png600',
   },
   {
+    format: 'png1200',
+    group: 'raster',
+    label: 'PNG · 1200 DPI',
+    hint: 'Ultra-res line art',
+    toast: 'Exported 1200 DPI PNG',
+    testId: 'canvas-export-png1200',
+  },
+  {
     format: 'tiff600',
     group: 'raster',
     label: 'TIFF · 600 DPI',
     hint: 'Lossless print',
     toast: 'Exported 600 DPI TIFF',
     testId: 'canvas-export-tiff600',
+  },
+  {
+    format: 'tiff1200',
+    group: 'raster',
+    label: 'TIFF · 1200 DPI',
+    hint: 'Ultra-res print',
+    toast: 'Exported 1200 DPI TIFF',
+    testId: 'canvas-export-tiff1200',
   },
 ];
 
@@ -304,8 +323,11 @@ function resolveAxisValueFromMm(
 
 interface RealComparisonEntry {
   comparisonId: string;
+  /** Post-hoc only: the same comparison saved with groups A and B swapped. */
+  swappedId?: string;
   groupAId: string;
   groupBId: string;
+  sliceLabel?: string;
   pValue: number;
   significant: boolean;
 }
@@ -333,8 +355,13 @@ function collectRealComparisons(results: readonly AnalysisResult[]): RealCompari
         if (Number.isFinite(cmp.adjustedPValue)) {
           out.push({
             comparisonId: cmp.id,
+            swappedId: cmp.id.replace(
+              `${cmp.groupAId}__vs__${cmp.groupBId}`,
+              () => `${cmp.groupBId}__vs__${cmp.groupAId}`,
+            ),
             groupAId: cmp.groupAId,
             groupBId: cmp.groupBId,
+            sliceLabel: cmp.sliceLabel,
             pValue: cmp.adjustedPValue,
             significant: cmp.significant,
           });
@@ -357,12 +384,15 @@ export function pickComparisonForNewBracket(
   for (const res of results) {
     if (res.kind === 'two_sample_test' && links.overrideFor(res)) savedIds.add(twoSampleComparisonId(res));
   }
-  const savedPairs = new Set(brackets.map((b) => `${b.groupAId}::${b.groupBId}`));
+  // The slice is part of the key: a two-way post-hoc compares the same pair once per row or column.
+  const savedPairs = new Set(
+    brackets.map((b) => canonicalBracketPairKey(b.groupAId, b.groupBId, b.sliceLabel)),
+  );
   const available = collectRealComparisons(results).filter(
     (c) =>
       !savedIds.has(c.comparisonId) &&
-      !savedPairs.has(`${c.groupAId}::${c.groupBId}`) &&
-      !savedPairs.has(`${c.groupBId}::${c.groupAId}`),
+      !(c.swappedId && savedIds.has(c.swappedId)) &&
+      !savedPairs.has(canonicalBracketPairKey(c.groupAId, c.groupBId, c.sliceLabel)),
   );
   return available.find((c) => !renderedIds.has(c.comparisonId)) ?? available[0];
 }
@@ -1496,9 +1526,6 @@ export function PlotCanvas({
       return;
     }
 
-    const existingPairs = new Set(
-      plot.brackets.map((b) => `${b.groupAId}::${b.groupBId}`),
-    );
     const renderedIds = new Set(hitGeom.brackets.map((b) => b.id));
     const nextReal = pickComparisonForNewBracket(linkedResults, plot.brackets, renderedIds);
 
@@ -1516,6 +1543,8 @@ export function PlotCanvas({
               comparisonId: nextReal.comparisonId,
               groupAId: nextReal.groupAId,
               groupBId: nextReal.groupBId,
+              ...(nextReal.sliceLabel ? { sliceLabel: nextReal.sliceLabel } : {}),
+              // Fallback only: the scene uses the live p-value while the analysis has a result
               pValue: nextReal.pValue,
               labelMode: p.defaultBracketLabelMode ?? 'exact_p',
               visible: true,
@@ -1530,13 +1559,11 @@ export function PlotCanvas({
     }
 
     // No unshown real analysis comparison available: create an editable custom bracket (NEVER fabricate p = 0.01)
+    const pairsInAnySlice = new Set(plot.brackets.map((b) => canonicalBracketPairKey(b.groupAId, b.groupBId)));
     let pair: [string, string] = [groupIds[0]!, groupIds[1]!];
     outer: for (let i = 0; i < groupIds.length; i++) {
       for (let j = i + 1; j < groupIds.length; j++) {
-        if (
-          !existingPairs.has(`${groupIds[i]}::${groupIds[j]}`) &&
-          !existingPairs.has(`${groupIds[j]}::${groupIds[i]}`)
-        ) {
+        if (!pairsInAnySlice.has(canonicalBracketPairKey(groupIds[i]!, groupIds[j]!))) {
           pair = [groupIds[i]!, groupIds[j]!];
           break outer;
         }

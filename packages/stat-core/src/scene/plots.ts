@@ -27,6 +27,7 @@ import {
   type AnalysisResult,
   type AssumptionsAnalysisResult,
   type AxisSpec as SchemaAxisSpec,
+  type BarFillPattern,
   type ColumnRepresentation,
   type ColumnTable,
   type ContingencyTable,
@@ -48,13 +49,18 @@ import {
   type PostHocComparison,
   type ReferenceLineSpec,
   type RocAnalysisResult,
+  type SeriesStyleOverride,
   type SigCurveWorkspace,
   type SignificanceBracketOverride,
   type SurvivalAnalysisResult,
   type SurvivalTable,
   type XYTable,
 } from '../schema/index.js';
-import { linkTwoSampleBrackets, twoSampleComparisonId } from './bracket-links.js';
+import {
+  canonicalBracketPairKey,
+  linkTwoSampleBrackets,
+  twoSampleComparisonId,
+} from './bracket-links.js';
 import {
   DEFAULT_TYPOGRAPHY,
   computeBeeswarmOffsetsMm,
@@ -95,12 +101,17 @@ import {
 } from './survival-plot.js';
 import {
   PT_TO_MM,
+  arrayMinMax,
   createEmptySceneDocument,
   createMarkerNode,
   getOrCreateLayer,
   type MarkerShape,
   type PathCommand,
+  type SceneCircleNode,
   type SceneDocument,
+  type SceneLineNode,
+  type SceneNode,
+  type SceneStyle,
 } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -551,6 +562,226 @@ function clipLineSegmentToRect(
   return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
 }
 
+// ---------------------------------------------------------------------------
+// Bar Rendering: Solid / Open / Hatched / Dotted Fills
+// ---------------------------------------------------------------------------
+
+interface BarPaint {
+  color: string;
+  /** Fill opacity for `'solid'`; textured bars use a fixed 12% tint so the marks stay legible. */
+  fillOpacity: number;
+  /** Border width in mm; 0 omits the border. */
+  strokeWidth: number;
+  /** Border color. Default: `color`. */
+  borderColor?: string;
+  pattern?: BarFillPattern;
+  dataAttr?: Record<string, string>;
+  /** Mark density / weight multipliers, used to shrink textures into legend swatches. */
+  markSpacing?: number;
+  markWeight?: number;
+}
+
+/**
+ * Hatch lines or dots lying strictly inside `rect`. Marks are real clipped geometry instead of SVG
+ * `<pattern>` fills, so SVG, PDF, EPS and raster exports all draw the same thing. The grid is centered
+ * on the rect so even narrow bars receive at least one mark.
+ */
+function createBarMarkNodes(rect: PlotBoxMm, paint: BarPaint): Array<SceneLineNode | SceneCircleNode> {
+  const pattern = paint.pattern;
+  const spacingScale = paint.markSpacing ?? 1;
+  const weight = paint.markWeight ?? 1;
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const nodes: Array<SceneLineNode | SceneCircleNode> = [];
+
+  if (pattern === 'dots') {
+    const r = 0.24 * weight;
+    const pad = r + 0.15 * weight;
+    const halfW = rect.width / 2 - pad;
+    const halfH = rect.height / 2 - pad;
+    if (halfW < 0 || halfH < 0) return nodes;
+    const colStep = 1.6 * spacingScale;
+    const rowStep = colStep * (Math.sqrt(3) / 2);
+    const maxRow = Math.floor(halfH / rowStep);
+    for (let row = -maxRow; row <= maxRow; row++) {
+      const shift = row % 2 === 0 ? 0 : colStep / 2;
+      const lastCol = Math.floor((halfW - shift) / colStep);
+      for (let col = Math.ceil((-halfW - shift) / colStep); col <= lastCol; col++) {
+        nodes.push({
+          kind: 'circle',
+          cx: cx + shift + col * colStep,
+          cy: cy + row * rowStep,
+          r,
+          fill: paint.color,
+          stroke: 'none',
+          dataAttr: { ...paint.dataAttr, part: 'dot' },
+        });
+      }
+    }
+    return nodes;
+  }
+
+  const strokeWidth = 0.45 * PT_TO_MM * weight;
+  // Inset by half the hatch stroke so butt caps cannot poke outside the bar
+  const inner: PlotBoxMm = {
+    x: rect.x + strokeWidth / 2,
+    y: rect.y + strokeWidth / 2,
+    width: rect.width - strokeWidth,
+    height: rect.height - strokeWidth,
+  };
+  if (inner.width <= 0 || inner.height <= 0) return nodes;
+  const reach = inner.width + inner.height;
+
+  /** Parallel lines along (dx, dy), stepped by `gap` mm along unit normal (sx, sy) up to `extent` mm. */
+  const hatch = (dx: number, dy: number, sx: number, sy: number, gap: number, extent: number) => {
+    const maxK = Math.floor(extent / gap);
+    for (let k = -maxK; k <= maxK; k++) {
+      const mx = cx + sx * k * gap;
+      const my = cy + sy * k * gap;
+      const seg = clipLineSegmentToRect(
+        mx - dx * reach,
+        my - dy * reach,
+        mx + dx * reach,
+        my + dy * reach,
+        inner,
+      );
+      if (!seg || Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 0.05) continue;
+      nodes.push({
+        kind: 'line',
+        x1: seg[0],
+        y1: seg[1],
+        x2: seg[2],
+        y2: seg[3],
+        stroke: paint.color,
+        strokeWidth,
+        strokeLinecap: 'butt',
+        dataAttr: { ...paint.dataAttr, part: 'hatch' },
+      });
+    }
+  };
+
+  const diagonalGap = (pattern === 'crosshatch' ? 2.0 : 1.6) * spacingScale;
+  const diagonalExtent = reach / (2 * Math.SQRT2);
+  if (pattern === 'diagonal_right' || pattern === 'crosshatch') {
+    hatch(1, -1, Math.SQRT1_2, Math.SQRT1_2, diagonalGap, diagonalExtent);
+  }
+  if (pattern === 'diagonal_left' || pattern === 'crosshatch') {
+    hatch(1, 1, -Math.SQRT1_2, Math.SQRT1_2, diagonalGap, diagonalExtent);
+  }
+  if (pattern === 'horizontal') hatch(1, 0, 0, 1, 1.4 * spacingScale, inner.height / 2);
+  if (pattern === 'vertical') hatch(0, 1, 1, 0, 1.4 * spacingScale, inner.width / 2);
+  return nodes;
+}
+
+/**
+ * Part of a bar that needs marks. A bar beyond a manual axis limit can be ten plot heights tall, so
+ * only the visible part is textured, plus a margin that lets marks run through the clip edge.
+ */
+function visibleMarkArea(rect: PlotBoxMm, clipBox: PlotBoxMm): PlotBoxMm {
+  const marginMm = 1;
+  const top = Math.max(rect.y, clipBox.y - marginMm);
+  const bottom = Math.min(rect.y + rect.height, clipBox.y + clipBox.height + marginMm);
+  return { ...rect, y: top, height: Math.max(0, bottom - top) };
+}
+
+interface BarBounds {
+  /** Leave the bar's geometry alone and clip every node to this registered plot clip. */
+  clip?: { id: string; box: PlotBoxMm };
+  /** Trim the geometry itself, stopping the outer edge of the border exactly on the X-axis spine. */
+  trimTo?: PlotBoxMm;
+}
+
+/** Build one bar: a filled, bordered rect, or a fill rect + marks + border rect when patterned. */
+function createBarNodes(rect: PlotBoxMm, paint: BarPaint, bounds: BarBounds = {}): SceneNode[] {
+  const { clip, trimTo: plotBox } = bounds;
+  const clipId = clip?.id;
+  const minTop = plotBox ? plotBox.y : -Infinity;
+  const maxBottom = plotBox ? plotBox.y + plotBox.height : Infinity;
+  const clampY = (y: number) => Math.max(minTop, Math.min(maxBottom, y));
+  const top = clampY(rect.y);
+  const bottom = clampY(rect.y + rect.height);
+  const area: PlotBoxMm = { x: rect.x, y: top, width: rect.width, height: bottom - top };
+
+  // Bars shorter than their own border get a proportionally thinner one; if trimming the border
+  // collapses its height to 0 while the bar itself has positive height, draw a crisp solid sliver
+  // so near-zero bars remain visible in SVG (matching PDF) without bleeding below the X-axis spine.
+  const strokeWidth = Math.min(paint.strokeWidth, 2 * (maxBottom - top));
+  const borderBottom = Math.max(top, Math.min(bottom, maxBottom - strokeWidth / 2));
+  const borderHeight = borderBottom - top;
+  const border: SceneStyle =
+    strokeWidth > 0 ? { stroke: paint.borderColor ?? paint.color, strokeWidth } : { stroke: 'none' };
+  const borderRect = { kind: 'rect' as const, ...area, height: borderHeight };
+
+  const pattern = paint.pattern ?? 'solid';
+  if (area.height > 0 && borderHeight <= 0) {
+    return [
+      {
+        kind: 'rect',
+        ...area,
+        fill: paint.borderColor ?? paint.color,
+        fillOpacity: pattern === 'solid' ? paint.fillOpacity : 1,
+        stroke: 'none',
+        clipId,
+        dataAttr: paint.dataAttr,
+      },
+    ];
+  }
+  if (pattern === 'solid') {
+    return [
+      { ...borderRect, fill: paint.color, fillOpacity: paint.fillOpacity, ...border, clipId, dataAttr: paint.dataAttr },
+    ];
+  }
+
+  const nodes: SceneNode[] = [
+    {
+      kind: 'rect',
+      ...area,
+      fill: pattern === 'open' ? '#ffffff' : paint.color,
+      fillOpacity: pattern === 'open' ? 1 : 0.12,
+      stroke: 'none',
+      clipId,
+      dataAttr: paint.dataAttr,
+    },
+  ];
+  if (pattern !== 'open') {
+    for (const mark of createBarMarkNodes(clip ? visibleMarkArea(area, clip.box) : area, paint)) {
+      nodes.push({ ...mark, clipId });
+    }
+  }
+  if (strokeWidth > 0) {
+    nodes.push({ ...borderRect, fill: 'none', ...border, clipId, dataAttr: { ...paint.dataAttr, part: 'border' } });
+  }
+  return nodes;
+}
+
+/**
+ * Redraw square swatches of the legend just rendered so they match their bars' fill patterns.
+ * Only valid for legends whose items all use `swatch: 'square'`: square data markers are rects too.
+ */
+function applyLegendFillPatterns(
+  doc: SceneDocument,
+  patterns: ReadonlyArray<BarFillPattern | undefined>,
+): void {
+  if (!patterns.some((p) => p && p !== 'solid')) return;
+  const group = getOrCreateLayer(doc, 'legend').nodes.find((n) => n.id === 'plot-legend');
+  if (group?.kind !== 'group') return;
+  let itemIdx = 0;
+  group.children = group.children.flatMap((child): SceneNode[] => {
+    // Swatches are the only square-cornered rects; the optional legend frame is rounded
+    if (child.kind !== 'rect' || child.rx !== undefined) return [child];
+    const pattern = patterns[itemIdx++];
+    if (!pattern || pattern === 'solid') return [child];
+    return createBarNodes(child, {
+      color: child.fill ?? '#111114',
+      fillOpacity: 1,
+      strokeWidth: 0.2,
+      pattern,
+      markSpacing: 0.42,
+      markWeight: 0.6,
+    });
+  });
+}
+
 function shiftAxisMapperY(axis: AxisMapper, dy: number): AxisMapper {
   if (dy === 0) return axis;
   return {
@@ -816,6 +1047,66 @@ function renderPlotAnnotations(
   }
 }
 
+interface PostHocBracketComparison {
+  comparison: PostHocComparison;
+  /** Same comparison with groups A and B swapped, so saved links survive a column swap. */
+  swappedId: string;
+}
+
+function toPostHocBracketComparison(comparison: PostHocComparison): PostHocBracketComparison {
+  const { id, groupAId, groupBId } = comparison;
+  const suffix = `${groupAId}__vs__${groupBId}`;
+  return {
+    comparison,
+    swappedId: id.endsWith(suffix) ? `${id.slice(0, -suffix.length)}${groupBId}__vs__${groupAId}` : id,
+  };
+}
+
+function isLinkedBracketOverride(ov: SignificanceBracketOverride): boolean {
+  return Boolean(ov.sourceAnalysisId || ov.comparisonId);
+}
+
+/**
+ * Match saved overrides to live post-hoc comparisons: exact id, then swapped id, then (linked overrides only) group pair.
+ * `consumed` holds every matched override, including duplicates that lost to a better match.
+ */
+function bindPostHocOverrides(
+  live: readonly PostHocBracketComparison[],
+  overrides: readonly SignificanceBracketOverride[],
+): {
+  boundOverrides: Array<SignificanceBracketOverride | undefined>;
+  consumed: Set<SignificanceBracketOverride>;
+} {
+  const boundOverrides: Array<SignificanceBracketOverride | undefined> = live.map(() => undefined);
+  const consumed = new Set<SignificanceBracketOverride>();
+
+  const bindPass = (matches: (ov: SignificanceBracketOverride, cmp: PostHocBracketComparison) => boolean) => {
+    const bound = new Map<number, SignificanceBracketOverride>();
+    for (const ov of overrides) {
+      if (consumed.has(ov)) continue;
+      live.forEach((cmp, idx) => {
+        if (matches(ov, cmp)) bound.set(idx, ov);
+      });
+    }
+    // Mark matches only after the pass so later duplicates of the same key still win, as before
+    for (const ov of overrides) {
+      if (live.some((cmp) => matches(ov, cmp))) consumed.add(ov);
+    }
+    for (const [idx, ov] of bound) boundOverrides[idx] ??= ov;
+  };
+
+  bindPass((ov, cmp) => (ov.comparisonId ?? ov.id) === cmp.comparison.id);
+  bindPass((ov, cmp) => (ov.comparisonId ?? ov.id) === cmp.swappedId);
+  bindPass(
+    (ov, { comparison }) =>
+      isLinkedBracketOverride(ov) &&
+      Boolean(ov.groupAId && ov.groupBId) &&
+      canonicalBracketPairKey(ov.groupAId, ov.groupBId, ov.sliceLabel) ===
+        canonicalBracketPairKey(comparison.groupAId, comparison.groupBId, comparison.sliceLabel),
+  );
+  return { boundOverrides, consumed };
+}
+
 function collectAutoBracketsFromAnalyses(
   analyses: readonly AnalysisResult[] | undefined,
   overrides: readonly SignificanceBracketOverride[] | undefined,
@@ -846,71 +1137,71 @@ function collectAutoBracketsFromAnalyses(
     tipLengthMm?: number;
   }> = [];
 
-  const overrideMap = new Map<string, SignificanceBracketOverride>();
-  for (const ov of overrides ?? []) {
-    overrideMap.set(ov.comparisonId ?? ov.id, ov);
-  }
-
-  const seenIds = new Set<string>();
   const twoSampleLinks = linkTwoSampleBrackets(analyses, overrides);
+  const postHocByResult = (analyses ?? []).map((res) =>
+    res.kind === 'one_way_anova' ||
+    res.kind === 'two_way_anova' ||
+    res.kind === 'reml_mixed' ||
+    res.kind === 'nested_model'
+      ? (res.postHoc?.comparisons ?? []).map(toPostHocBracketComparison)
+      : [],
+  );
+  const postHoc = postHocByResult.flat();
+  // An edit that belongs to a live two-sample result must not also restyle a post-hoc over the same pair
+  const { boundOverrides, consumed } = bindPostHocOverrides(
+    postHoc,
+    (overrides ?? []).filter((ov) => !twoSampleLinks.resultFor(ov)),
+  );
 
-  if (autoBrackets && analyses) {
-    const pushPostHoc = (comparisons: readonly PostHocComparison[] | undefined) => {
-      for (const cmp of comparisons ?? []) {
-        const ov = overrideMap.get(cmp.id);
-        if (ov && !ov.visible) continue;
-        if (!ov && !cmp.significant) continue;
-        seenIds.add(cmp.id);
-        const mode = ov?.labelMode ?? defaultBracketLabelMode;
-        out.push({
-          id: ov?.id ?? cmp.id,
-          groupAId: cmp.groupAId,
-          groupBId: cmp.groupBId,
-          sliceLabel: ov?.sliceLabel ?? cmp.sliceLabel,
-          pValue: ov?.pValue ?? cmp.adjustedPValue,
-          label: mode === 'custom' ? ov?.customLabel : undefined,
-          labelStyle: mode === 'custom' ? 'exact' : mode,
-          overrideYMm: ov?.yMmOffset,
-          overrideLabelOffsetXMm: ov?.xShiftMm,
-          tipLengthMm: ov?.tipHeightMm,
-        });
-      }
-    };
-
-    for (const res of analyses) {
-      if (res.kind === 'two_sample_test') {
-        const ov = twoSampleLinks.overrideFor(res);
-        if (ov && !ov.visible) continue;
-        const mode = ov?.labelMode ?? defaultBracketLabelMode;
-        out.push({
-          id: ov?.id ?? twoSampleComparisonId(res),
-          groupAId: res.groupAId,
-          groupBId: res.groupBId,
-          sliceLabel: ov?.sliceLabel,
-          // A saved p-value is a copy from an earlier run, possibly in the other direction.
-          pValue: res.pValue,
-          label: mode === 'custom' ? ov?.customLabel : undefined,
-          labelStyle: mode === 'custom' ? 'exact' : mode,
-          overrideYMm: ov?.yMmOffset,
-          overrideLabelOffsetXMm: ov?.xShiftMm,
-          tipLengthMm: ov?.tipHeightMm,
-        });
-      } else if (
-        res.kind === 'one_way_anova' ||
-        res.kind === 'two_way_anova' ||
-        res.kind === 'reml_mixed' ||
-        res.kind === 'nested_model'
-      ) {
-        pushPostHoc(res.postHoc?.comparisons);
-      }
+  let postHocIdx = 0;
+  (analyses ?? []).forEach((res, resIdx) => {
+    if (res.kind === 'two_sample_test') {
+      // With auto-brackets off, saved two-sample brackets are added by the loop below
+      if (!autoBrackets) return;
+      const ov = twoSampleLinks.overrideFor(res);
+      if (ov && !ov.visible) return;
+      const mode = ov?.labelMode ?? defaultBracketLabelMode;
+      out.push({
+        id: ov?.id ?? twoSampleComparisonId(res),
+        groupAId: res.groupAId,
+        groupBId: res.groupBId,
+        sliceLabel: ov?.sliceLabel,
+        // A saved p-value is a copy from an earlier run, possibly in the other direction.
+        pValue: res.pValue,
+        label: mode === 'custom' ? ov?.customLabel : undefined,
+        labelStyle: mode === 'custom' ? 'exact' : mode,
+        overrideYMm: ov?.yMmOffset,
+        overrideLabelOffsetXMm: ov?.xShiftMm,
+        tipLengthMm: ov?.tipHeightMm,
+      });
+      return;
     }
-  }
+    for (const { comparison: cmp } of postHocByResult[resIdx]!) {
+      const ov = boundOverrides[postHocIdx++];
+      if (ov ? !ov.visible : !cmp.significant) continue;
+      // Overrides saved by dragging carry no group ids: they only restyle an auto bracket, so the auto toggle still applies
+      if (!autoBrackets && !(ov?.groupAId && ov.groupBId)) continue;
+      const mode = ov?.labelMode ?? defaultBracketLabelMode;
+      out.push({
+        id: ov?.id ?? cmp.id,
+        groupAId: cmp.groupAId,
+        groupBId: cmp.groupBId,
+        sliceLabel: cmp.sliceLabel ?? ov?.sliceLabel,
+        // Always the live p-value: a saved copy may predate a test or data change.
+        pValue: cmp.adjustedPValue,
+        label: mode === 'custom' ? ov?.customLabel : undefined,
+        labelStyle: mode === 'custom' ? 'exact' : mode,
+        overrideYMm: ov?.yMmOffset,
+        overrideLabelOffsetXMm: ov?.xShiftMm,
+        tipLengthMm: ov?.tipHeightMm,
+      });
+    }
+  });
 
-  // Add explicit user-authored brackets not already matched to an analysis comparison
+  // Add saved brackets not already matched to an analysis comparison. One whose comparison is no
+  // longer live stays visible with its saved p-value; the Inspector labels it as not linked.
   for (const ov of overrides ?? []) {
-    if (!ov.visible) continue;
-    const key = ov.comparisonId ?? ov.id;
-    if (seenIds.has(key)) continue;
+    if (!ov.visible || consumed.has(ov)) continue;
     const linked = twoSampleLinks.resultFor(ov);
     // Already handled above, or replaced by an edit saved in the current direction.
     if (linked && (autoBrackets || twoSampleLinks.overrideFor(linked) !== ov)) continue;
@@ -1196,10 +1487,12 @@ export function buildXyPlotScene(input: XyPlotRenderInput): SceneDocument {
     }
   }
 
-  const xMin = xVals.length > 0 ? Math.min(...xVals) : (isLogX ? 1 : 0);
-  const xMax = xVals.length > 0 ? Math.max(...xVals) : 10;
-  const yMin = yVals.length > 0 ? Math.min(...yVals) : (isLogY ? 1 : 0);
-  const yMax = yVals.length > 0 ? Math.max(...yVals) : 100;
+  const xExtent = arrayMinMax(xVals);
+  const yExtent = arrayMinMax(yVals);
+  const xMin = xVals.length > 0 ? xExtent.min : (isLogX ? 1 : 0);
+  const xMax = xVals.length > 0 ? xExtent.max : 10;
+  const yMin = yVals.length > 0 ? yExtent.min : (isLogY ? 1 : 0);
+  const yMax = yVals.length > 0 ? yExtent.max : 100;
   const ySpan = Number.isFinite(yMax - yMin) ? yMax - yMin : 0;
   const xSpan = Number.isFinite(xMax - xMin) ? xMax - xMin : 0;
   const yPad = isLogY ? 0 : Math.max(1e-6, ySpan * 0.08);
@@ -1785,6 +2078,7 @@ function renderDistributionGroup(
     preSummarized?: ResolvedInterval | null;
     precomputedKde?: Array<{ y: number; density: number }>;
     clipId?: string;
+    style?: SeriesStyleOverride;
   },
 ): { topYMm: number; pointCoords: Array<{ x: number; y: number }> } {
   const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
@@ -1798,7 +2092,13 @@ function renderDistributionGroup(
 
   const baselineVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
   const baselineY = yAxis.toMm(baselineVal);
-  const pointR = typo.markerRadiusMm;
+  const style = meta.style;
+  const pointR =
+    style?.symbolSizePt !== undefined ? style.symbolSizePt * 0.5 * PT_TO_MM : typo.markerRadiusMm;
+  // `lineWidthPt` sets outlines, whiskers, error bars and center rules. 0 removes outlines only:
+  // statistical marks keep their default weight rather than silently disappearing.
+  const outlineMm = (defaultPt: number) => (style?.lineWidthPt ?? defaultPt) * PT_TO_MM;
+  const markMm = (defaultPt: number) => (style?.lineWidthPt || defaultPt) * PT_TO_MM;
   const swarmHalfW = Math.min(slotW * 0.18, 5.5);
 
   const effError = resolveEffectiveErrorMode(representation, errorMode);
@@ -1831,7 +2131,7 @@ function renderDistributionGroup(
         x2: centerX,
         y2: yCenter,
         stroke: typo.inkColor,
-        strokeWidth: 0.75 * PT_TO_MM,
+        strokeWidth: markMm(0.75),
       });
       if (!truncatedTarget) {
         errorLayer.nodes.push({
@@ -1841,7 +2141,7 @@ function renderDistributionGroup(
           x2: centerX + capHalfW,
           y2: yOut,
           stroke: typo.inkColor,
-          strokeWidth: 0.75 * PT_TO_MM,
+          strokeWidth: markMm(0.75),
         });
       }
       return;
@@ -1853,8 +2153,8 @@ function renderDistributionGroup(
     const yBot = yAxis.toMm(effLow);
     topYMm = Math.min(topYMm, yTop, yBot);
     errorLayer.nodes.push(
-      { kind: 'line', x1: centerX, y1: yTop, x2: centerX, y2: yBot, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
-      { kind: 'line', x1: centerX - capHalfW, y1: yTop, x2: centerX + capHalfW, y2: yTop, stroke: typo.inkColor, strokeWidth: 0.75 * PT_TO_MM },
+      { kind: 'line', x1: centerX, y1: yTop, x2: centerX, y2: yBot, stroke: typo.inkColor, strokeWidth: markMm(0.75) },
+      { kind: 'line', x1: centerX - capHalfW, y1: yTop, x2: centerX + capHalfW, y2: yTop, stroke: typo.inkColor, strokeWidth: markMm(0.75) },
     );
     if (!truncatedLow) {
       errorLayer.nodes.push({
@@ -1864,7 +2164,7 @@ function renderDistributionGroup(
         x2: centerX + capHalfW,
         y2: yBot,
         stroke: typo.inkColor,
-        strokeWidth: 0.75 * PT_TO_MM,
+        strokeWidth: markMm(0.75),
       });
     }
   };
@@ -1883,19 +2183,19 @@ function renderDistributionGroup(
     topYMm = Math.min(topYMm, rectTop, centerY);
 
     const barClipId = registerPlotClip(doc, 'bar-clip', box);
-    getOrCreateLayer(doc, 'bars').nodes.push({
-      kind: 'rect',
-      clipId: barClipId,
-      x: centerX - barW / 2,
-      y: rectTop,
-      width: barW,
-      height: rectH,
-      fill: color,
-      fillOpacity: representation === 'bar_only' ? 0.85 : 0.25,
-      stroke: color,
-      strokeWidth: 0.75 * PT_TO_MM,
-      dataAttr: { role: 'bar', groupId: meta.groupId },
-    });
+    getOrCreateLayer(doc, 'bars').nodes.push(
+      ...createBarNodes(
+        { x: centerX - barW / 2, y: rectTop, width: barW, height: rectH },
+        {
+          color,
+          fillOpacity: style?.fillOpacity ?? (representation === 'bar_only' ? 0.85 : 0.25),
+          strokeWidth: outlineMm(0.75),
+          pattern: style?.fillPattern,
+          dataAttr: { role: 'bar', groupId: meta.groupId },
+        },
+        { clip: { id: barClipId, box } },
+      ),
+    );
     const isOffScale = markOffScaleBar(
       doc,
       { centerX, width: barW, endY: centerY, value: interval.center, label: meta.groupLabel },
@@ -1956,10 +2256,11 @@ function renderDistributionGroup(
       bandLayer.nodes.push({
         kind: 'polygon',
         points: pts,
-        fill: color,
-        fillOpacity: 0.24,
-        stroke: color,
-        strokeWidth: 0.65 * PT_TO_MM,
+        // Curved outlines support solid and open fills; line and dot textures apply to rects only
+        fill: style?.fillPattern === 'open' ? '#ffffff' : color,
+        fillOpacity: style?.fillPattern === 'open' ? 1 : (style?.fillOpacity ?? 0.24),
+        stroke: outlineMm(0.65) > 0 ? color : 'none',
+        strokeWidth: outlineMm(0.65),
         clipId: meta.clipId,
         dataAttr: { role: representation === 'raincloud' ? 'raincloud-kde' : 'violin', groupId: meta.groupId },
       });
@@ -1978,21 +2279,28 @@ function renderDistributionGroup(
     topYMm = Math.min(topYMm, yWhiskHi, yWhiskLo, yQ1, yQ3, yMed);
 
     errorLayer.nodes.push(
-      { kind: 'line', x1: centerX, y1: yWhiskHi, x2: centerX, y2: yQ3, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
-      { kind: 'line', x1: centerX, y1: yQ1, x2: centerX, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
-      { kind: 'line', x1: centerX - capW, y1: yWhiskHi, x2: centerX + capW, y2: yWhiskHi, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
-      { kind: 'line', x1: centerX - capW, y1: yWhiskLo, x2: centerX + capW, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: 0.7 * PT_TO_MM },
-      {
-        kind: 'rect',
-        x: centerX - boxW / 2,
-        y: Math.min(yQ3, yQ1),
-        width: boxW,
-        height: Math.max(0.3, Math.abs(yQ1 - yQ3)),
-        fill: color,
-        fillOpacity: 0.22,
-        stroke: typo.inkColor,
-        strokeWidth: 0.75 * PT_TO_MM,
-      },
+      { kind: 'line', x1: centerX, y1: yWhiskHi, x2: centerX, y2: yQ3, stroke: typo.inkColor, strokeWidth: markMm(0.7) },
+      { kind: 'line', x1: centerX, y1: yQ1, x2: centerX, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: markMm(0.7) },
+      { kind: 'line', x1: centerX - capW, y1: yWhiskHi, x2: centerX + capW, y2: yWhiskHi, stroke: typo.inkColor, strokeWidth: markMm(0.7) },
+      { kind: 'line', x1: centerX - capW, y1: yWhiskLo, x2: centerX + capW, y2: yWhiskLo, stroke: typo.inkColor, strokeWidth: markMm(0.7) },
+      ...createBarNodes(
+        {
+          x: centerX - boxW / 2,
+          y: Math.min(yQ3, yQ1),
+          width: boxW,
+          height: Math.max(0.3, Math.abs(yQ1 - yQ3)),
+        },
+        {
+          color,
+          borderColor: typo.inkColor,
+          fillOpacity: style?.fillOpacity ?? 0.22,
+          strokeWidth: outlineMm(0.75),
+          // The compact raincloud box follows its cloud, which supports solid and open only
+          pattern:
+            representation === 'box_points' || style?.fillPattern === 'open' ? style?.fillPattern : 'solid',
+        },
+        { trimTo: box },
+      ),
       {
         kind: 'line',
         x1: centerX - boxW / 2,
@@ -2000,7 +2308,7 @@ function renderDistributionGroup(
         x2: centerX + boxW / 2,
         y2: yMed,
         stroke: typo.inkColor,
-        strokeWidth: 1.15 * PT_TO_MM,
+        strokeWidth: markMm(1.15),
       },
     );
   }
@@ -2026,7 +2334,7 @@ function renderDistributionGroup(
       x2: centerX + meanHalfW,
       y2: meanY,
       stroke: typo.inkColor,
-      strokeWidth: 1.0 * PT_TO_MM,
+      strokeWidth: markMm(1.0),
       strokeLinecap: 'butt',
       dataAttr: { role: 'summary-center', groupId: meta.groupId },
     });
@@ -2044,6 +2352,11 @@ function renderDistributionGroup(
       representation === 'before_after'
         ? finite.map(() => 0)
         : computeBeeswarmOffsetsMm(yMms, pointR, representation === 'raincloud' ? swarmHalfW * 0.65 : swarmHalfW);
+    // `fillOpacity` styles the bar / box / violin body when there is one, otherwise the points themselves
+    const pointFillOpacity =
+      representation.startsWith('points_') || representation === 'before_after'
+        ? (style?.fillOpacity ?? 0.85)
+        : 0.85;
     const xBase = representation === 'raincloud' ? centerX + Math.min(slotW * 0.16, 2.4) : centerX;
 
     for (let i = 0; i < finite.length; i++) {
@@ -2054,7 +2367,7 @@ function renderDistributionGroup(
       pointsLayer.nodes.push(
         createMarkerNode(shape, px, py, pointR, {
           fill: color,
-          fillOpacity: 0.85,
+          fillOpacity: pointFillOpacity,
           stroke: '#FFFFFF',
           strokeWidth: 0.14,
           dataAttr: { role: 'data-point', groupId: meta.groupId },
@@ -2145,6 +2458,7 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       kde,
       color: applyCvdHex(ov?.color ?? col.color ?? palette[idx % palette.length], spec?.cvdSimulation),
       shape: ov?.symbol ?? MARKER_SHAPES[idx % MARKER_SHAPES.length],
+      style: ov,
     };
   });
 
@@ -2177,8 +2491,9 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       pushY(g.kde[g.kde.length - 1]!.y);
     }
   }
-  const rawMin = allVals.length > 0 ? Math.min(...allVals) : (isLogY ? 1 : 0);
-  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
+  const valExtent = arrayMinMax(allVals);
+  const rawMin = allVals.length > 0 ? valExtent.min : (isLogY ? 1 : 0);
+  const rawMax = allVals.length > 0 ? valExtent.max : 10;
   const span = Number.isFinite(rawMax - rawMin) ? Math.max(1e-6, rawMax - rawMin) : 1;
 
   const autoBracketList = collectAutoBracketsFromAnalyses(
@@ -2338,7 +2653,7 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       yAxis,
       box,
       typo,
-      { groupId: g.id, groupLabel: g.label, showExcluded, precomputedKde: g.kde, clipId: kdeClipId },
+      { groupId: g.id, groupLabel: g.label, showExcluded, precomputedKde: g.kde, clipId: kdeClipId, style: g.style },
     );
     groupTopMap.set(g.id, topYMm);
     const rowMap = new Map<number, [number, number]>();
@@ -2386,7 +2701,7 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
     for (const b of autoBracketList) {
       const x1 = groupXMap.get(b.groupAId);
       const x2 = groupXMap.get(b.groupBId);
-      if (x1 === undefined || x2 === undefined) continue;
+      if (x1 === undefined || x2 === undefined || Math.abs(x1 - x2) < 1e-6) continue;
       const loX = Math.min(x1, x2);
       const hiX = Math.max(x1, x2);
       let topY = box.y + box.height;
@@ -2421,6 +2736,9 @@ export function buildColumnPlotScene(input: ColumnPlotRenderInput): SceneDocumen
       frame: spec.legend.frame ?? false,
       maxWidthMm: legendOutsideRight ? Math.max(12, marginRight - 3.0) : undefined,
     });
+    if (representation.startsWith('bar')) {
+      applyLegendFillPatterns(doc, groupData.map((g) => g.style?.fillPattern));
+    }
   }
 
   renderPlotAnnotations(doc, spec?.annotations, null, shiftAxisMapperY(yAxis, extraTopMm), typo);
@@ -2553,8 +2871,9 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     }
   }
 
-  const rawMin = allVals.length > 0 ? Math.min(...allVals) : (isLogY ? 1 : 0);
-  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
+  const valExtent = arrayMinMax(allVals);
+  const rawMin = allVals.length > 0 ? valExtent.min : (isLogY ? 1 : 0);
+  const rawMax = allVals.length > 0 ? valExtent.max : 10;
   const span = Number.isFinite(rawMax - rawMin) ? Math.max(1e-6, rawMax - rawMin) : 1;
 
   const autoBracketList = collectAutoBracketsFromAnalyses(
@@ -2564,16 +2883,15 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     spec?.defaultBracketLabelMode ?? 'exact_p',
   );
 
-  const groupColors = table.groups.map((grp, gi) => {
-    const ov = spec?.seriesStyles?.find((s) => s.seriesId === grp.id);
-    return applyCvdHex(ov?.color ?? grp.color ?? palette[gi % palette.length], spec?.cvdSimulation);
-  });
-  const groupShapes = table.groups.map((grp, gi) => {
-    const ov = spec?.seriesStyles?.find((s) => s.seriesId === grp.id);
-    return ov?.symbol ?? MARKER_SHAPES[gi % MARKER_SHAPES.length];
-  });
+  const groupStyles = table.groups.map((grp) => spec?.seriesStyles?.find((s) => s.seriesId === grp.id));
+  const groupColors = table.groups.map((grp, gi) =>
+    applyCvdHex(groupStyles[gi]?.color ?? grp.color ?? palette[gi % palette.length], spec?.cvdSimulation),
+  );
+  const groupShapes = table.groups.map(
+    (_, gi) => groupStyles[gi]?.symbol ?? MARKER_SHAPES[gi % MARKER_SHAPES.length],
+  );
   const groupedLegendItems: LegendItem[] = table.groups.map((g, gi) => ({
-    label: spec?.seriesStyles?.find((s) => s.seriesId === g.id)?.label ?? g.name,
+    label: groupStyles[gi]?.label ?? g.name,
     color: groupColors[gi],
     swatch: representation.startsWith('bar') ? 'square' : 'circle',
     markerShape: groupShapes[gi],
@@ -2765,6 +3083,7 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
           preSummarized: cellPreSummarized[r][g],
           precomputedKde: cellKdes[r][g],
           clipId: kdeClipId,
+          style: groupStyles[g],
         },
       );
       renderedCells.push({ xMm: cx, topYMm });
@@ -2815,6 +3134,9 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
       frame: spec?.legend?.frame ?? false,
       maxWidthMm: legendOutsideRight ? Math.max(12, marginRight - 3.0) : undefined,
     });
+    if (representation.startsWith('bar')) {
+      applyLegendFillPatterns(doc, groupStyles.map((st) => st?.fillPattern));
+    }
   }
 
   renderPlotAnnotations(doc, spec?.annotations, null, shiftAxisMapperY(yAxis, extraTopMm), typo);
@@ -3257,7 +3579,8 @@ export function buildPcaScreeScene(input: PcaPlotRenderInput): SceneDocument {
   );
   renderTitle(doc, spec?.title, box, typo);
 
-  const bandLayer = getOrCreateLayer(doc, 'confidence-bands');
+  const barLayer = getOrCreateLayer(doc, 'bars');
+  const barClipId = registerPlotClip(doc, 'bar-clip', box);
   const curveLayer = getOrCreateLayer(doc, 'fit-curves');
   const pointsLayer = getOrCreateLayer(doc, 'data-points');
 
@@ -3271,17 +3594,13 @@ export function buildPcaScreeScene(input: PcaPlotRenderInput): SceneDocument {
     const cum = (res.cumulativeVariance[i] ?? pct) * (res.cumulativeVariance[i] <= 1.0001 ? 100 : 1);
     const yBar = yAxis.toMm(pct);
     const yZero = yAxis.toMm(0);
-    bandLayer.nodes.push({
-      kind: 'rect',
-      x: cats[i].xMm - barW / 2,
-      y: yBar,
-      width: barW,
-      height: Math.max(0, yZero - yBar),
-      fill: barColor,
-      fillOpacity: 0.72,
-      stroke: typo.inkColor,
-      strokeWidth: 0.18,
-    });
+    barLayer.nodes.push(
+      ...createBarNodes(
+        { x: cats[i].xMm - barW / 2, y: yBar, width: barW, height: Math.max(0, yZero - yBar) },
+        { color: barColor, borderColor: typo.inkColor, fillOpacity: 0.72, strokeWidth: 0.18 },
+        { clip: { id: barClipId, box } },
+      ),
+    );
     const yCum = yAxis.toMm(cum);
     cumPts.push([cats[i].xMm, yCum]);
     pointsLayer.nodes.push({
@@ -3337,8 +3656,8 @@ export function buildPcaBiplotScene(input: PcaPlotRenderInput): SceneDocument {
 
   const sxVals = res.scores.map((row) => row[pcX] ?? 0).filter(Number.isFinite);
   const syVals = res.scores.map((row) => row[pcY] ?? 0).filter(Number.isFinite);
-  const maxAbsX = Math.max(1e-6, ...sxVals.map(Math.abs)) * 1.15;
-  const maxAbsY = Math.max(1e-6, ...syVals.map(Math.abs)) * 1.15;
+  const maxAbsX = Math.max(1e-6, arrayMinMax(sxVals.map(Math.abs)).max) * 1.15;
+  const maxAbsY = Math.max(1e-6, arrayMinMax(syVals.map(Math.abs)).max) * 1.15;
 
   // Build group registry up front so outside_right legend margin can be sized dynamically
   const groupIdxMap = new Map<string, number>();
@@ -3763,9 +4082,14 @@ export function buildContingencyPlotScene(
   }
   if (maxCount <= 0) maxCount = 1;
 
+  const colStyles = table.columns.map((c) => spec?.seriesStyles?.find((s) => s.seriesId === c.id));
+  const colColors = table.columns.map((_, i) => {
+    const custom = colStyles[i]?.color;
+    return custom ? applyCvdHex(custom, spec?.cvdSimulation) : palette[i % palette.length];
+  });
   const contLegendItems: LegendItem[] = table.columns.map((c, i) => ({
-    label: c.name,
-    color: palette[i % palette.length],
+    label: colStyles[i]?.label ?? c.name,
+    color: colColors[i],
     swatch: 'square',
   }));
   const legendOutsideRight =
@@ -3799,7 +4123,7 @@ export function buildContingencyPlotScene(
     height: Math.max(18, heightMm - marginTop - marginBottom),
   };
 
-  const yMinIn = isLogY ? (allPosCounts.length > 0 ? Math.min(...allPosCounts) : 1) : 0;
+  const yMinIn = isLogY ? (allPosCounts.length > 0 ? arrayMinMax(allPosCounts).min : 1) : 0;
   const yMaxIn = isLogY ? maxCount : maxCount * 1.15;
   const yAxis = createAxisMapper(
     yMinIn,
@@ -3848,19 +4172,29 @@ export function buildContingencyPlotScene(
       const topY = val <= 0 && isLogY ? baseY : yAxis.toMm(val);
       const rectTop = Math.min(topY, baseY);
       const rectH = Math.abs(baseY - topY);
-      barLayer.nodes.push({
-        kind: 'rect',
-        clipId,
+      const rect: PlotBoxMm = {
         x: startX + c * barW + 0.2,
         y: rectTop,
         width: Math.max(0.8, barW - 0.4),
         height: rectH,
-        fill: palette[c % palette.length],
-        fillOpacity: 0.85,
-        stroke: typo.inkColor,
-        strokeWidth: 0.16,
-        dataAttr: { role: 'contingency-bar', row: String(r), col: String(c) },
-      });
+      };
+      const style = colStyles[c];
+      const pattern = style?.fillPattern ?? 'solid';
+      const defaultStrokeMm = pattern === 'solid' ? 0.16 : 0.75 * PT_TO_MM;
+      barLayer.nodes.push(
+        ...createBarNodes(
+          rect,
+          {
+            color: colColors[c],
+            borderColor: pattern === 'solid' ? typo.inkColor : undefined,
+            fillOpacity: style?.fillOpacity ?? 0.85,
+            strokeWidth: style?.lineWidthPt !== undefined ? style.lineWidthPt * PT_TO_MM : defaultStrokeMm,
+            pattern,
+            dataAttr: { role: 'contingency-bar', row: String(r), col: String(c) },
+          },
+          { clip: { id: clipId, box } },
+        ),
+      );
       // Excluded and missing cells draw as zero but have no value to report.
       if (hasCount[r]![c]) {
         markOffScaleBar(
@@ -3894,6 +4228,7 @@ export function buildContingencyPlotScene(
         maxWidthMm: legendOutsideRight ? Math.max(12, marginRight - 3.0) : undefined,
       },
     );
+    applyLegendFillPatterns(doc, colStyles.map((s) => s?.fillPattern));
   }
   renderPlotAnnotations(doc, spec?.annotations, null, yAxis, typo);
   return doc;
@@ -4038,6 +4373,8 @@ export function buildQqPlotScene(
   const titleLayout = computeTitleLayout(spec?.title, widthMm, typo);
   const allX = result.perGroup.flatMap((g) => g.qqPoints.map((p) => p.theoretical));
   const allY = result.perGroup.flatMap((g) => g.qqPoints.map((p) => p.observed));
+  const xExtent = arrayMinMax(allX);
+  const yExtent = arrayMinMax(allY);
   const marginTop = titleLayout.marginTopMm;
   const box: PlotBoxMm = {
     x: 15.5,
@@ -4047,14 +4384,14 @@ export function buildQqPlotScene(
   };
 
   const xAxis = createAxisMapper(
-    allX.length ? Math.min(...allX) : -3,
-    allX.length ? Math.max(...allX) : 3,
+    allX.length ? xExtent.min : -3,
+    allX.length ? xExtent.max : 3,
     box.x,
     box.x + box.width,
   );
   const yAxis = createAxisMapper(
-    allY.length ? Math.min(...allY) : -3,
-    allY.length ? Math.max(...allY) : 3,
+    allY.length ? yExtent.min : -3,
+    allY.length ? yExtent.max : 3,
     box.y + box.height,
     box.y,
   );
@@ -4169,6 +4506,38 @@ function computeFallbackSurvivalArms(
   });
 }
 
+/**
+ * Apply per-arm `lineWidthPt` (curve) and `symbolSizePt` (censor tick height) to a rendered survival scene.
+ * Nodes are matched by emission order (arm by arm) because arm labels need not be unique.
+ */
+function applySurvivalArmSizes(
+  doc: SceneDocument,
+  arms: readonly SurvivalArmRenderData[],
+  styleOf: (armId: string) => SeriesStyleOverride | undefined,
+): void {
+  const curves = getOrCreateLayer(doc, 'fit-curves').nodes.filter((n) => n.dataAttr?.role === 'survival-curve');
+  const ticks = getOrCreateLayer(doc, 'data-points').nodes.filter((n) => n.dataAttr?.role === 'censor-tick');
+  let curveIdx = 0;
+  let tickIdx = 0;
+  for (const arm of arms) {
+    if (arm.steps.length === 0) continue;
+    const style = styleOf(arm.id);
+    const curve = curves[curveIdx++];
+    if (curve?.kind === 'polyline' && style?.lineWidthPt) {
+      curve.strokeWidth = style.lineWidthPt * PT_TO_MM;
+    }
+    const nTicks = arm.steps.filter((s) => (s.censored ?? 0) > 0).length;
+    for (const tick of ticks.slice(tickIdx, tickIdx + nTicks)) {
+      if (tick.kind !== 'line' || style?.symbolSizePt === undefined) continue;
+      const midY = (tick.y1 + tick.y2) / 2;
+      const halfH = style.symbolSizePt * 0.5 * PT_TO_MM;
+      tick.y1 = midY - halfH;
+      tick.y2 = midY + halfH;
+    }
+    tickIdx += nTicks;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 9. Master Schema-Driven Dispatchers (`buildPlotScene` & `buildLayoutScene`)
 // ---------------------------------------------------------------------------
@@ -4272,7 +4641,7 @@ export function buildPlotScene(
 
   if (spec.kind === 'survival' || table.kind === 'survival') {
     const survRes = analyses.find((a): a is SurvivalAnalysisResult => a.kind === 'survival');
-    const arms: SurvivalArmRenderData[] = survRes
+    const baseArms: SurvivalArmRenderData[] = survRes
       ? survRes.curves.map((c, idx) => ({
           id: c.armId,
           label: c.armName,
@@ -4291,10 +4660,22 @@ export function buildPlotScene(
       : table.kind === 'survival'
         ? computeFallbackSurvivalArms(table, palette)
         : [];
+    const armStyle = (armId: string) => spec.seriesStyles?.find((s) => s.seriesId === armId);
+    const arms = baseArms.map((arm): SurvivalArmRenderData => {
+      const ov = armStyle(arm.id);
+      if (!ov) return arm;
+      return {
+        ...arm,
+        label: ov.label ?? arm.label,
+        color: ov.color ? applyCvdHex(ov.color, spec.cvdSimulation) : arm.color,
+        dashArray:
+          ov.lineStyle === 'dashed' ? [1.5, 1.0] : ov.lineStyle === 'dotted' ? [0.4, 0.7] : arm.dashArray,
+      };
+    });
 
     const survOpts = spec.survival;
     const survCiPct = survRes ? Math.round((1 - survRes.alpha) * 10000) / 100 : 95;
-    return buildSurvivalPlotScene({
+    const survScene = buildSurvivalPlotScene({
       title: spec.title,
       arms,
       widthMm: spec.widthMm,
@@ -4329,6 +4710,8 @@ export function buildPlotScene(
       legendFrame: spec.legend.frame,
       typography: typo,
     });
+    applySurvivalArmSizes(survScene, arms, armStyle);
+    return survScene;
   }
 
   if (spec.kind === 'roc') {

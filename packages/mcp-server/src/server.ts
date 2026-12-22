@@ -90,6 +90,7 @@ import {
   detectInstrumentFormat,
   ejectToPythonScript,
   ejectToRScript,
+  encodeRgbaToPng,
   exportElnPackage,
   exportNotionMarkdown,
   exportReproducibleCodeBundle,
@@ -111,6 +112,7 @@ import {
   pivotTidyCsvToPrismTable,
   publishNotionDatabaseRow,
   publishWorkspaceToNotion,
+  rasterizeScene,
   readPrismArchive,
   readPzfx,
   serializeCsvGrid,
@@ -723,7 +725,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       properties: {
         plotId: { type: 'string', description: 'PlotSpec ID (defaults to first plot; auto-creates default plot if workspace has none)' },
         layoutId: { type: 'string', description: 'Optional LayoutSpec ID to render a multi-panel figure' },
-        dpi: { type: 'number', description: 'Raster DPI (72..600, default 150 for fast crisp AI vision)' },
+        dpi: { type: 'number', description: 'Raster DPI (72..1200, default 150 for fast crisp AI vision)' },
       },
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -731,7 +733,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'export_figure',
     description:
-      'Export a PlotSpec or LayoutSpec atomically to Illustrator-clean Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, or 300/600 DPI PNG/TIFF inside the workspace root.',
+      'Export a PlotSpec or LayoutSpec atomically to Illustrator-clean Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, or 300/600/1200 DPI PNG/TIFF inside the workspace root.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -739,7 +741,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         format: { type: 'string', enum: ['svg', 'pdf', 'eps', 'png', 'tiff'] },
         plotId: { type: 'string' },
         layoutId: { type: 'string' },
-        dpi: { type: 'number', description: 'Raster DPI for PNG/TIFF (default 300)' },
+        dpi: { type: 'number', description: 'Raster DPI for PNG/TIFF (72..1200, default 300)' },
       },
       required: ['filePath'],
     },
@@ -884,7 +886,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         issueIds: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional subset of critique issue IDs to apply when applyFixes=true (applies all if omitted)',
+          description: 'Optional subset of critique issue IDs to apply when applyFixes=true (applies all safe fixes if omitted)',
         },
         includeVisualConfirmation: {
           type: 'boolean',
@@ -2953,7 +2955,12 @@ export class SigCurveMcpEngine {
           ...(extracted.nReplicates ? { nReplicates: extracted.nReplicates } : {}),
         };
         const fit = fitNonlinear(extracted.xs, extracted.ys, resolvedEq, fitOpts);
-        const xRange: [number, number] = [Math.min(...extracted.xs), Math.max(...extracted.xs)];
+        // Loop, not Math.min(...xs): spreading ~150k rows overflows the call stack
+        const xRange: [number, number] = [Infinity, -Infinity];
+        for (const x of extracted.xs) {
+          if (x < xRange[0]) xRange[0] = x;
+          if (x > xRange[1]) xRange[1] = x;
+        }
         const points = interpolateUnknowns({
           direction,
           values,
@@ -3161,15 +3168,14 @@ export class SigCurveMcpEngine {
       }
 
       case 'render_plot': {
-        const dpi = parseBoundedDpi(args.dpi, 150, 72, 600);
+        const dpi = parseBoundedDpi(args.dpi, 150, 72, 1200);
         const { scene, targetType, targetId } = buildSceneForWorkspace(this.workspace, {
           plotId: args.plotId as string | undefined,
           layoutId: args.layoutId as string | undefined,
         });
-        const pngBytes = exportSceneToPng(scene, { dpi });
+        const img = rasterizeScene(scene, { dpi, supersample: dpi >= 600 ? 1 : 2 });
+        const pngBytes = encodeRgbaToPng(img.width, img.height, img.rgba, img.dpi);
         const base64Png = Buffer.from(pngBytes).toString('base64');
-        const widthPx = Math.round((scene.widthMm * dpi) / 25.4);
-        const heightPx = Math.round((scene.heightMm * dpi) / 25.4);
         return {
           content: [
             {
@@ -3186,9 +3192,9 @@ export class SigCurveMcpEngine {
                   targetId,
                   widthMm: scene.widthMm,
                   heightMm: scene.heightMm,
-                  dpi,
-                  widthPx,
-                  heightPx,
+                  dpi: img.dpi,
+                  widthPx: img.width,
+                  heightPx: img.height,
                   byteLength: pngBytes.byteLength,
                   layers: scene.layers.map((l) => ({ id: l.id, nodeCount: l.nodes.length })),
                 },
@@ -3233,6 +3239,7 @@ export class SigCurveMcpEngine {
               })
             : undefined;
 
+        const supersample = dpi >= 600 ? 1 : 2;
         let payload: Uint8Array | string;
         switch (format) {
           case 'svg':
@@ -3245,10 +3252,10 @@ export class SigCurveMcpEngine {
             payload = exportSceneToEps(scene);
             break;
           case 'png':
-            payload = exportSceneToPng(scene, { dpi });
+            payload = exportSceneToPng(scene, { dpi, supersample });
             break;
           case 'tiff':
-            payload = exportSceneToTiff(scene, { dpi });
+            payload = exportSceneToTiff(scene, { dpi, supersample });
             break;
         }
         writeFileAtomicSafe(safePath, payload);
@@ -3618,7 +3625,10 @@ export class SigCurveMcpEngine {
             }
           } else {
             updatedPlot = beforeCritique.applyCritiqueFixes(plot);
-            appliedIssueIds.push(...beforeCritique.issues.map((i) => i.id));
+            // applyCritiqueFixes skips issues that need a person's decision, so do not report them as applied.
+            appliedIssueIds.push(
+              ...beforeCritique.issues.filter((i) => i.safeAutoFix !== false).map((i) => i.id),
+            );
           }
 
           const pIdx = this.workspace.plots.findIndex((p) => p.id === updatedPlot.id);
@@ -3626,6 +3636,7 @@ export class SigCurveMcpEngine {
           else this.workspace.plots.push(updatedPlot);
 
           this.recompute();
+          const appliedFixes = appliedIssueIds.length > 0;
           const afterBuilt = buildSceneForWorkspace(this.workspace, { plotId: updatedPlot.id });
           const afterCritique = proposeFigureCritique(
             updatedPlot,
@@ -3633,7 +3644,9 @@ export class SigCurveMcpEngine {
             collectLinkedResultsForPlot(this.workspace, updatedPlot),
           );
 
-          const summary = `Critiqued & fixed figure "${updatedPlot.name}" (${appliedIssueIds.length} patch(es): score ${beforeCritique.score} -> ${afterCritique.score})`;
+          const summary = appliedFixes
+            ? `Critiqued & fixed figure "${updatedPlot.name}" (${appliedIssueIds.length} patch(es): score ${beforeCritique.score} -> ${afterCritique.score})`
+            : `Critiqued figure "${updatedPlot.name}" (no fixes applied: score ${afterCritique.score})`;
           this.appendProvenance('critique_and_fix_figure', summary, updatedPlot.id);
           this.emitBridge('plot:update', {
             agentAction: 'critique_and_fix_figure',
@@ -3664,7 +3677,7 @@ export class SigCurveMcpEngine {
               {
                 ok: true,
                 plotId: updatedPlot.id,
-                appliedFixes: true,
+                appliedFixes,
                 appliedIssueIds,
                 beforeScore: beforeCritique.score,
                 beforeGrade: beforeCritique.grade,
@@ -4469,6 +4482,7 @@ function applyCopiedPlotStyle(
             lineWidthPt: src.lineWidthPt ?? ss.lineWidthPt,
             symbolSizePt: src.symbolSizePt ?? ss.symbolSizePt,
             fillOpacity: src.fillOpacity ?? ss.fillOpacity,
+            fillPattern: src.fillPattern ?? ss.fillPattern,
           };
         })
       : target.seriesStyles;

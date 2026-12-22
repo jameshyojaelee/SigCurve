@@ -557,6 +557,7 @@ export function applyPlotStylePatch(plot: PlotSpec, style: Partial<PlotSpec>): P
             lineWidthPt: src.lineWidthPt ?? ss.lineWidthPt,
             symbolSizePt: src.symbolSizePt ?? ss.symbolSizePt,
             fillOpacity: src.fillOpacity ?? ss.fillOpacity,
+            fillPattern: src.fillPattern ?? ss.fillPattern,
           };
         })
       : plot.seriesStyles;
@@ -1800,6 +1801,20 @@ function pickInitialSelection(ws: SigCurveWorkspace): { section: StudioSection; 
   return { section: 'tables', id: '' };
 }
 
+/**
+ * A PowerPoint export marks the figure to open first. Use the mark once, then drop it, so later saves
+ * and reloads do not keep jumping back to that figure.
+ */
+export function openWorkspaceSelection(ws: SigCurveWorkspace): {
+  workspace: SigCurveWorkspace;
+  selection: { section: StudioSection; id: string };
+} {
+  const selection = pickInitialSelection(ws);
+  if (!ws.metadata || !('powerPointFigure' in ws.metadata)) return { workspace: ws, selection };
+  const { powerPointFigure: _used, ...metadata } = ws.metadata;
+  return { workspace: { ...ws, metadata }, selection };
+}
+
 function formatInstrumentImportToast(result: InstrumentImportResult): string {
   if (result.autoExcludedCount <= 0) {
     return `Imported ${result.displayName} → Instant Plot`;
@@ -1915,9 +1930,12 @@ export function StudioProvider({
   children: ReactNode;
   initialWorkspace?: SigCurveWorkspace;
 }) {
-  const initial = useMemo<InitialWorkspaceLoad>(() => {
-    if (initialWorkspace) return { workspace: initialWorkspace, fixtureId: 'custom' };
-    return loadInitialWorkspace();
+  const { initial, initSel } = useMemo(() => {
+    const loaded: InitialWorkspaceLoad = initialWorkspace
+      ? { workspace: initialWorkspace, fixtureId: 'custom' }
+      : loadInitialWorkspace();
+    const opened = openWorkspaceSelection(loaded.workspace);
+    return { initial: { ...loaded, workspace: opened.workspace }, initSel: opened.selection };
   }, [initialWorkspace]);
 
   const initialEval = useMemo(
@@ -1945,7 +1963,6 @@ export function StudioProvider({
   const [computing, setComputing] = useState(false);
   const [computeMs, setComputeMs] = useState(0);
 
-  const initSel = useMemo(() => pickInitialSelection(initial.workspace), [initial.workspace]);
   const [section, setSection] = useState<StudioSection>(initSel.section);
   const [activeId, setActiveId] = useState<string>(initSel.id);
   const [selectedElement, setSelectedElement] = useState<SelectedCanvasElement | null>(null);
@@ -2382,7 +2399,7 @@ export function StudioProvider({
               }
             }
             const preview = previewImportFile(name, bytes);
-            const ws = buildWorkspaceFromPreview(preview);
+            const { workspace: ws, selection: sel } = openWorkspaceSelection(buildWorkspaceFromPreview(preview));
             // A slide link can open a project while another study is being edited.
             // Match Import and let Undo restore the previous workspace.
             if (preview.detectedFormat === 'sigcurve') {
@@ -2393,7 +2410,6 @@ export function StudioProvider({
             }
             setActiveFixtureId('custom');
             setResolvedTables(Object.fromEntries(ws.tables.map((t) => [t.id, t])));
-            const sel = pickInitialSelection(ws);
             sectionRef.current = sel.section;
             activeIdRef.current = sel.id;
             setSection(sel.section);
@@ -2551,16 +2567,15 @@ export function StudioProvider({
               });
             }
           }
-          const safeIncoming: SigCurveWorkspace = {
+          const { workspace: safeIncoming, selection: sel } = openWorkspaceSelection({
             ...incoming,
             provenance: mergedProv,
-          };
+          });
 
           pushHistoryAndSetWorkspace(safeIncoming, prevWs);
           setActiveFixtureId('custom');
           setResolvedTables(Object.fromEntries(safeIncoming.tables.map((t) => [t.id, t])));
           if (!selectionExistsInWorkspace(safeIncoming, sectionRef.current, activeIdRef.current)) {
-            const sel = pickInitialSelection(safeIncoming);
             sectionRef.current = sel.section;
             activeIdRef.current = sel.id;
             setSection(sel.section);
@@ -2963,7 +2978,7 @@ export function StudioProvider({
 
   const replaceWorkspace = useCallback(
     (
-      next: SigCurveWorkspace,
+      incoming: SigCurveWorkspace,
       summary?: string,
       options?: {
         openSplitView?: boolean;
@@ -2971,6 +2986,7 @@ export function StudioProvider({
         focusId?: string;
       },
     ) => {
+      const { workspace: next, selection } = openWorkspaceSelection(incoming);
       lastUndoCoalesceRef.current = null;
       pushHistoryAndSetWorkspace(next, workspaceRef.current);
       setActiveFixtureId('custom');
@@ -2983,7 +2999,7 @@ export function StudioProvider({
       const sel =
         options?.focusSection && options?.focusId
           ? { section: options.focusSection, id: options.focusId }
-          : pickInitialSelection(next);
+          : selection;
       setSelection(sel.section, sel.id);
       if (options?.openSplitView && next.tables.length > 0) {
         setSplitViewState(true);
@@ -4378,14 +4394,23 @@ export function StudioProvider({
       notify(`Figure passed critique (${critique.score}/100 · Grade ${critique.grade})`);
       return;
     }
+    // applyCritiqueFixes skips issues that need the user's decision, so count only the safe ones.
+    const fixCount = critique.issues.filter((issue) => issue.safeAutoFix !== false).length;
+    const reviewCount = critique.issues.length - fixCount;
+    const reviewNote = `${reviewCount} figure issue${reviewCount === 1 ? ' needs' : 's need'} your review`;
+    if (fixCount === 0) {
+      openAssistant('reviewer');
+      notify(`${reviewNote} (${critique.score}/100)`);
+      return;
+    }
     updatePlot(
       targetPlot.id,
       (p) => critique.applyCritiqueFixes(p),
-      `Applied ${critique.issues.length} figure critique fix(es)`,
+      `Applied ${fixCount} figure critique fix(es)`,
     );
     setSelection('graphs', targetPlot.id);
     notify(
-      `Fixed ${critique.issues.length} figure issue${critique.issues.length === 1 ? '' : 's'} (was ${critique.score}/100)`,
+      `Fixed ${fixCount} figure issue${fixCount === 1 ? '' : 's'} (was ${critique.score}/100)${reviewCount > 0 ? `. ${reviewNote}` : ''}`,
     );
   }, [splitView, splitTable, splitPlot, resolvedTables, updatePlot, setSelection, openAssistant, notify]);
 

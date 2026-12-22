@@ -154,6 +154,11 @@ function parseFontSizeMm(fontSizeAttr: string | undefined): number {
   return Number.isFinite(mm) ? mm : 7 * PT_TO_MM;
 }
 
+/** Visible characters of a `<text>` element: drop inline `<tspan>` tags, then decode entities. */
+function visibleTextContent(rawText: string): string {
+  return decodeBasicXmlEntities(rawText.replace(/<\/?tspan\b[^>]*>/gi, '')).trim();
+}
+
 function computeTextBoundsMm(
   attrs: string,
   rawText: string,
@@ -163,7 +168,7 @@ function computeTextBoundsMm(
   const x = Number.parseFloat(getAttr(attrs, 'x') ?? '');
   const y = Number.parseFloat(getAttr(attrs, 'y') ?? '');
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  const text = decodeBasicXmlEntities(rawText).trim();
+  const text = visibleTextContent(rawText);
   if (!text) return null;
 
   const fontSizeMm = parseFontSizeMm(getAttr(attrs, 'font-size'));
@@ -615,7 +620,7 @@ export function auditPublicationSvg(svg: string): SvgAuditResult {
             b.maxY > vbH + boundsTolMm)
         ) {
           recordOverflow(
-            `<text "${decodeBasicXmlEntities(textContent).trim().slice(0, 28)}"> [${b.minX.toFixed(1)}, ${b.minY.toFixed(1)} .. ${b.maxX.toFixed(1)}, ${b.maxY.toFixed(1)}] outside [0..${vbW}, 0..${vbH}]`,
+            `<text "${visibleTextContent(textContent).slice(0, 28)}"> [${b.minX.toFixed(1)}, ${b.minY.toFixed(1)} .. ${b.maxX.toFixed(1)}, ${b.maxY.toFixed(1)}] outside [0..${vbW}, 0..${vbH}]`,
           );
         }
       }

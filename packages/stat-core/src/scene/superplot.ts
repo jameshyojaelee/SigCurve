@@ -36,6 +36,7 @@ import {
 } from './layout.js';
 import {
   PT_TO_MM,
+  arrayMinMax,
   createEmptySceneDocument,
   createMarkerNode,
   getOrCreateLayer,
@@ -169,8 +170,7 @@ function computeNestedInterval(
   if (errorBarMode === 'range') {
     const center = medianOf(bioVals);
     if (bioVals.length < 2) return { center, low: center, high: center, hasBar: false };
-    const low = Math.min(...bioVals);
-    const high = Math.max(...bioVals);
+    const { min: low, max: high } = arrayMinMax(bioVals);
     return { center, low, high, hasBar: high > low };
   }
   const grandMean = meanOf(bioVals);
@@ -414,8 +414,9 @@ export function buildSuperPlotScene(input: SuperPlotRenderInput): SceneDocument 
           markerShape: bioShapes[reg.idx % bioShapes.length],
         }));
 
-  const rawMin = allVals.length > 0 ? Math.min(...allVals) : (isLogY ? 1 : 0);
-  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 10;
+  const valExtent = arrayMinMax(allVals);
+  const rawMin = allVals.length > 0 ? valExtent.min : (isLogY ? 1 : 0);
+  const rawMax = allVals.length > 0 ? valExtent.max : 10;
   const span = Math.max(1e-6, rawMax - rawMin);
 
   const hasLegendRight = input.showLegend !== false && input.legendPosition === 'right' && legendItems.length > 0;

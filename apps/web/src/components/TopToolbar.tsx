@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { STUDIO_FIXTURES, STUDIO_FIXTURE_CATEGORIES } from '../store/fixtures';
-import { downloadSceneExport, downloadWorkspaceExport, saveGeneratedFile, slugFilename } from '../store/importers';
+import {
+  downloadSceneExport,
+  downloadWorkspaceExport,
+  saveGeneratedFile,
+  slugFilename,
+  type SceneExportFormat,
+} from '../store/importers';
 import type { PowerPointTarget } from '../store/powerpoint';
 import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import { resolveStudioContextTargets, useStudio, type FontPreset } from '../store/workspaceStore';
@@ -75,15 +81,19 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         if (openMenu !== 'tools') exportButton.current?.focus();
+        setTitleDraft(null);
         setOpenMenu(null);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [openMenu]);
 
@@ -179,7 +189,7 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
     return null;
   };
 
-  const handleFigureExport = (format: 'svg' | 'pdf' | 'png300' | 'tiff600') => {
+  const handleFigureExport = (format: SceneExportFormat) => {
     const target = getExportTarget();
     setOpenMenu(null);
     if (!target) {
@@ -191,31 +201,52 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
       snapshot: s.snapshot,
       snapshotFresh: s.snapshotFresh,
     });
-    const label =
-      format === 'png300'
-        ? 'PNG (300 DPI)'
-        : format === 'tiff600'
-          ? 'TIFF (600 DPI)'
-          : format.toUpperCase();
-    s.notify(`Exported ${target.label} as ${label}`);
+    const labelMap: Record<SceneExportFormat, string> = {
+      svg: 'SVG',
+      pdf: 'PDF',
+      eps: 'EPS',
+      png300: 'PNG (300 DPI)',
+      png600: 'PNG (600 DPI)',
+      png1200: 'PNG (1200 DPI)',
+      tiff600: 'TIFF (600 DPI)',
+      tiff1200: 'TIFF (1200 DPI)',
+    };
+    s.notify(`Exported ${target.label} as ${labelMap[format]}`);
   };
 
   // Navigation can fall back to an unrelated first plot. Only offer an
   // active figure or a graph linked to the current selection for PowerPoint.
   const linked = contextTargets.linkedPlot;
+  const activeAnalysis =
+    s.section === 'analyses'
+      ? s.activeAnalysis?.id === s.activeId
+        ? s.activeAnalysis
+        : s.workspace.analyses.find((a) => a.id === s.activeId)
+      : undefined;
+  const matchesActiveAnalysis = (p: { analysisIds: string[]; sourceId: string }) =>
+    p.analysisIds.includes(s.activeId) ||
+    (p.analysisIds.length === 0 && Boolean(activeAnalysis) && p.sourceId === activeAnalysis!.sourceId);
+  const analysisLinkedPlot =
+    s.section === 'analyses'
+      ? linked && matchesActiveAnalysis(linked)
+        ? linked
+        : s.workspace.plots.find(matchesActiveAnalysis)
+      : undefined;
   const powerPointTarget: PowerPointTarget | null =
     s.section === 'layouts'
       ? s.activeLayout?.id === s.activeId && s.activeLayout.panels.length
         ? { kind: 'layout', id: s.activeId, name: s.activeLayout.name }
         : null
-      : linked && (
-          (s.section === 'graphs' && linked.id === s.activeId) ||
-          (s.section === 'tables' && s.activeTable?.id === s.activeId) ||
-          (s.section === 'transforms' && linked.sourceId === s.activeId) ||
-          (s.section === 'analyses' && linked.analysisIds.includes(s.activeId))
-        )
-        ? { kind: 'graph', id: linked.id, name: linked.name }
-        : null;
+      : s.section === 'analyses'
+        ? analysisLinkedPlot
+          ? { kind: 'graph', id: analysisLinkedPlot.id, name: analysisLinkedPlot.name }
+          : null
+        : linked &&
+            ((s.section === 'graphs' && linked.id === s.activeId) ||
+              (s.section === 'tables' && s.activeTable?.id === s.activeId) ||
+              (s.section === 'transforms' && linked.sourceId === s.activeId))
+          ? { kind: 'graph', id: linked.id, name: linked.name }
+          : null;
 
   useEffect(() => {
     // A keyboard shortcut or external file can change the selection mid-dialog.
@@ -502,10 +533,11 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             type="button"
             ref={exportButton}
             aria-disabled={preparing}
+            data-busy={preparing ? 'true' : undefined}
             className={`sc-btn ${exportOpen ? 'sc-btn-active' : ''}`}
             data-testid="toolbar-export-btn"
             aria-label={preparing ? 'Preparing PowerPoint…' : 'Export figure or workspace'}
-            title="Export SVG, PDF, PNG, TIFF 600 DPI, PowerPoint with project, Prism .pzfx / .prism tables, or SigCurve JSON"
+            title="Export SVG, PDF, PNG, TIFF (600 / 1200 DPI), PowerPoint with project, Prism .pzfx / .prism tables, or SigCurve JSON"
             aria-haspopup="menu"
             aria-expanded={exportOpen}
             onClick={() => !preparing && setOpenMenu(exportOpen ? null : 'export')}
@@ -519,25 +551,56 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
             {preparing ? 'Preparing PowerPoint…' : ''}
           </span>
           {powerPoint && (
-            <div className="sc-popover-menu" role="dialog" aria-label="PowerPoint export"
-              aria-describedby="powerpoint-summary">
-              <div id="powerpoint-summary" style={{ padding: '8px 12px', maxWidth: 320, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                Static slide of {powerPoint.kind} <strong>{powerPoint.name}</strong>
-                <p>The ZIP includes the <strong>entire workspace</strong>, including all
-                  tables, excluded data, notes, history and potentially private file paths.</p>
-                Unzip both files together. Click the figure in Slide Show or choose Import
-                in SigCurve to open the .sigcurve file.
+            <div
+              className="sc-popover-menu sc-ppt-dialog"
+              role="dialog"
+              aria-label="PowerPoint export"
+              aria-describedby="powerpoint-summary"
+            >
+              <div className="sc-popover-label">PowerPoint Export</div>
+              <div id="powerpoint-summary">
+                <p>
+                  Static slide of {powerPoint.kind} <strong>{powerPoint.name}</strong>.
+                </p>
+                <p className="sc-ppt-warning">
+                  The ZIP includes the <strong>entire workspace</strong>, including all tables,
+                  excluded data, notes, provenance and AI edit history, and potentially private file
+                  paths.
+                </p>
+                <p className="sc-ppt-hint">
+                  Unzip both files together. Click the figure in Slide Show or choose Import in
+                  SigCurve to open the <code>.sigcurve</code> file.
+                </p>
               </div>
-              <button type="button" className="sc-popover-item" data-testid="powerpoint-slide"
-                autoFocus onClick={() => handlePowerPointExport(false)}>
-                Slide only (.pptx)
+              <div className="sc-popover-sep" />
+              <button
+                type="button"
+                className="sc-popover-item"
+                data-testid="powerpoint-slide"
+                autoFocus
+                onClick={() => handlePowerPointExport(false)}
+              >
+                <span>Slide only </span>
+                <span className="sc-section-muted">(.pptx)</span>
               </button>
-              <button type="button" className="sc-popover-item" data-testid="powerpoint-download"
-                onClick={() => handlePowerPointExport(true)}>
-                Slide + project (.zip)
+              <button
+                type="button"
+                className="sc-popover-item"
+                data-testid="powerpoint-download"
+                onClick={() => handlePowerPointExport(true)}
+              >
+                <span>Slide + project </span>
+                <span className="sc-section-muted">(.zip)</span>
               </button>
-              <button type="button" className="sc-popover-item"
-                onClick={() => { setOpenMenu(null); exportButton.current?.focus(); }}>
+              <div className="sc-popover-sep" />
+              <button
+                type="button"
+                className="sc-popover-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  exportButton.current?.focus();
+                }}
+              >
                 Cancel
               </button>
             </div>
@@ -596,6 +659,19 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                     type="button"
                     role="menuitem"
                     className="sc-popover-item"
+                    data-testid="export-menu-png1200"
+                    onClick={() => handleFigureExport('png1200')}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="graph" size={13} />
+                      <span>PNG 1200 DPI</span>
+                    </span>
+                    <span className="sc-section-muted">1200 DPI</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
                     data-testid="export-menu-tiff"
                     onClick={() => handleFigureExport('tiff600')}
                   >
@@ -604,6 +680,19 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                       <span>TIFF Print</span>
                     </span>
                     <span className="sc-section-muted">600 DPI</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sc-popover-item"
+                    data-testid="export-menu-tiff1200"
+                    onClick={() => handleFigureExport('tiff1200')}
+                  >
+                    <span className="sc-row" style={{ gap: 7 }}>
+                      <Icon name="graph" size={13} />
+                      <span>TIFF 1200 DPI</span>
+                    </span>
+                    <span className="sc-section-muted">1200 DPI</span>
                   </button>
                   <button
                     type="button"

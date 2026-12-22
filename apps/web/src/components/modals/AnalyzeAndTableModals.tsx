@@ -4,6 +4,7 @@ import {
   countActiveExclusions,
   listEquations,
   type AnalysisSpec,
+  type DataTable,
   type EquationId,
   type SubcolumnFormat,
   type TableKind,
@@ -11,6 +12,190 @@ import {
 import { toSchemaEquationId } from '@sigcurve/stat-data';
 import { resolveStudioContextTargets, useStudio } from '../../store/workspaceStore';
 import { copyToClipboard, Icon, Modal } from '../UI';
+
+export interface SelectableColumn {
+  id: string;
+  name: string;
+}
+
+/**
+ * Numeric columns / groups / series a test can run on. IDs match the ones the DAG evaluator filters by.
+ * Correlation and PCA also treat the X column of an XY table as a variable, so it is listed for them.
+ */
+export function listSelectableColumns(
+  table: DataTable | undefined,
+  specKind?: AnalysisSpec['kind'],
+): SelectableColumn[] {
+  switch (table?.kind) {
+    case 'column':
+      return table.columns.map((c) => ({ id: c.id, name: c.name }));
+    case 'multiple_variables':
+      return table.columns.filter((c) => c.kind === 'numeric').map((c) => ({ id: c.id, name: c.name }));
+    case 'grouped':
+    case 'nested':
+      return table.groups.map((g) => ({ id: g.id, name: g.name }));
+    case 'xy': {
+      const series = table.series.map((sr) => ({ id: sr.id, name: sr.name }));
+      return specKind === 'correlation' || specKind === 'pca'
+        ? [{ id: '__x__', name: table.xTitle || 'X' }, ...series]
+        : series;
+    }
+    default:
+      return [];
+  }
+}
+
+export interface ColumnPair {
+  a: string;
+  b: string;
+}
+
+/** Fill any missing side with the first column distinct from its partner (same rule as the evaluator). */
+export function resolveColumnPair(cols: readonly SelectableColumn[], a?: string, b?: string): ColumnPair {
+  const resolvedA = a || cols.find((c) => c.id !== b)?.id || '';
+  return { a: resolvedA, b: b || cols.find((c) => c.id !== resolvedA)?.id || '' };
+}
+
+/** Change one side of the pair; picking the other side's column swaps the two. */
+export function pickColumnPair(pair: ColumnPair, side: 'a' | 'b', id: string): ColumnPair {
+  if (side === 'a') return { a: id, b: id === pair.b ? pair.a : pair.b };
+  return { a: id === pair.a ? pair.b : pair.a, b: id };
+}
+
+export type ColumnSubsetSpec = Extract<AnalysisSpec, { columnIds?: string[] }>;
+
+/** Fewest columns a multi-column analysis can run on, or null when it takes no column subset. */
+export function minColumnsForSpec(kind: AnalysisSpec['kind']): number | null {
+  switch (kind) {
+    case 'one_way_anova':
+    case 'correlation':
+    case 'pca':
+      return 2;
+    case 'one_sample_test':
+    case 'descriptive':
+    case 'assumptions':
+    case 'outliers':
+      return 1;
+    default:
+      return null;
+  }
+}
+
+/** Selected IDs in table order, or undefined for "all" so columns added later are included. */
+export function normalizeColumnIds(
+  cols: readonly SelectableColumn[],
+  selected: ReadonlySet<string>,
+): string[] | undefined {
+  const ids = cols.filter((c) => selected.has(c.id)).map((c) => c.id);
+  return ids.length === cols.length ? undefined : ids;
+}
+
+export function ColumnSelect({
+  cols,
+  value,
+  onChange,
+  label,
+  testId,
+}: {
+  cols: readonly SelectableColumn[];
+  value: string;
+  onChange: (id: string) => void;
+  label: string;
+  testId: string;
+}) {
+  return (
+    <select
+      className="sc-select"
+      aria-label={label}
+      title={`${label}: ${cols.find((c) => c.id === value)?.name || 'missing column'}`}
+      data-testid={testId}
+      style={{ maxWidth: 180 }}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    >
+      {!cols.some((c) => c.id === value) && (
+        <option value={value} disabled>
+          Missing column
+        </option>
+      )}
+      {cols.map((c, i) => (
+        <option key={c.id} value={c.id}>
+          {c.name || `Column ${i + 1}`}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+export function ColumnChips({
+  cols,
+  selected,
+  min,
+  onChange,
+  testIdPrefix,
+  lockedId,
+}: {
+  cols: readonly SelectableColumn[];
+  selected: ReadonlySet<string>;
+  min: number;
+  onChange: (columnIds: string[] | undefined) => void;
+  testIdPrefix: string;
+  /** Column that must stay included (the post-hoc control group). */
+  lockedId?: string;
+}) {
+  const count = cols.filter((c) => selected.has(c.id)).length;
+  return (
+    <>
+      <div className="sc-row" style={{ gap: 6, overflowX: 'auto', minWidth: 0, flex: 1 }}>
+        {cols.map((c, i) => {
+          const on = selected.has(c.id);
+          const isControl = on && c.id === lockedId;
+          const locked = isControl || (on && count <= min);
+          return (
+            <button
+              key={c.id}
+              type="button"
+              className={`sc-chip ${on ? 'active' : ''}`}
+              style={{ flexShrink: 0 }}
+              aria-pressed={on}
+              disabled={locked}
+              data-testid={`${testIdPrefix}-column-chip-${c.id}`}
+              title={
+                isControl
+                  ? 'This is the post-hoc control group, so it must stay included'
+                  : locked
+                    ? `This analysis needs at least ${min} column${min === 1 ? '' : 's'}`
+                    : on
+                      ? 'Click to leave this column out'
+                      : 'Click to include this column'
+              }
+              onClick={() => {
+                const next = new Set(selected);
+                if (on) next.delete(c.id);
+                else next.add(c.id);
+                onChange(normalizeColumnIds(cols, next));
+              }}
+            >
+              {on && <Icon name="check" size={11} />}
+              {c.name || `Column ${i + 1}`}
+            </button>
+          );
+        })}
+      </div>
+      {count < cols.length && (
+        <button
+          type="button"
+          className="sc-btn sc-btn-sm"
+          style={{ flexShrink: 0 }}
+          data-testid={`${testIdPrefix}-columns-select-all`}
+          onClick={() => onChange(undefined)}
+        >
+          Select All
+        </button>
+      )}
+    </>
+  );
+}
 
 type AnalysisGroupKey = 'compare' | 'curve' | 'survival_diag';
 
@@ -371,7 +556,12 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
     canonicalizeEquationId('log_inhibitor_4pl'),
   );
 
+  const [pairPick, setPairPick] = useState<Partial<ColumnPair>>({});
+  /** Picked columns for multi-column tests; null means every column. */
+  const [columnPick, setColumnPick] = useState<string[] | null>(null);
+
   const preset = ANALYSIS_PRESETS.find((p) => p.id === selectedPreset) ?? ANALYSIS_PRESETS[0];
+  const presetKind = useMemo(() => preset.buildSpec().kind, [preset]);
   const equations = listEquations();
   const recommendedPresets = useMemo(
     () =>
@@ -383,27 +573,61 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
 
   const handleSourceChange = (nextId: string) => {
     setSourceId(nextId);
+    setPairPick({});
+    setColumnPick(null);
     const tbl = s.resolvedTables[nextId] ?? s.workspace.tables.find((t) => t.id === nextId);
     const nextRecs = recommendedPresetIdsForKind(tbl?.kind);
     if (nextRecs[0]) setSelectedPreset(nextRecs[0]);
   };
 
-  const handleRun = useCallback(() => {
-    if (!sourceId) return;
-    let spec = preset.buildSpec();
-    if (spec.kind === 'nonlinear_regression') {
-      const targetEq = selectedPreset === 'nlreg_4pl' ? customEquationId : spec.equationId;
-      spec = { ...spec, equationId: canonicalizeEquationId(targetEq) };
-    } else if (spec.kind === 'reml_mixed' && selectedTable?.kind === 'column') {
-      spec = {
-        ...spec,
-        design: 'one_way_rm',
-        postHoc: { method: 'tukey', family: 'all_pairs', alpha: spec.alpha ?? 0.05 },
-      };
-    }
-    s.addAnalysis(sourceId, preset.label, spec);
-    close();
-  }, [sourceId, preset, selectedPreset, customEquationId, selectedTable?.kind, s, close]);
+  // Picks are re-checked against the live columns, so a stale or repeated ID can never reach a spec.
+  const pairCols = useMemo(() => listSelectableColumns(selectedTable), [selectedTable]);
+  const pair = useMemo(() => {
+    const valid = (id?: string) => (pairCols.some((c) => c.id === id) ? id : undefined);
+    return resolveColumnPair(pairCols, valid(pairPick.a), valid(pairPick.b));
+  }, [pairCols, pairPick]);
+
+  const resolveSubset = useCallback(
+    (kind: AnalysisSpec['kind']) => {
+      const cols = listSelectableColumns(selectedTable, kind);
+      const min = minColumnsForSpec(kind) ?? 1;
+      const picked = columnPick ? cols.filter((c) => columnPick.includes(c.id)) : cols;
+      // A pick made for another test can be too small for this one: fall back to every column.
+      const active = picked.length >= min ? picked : cols;
+      return { cols, min, selected: new Set(active.map((c) => c.id)) };
+    },
+    [selectedTable, columnPick],
+  );
+
+  const runPreset = useCallback(
+    (opt: AnalysisPresetOption) => {
+      if (!sourceId) return;
+      let spec = opt.buildSpec();
+      if (spec.kind === 'nonlinear_regression') {
+        const targetEq = opt.id === 'nlreg_4pl' ? customEquationId : spec.equationId;
+        spec = { ...spec, equationId: canonicalizeEquationId(targetEq) };
+      } else if (spec.kind === 'reml_mixed' && selectedTable?.kind === 'column') {
+        spec = {
+          ...spec,
+          design: 'one_way_rm',
+          postHoc: { method: 'tukey', family: 'all_pairs', alpha: spec.alpha ?? 0.05 },
+        };
+      } else if (spec.kind === 'two_sample_test' && pairCols.length >= 2) {
+        spec = { ...spec, groupAId: pair.a, groupBId: pair.b };
+      } else if (spec.kind === 'roc' && pairCols.length >= 2) {
+        spec = { ...spec, controlColumnId: pair.a, caseColumnId: pair.b };
+      } else if (minColumnsForSpec(spec.kind) !== null) {
+        const { cols, selected } = resolveSubset(spec.kind);
+        const columnIds = normalizeColumnIds(cols, selected);
+        if (columnIds) spec = { ...spec, columnIds } as ColumnSubsetSpec;
+      }
+      s.addAnalysis(sourceId, opt.label, spec);
+      close();
+    },
+    [sourceId, customEquationId, selectedTable?.kind, pairCols, pair, resolveSubset, s, close],
+  );
+
+  const handleRun = useCallback(() => runPreset(preset), [runPreset, preset]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -441,20 +665,7 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
         onClick={() => setSelectedPreset(opt.id)}
         onDoubleClick={() => {
           setSelectedPreset(opt.id);
-          if (!sourceId) return;
-          let spec = opt.buildSpec();
-          if (spec.kind === 'nonlinear_regression') {
-            const targetEq = opt.id === 'nlreg_4pl' ? customEquationId : spec.equationId;
-            spec = { ...spec, equationId: canonicalizeEquationId(targetEq) };
-          } else if (spec.kind === 'reml_mixed' && selectedTable?.kind === 'column') {
-            spec = {
-              ...spec,
-              design: 'one_way_rm',
-              postHoc: { method: 'tukey', family: 'all_pairs', alpha: spec.alpha ?? 0.05 },
-            };
-          }
-          s.addAnalysis(sourceId, opt.label, spec);
-          close();
+          runPreset(opt);
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && active) {
@@ -473,6 +684,56 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
         <span className="sc-choice-card-sub">{opt.subtitle}</span>
       </button>
     );
+  };
+
+  const renderColumnPicker = () => {
+    if (presetKind === 'two_sample_test' || presetKind === 'roc') {
+      const isRoc = presetKind === 'roc';
+      const labelA = isRoc ? 'Control Column' : 'Group A';
+      const labelB = isRoc ? 'Case Column' : 'Group B';
+      return (
+        <>
+          <strong style={{ fontSize: 12, color: 'var(--ink)' }}>Compare Columns</strong>
+          <div className="sc-row" style={{ gap: 8, minWidth: 0 }}>
+            <span className="sc-section-muted">{labelA}</span>
+            <ColumnSelect
+              cols={pairCols}
+              value={pair.a}
+              label={labelA}
+              testId={isRoc ? 'analyze-roc-control-select' : 'analyze-group-a-select'}
+              onChange={(id) => setPairPick(pickColumnPair(pair, 'a', id))}
+            />
+            <span className="sc-section-muted">vs</span>
+            <span className="sc-section-muted">{labelB}</span>
+            <ColumnSelect
+              cols={pairCols}
+              value={pair.b}
+              label={labelB}
+              testId={isRoc ? 'analyze-roc-case-select' : 'analyze-group-b-select'}
+              onChange={(id) => setPairPick(pickColumnPair(pair, 'b', id))}
+            />
+          </div>
+        </>
+      );
+    }
+    if (minColumnsForSpec(presetKind) !== null) {
+      const { cols, min, selected } = resolveSubset(presetKind);
+      return (
+        <>
+          <strong style={{ fontSize: 12, color: 'var(--ink)', flexShrink: 0 }}>
+            Columns to Analyze ({selected.size}/{cols.length})
+          </strong>
+          <ColumnChips
+            cols={cols}
+            selected={selected}
+            min={min}
+            testIdPrefix="analyze"
+            onChange={(ids) => setColumnPick(ids ?? null)}
+          />
+        </>
+      );
+    }
+    return <span className="sc-section-muted">{preset.shortTitle} has no column picker</span>;
   };
 
   return (
@@ -553,6 +814,26 @@ export function AnalyzeDialog({ close }: { close: () => void }) {
           {recommendedPresets.map((opt, idx) => renderCard(opt, idx === 0 ? 'Best match' : undefined, true))}
         </div>
       </section>
+
+      {/* Column picker. Always takes up the same height, so selecting a card never moves the
+          cards below it between the two clicks of a double-click. */}
+      {pairCols.length >= 2 && selectedPreset !== 'nlreg_4pl' && (
+        <div
+          className="sc-spread"
+          data-testid="analyze-column-picker"
+          style={{
+            height: 48,
+            flexShrink: 0,
+            padding: '0 12px',
+            borderRadius: 6,
+            background: 'var(--active)',
+            border: '1px solid var(--accent)',
+            gap: 10,
+          }}
+        >
+          {renderColumnPicker()}
+        </div>
+      )}
 
       {/* Equation Selector for 4PL / 25+ Model Catalog */}
       {selectedPreset === 'nlreg_4pl' && (

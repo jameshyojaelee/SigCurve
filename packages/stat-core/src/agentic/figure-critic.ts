@@ -416,7 +416,8 @@ export function proposeFigureCritique(
     // Only the part of a bar inside its clip is visible, and zero-height bars cover nothing.
     const barBoxes: BBox[] = [];
     walkLayerNodes(scene, 'bars', (n, tx, ty) => {
-      if (n.kind !== 'rect') return;
+      // A patterned bar is a fill rect, its marks and a border rect: count the fill only.
+      if (n.kind !== 'rect' || n.dataAttr?.part === 'border') return;
       const b = computeNodeBBox(n, tx, ty);
       if (!b) return;
       const clip = scene.clips?.find((c) => c.id === n.clipId);

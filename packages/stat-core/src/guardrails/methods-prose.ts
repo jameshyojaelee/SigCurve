@@ -22,6 +22,7 @@ import {
   type TransformStep,
 } from '../schema/index.js';
 import { getMethodSignatureForAnalysis } from './provenance.js';
+import { stripRichTextMarkup } from '../scene/rich-text.js';
 import { SIGCURVE_ENGINE_VERSION } from '../version.js';
 
 export interface MethodsProseOptions {
@@ -56,6 +57,13 @@ function fmtNum(v: number, digits = 3): string {
   const av = Math.abs(v);
   if (av !== 0 && (av < 1e-3 || av >= 1e5)) return v.toExponential(digits);
   return Number(v.toPrecision(digits + 1)).toString();
+}
+
+/** Join display names for prose, without rich-text markup: `A`, `A and B`, `A, B, and C`. */
+function joinNames(names: readonly string[]): string {
+  const clean = names.map(stripRichTextMarkup);
+  if (clean.length <= 2) return clean.join(' and ');
+  return `${clean.slice(0, -1).join(', ')}, and ${clean[clean.length - 1]}`;
 }
 
 function fmtCiPct(alpha: number): string {
@@ -109,14 +117,14 @@ function describeTransformChain(
     const transform = chain[0]!;
     if (transform.steps.length === 1) {
       const kind = describeTransformStepKind(transform.steps[0]!);
-      return `The analysis used the ${kind} transform “${transform.name}”.`;
+      return `The analysis used the ${kind} transform “${stripRichTextMarkup(transform.name)}”.`;
     }
     const stepSummary = transform.steps.map(describeTransformStepKind).join(', ');
-    return `The analysis used the transform “${transform.name}” (${stepSummary}).`;
+    return `The analysis used the transform “${stripRichTextMarkup(transform.name)}” (${stepSummary}).`;
   }
   const parts = chain.map((tr) => {
     const stepSummary = tr.steps.map(describeTransformStepKind).join(', ');
-    return `“${tr.name}” (${stepSummary})`;
+    return `“${stripRichTextMarkup(tr.name)}” (${stepSummary})`;
   });
   return `The analysis used upstream transforms ${parts.join(' → ')}.`;
 }
@@ -313,14 +321,18 @@ export function generateMethodsParagraph(
   const includePresentation = context.options?.includeDataPresentation ?? true;
   const includeMethodProvenance = context.options?.includeMethodProvenance ?? true;
 
+  // An explicit column selection must be named, or the prose reads as if every column was analyzed.
+  const hasSelection =
+    'columnIds' in node.spec && Array.isArray(node.spec.columnIds) && node.spec.columnIds.length > 0;
+
   const sentences: string[] = [];
   sentences.push(
-    `Statistical analysis ("${node.name}") was performed using SigCurve (v${version}).`,
+    `Statistical analysis ("${stripRichTextMarkup(node.name)}") was performed using SigCurve (v${version}).`,
   );
 
   switch (result.kind) {
     case 'descriptive': {
-      const nList = result.groups.map((g) => `${g.groupName} (n = ${g.n})`).join(', ');
+      const nList = result.groups.map((g) => `${stripRichTextMarkup(g.groupName)} (n = ${g.n})`).join(', ');
       sentences.push(
         `Descriptive statistics including mean, SD, SEM, median, IQR, and ${(result.ciLevel * 100).toFixed(0)}% confidence intervals were computed for ${nList}.`,
       );
@@ -328,6 +340,11 @@ export function generateMethodsParagraph(
     }
 
     case 'assumptions': {
+      if (hasSelection) {
+        sentences.push(
+          `Assumption checks were restricted to the selected columns: ${joinNames(result.perGroup.map((g) => g.groupName))}.`,
+        );
+      }
       const testsUsed: string[] = [];
       if (result.perGroup.some((g) => g.shapiroWilk)) testsUsed.push('Shapiro-Wilk');
       if (result.perGroup.some((g) => g.dagostinoPearson)) testsUsed.push("D'Agostino-Pearson K²");
@@ -359,13 +376,14 @@ export function generateMethodsParagraph(
         (acc, g) => acc + g.detected.filter((d) => d.flagged).length,
         0,
       );
+      const names = hasSelection ? joinNames(result.perGroup.map((g) => g.groupName)) : '';
       if (result.method === 'rout') {
         sentences.push(
-          `Potential outliers were screened using the ROUT method (Motulsky & Brown, 2006) with Lorentzian robust fitting and a false discovery rate threshold of Q = ${result.qPercent ?? 1}%, identifying ${totalFlagged} candidate outlier${totalFlagged === 1 ? '' : 's'}.`,
+          `Potential outliers${names ? ` in ${names}` : ''} were screened using the ROUT method (Motulsky & Brown, 2006) with Lorentzian robust fitting and a false discovery rate threshold of Q = ${result.qPercent ?? 1}%, identifying ${totalFlagged} candidate outlier${totalFlagged === 1 ? '' : 's'}.`,
         );
       } else {
         sentences.push(
-          `Outlier screening was conducted using Grubbs' extreme Studentized deviate test (two-sided alpha = ${result.alpha ?? 0.05}), identifying ${totalFlagged} candidate outlier${totalFlagged === 1 ? '' : 's'}.`,
+          `Outlier screening${names ? ` of ${names}` : ''} was conducted using Grubbs' extreme Studentized deviate test (two-sided alpha = ${result.alpha ?? 0.05}), identifying ${totalFlagged} candidate outlier${totalFlagged === 1 ? '' : 's'}.`,
         );
       }
       break;
@@ -378,7 +396,7 @@ export function generateMethodsParagraph(
           : 'one-sample Wilcoxon signed-rank test';
       const tailLabel = result.tail === 'two_sided' ? 'two-sided' : `one-sided (${result.tail})`;
       sentences.push(
-        `Group distributions were compared against the hypothetical value using a ${tailLabel} ${methodLabel} (alpha = ${result.alpha}).`,
+        `Group distributions${hasSelection ? ` (${joinNames(result.results.map((r) => r.groupName))})` : ''} were compared against the hypothetical value using a ${tailLabel} ${methodLabel} (alpha = ${result.alpha}).`,
       );
       break;
     }
@@ -410,7 +428,7 @@ export function generateMethodsParagraph(
           ? `${result.statisticName}(${fmtNum(result.df, 2)}) = ${fmtNum(result.statistic, 3)}`
           : `${result.statisticName} = ${fmtNum(result.statistic, 3)}`;
       sentences.push(
-        `Comparison between ${result.groupAName} (n = ${result.nA}) and ${result.groupBName} (n = ${result.nB}) used a ${tailLabel} ${methodNames[result.method]} (alpha = ${result.alpha}), yielding ${statStr}, p ${fmtP(result.pValue)}${effectParts.length > 0 ? ` (${effectParts.join(', ')})` : ''}.`,
+        `Comparison between ${stripRichTextMarkup(result.groupAName)} (n = ${result.nA}) and ${stripRichTextMarkup(result.groupBName)} (n = ${result.nB}) used a ${tailLabel} ${methodNames[result.method]} (alpha = ${result.alpha}), yielding ${statStr}, p ${fmtP(result.pValue)}${effectParts.length > 0 ? ` (${effectParts.join(', ')})` : ''}.`,
       );
       break;
     }
@@ -448,7 +466,7 @@ export function generateMethodsParagraph(
           ? `, eta² = ${result.effectSize.etaSquared.toFixed(3)}`
           : '';
       sentences.push(
-        `Differences across ${k} groups (${nDesc}) were analyzed by ${methodNames[result.method]}${sphDesc} (${result.omnibus.statisticName}${dfStr} = ${fmtNum(result.omnibus.statistic, 3)}, p ${fmtP(result.omnibus.pValue)}${effStr}; alpha = ${result.alpha}).`,
+        `Differences across ${k} groups (${hasSelection ? `${joinNames(result.groupSummaries.map((g) => g.groupName))}; ` : ''}${nDesc}) were analyzed by ${methodNames[result.method]}${sphDesc} (${result.omnibus.statisticName}${dfStr} = ${fmtNum(result.omnibus.statistic, 3)}, p ${fmtP(result.omnibus.pValue)}${effStr}; alpha = ${result.alpha}).`,
       );
       if (result.postHoc) {
         const isFdr =
@@ -554,7 +572,7 @@ export function generateMethodsParagraph(
         ciType === 'asymptotic' ? 'linear asymptotic Greenwood' : 'asymmetric log-log';
       const ciPct = fmtCiPct(result.alpha);
       const armDesc = result.curves
-        .map((c) => `${c.armName} (n = ${c.nTotal}, ${c.nEvents} events)`)
+        .map((c) => `${stripRichTextMarkup(c.armName)} (n = ${c.nTotal}, ${c.nEvents} events)`)
         .join(' vs. ');
       let compStr = '';
       if (result.comparison) {
@@ -577,7 +595,7 @@ export function generateMethodsParagraph(
       const curveSummary = result.curves
         .map(
           (c) =>
-            `${c.name} (AUC = ${c.auc.toFixed(3)}, ${ciPct}% CI ${c.ciLower.toFixed(3)}–${c.ciUpper.toFixed(3)}, n_control = ${c.nControl}, n_case = ${c.nCase})`,
+            `${stripRichTextMarkup(c.name)} (AUC = ${c.auc.toFixed(3)}, ${ciPct}% CI ${c.ciLower.toFixed(3)}–${c.ciUpper.toFixed(3)}, n_control = ${c.nControl}, n_case = ${c.nCase})`,
         )
         .join('; ');
       let cmp = '';
@@ -602,7 +620,7 @@ export function generateMethodsParagraph(
         ? ' with Benjamini-Hochberg FDR adjustment for multiple pairs'
         : '';
       sentences.push(
-        `Pairwise associations across ${result.variableIds.length} variables were evaluated using ${methodLabel}${fdrNote} (alpha = ${result.alpha}).`,
+        `Pairwise associations across ${result.variableIds.length} variables${hasSelection ? ` (${joinNames(result.variableNames)})` : ''} were evaluated using ${methodLabel}${fdrNote} (alpha = ${result.alpha}).`,
       );
       break;
     }
@@ -614,7 +632,7 @@ export function generateMethodsParagraph(
       const pc1 = result.varianceExplained[0] !== undefined ? (result.varianceExplained[0] * 100).toFixed(1) : 'N/A';
       const pc2 = result.varianceExplained[1] !== undefined ? (result.varianceExplained[1] * 100).toFixed(1) : 'N/A';
       sentences.push(
-        `Principal component analysis (PCA) was performed via singular value decomposition on ${prep} variables (${result.nSamples} samples × ${result.nVariables} variables), with PC1 and PC2 explaining ${pc1}% and ${pc2}% of total variance, respectively.`,
+        `Principal component analysis (PCA) was performed via singular value decomposition on ${prep} variables (${hasSelection ? `${joinNames(result.variableNames)}; ` : ''}${result.nSamples} samples × ${result.nVariables} variables), with PC1 and PC2 explaining ${pc1}% and ${pc2}% of total variance, respectively.`,
       );
       break;
     }
@@ -729,7 +747,7 @@ export function generateWorkspaceMethodsSection(
   if (paragraphs.length === 0) {
     const version = options.softwareVersion ?? SIGCURVE_ENGINE_VERSION;
     const fallback: string[] = [
-      `Data organization and visualization for "${workspace.name}" were performed using SigCurve (v${version}).`,
+      `Data organization and visualization for "${stripRichTextMarkup(workspace.name)}" were performed using SigCurve (v${version}).`,
     ];
     const totalExcl = workspace.tables.reduce((acc, t) => acc + countActiveExclusions(t), 0);
     if (totalExcl > 0) {

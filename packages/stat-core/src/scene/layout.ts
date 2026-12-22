@@ -14,6 +14,12 @@ import {
   type SceneNode,
   getOrCreateLayer,
 } from './types.js';
+import {
+  RICH_TEXT_SCRIPT_SCALE,
+  parseRichTextRuns,
+  stripRichTextMarkup,
+  tokenizeRichText,
+} from './rich-text.js';
 
 export type AxisScaleType = 'linear' | 'log10' | 'log2' | 'ln';
 
@@ -122,8 +128,8 @@ export const DEFAULT_TYPOGRAPHY: TypographySpec = {
   backgroundColor: '#FFFFFF',
 };
 
-/** Estimate physical text width in mm for Arial/Helvetica at fontSizePt. */
-export function estimateTextWidthMm(text: string, fontSizePt: number, bold = false): number {
+/** Estimated advance width of literal text in em units. */
+function textWidthEm(text: string): number {
   let units = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -139,12 +145,49 @@ export function estimateTextWidthMm(text: string, fontSizePt: number, bold = fal
       units += 0.55;
     }
   }
+  return units;
+}
+
+/**
+ * Estimate physical text width in mm for Arial/Helvetica at fontSizePt.
+ * Sub/sup runs count at their reduced size; markup characters contribute no width.
+ */
+export function estimateTextWidthMm(text: string, fontSizePt: number, bold = false): number {
+  let units = 0;
+  for (const run of parseRichTextRuns(text)) {
+    units += textWidthEm(run.text) * (run.kind === 'plain' ? 1 : RICH_TEXT_SCRIPT_SCALE);
+  }
   const boldFactor = bold ? 1.06 : 1.0;
   return units * fontSizePt * PT_TO_MM * boldFactor;
 }
 
+/** Split on whitespace, keeping whitespace inside a sub/sup group (`_{max obs}`) intact. */
+function splitRichTextWords(line: string): string[] {
+  const words = [''];
+  for (const token of tokenizeRichText(line)) {
+    const [head, ...rest] = token.atomic ? [token.raw] : token.raw.split(/\s+/);
+    words[words.length - 1] += head;
+    words.push(...rest);
+  }
+  return words;
+}
+
+/** Ascending end offsets where `line` may be truncated without cutting through markup. */
+function richTextCutOffsets(line: string): number[] {
+  const cuts: number[] = [];
+  let pos = 0;
+  for (const token of tokenizeRichText(line)) {
+    const end = pos + token.raw.length;
+    if (token.atomic) cuts.push(end);
+    else for (let i = pos + 1; i <= end; i++) cuts.push(i);
+    pos = end;
+  }
+  return cuts;
+}
+
 /**
  * Word-wrap a text string to fit within `maxWidthMm` (preserving explicit `\n` breaks).
+ * Sub/sup markup is never split across lines or cut by the ellipsis.
  */
 export function wrapTextToWidthMm(
   text: string,
@@ -159,13 +202,22 @@ export function wrapTextToWidthMm(
 
   const fitSingleLine = (line: string): string => {
     if (!ellipsis || estimateTextWidthMm(line, fontSizePt, bold) <= safeMaxW) return line;
-    let len = line.length;
-    while (len > 1) {
-      const cand = `${line.slice(0, len).trimEnd()}…`;
+    const cuts = richTextCutOffsets(line);
+    for (let i = cuts.length - 1; i > 0; i--) {
+      const cand = `${line.slice(0, cuts[i]).trimEnd()}…`;
       if (estimateTextWidthMm(cand, fontSizePt, bold) <= safeMaxW) return cand;
-      len--;
     }
-    return `${line.slice(0, 1)}…`;
+    const firstSlice = line.slice(0, cuts[0]);
+    if (estimateTextWidthMm(`${firstSlice}…`, fontSizePt, bold) <= safeMaxW) {
+      return `${firstSlice}…`;
+    }
+    // Single oversized atomic markup group (e.g. giant `_{...}`): truncate inside cleanly
+    const plain = stripRichTextMarkup(line);
+    for (let i = plain.length - 1; i >= 1; i--) {
+      const cand = `${plain.slice(0, i).trimEnd()}…`;
+      if (estimateTextWidthMm(cand, fontSizePt, bold) <= safeMaxW) return cand;
+    }
+    return `${plain.slice(0, 1)}…`;
   };
 
   const out: string[] = [];
@@ -177,7 +229,7 @@ export function wrapTextToWidthMm(
       out.push(trimmed);
       continue;
     }
-    const words = trimmed.split(/\s+/);
+    const words = splitRichTextWords(trimmed);
     let current = '';
     for (const word of words) {
       const next = current ? `${current} ${word}` : word;

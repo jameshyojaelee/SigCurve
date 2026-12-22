@@ -1388,6 +1388,17 @@ export type PlotMarkerShape =
   | 'cross'
   | 'plus';
 
+/** Interior texture of a bar (and its legend swatch). Omitted means `'solid'`. */
+export type BarFillPattern =
+  | 'solid'
+  | 'open'
+  | 'diagonal_right'
+  | 'diagonal_left'
+  | 'crosshatch'
+  | 'horizontal'
+  | 'vertical'
+  | 'dots';
+
 export type JournalPresetId =
   | 'nature-1col'
   | 'nature-1.5col'
@@ -1499,6 +1510,7 @@ export interface SeriesStyleOverride {
   label?: string;
   color?: string;
   fillOpacity?: number;
+  fillPattern?: BarFillPattern;
   symbol?: PlotMarkerShape;
   symbolSizePt?: number;
   lineStyle?: 'solid' | 'dashed' | 'dotted' | 'none';

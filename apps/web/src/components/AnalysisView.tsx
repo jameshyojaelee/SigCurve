@@ -54,6 +54,16 @@ import {
   TwoSampleGroupPicker,
 } from './TwoSampleGroupPicker';
 import { copyToClipboard, fmtNum, fmtP, Icon } from './UI';
+import {
+  ColumnChips,
+  ColumnSelect,
+  listSelectableColumns,
+  minColumnsForSpec,
+  pickColumnPair,
+  resolveColumnPair,
+  type ColumnPair,
+  type ColumnSubsetSpec,
+} from './modals/AnalyzeAndTableModals';
 
 type AnalysisSubTab = 'results' | 'diagnostics' | 'settings';
 
@@ -1501,12 +1511,70 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
   const [activeTab, setActiveTab] = useState<AnalysisSubTab>('results');
   const [selectedFitIndex, setSelectedFitIndex] = useState(0);
   const [provenanceOpen, setProvenanceOpen] = useState(false);
+  const [columnsOpen, setColumnsOpen] = useState(false);
 
   useEffect(() => {
     setActiveTab('results');
     setSelectedFitIndex(0);
     setProvenanceOpen(false);
+    setColumnsOpen(false);
   }, [analysis.id]);
+
+  const { spec } = analysis;
+  const selectableCols = useMemo(() => listSelectableColumns(sourceTable, spec.kind), [sourceTable, spec.kind]);
+
+  // Control and case columns of a single-curve ROC. Two-sample tests use TwoSampleGroupPicker.
+  const columnPair = useMemo<ColumnPair | null>(() => {
+    if (spec.kind !== 'roc' || selectableCols.length < 2) return null;
+    // Explicit curves take priority over the column IDs. One pair of pickers cannot edit several curves.
+    if ((spec.curves?.length ?? 0) > 1) return null;
+    const target = spec.curves?.[0] ?? spec;
+    return resolveColumnPair(selectableCols, target.controlColumnId, target.caseColumnId);
+  }, [selectableCols, spec]);
+
+  const changeColumnPair = (side: 'a' | 'b', id: string) => {
+    if (!columnPair) return;
+    const next = pickColumnPair(columnPair, side, id);
+    const nameOf = (colId: string) => selectableCols.find((c) => c.id === colId)?.name ?? colId;
+    s.updateAnalysis(
+      analysis.id,
+      (a) =>
+        a.spec.kind === 'roc'
+          ? { ...a, spec: { ...a.spec, controlColumnId: next.a, caseColumnId: next.b, curves: undefined } }
+          : a,
+      `Compared ${nameOf(next.a)} vs ${nameOf(next.b)}`,
+    );
+  };
+
+  const minColumns = minColumnsForSpec(spec.kind);
+  const subsetIds = minColumns !== null ? (spec as ColumnSubsetSpec).columnIds : undefined;
+  const includedColumns = useMemo(
+    () =>
+      new Set(
+        selectableCols.filter((c) => !subsetIds?.length || subsetIds.includes(c.id)).map((c) => c.id),
+      ),
+    [selectableCols, subsetIds],
+  );
+  const showColumnToggle = minColumns !== null && (selectableCols.length >= 3 || Boolean(subsetIds?.length));
+
+  // The control only matters to post-hoc tests that compare against it. Tukey always compares all pairs.
+  const postHoc = spec.kind === 'one_way_anova' ? spec.postHoc : undefined;
+  const postHocControlId =
+    postHoc?.method === 'dunnett' || (postHoc?.family === 'vs_control' && postHoc.method !== 'tukey')
+      ? postHoc.controlGroupId
+      : undefined;
+
+  const changeColumns = (columnIds: string[] | undefined) =>
+    s.updateAnalysis(
+      analysis.id,
+      (a) =>
+        minColumnsForSpec(a.spec.kind) !== null
+          ? { ...a, spec: { ...a.spec, columnIds } as ColumnSubsetSpec }
+          : a,
+      columnIds
+        ? `Analyzed ${columnIds.length} of ${selectableCols.length} columns`
+        : 'Analyzed all columns',
+    );
 
   const methodSignature = useMemo<MethodSignature | null>(() => {
     if (!result) return null;
@@ -1530,12 +1598,22 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
 
   // Live diagnostics (normality, homoscedasticity, ROUT outliers) computed on the source table
   const liveDiagnostics = useMemo<LiveDiagnosticsSummary>(() => {
-    const allGroups = extractDiagnosticGroups(sourceTable);
-    const pair = result?.kind === 'two_sample_test' ? [result.groupAId, result.groupBId] : null;
-    const groupEntries = pair ? allGroups.filter((group) => pair.includes(group.id)) : allGroups;
-    const activeExclusionCount = rawTable?.exclusions.filter(
-      (e) => e.active && (!pair || pair.includes(e.cellRef.columnId)),
-    ).length ?? 0;
+    // Only check the columns this analysis uses, so an unused column cannot raise a warning.
+    const usedIds =
+      result?.kind === 'two_sample_test'
+        ? [result.groupAId, result.groupBId]
+        : columnPair
+          ? [columnPair.a, columnPair.b]
+          : subsetIds?.length
+            ? subsetIds
+            : null;
+    const groupEntries = extractDiagnosticGroups(sourceTable).filter((g) => !usedIds || usedIds.includes(g.id));
+    // An excluded X value drops the whole row, so it counts for every series.
+    const activeExclusionCount =
+      rawTable?.exclusions.filter(
+        (e) =>
+          e.active && (!usedIds || e.cellRef.columnId === '__x__' || usedIds.includes(e.cellRef.columnId)),
+      ).length ?? 0;
 
     if (result?.kind === 'assumptions') {
       const sw = result.perGroup.filter((g) => g.shapiroWilk);
@@ -1619,7 +1697,7 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
       activeExclusionCount,
       issueCount,
     };
-  }, [sourceTable, rawTable, result]);
+  }, [sourceTable, rawTable, result, columnPair, subsetIds]);
 
   const heroKpis = useMemo(
     () =>
@@ -1844,6 +1922,40 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
               <option value="kendall">Kendall τ</option>
             </select>
           )}
+
+          {/* Live ROC column pickers: control vs case */}
+          {columnPair && (
+            <div className="sc-row" style={{ gap: 6, minWidth: 0 }}>
+              <ColumnSelect
+                cols={selectableCols}
+                value={columnPair.a}
+                label="Control Column"
+                testId="analysis-roc-control-select"
+                onChange={(id) => changeColumnPair('a', id)}
+              />
+              <span className="sc-section-muted">vs</span>
+              <ColumnSelect
+                cols={selectableCols}
+                value={columnPair.b}
+                label="Case Column"
+                testId="analysis-roc-case-select"
+                onChange={(id) => changeColumnPair('b', id)}
+              />
+            </div>
+          )}
+
+          {showColumnToggle && (
+            <button
+              type="button"
+              className={`sc-btn sc-btn-sm ${columnsOpen ? 'sc-btn-active' : ''}`}
+              data-testid="analysis-columns-toggle"
+              aria-expanded={columnsOpen}
+              title="Choose which columns this analysis uses"
+              onClick={() => setColumnsOpen((v) => !v)}
+            >
+              Columns ({includedColumns.size}/{selectableCols.length})
+            </button>
+          )}
         </div>
 
         {/* Clean Action Buttons: Methods, R / Python, Plot Results → */}
@@ -1883,6 +1995,19 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
           </button>
         </div>
       </div>
+
+      {showColumnToggle && columnsOpen && (
+        <div className="sc-analysis-bar" data-testid="analysis-columns-strip" style={{ flexWrap: 'nowrap' }}>
+          <ColumnChips
+            cols={selectableCols}
+            selected={includedColumns}
+            min={minColumns ?? 1}
+            testIdPrefix="analysis"
+            lockedId={postHocControlId}
+            onChange={changeColumns}
+          />
+        </div>
+      )}
 
       {/* Main Scrollable Dashboard Body */}
       <div className="sc-analysis-body">

@@ -8,11 +8,22 @@
 
 import {
   MM_TO_PT,
+  hasRichTextMarkup,
+  parseRichTextRuns,
+  stripRichTextMarkup,
   type SceneDocument,
   type SceneNode,
   type SceneStyle,
 } from '@sigcurve/stat-core';
 import { hexToRgb } from '../catalogs/palettes.js';
+import { SCRIPT_FONT_SCALE, SCRIPT_RISE, classifyStandardFont } from './pdf.js';
+
+/** Standard PostScript fonts per class: regular, bold, italic. */
+const EPS_FONTS = {
+  sans: ['/Helvetica', '/Helvetica-Bold', '/Helvetica-Oblique'],
+  serif: ['/Times-Roman', '/Times-Bold', '/Times-Italic'],
+  mono: ['/Courier', '/Courier-Bold', '/Courier-Oblique'],
+} as const;
 
 function fmtPs(n: number): string {
   if (!Number.isFinite(n)) return '0';
@@ -328,11 +339,10 @@ export function exportSceneToEps(doc: SceneDocument): string {
         const isBold =
           node.fontWeight === 'bold' ||
           (typeof node.fontWeight === 'number' && node.fontWeight >= 600);
-        const fontName = isBold
-          ? '/Helvetica-Bold'
-          : node.fontStyle === 'italic'
-            ? '/Helvetica-Oblique'
-            : '/Helvetica';
+        const fontName =
+          EPS_FONTS[classifyStandardFont(node.fontFamily ?? doc.defaultFontFamily)][
+            isBold ? 1 : node.fontStyle === 'italic' ? 2 : 0
+          ];
         const align = node.textAnchor === 'middle' ? 0.5 : node.textAnchor === 'end' ? 1.0 : 0.0;
         let dy = 0;
         if (node.dominantBaseline === 'central' || node.dominantBaseline === 'middle') {
@@ -347,7 +357,26 @@ export function exportSceneToEps(doc: SceneDocument): string {
         if (node.rotateDeg && Math.abs(node.rotateDeg) > 1e-6) {
           lines.push(`${fmtPs(-node.rotateDeg)} rotate`);
         }
-        lines.push(`0 ${fmtPs(dy)} moveto (${escapePsString(node.text)}) ${align} scShowAlign`);
+        if (hasRichTextMarkup(node.text)) {
+          const runs = parseRichTextRuns(node.text).map((run) => ({
+            setFont: `${fontName} findfont ${fmtPs(run.kind === 'plain' ? node.fontSizePt : node.fontSizePt * SCRIPT_FONT_SCALE)} scalefont setfont`,
+            str: `(${escapePsString(run.text)})`,
+            rise: node.fontSizePt * SCRIPT_RISE[run.kind],
+          }));
+          // Sum exact run widths on the operand stack, then start at x = -(align * width)
+          lines.push('0');
+          for (const run of runs) lines.push(`${run.setFont} ${run.str} stringwidth pop add`);
+          lines.push(`${align} mul neg ${fmtPs(dy)} moveto`);
+          for (const run of runs) {
+            lines.push(
+              run.rise === 0
+                ? `${run.setFont} ${run.str} show`
+                : `${run.setFont} 0 ${fmtPs(run.rise)} rmoveto ${run.str} show 0 ${fmtPs(-run.rise)} rmoveto`,
+            );
+          }
+        } else {
+          lines.push(`0 ${fmtPs(dy)} moveto (${escapePsString(stripRichTextMarkup(node.text))}) ${align} scShowAlign`);
+        }
         lines.push('grestore');
         break;
       }

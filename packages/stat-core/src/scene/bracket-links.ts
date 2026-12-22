@@ -22,6 +22,15 @@ function reversedComparisonId({ groupAId, groupBId }: GroupPair): string {
   return twoSampleComparisonId({ groupAId: groupBId, groupBId: groupAId });
 }
 
+/**
+ * Order-insensitive key for a group pair. The slice is included because within-row and
+ * within-column post-hoc tests repeat the same pair.
+ */
+export function canonicalBracketPairKey(groupAId: string, groupBId: string, sliceLabel?: string): string {
+  const pair = groupAId <= groupBId ? `${groupAId}::${groupBId}` : `${groupBId}::${groupAId}`;
+  return sliceLabel ? `${pair}::${sliceLabel}` : pair;
+}
+
 export interface TwoSampleBracketLinks {
   /** The saved edit that applies to this result, if there is one. */
   overrideFor(result: TwoSampleTestResult): SignificanceBracketOverride | undefined;

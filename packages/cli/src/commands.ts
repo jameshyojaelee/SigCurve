@@ -1283,6 +1283,7 @@ function renderFigureBytes(
         })
       : undefined;
 
+  const supersample = options.dpi >= 600 ? 1 : 2;
   let bytes: Uint8Array | string;
   switch (options.format) {
     case 'svg':
@@ -1295,10 +1296,10 @@ function renderFigureBytes(
       bytes = exportSceneToEps(scene);
       break;
     case 'png':
-      bytes = exportSceneToPng(scene, { dpi: options.dpi });
+      bytes = exportSceneToPng(scene, { dpi: options.dpi, supersample });
       break;
     case 'tiff':
-      bytes = exportSceneToTiff(scene, { dpi: options.dpi });
+      bytes = exportSceneToTiff(scene, { dpi: options.dpi, supersample });
       break;
     default:
       throw new CliError(
@@ -1324,7 +1325,7 @@ function printHelp(io: CliIo): void {
       '  analyze <file> --test <spec>           Run statistical tests, REML mixed models, survival, ROC, PCA + methods',
       '  fit <file> --model <eq>                Fit nonlinear regression (4PL/5PL/kinetics/global + profile CIs)',
       '  compare <file> --null <e1> --alt <e2>  Compare nonlinear models via extra-SS F-test and AICc',
-      '  plot <file> --out <fig.svg|pdf|...>    Render publication SVG, PDF 1.4, EPS, or 300/600 DPI PNG/TIFF',
+      '  plot <file> --out <fig.svg|pdf|...>    Render publication SVG, PDF 1.4, EPS, or 300/600/1200 DPI PNG/TIFF',
       '  batch <template.sigcurve.json> <in...> Apply template analyses & plots across multiple input files',
       '  convert <in> <out>                     Convert lab instrument exports, .sigcurve.json, Prism .pzfx/.prism tables, .xlsx, .csv',
       '  eject <file> --lang r|python           Export standalone reproducible R or Python script',

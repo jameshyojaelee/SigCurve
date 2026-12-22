@@ -14,8 +14,8 @@ export type SemanticLayerId =
   | 'background'
   | 'grid'
   | 'bars'
-  | 'axes'
   | 'confidence-bands'
+  | 'axes'
   | 'fit-curves'
   | 'error-bars'
   | 'data-points'
@@ -26,9 +26,10 @@ export type SemanticLayerId =
 export const SEMANTIC_LAYER_ORDER: readonly SemanticLayerId[] = [
   'background',
   'grid',
+  // Bars, violins and bands paint before the axes so the spines are never masked
   'bars',
-  'axes',
   'confidence-bands',
+  'axes',
   'fit-curves',
   'error-bars',
   'data-points',
@@ -36,6 +37,20 @@ export const SEMANTIC_LAYER_ORDER: readonly SemanticLayerId[] = [
   'legend',
   'annotations',
 ] as const;
+
+/**
+ * Min and max of an array of any length. Spreading row-scaled arrays into `Math.min` / `Math.max`
+ * overflows the call stack at roughly 10^5 values. Empty input yields `{ min: Infinity, max: -Infinity }`.
+ */
+export function arrayMinMax(values: readonly number[]): { min: number; max: number } {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of values) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return { min, max };
+}
 
 export type StrokeLineCap = 'butt' | 'round' | 'square';
 export type StrokeLineJoin = 'miter' | 'round' | 'bevel';

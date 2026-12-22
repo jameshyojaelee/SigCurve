@@ -14,6 +14,7 @@ import {
   computeRawDataSha256,
   getMethodSignatureForAnalysis,
   SIGCURVE_ENGINE_VERSION,
+  stripRichTextMarkup,
   type MethodSignature,
 } from '@sigcurve/stat-core';
 import {
@@ -25,6 +26,12 @@ import {
   type SigCurveWorkspace,
 } from '@sigcurve/stat-core/schema';
 import { getPalette } from '../catalogs/palettes.js';
+import {
+  disambiguateFrameLabels,
+  multipleVariablesFrameLabels,
+  scriptTickLabels,
+  selectedNumericFrameLabels,
+} from './eject-python.js';
 import {
   disambiguateScriptLabels,
   resolveScriptSource,
@@ -40,9 +47,9 @@ export interface EjectROptions {
   defaultOutputFile?: string;
 }
 
-/** Normalize Unicode subscripts/dashes for R base pdf()/quartz() Type1 devices without mbcsToSbcs warnings. */
+/** Drop rich-text markup, then normalize Unicode subscripts/dashes for R base pdf()/quartz() Type1 devices without mbcsToSbcs warnings. */
 function rSafeLabel(s: string): string {
-  return s
+  return stripRichTextMarkup(s)
     .replaceAll('₁', '1')
     .replaceAll('₀', '0')
     .replaceAll('₂', '2')
@@ -79,16 +86,6 @@ function formatCiPctR(alpha: number | undefined): string {
   const a = typeof alpha === 'number' && Number.isFinite(alpha) && alpha > 0 && alpha < 1 ? alpha : 0.05;
   const pct = Math.round((1 - a) * 10000) / 100;
   return Number.isInteger(pct) ? String(pct) : String(pct);
-}
-
-function disambiguateLabelsR(labels: readonly string[]): string[] {
-  const seen = new Map<string, number>();
-  return labels.map((raw) => {
-    const base = raw || 'Unnamed';
-    const cnt = seen.get(base) ?? 0;
-    seen.set(base, cnt + 1);
-    return cnt === 0 ? base : `${base} (${cnt + 1})`;
-  });
 }
 
 function isPartsOfWholeSliceExcludedR(table: Extract<DataTable, { kind: 'parts_of_whole' }>, rowIndex: number): boolean {
@@ -440,8 +437,8 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
     }
 
     case 'contingency': {
-      const uniqueRowLabels = disambiguateLabelsR(table.rowLabels);
-      const uniqueColLabels = disambiguateLabelsR(table.columns.map((c) => c.name));
+      const uniqueRowLabels = disambiguateFrameLabels(table.rowLabels);
+      const uniqueColLabels = disambiguateFrameLabels(table.columns.map((c) => c.name));
       const rows: string[] = [];
       const cols: string[] = [];
       const counts: (number | null)[] = [];
@@ -495,9 +492,7 @@ function buildInlineDataFrameR(table: DataTable, analysis?: AnalysisNode): strin
         lines.push('df <- data.frame()');
       } else {
         const maxLen = Math.max(0, ...table.columns.map((c) => c.values.length));
-        const colNames = disambiguateLabelsR(
-          table.columns.map((col, idx) => col.name || `col_${idx + 1}`),
-        );
+        const colNames = multipleVariablesFrameLabels(table);
         const colLines = table.columns.map((col, idx) => {
           const colName = colNames[idx]!;
           const paddedIndices = Array.from({ length: maxLen }, (_, r) => r);
@@ -1980,7 +1975,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
               '}',
             ]),
       );
-    } else {
+    } else if (!spec || spec.kind === 'two_way_anova') {
       lines.push(
         '# Exact Type III Sums of Squares 2-Way ANOVA (sum-to-zero contrasts, matches SigCurve & Prism on unbalanced designs)',
         'if (nrow(df) > 0 && nlevels(droplevels(df$row_factor)) >= 2 && nlevels(droplevels(df$col_factor)) >= 2) {',
@@ -2015,6 +2010,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '  }',
         '}',
       );
+    } else {
+      lines.push('message("This grouped analysis is not supported by the R exporter. Plot only.")');
     }
     return lines;
   }
@@ -2137,10 +2134,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const alt = mapTailToR(spec.tail);
       const cc = spec.continuityCorrection !== false;
       const zh = spec.zeroHandling ?? 'wilcoxon';
-      const targetCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const targetCols = selectColLabels(spec.columnIds);
 
       lines.push(
         `# One-sample test (${method}, hypotheticalMean = ${mu0}, alternative = ${alt}, alpha = ${alpha})`,
@@ -2328,10 +2322,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const method = spec.method;
       const qPercent = spec.qPercent ?? 1.0;
       const alpha = spec.alpha ?? 0.05;
-      const selectedCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const selectedCols = selectColLabels(spec.columnIds);
 
       if (method === 'rout') {
         lines.push(
@@ -2418,7 +2409,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           `  rr <- rout_outliers_r(sub$value, r_idx, q_percent = ${qPercent})`,
           '  det_list <- lapply(seq_len(rr$n), function(k) list(rowIndex = rr$rowIndices[k], value = sub$value[k], score = rr$tScores[k], pValue = rr$pValues[k], qValue = rr$qValues[k], flagged = rr$flagged[k]))',
           '  fl_vals <- sub$value[rr$flagged]; fl_rows <- rr$rowIndices[rr$flagged]',
-          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = rr$n, robustMean = rr$location, rsdr = rr$rsdr, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = rr$n, robustMean = rr$location, rsdr = rr$rsdr, outlierCount = length(fl_vals), flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
           '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(gname, rr$n), levels = out_target_cols), value = sub$value, status = ifelse(rr$flagged, "Outlier", "Normal"))',
           '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(gname, levels = out_target_cols), center = rr$location, spread = rr$rsdr)',
           `  cat(sprintf("ROUT (Q=%g%%) [%s]: n=%d, robustMean=%.4f, RSDR=%.4f, flagged=%d%s\\n", ${qPercent}, gname, rr$n, rr$location, rr$rsdr, length(fl_vals), if (length(fl_vals) > 0L) paste0(" (", paste(signif(fl_vals, 6), collapse = ", "), ")") else ""))`,
@@ -2460,7 +2451,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           '    det_list[[1L]] <- list(rowIndex = gr$outlierRowIndex, value = gr$outlierValue, score = gr$g, pValue = gr$pValue, flagged = gr$isOutlier)',
           '  }',
           '  fl_vals <- sub$value[flagged_vec]; fl_rows <- r_idx[flagged_vec]',
-          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = gr$n, mean = gr$mean, sd = gr$sd, g = gr$g, gCrit = gr$gCrit, pValue = gr$pValue, isOutlier = gr$isOutlier, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = gname, n = gr$n, mean = gr$mean, sd = gr$sd, g = gr$g, gCrit = gr$gCrit, pValue = gr$pValue, isOutlier = gr$isOutlier, outlierCount = length(fl_vals), flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
           '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(gname, nrow(sub)), levels = out_target_cols), value = sub$value, status = ifelse(flagged_vec, "Outlier", "Normal"))',
           '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(gname, levels = out_target_cols), center = gr$mean, spread = if (is.finite(gr$sd)) gr$sd else 0)',
           `  cat(sprintf("Grubbs (alpha=%g) [%s]: n=%d, G=%.4f (Gcrit=%.4f), p=%.6g, outlier=%s\\n", ${alpha}, gname, gr$n, gr$g, gr$gCrit, gr$pValue, if (gr$isOutlier) sprintf("TRUE (%.6g)", gr$outlierValue) else "FALSE"))`,
@@ -2477,14 +2468,10 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
       const alpha = spec.alpha ?? 0.05;
       const fdrQ = spec.postHoc?.fdrQ ?? alpha;
-      const ctrlName =
-        spec.postHoc?.controlGroupId
-          ? findColName(spec.postHoc.controlGroupId, 0)
-          : (colTable.columns[0]?.name ?? '');
-      const selectedCols =
-        spec.columnIds && spec.columnIds.length > 0
-          ? colTable.columns.filter((c) => spec.columnIds!.includes(c.id)).map((c) => c.name)
-          : colTable.columns.map((c) => c.name);
+      const selectedCols = selectColLabels(spec.columnIds);
+      const ctrlName = spec.postHoc?.controlGroupId
+        ? findColName(spec.postHoc.controlGroupId, 0)
+        : (selectedCols[0] ?? '');
 
       lines.push(
         `# 1-Way Repeated-Measures ANOVA (subject error stratum + exact GG & Lecoutre HF sphericity, correction = ${sphCorr})`,
@@ -2854,13 +2841,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const method = spec.method ?? 'pearson';
       const fdrAdjust = spec.fdrAdjust ?? true;
       const alpha = spec.alpha ?? 0.05;
-      const numCols = table.columns
-        .filter(
-          (c) =>
-            c.kind === 'numeric' &&
-            (!spec.columnIds || spec.columnIds.length === 0 || spec.columnIds.includes(c.id)),
-        )
-        .map((c) => c.name);
+      const numCols = selectedNumericFrameLabels(table, spec.columnIds);
 
       lines.push(
         `# Pairwise Correlation Analysis (${method}, alpha = ${alpha}, BH-FDR = ${fdrAdjust ? 'TRUE' : 'FALSE'})`,
@@ -2986,15 +2967,11 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
 
     if (spec?.kind === 'pca') {
       const standardize = spec.standardize ?? true;
-      const numCols = table.columns
-        .filter(
-          (c) =>
-            c.kind === 'numeric' &&
-            (!spec.columnIds || spec.columnIds.length === 0 || spec.columnIds.includes(c.id)),
-        )
-        .map((c) => c.name);
+      const numCols = selectedNumericFrameLabels(table, spec.columnIds);
       const groupColName = spec.groupColumnId
-        ? table.columns.find((c) => c.id === spec.groupColumnId)?.name
+        ? multipleVariablesFrameLabels(table)[
+            table.columns.findIndex((c) => c.id === spec.groupColumnId)
+          ]
         : undefined;
       const maxCompExpr =
         spec.maxComponents !== undefined ? String(Math.max(1, Math.floor(spec.maxComponents))) : 'NULL';
@@ -3073,13 +3050,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const method = spec.method;
       const qPercent = spec.qPercent ?? 1.0;
       const alpha = spec.alpha ?? 0.05;
-      const selectedCols = table.columns
-        .filter(
-          (c) =>
-            c.kind === 'numeric' &&
-            (!spec.columnIds || spec.columnIds.length === 0 || spec.columnIds.includes(c.id)),
-        )
-        .map((c) => c.name);
+      const selectedCols = selectedNumericFrameLabels(table, spec.columnIds);
 
       if (method === 'rout') {
         lines.push(
@@ -3143,7 +3114,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           `  rr <- rout_outliers_r(vals, r_idx, q_percent = ${qPercent})`,
           '  det_list <- lapply(seq_len(rr$n), function(k) list(rowIndex = rr$rowIndices[k], value = vals[k], score = rr$tScores[k], pValue = rr$pValues[k], qValue = rr$qValues[k], flagged = rr$flagged[k]))',
           '  fl_vals <- vals[rr$flagged]; fl_rows <- rr$rowIndices[rr$flagged]',
-          '  out_groups[[length(out_groups) + 1L]] <- list(group = cname, n = rr$n, robustMean = rr$location, rsdr = rr$rsdr, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = cname, n = rr$n, robustMean = rr$location, rsdr = rr$rsdr, outlierCount = length(fl_vals), flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
           '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(cname, rr$n), levels = out_target_cols), value = vals, status = ifelse(rr$flagged, "Outlier", "Normal"))',
           '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(cname, levels = out_target_cols), center = rr$location, spread = rr$rsdr)',
           `  cat(sprintf("ROUT (Q=%g%%) [%s]: n=%d, robustMean=%.4f, RSDR=%.4f, flagged=%d%s\\n", ${qPercent}, cname, rr$n, rr$location, rr$rsdr, length(fl_vals), if (length(fl_vals) > 0L) paste0(" (", paste(signif(fl_vals, 6), collapse = ", "), ")") else ""))`,
@@ -3181,7 +3152,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           '    det_list[[1L]] <- list(rowIndex = gr$outlierRowIndex, value = gr$outlierValue, score = gr$g, pValue = gr$pValue, flagged = gr$isOutlier)',
           '  }',
           '  fl_vals <- vals[flagged_vec]; fl_rows <- r_idx[flagged_vec]',
-          '  out_groups[[length(out_groups) + 1L]] <- list(group = cname, n = gr$n, mean = gr$mean, sd = gr$sd, g = gr$g, gCrit = gr$gCrit, pValue = gr$pValue, isOutlier = gr$isOutlier, flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
+          '  out_groups[[length(out_groups) + 1L]] <- list(group = cname, n = gr$n, mean = gr$mean, sd = gr$sd, g = gr$g, gCrit = gr$gCrit, pValue = gr$pValue, isOutlier = gr$isOutlier, outlierCount = length(fl_vals), flaggedCount = length(fl_vals), flaggedValues = as.list(unname(fl_vals)), flaggedIndices = as.list(unname(fl_rows)), detected = det_list)',
           '  out_plot_list[[length(out_plot_list) + 1L]] <- data.frame(group = factor(rep(cname, length(vals)), levels = out_target_cols), value = vals, status = ifelse(flagged_vec, "Outlier", "Normal"))',
           '  out_center_list[[length(out_center_list) + 1L]] <- data.frame(group = factor(cname, levels = out_target_cols), center = gr$mean, spread = if (is.finite(gr$sd)) gr$sd else 0)',
           `  cat(sprintf("Grubbs (alpha=%g) [%s]: n=%d, G=%.4f (Gcrit=%.4f), p=%.6g, outlier=%s\\n", ${alpha}, cname, gr$n, gr$g, gr$gCrit, gr$pValue, if (gr$isOutlier) sprintf("TRUE (%.6g)", gr$outlierValue) else "FALSE"))`,
@@ -3217,6 +3188,14 @@ function buildPlotBlockR(
       ('yTitle' in table && table.yTitle ? table.yTitle : table.kind === 'survival' ? 'Survival Probability' : 'Value'),
   );
   const palVec = rVecStr(paletteHex);
+  // Tick/legend text is converted by the scales only: factor levels and parity keys stay raw.
+  const markupLabels = Array.from(new Set(scriptTickLabels(table, analysis))).filter(
+    (label) => stripRichTextMarkup(label) !== label,
+  );
+  const hasMarkup = markupLabels.length > 0;
+  const scaleLabels = hasMarkup ? ', labels = disp_lab' : '';
+  const xScale = hasMarkup ? ['  scale_x_discrete(labels = disp_lab) +'] : [];
+  const disp = (expr: string): string => (hasMarkup ? `disp_lab(${expr})` : expr);
 
   const lines: string[] = [
     '',
@@ -3241,6 +3220,17 @@ function buildPlotBlockR(
     '  s <- if (length(x) > 1) stats::sd(x) else 0',
     '  data.frame(y = m, ymin = m - s, ymax = m + s)',
     '}',
+    ...(hasMarkup
+      ? [
+          '# Display text for labels with sub/superscript markup (factor levels stay raw)',
+          `display_from <- ${rVecStr(markupLabels)}`,
+          `display_to <- ${rVecStr(markupLabels.map(rSafeLabel))}`,
+          'disp_lab <- function(x) {',
+          '  x <- as.character(x); i <- match(x, display_from)',
+          '  ifelse(is.na(i), x, display_to[i])',
+          '}',
+        ]
+      : []),
   ];
 
   if (table.kind === 'xy') {
@@ -3258,7 +3248,7 @@ function buildPlotBlockR(
           ]
         : []),
       '  geom_point(size = 1.6, alpha = 0.85) +',
-      '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$series)))) +',
+      `  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$series)))${scaleLabels}) +`,
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}, color = NULL) +`,
       '  pub_theme',
       'if (exists("pred_grid") && is.data.frame(pred_grid) && nrow(pred_grid) > 0L) {',
@@ -3286,8 +3276,8 @@ function buildPlotBlockR(
       'surv_pal <- expand_palette(palette_hex, length(levels(df$arm)))',
       'p <- ggplot(km_df, aes(x = time, y = surv, color = arm, fill = arm)) +',
       '  geom_step(linewidth = 0.7) +',
-      '  scale_color_manual(values = surv_pal) +',
-      '  scale_fill_manual(values = surv_pal) +',
+      `  scale_color_manual(values = surv_pal${scaleLabels}) +`,
+      `  scale_fill_manual(values = surv_pal${scaleLabels}) +`,
       '  ylim(0, 100) +',
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || 'Time')}, y = "Survival (%)", color = NULL) +`,
       '  pub_theme',
@@ -3298,12 +3288,13 @@ function buildPlotBlockR(
       'bio_colors <- expand_palette(palette_hex, n_batch)',
       'bio_shapes <- rep(c(16L, 17L, 15L, 18L, 1L, 2L, 0L, 5L), length.out = n_batch)',
       'p <- ggplot(df, aes(x = condition, y = value)) +',
+      ...xScale,
       '  geom_jitter(aes(color = batch), width = 0.16, height = 0, size = 1.2, alpha = 0.35) +',
       '  geom_point(data = bio_means, aes(color = batch, shape = batch), size = 3.0, stroke = 0.6) +',
       '  stat_summary(data = bio_means, fun = mean, geom = "crossbar", width = 0.42, linewidth = 0.5, color = "#111114") +',
       '  stat_summary(data = bio_means, fun.data = mean_sd_df, geom = "errorbar", width = 0.2, linewidth = 0.45, color = "#111114") +',
-      '  scale_color_manual(values = bio_colors) +',
-      '  scale_shape_manual(values = bio_shapes) +',
+      `  scale_color_manual(values = bio_colors${scaleLabels}) +`,
+      `  scale_shape_manual(values = bio_shapes${scaleLabels}) +`,
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || 'Treatment')}, y = ${rStr(yLabel)}, color = NULL, shape = NULL) +`,
       '  pub_theme',
       'if (n_batch > 10L) p <- p + theme(legend.position = "none")',
@@ -3317,31 +3308,34 @@ function buildPlotBlockR(
       lines.push(
         'pd <- position_dodge(width = 0.72)',
         'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
+        ...xScale,
         '  geom_point(position = pd, size = 2.2) +',
         isAsymCi
           ? '  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.22, linewidth = 0.45, position = pd) +'
           : '  geom_errorbar(aes(ymin = value - ifelse(is.na(err), 0, err), ymax = value + ifelse(is.na(err), 0, err)), width = 0.22, linewidth = 0.45, position = pd) +',
-        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))) +',
-        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
+        `  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))${scaleLabels}) +`,
+        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || rSafeLabel(table.rowFactorName || 'Factor'))}, y = ${rStr(yLabel)}, color = NULL) +`,
         '  pub_theme',
       );
     } else {
       lines.push(
         'pd <- position_dodge(width = 0.72)',
         'p <- ggplot(df, aes(x = row_factor, y = value, color = col_factor)) +',
+        ...xScale,
         '  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.72), size = 1.5, alpha = 0.85) +',
         '  stat_summary(fun = mean, geom = "crossbar", width = 0.45, linewidth = 0.45, position = pd) +',
         '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.4, position = pd) +',
-        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))) +',
-        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || table.rowFactorName || 'Factor')}, y = ${rStr(yLabel)}, color = NULL) +`,
+        `  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$col_factor)))${scaleLabels}) +`,
+        `  labs(title = ${rStr(title)}, x = ${rStr(xLabel || rSafeLabel(table.rowFactorName || 'Factor'))}, y = ${rStr(yLabel)}, color = NULL) +`,
         '  pub_theme',
       );
     }
   } else if (table.kind === 'contingency') {
     lines.push(
       'p <- ggplot(df, aes(x = group, y = count, fill = outcome)) +',
+      ...xScale,
       '  geom_col(width = 0.6) +',
-      '  scale_fill_manual(values = expand_palette(palette_hex, length(levels(df$outcome)))) +',
+      `  scale_fill_manual(values = expand_palette(palette_hex, length(levels(df$outcome)))${scaleLabels}) +`,
       `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = "Count", fill = NULL) +`,
       '  pub_theme',
     );
@@ -3349,8 +3343,9 @@ function buildPlotBlockR(
     const valLabel = rSafeLabel(table.valueTitle || yLabel || 'Value');
     lines.push(
       'p <- ggplot(df, aes(x = slice, y = value, fill = slice)) +',
+      ...xScale,
       '  geom_col(width = 0.65) +',
-      '  scale_fill_manual(values = expand_palette(palette_hex, max(1L, nrow(df)))) +',
+      `  scale_fill_manual(values = expand_palette(palette_hex, max(1L, nrow(df)))${scaleLabels}) +`,
       `  labs(title = ${rStr(title)}, x = "", y = ${rStr(valLabel)}, fill = NULL) +`,
       '  pub_theme + theme(legend.position = "none")',
     );
@@ -3364,6 +3359,9 @@ function buildPlotBlockR(
         '  hm_df$var2 <- factor(hm_df$var2, levels = rev(corr_vars))',
         '  hm_df$label <- ifelse(is.finite(hm_df$r), sprintf("%.2f", hm_df$r), "")',
         '  p <- ggplot(hm_df, aes(x = var1, y = var2, fill = r)) +',
+        ...(hasMarkup
+          ? ['    scale_x_discrete(labels = disp_lab) + scale_y_discrete(labels = disp_lab) +']
+          : []),
         '    geom_tile(color = "#FFFFFF", linewidth = 0.5) +',
         '    geom_text(aes(label = label), size = 2.4, color = "#111114") +',
         '    scale_fill_gradient2(low = "#2563EB", mid = "#FFFFFF", high = "#DC2626", midpoint = 0, limits = c(-1, 1), na.value = "#E5E7EB", name = "r") +',
@@ -3385,7 +3383,7 @@ function buildPlotBlockR(
         '      geom_hline(yintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
         '      geom_vline(xintercept = 0, linetype = "dashed", color = "#D1D5DB", linewidth = 0.35) +',
         '      geom_point(size = 1.8, alpha = 0.85) +',
-        '      scale_color_manual(values = expand_palette(palette_hex, n_grp)) +',
+        `      scale_color_manual(values = expand_palette(palette_hex, n_grp)${scaleLabels}) +`,
         `      labs(title = ${rStr(title)}, x = x_pc_lbl, y = y_pc_lbl, color = NULL) +`,
         '      pub_theme',
         '  } else {',
@@ -3404,7 +3402,7 @@ function buildPlotBlockR(
         '      pca_load_df$xend <- pca_load_df$PC1 * arr_s',
         '      pca_load_df$yend <- pca_load_df$PC2 * arr_s',
         '      p <- p + geom_segment(data = pca_load_df, aes(x = 0, y = 0, xend = xend, yend = yend), inherit.aes = FALSE, color = "#374151", linewidth = 0.4, arrow = grid::arrow(length = grid::unit(1.5, "mm"))) +',
-        '        geom_text(data = pca_load_df, aes(x = xend * 1.08, y = yend * 1.08, label = variable), inherit.aes = FALSE, size = 2.1, color = "#111114")',
+        `        geom_text(data = pca_load_df, aes(x = xend * 1.08, y = yend * 1.08, label = ${disp('variable')}), inherit.aes = FALSE, size = 2.1, color = "#111114")`,
         '    }',
         '  }',
         '} else if (nrow(pca_score_df) > 0L && "PC1" %in% names(pca_score_df)) {',
@@ -3420,6 +3418,7 @@ function buildPlotBlockR(
     } else if (analysis?.spec.kind === 'outliers') {
       lines.push(
         'p <- ggplot(outlier_plot_df, aes(x = group, y = value)) +',
+        ...xScale,
         '  geom_jitter(aes(color = status, shape = status), width = 0.14, height = 0, size = 2.0, alpha = 0.9) +',
         '  geom_crossbar(data = outlier_center_df, aes(x = group, y = center, ymin = center, ymax = center), width = 0.42, linewidth = 0.5, color = "#111114", inherit.aes = FALSE) +',
         '  geom_errorbar(data = outlier_center_df, aes(x = group, ymin = center - spread, ymax = center + spread), width = 0.2, linewidth = 0.45, color = "#111114", inherit.aes = FALSE) +',
@@ -3435,13 +3434,13 @@ function buildPlotBlockR(
         '  plot_df <- data.frame(x_var = df[[num_cols[1]]], y_var = df[[num_cols[2]]])',
         '  p <- ggplot(plot_df, aes(x = x_var, y = y_var)) +',
         '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
-        `    labs(title = ${rStr(title)}, x = num_cols[1], y = num_cols[2]) +`,
+        `    labs(title = ${rStr(title)}, x = ${disp('num_cols[1]')}, y = ${disp('num_cols[2]')}) +`,
         '    pub_theme',
         '} else if (length(num_cols) == 1 && nrow(df) > 0) {',
         '  plot_df <- data.frame(idx = seq_len(nrow(df)), y_var = df[[num_cols[1]]])',
         '  p <- ggplot(plot_df, aes(x = idx, y = y_var)) +',
         '    geom_point(color = palette_hex[1], size = 1.8, alpha = 0.85) +',
-        `    labs(title = ${rStr(title)}, x = "Observation", y = num_cols[1]) +`,
+        `    labs(title = ${rStr(title)}, x = "Observation", y = ${disp('num_cols[1]')}) +`,
         '    pub_theme',
         '} else {',
         `  p <- ggplot() + labs(title = ${rStr(title)}) + pub_theme`,
@@ -3453,7 +3452,7 @@ function buildPlotBlockR(
       'p <- ggplot(roc_plot_df, aes(x = fpr, y = tpr, color = curve)) +',
       '  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#9CA3AF", linewidth = 0.4) +',
       '  geom_line(linewidth = 0.75) +',
-      '  scale_color_manual(values = expand_palette(palette_hex, length(unique(roc_plot_df$curve)))) +',
+      `  scale_color_manual(values = expand_palette(palette_hex, length(unique(roc_plot_df$curve)))${scaleLabels}) +`,
       '  xlim(0, 1) + ylim(0, 1) +',
       `  labs(title = ${rStr(title)}, x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)", color = NULL) +`,
       '  pub_theme',
@@ -3461,6 +3460,7 @@ function buildPlotBlockR(
   } else if (analysis?.spec.kind === 'outliers') {
     lines.push(
       'p <- ggplot(outlier_plot_df, aes(x = group, y = value)) +',
+      ...xScale,
       '  geom_jitter(aes(color = status, shape = status), width = 0.14, height = 0, size = 2.0, alpha = 0.9) +',
       '  geom_crossbar(data = outlier_center_df, aes(x = group, y = center, ymin = center, ymax = center), width = 0.42, linewidth = 0.5, color = "#111114", inherit.aes = FALSE) +',
       '  geom_errorbar(data = outlier_center_df, aes(x = group, ymin = center - spread, ymax = center + spread), width = 0.2, linewidth = 0.45, color = "#111114", inherit.aes = FALSE) +',
@@ -3474,19 +3474,21 @@ function buildPlotBlockR(
     if (plot?.representation === 'before_after') {
       lines.push(
         'p <- ggplot(df, aes(x = group, y = value, group = subject)) +',
+        ...xScale,
         '  geom_line(color = "#9CA3AF", linewidth = 0.45, alpha = 0.75) +',
         '  geom_point(aes(color = group), size = 2.0, alpha = 0.9) +',
-        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))) +',
+        `  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))${scaleLabels}) +`,
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}) +`,
         '  pub_theme + theme(legend.position = "none")',
       );
     } else {
       lines.push(
         'p <- ggplot(df, aes(x = group, y = value, color = group)) +',
+        ...xScale,
         '  geom_jitter(width = 0.16, height = 0, size = 1.8, alpha = 0.85) +',
         '  stat_summary(fun = mean, geom = "crossbar", width = 0.44, linewidth = 0.5, color = "#111114") +',
         '  stat_summary(fun.data = mean_sd_df, geom = "errorbar", width = 0.22, linewidth = 0.45, color = "#111114") +',
-        '  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))) +',
+        `  scale_color_manual(values = expand_palette(palette_hex, length(levels(df$group)))${scaleLabels}) +`,
         `  labs(title = ${rStr(title)}, x = ${rStr(xLabel)}, y = ${rStr(yLabel)}) +`,
         '  pub_theme + theme(legend.position = "none")',
       );
@@ -3910,9 +3912,7 @@ export function exportTidyDataFrameSnippet(
 
       case 'multiple_variables': {
         const maxLen = Math.max(0, ...table.columns.map((c) => c.values.length));
-        const colNames = disambiguateLabelsR(
-          table.columns.map((col, idx) => col.name || `col_${idx + 1}`),
-        );
+        const colNames = multipleVariablesFrameLabels(table);
         const rowIndices = Array.from({ length: maxLen }, (_, r) => r);
         lines.push('df = pd.DataFrame({');
         for (let idx = 0; idx < table.columns.length; idx++) {

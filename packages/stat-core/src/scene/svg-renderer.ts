@@ -18,6 +18,13 @@ import {
   type SceneNode,
   type SceneStyle,
 } from './types.js';
+import {
+  RICH_TEXT_BASELINE_OFFSET,
+  RICH_TEXT_SCRIPT_SCALE,
+  hasRichTextMarkup,
+  parseRichTextRuns,
+  stripRichTextMarkup,
+} from './rich-text.js';
 
 export interface SvgRenderOptions {
   /** Include XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`). Default: true. */
@@ -30,6 +37,11 @@ export interface SvgRenderOptions {
   svgClassName?: string;
   /** Emit empty semantic layers so Illustrator layer tree is always complete. Default: false. */
   includeEmptyLayers?: boolean;
+  /**
+   * Prefix for every `<clipPath>` id and its references. Set a unique value per SVG when several are
+   * inlined in one DOM page, where ids are shared. Default: ''.
+   */
+  clipIdPrefix?: string;
 }
 
 /**
@@ -134,6 +146,32 @@ export function serializePathCommands(commands: readonly PathCommand[]): string 
   return parts.join(' ');
 }
 
+/**
+ * Inner XML of a `<text>` element. Sub/sup runs become `<tspan>` children on a single line,
+ * because whitespace between tspans would render as a visible space.
+ */
+function renderTextContent(text: string, baseSize: number, unit: string): string {
+  // Stripping only resolves escapes and empty groups; any other plain text is unchanged.
+  if (!hasRichTextMarkup(text)) return escapeXmlText(stripRichTextMarkup(text));
+  let currentOffset = 0;
+  return parseRichTextRuns(text)
+    .map((run) => {
+      // Round absolute offsets, not deltas, so emitted dy values return exactly to the baseline.
+      const targetOffset = Number(fmt(RICH_TEXT_BASELINE_OFFSET[run.kind] * baseSize));
+      const delta = targetOffset - currentOffset;
+      currentOffset = targetOffset;
+      const dy = fmt(delta) !== '0' ? ` dy="${fmt(delta)}${unit}"` : '';
+      const size =
+        run.kind === 'plain' ? '' : ` font-size="${fmt(RICH_TEXT_SCRIPT_SCALE * baseSize)}${unit}"`;
+      return `<tspan${dy}${size}>${escapeXmlText(run.text)}</tspan>`;
+    })
+    .join('');
+}
+
+function clipPathAttr(clipId: string, opts: Required<SvgRenderOptions>): string {
+  return `clip-path="url(#${escapeXmlAttr(opts.clipIdPrefix + clipId)})"`;
+}
+
 function renderNode(
   node: SceneNode,
   indent: string,
@@ -145,23 +183,23 @@ function renderNode(
 
   switch (node.kind) {
     case 'rect': {
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
+      const clip = node.clipId ? ` ${clipPathAttr(node.clipId, opts)}` : '';
       const rx = node.rx ? ` rx="${fmt(node.rx)}"` : '';
       const ry = node.ry ? ` ry="${fmt(node.ry)}"` : '';
       return `${indent}<rect${idAttr} x="${fmt(node.x)}" y="${fmt(node.y)}" width="${fmt(node.width)}" height="${fmt(node.height)}"${rx}${ry} ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
     }
     case 'line': {
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
+      const clip = node.clipId ? ` ${clipPathAttr(node.clipId, opts)}` : '';
       return `${indent}<line${idAttr} x1="${fmt(node.x1)}" y1="${fmt(node.y1)}" x2="${fmt(node.x2)}" y2="${fmt(node.y2)}" ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
     }
     case 'circle': {
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
+      const clip = node.clipId ? ` ${clipPathAttr(node.clipId, opts)}` : '';
       return `${indent}<circle${idAttr} cx="${fmt(node.cx)}" cy="${fmt(node.cy)}" r="${fmt(node.r)}" ${serializeStyleAttrs(node, '#111114')}${clip}${dataAttrs}/>`;
     }
     case 'polyline':
     case 'polygon': {
       if (node.points.length === 0) return '';
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
+      const clip = node.clipId ? ` ${clipPathAttr(node.clipId, opts)}` : '';
       // Rounding X to 0.001 mm can collapse adjacent samples on steep fits.
       const role = node.dataAttr?.role;
       const coord = role === 'fit-curve' || role === 'confidence-band'
@@ -172,19 +210,33 @@ function renderNode(
     }
     case 'path': {
       if (node.commands.length === 0) return '';
-      const clip = node.clipId ? ` clip-path="url(#${escapeXmlAttr(node.clipId)})"` : '';
+      const clip = node.clipId ? ` ${clipPathAttr(node.clipId, opts)}` : '';
       const d = serializePathCommands(node.commands);
       return `${indent}<path${idAttr} d="${d}" ${serializeStyleAttrs(node, 'none')}${clip}${dataAttrs}/>`;
     }
     case 'text': {
       // Text is NEVER wrapped in superfluous clipPath so Illustrator/Figma keep it cleanly editable.
-      const fontSizeAttr =
-        opts.fontSizeMode === 'pt'
-          ? `${fmt(node.fontSizePt)}pt`
-          : fmt(node.fontSizePt * PT_TO_MM);
+      const unit = opts.fontSizeMode === 'pt' ? 'pt' : '';
+      const baseSize = opts.fontSizeMode === 'pt' ? node.fontSizePt : node.fontSizePt * PT_TO_MM;
+      const fontSizeAttr = `${fmt(baseSize)}${unit}`;
+      const isRich = hasRichTextMarkup(node.text);
+      // For rich text with non-auto dominant-baseline, shift y explicitly and omit dominant-baseline
+      // so browsers don't independently re-center smaller sub/sup <tspan> runs.
+      let effectiveY = node.y;
+      let emitDominantBaseline = Boolean(node.dominantBaseline && node.dominantBaseline !== 'auto');
+      if (isRich && emitDominantBaseline) {
+        const sizeMm = node.fontSizePt * PT_TO_MM;
+        if (node.dominantBaseline === 'central' || node.dominantBaseline === 'middle') {
+          effectiveY = node.y + sizeMm * 0.32;
+          emitDominantBaseline = false;
+        } else if (node.dominantBaseline === 'hanging') {
+          effectiveY = node.y + sizeMm * 0.78;
+          emitDominantBaseline = false;
+        }
+      }
       const attrs: string[] = [
         `x="${fmt(node.x)}"`,
-        `y="${fmt(node.y)}"`,
+        `y="${fmt(effectiveY)}"`,
         `font-family="${escapeXmlAttr(node.fontFamily ?? defaultFontFamily)}"`,
         `font-size="${fontSizeAttr}"`,
       ];
@@ -201,13 +253,13 @@ function renderNode(
       if (node.textAnchor && node.textAnchor !== 'start') {
         attrs.push(`text-anchor="${node.textAnchor}"`);
       }
-      if (node.dominantBaseline && node.dominantBaseline !== 'auto') {
+      if (emitDominantBaseline && node.dominantBaseline) {
         attrs.push(`dominant-baseline="${node.dominantBaseline}"`);
       }
       if (node.rotateDeg && Math.abs(node.rotateDeg) > 1e-6) {
         attrs.push(`transform="rotate(${fmt(node.rotateDeg)} ${fmt(node.x)} ${fmt(node.y)})"`);
       }
-      return `${indent}<text${idAttr} ${attrs.join(' ')}${dataAttrs}>${escapeXmlText(node.text)}</text>`;
+      return `${indent}<text${idAttr} ${attrs.join(' ')}${dataAttrs}>${renderTextContent(node.text, baseSize, unit)}</text>`;
     }
     case 'group': {
       const attrs: string[] = [];
@@ -219,7 +271,7 @@ function renderNode(
         attrs.push(`transform="translate(${fmt(node.translateX ?? 0)} ${fmt(node.translateY ?? 0)})"`);
       }
       if (node.clipId) {
-        attrs.push(`clip-path="url(#${escapeXmlAttr(node.clipId)})"`);
+        attrs.push(clipPathAttr(node.clipId, opts));
       }
       if (node.opacity !== undefined && node.opacity < 1) {
         attrs.push(`opacity="${fmt(node.opacity)}"`);
@@ -247,6 +299,7 @@ export function renderSceneToSvg(doc: SceneDocument, options: SvgRenderOptions =
     fontSizeMode: options.fontSizeMode ?? 'mm-unitless',
     svgClassName: options.svgClassName ?? '',
     includeEmptyLayers: options.includeEmptyLayers ?? false,
+    clipIdPrefix: options.clipIdPrefix ?? '',
   };
 
   const nl = opts.pretty ? '\n' : '';
@@ -265,7 +318,7 @@ export function renderSceneToSvg(doc: SceneDocument, options: SvgRenderOptions =
   );
 
   if (doc.metadata?.title) {
-    lines.push(`${i1}<title>${escapeXmlText(doc.metadata.title)}</title>`);
+    lines.push(`${i1}<title>${escapeXmlText(stripRichTextMarkup(doc.metadata.title))}</title>`);
   }
 
   // Only emit clipPath defs actually referenced by non-text geometry
@@ -273,7 +326,7 @@ export function renderSceneToSvg(doc: SceneDocument, options: SvgRenderOptions =
     lines.push(`${i1}<defs>`);
     for (const c of doc.clips) {
       lines.push(
-        `${i2}<clipPath id="${escapeXmlAttr(c.id)}"><rect x="${fmt(c.x)}" y="${fmt(c.y)}" width="${fmt(c.width)}" height="${fmt(c.height)}"/></clipPath>`,
+        `${i2}<clipPath id="${escapeXmlAttr(opts.clipIdPrefix + c.id)}"><rect x="${fmt(c.x)}" y="${fmt(c.y)}" width="${fmt(c.width)}" height="${fmt(c.height)}"/></clipPath>`,
       );
     }
     lines.push(`${i1}</defs>`);

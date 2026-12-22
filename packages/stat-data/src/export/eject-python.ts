@@ -14,7 +14,9 @@
 import {
   computeRawDataSha256,
   getMethodSignatureForAnalysis,
+  parseRichTextRuns,
   SIGCURVE_ENGINE_VERSION,
+  stripRichTextMarkup,
   type AnalysisResult,
   type MethodSignature,
 } from '@sigcurve/stat-core';
@@ -274,16 +276,34 @@ export interface EjectPythonOptions {
   defaultOutputFile?: string;
 }
 
-/** Convert Unicode subscripts into Matplotlib mathtext while escaping literal `$` so Matplotlib never throws ParseFatalException. */
+/** Characters Matplotlib mathtext cannot render literally inside a `_{}` / `^{}` group. */
+const MATHTEXT_UNSUPPORTED = /[#\\~^"`]/;
+
+/**
+ * Convert SigCurve rich text (`OD_{600}`, `10<sup>-6</sup>`) and Unicode subscripts into Matplotlib
+ * mathtext, escaping literal `$` so Matplotlib never throws ParseFatalException.
+ */
+function toMathtext(s: string): string {
+  return parseRichTextRuns(s)
+    .map(({ kind, text }) => {
+      if (kind !== 'plain' && !MATHTEXT_UNSUPPORTED.test(text)) {
+        const body = text
+          .replace(/[₀₁₂]/g, (ch) => String('₀₁₂'.indexOf(ch)))
+          .replace(/[$%{}_ ]/g, '\\$&');
+        return `$${kind === 'sub' ? '_' : '^'}{${body}}$`;
+      }
+      return text
+        .replaceAll('$', '\\$')
+        .replaceAll('₁₀', '$_{10}$')
+        .replaceAll('₂', '$_2$')
+        .replaceAll('₀', '$_0$')
+        .replaceAll('₁', '$_1$');
+    })
+    .join('');
+}
+
 function pyLabelStr(s: string): string {
-  const mapped = s
-    .replace(/[\r\n\u2028\u2029\x00]+/g, ' ')
-    .replaceAll('$', '\\$')
-    .replaceAll('₁₀', '$_{10}$')
-    .replaceAll('₂', '$_2$')
-    .replaceAll('₀', '$_0$')
-    .replaceAll('₁', '$_1$');
-  return JSON.stringify(mapped);
+  return JSON.stringify(toMathtext(s.replace(/[\r\n\u2028\u2029\x00]+/g, ' ')));
 }
 
 function formatCiPctPy(alpha: number | undefined): string {
@@ -292,14 +312,95 @@ function formatCiPctPy(alpha: number | undefined): string {
   return Number.isInteger(pct) ? String(pct) : String(pct);
 }
 
-function disambiguateLabelsPy(labels: readonly string[]): string[] {
-  const seen = new Map<string, number>();
-  return labels.map((raw) => {
-    const base = raw || 'Unnamed';
-    const cnt = seen.get(base) ?? 0;
-    seen.set(base, cnt + 1);
-    return cnt === 0 ? base : `${base} (${cnt + 1})`;
+/**
+ * Suffix repeated labels (`X`, `X (2)`) without ever colliding with another source label.
+ * @internal Shared by the Python, R and Repro Bundle exporters so parity keys always agree.
+ */
+export function disambiguateFrameLabels(labels: readonly string[]): string[] {
+  const bases = labels.map((raw) => raw || 'Unnamed');
+  const reserved = new Set(bases);
+  const seen = new Set<string>();
+  return bases.map((base) => {
+    let label = base;
+    if (seen.has(base)) {
+      let n = 2;
+      while (reserved.has(`${base} (${n})`)) n++;
+      label = `${base} (${n})`;
+      reserved.add(label);
+    }
+    seen.add(label);
+    return label;
   });
+}
+
+type MultipleVariablesTable = Extract<DataTable, { kind: 'multiple_variables' }>;
+
+/** @internal Data-frame column names, in source order, for a multiple-variables table. */
+export function multipleVariablesFrameLabels(table: MultipleVariablesTable): string[] {
+  return disambiguateFrameLabels(table.columns.map((col, idx) => col.name || `col_${idx + 1}`));
+}
+
+/** @internal Frame names of the selected numeric columns (all numeric columns when unfiltered). */
+export function selectedNumericFrameLabels(
+  table: MultipleVariablesTable,
+  columnIds: readonly string[] | undefined,
+): string[] {
+  const labels = multipleVariablesFrameLabels(table);
+  const filter = columnIds && columnIds.length > 0 ? new Set(columnIds) : null;
+  return labels.filter((_, idx) => {
+    const col = table.columns[idx]!;
+    return col.kind === 'numeric' && (!filter || filter.has(col.id));
+  });
+}
+
+/** @internal Raw data-frame labels that can appear as tick or legend text in an ejected figure. */
+export function scriptTickLabels(table: DataTable, analysis: AnalysisNode | undefined): string[] {
+  const spec = analysis?.spec;
+  switch (table.kind) {
+    case 'xy':
+      return disambiguateScriptLabels(table.series.map((s) => s.name));
+    case 'column': {
+      const labels = scriptColumnLabels(table, analysis);
+      if (spec?.kind !== 'roc') return labels;
+      if (spec.curves && spec.curves.length > 0) return spec.curves.map((c) => c.name);
+      const labelOf = (id: string | undefined, fallbackIdx: number): string => {
+        const idx = id ? table.columns.findIndex((c) => c.id === id) : -1;
+        return labels[idx >= 0 ? idx : fallbackIdx] ?? '';
+      };
+      return [`${labelOf(spec.caseColumnId, 1)} vs ${labelOf(spec.controlColumnId, 0)}`];
+    }
+    case 'grouped':
+      return [...table.rowLabels, ...table.groups.map((g) => g.name)];
+    case 'nested':
+      return table.groups.flatMap((g) => [g.name, ...g.replicates.map((r) => r.batchId ?? r.name)]);
+    case 'survival':
+      return disambiguateScriptLabels(table.arms.map((a) => a.name));
+    case 'contingency':
+      return [
+        ...disambiguateFrameLabels(table.rowLabels),
+        ...disambiguateFrameLabels(table.columns.map((c) => c.name)),
+      ];
+    case 'parts_of_whole':
+      return table.slices.map((s) => s.label);
+    case 'multiple_variables': {
+      const groupCol =
+        spec?.kind === 'pca' && spec.groupColumnId
+          ? table.columns.find((c) => c.id === spec.groupColumnId)
+          : undefined;
+      const groupValues = new Set<string>();
+      for (const v of groupCol?.values ?? []) {
+        if (v !== null && v !== undefined) groupValues.add(String(v));
+      }
+      return [...multipleVariablesFrameLabels(table), ...groupValues];
+    }
+    default:
+      return [];
+  }
+}
+
+/** Append without argument spreading, which throws RangeError on large row arrays. */
+function pushLines(target: string[], rows: readonly string[]): void {
+  for (const row of rows) target.push(row);
 }
 
 function isPartsOfWholeSliceExcludedPy(
@@ -415,7 +516,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
         lines.push(
           `# Pre-summarized XY table (${table.subcolumnFormat})`,
           'df_raw = pd.DataFrame([',
-          ...records,
+        );
+        pushLines(lines, records);
+        lines.push(
           `], columns=${cols})`,
           ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
           'df = df_raw[~df_raw["excluded"]].copy()',
@@ -445,7 +548,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["x", "y", "series", "replicate", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
@@ -471,7 +576,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["group", "value", "subject", "excluded"])',
         ...(columnIndices ? [`df_raw["column_index"] = [${columnIndices.join(', ')}]`] : []),
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
@@ -510,7 +617,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
         lines.push(
           `# Pre-summarized Grouped table (${table.subcolumnFormat})`,
           'df_raw = pd.DataFrame([',
-          ...records,
+        );
+        pushLines(lines, records);
+        lines.push(
           `], columns=${cols})`,
           ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
           'df = df_raw[~df_raw["excluded"]].copy()',
@@ -535,7 +644,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["row_factor", "col_factor", "subject", "value", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
@@ -566,7 +677,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["condition", "bio_replicate", "batch", "value", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
@@ -597,7 +710,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["arm", "time", "status"])',
         `arm_order = [${uniqueStrings(armLabels).map(pyStr).join(', ')}]`,
       );
@@ -605,8 +720,8 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
     }
 
     case 'contingency': {
-      const uniqueRowLabels = disambiguateLabelsPy(table.rowLabels);
-      const uniqueColLabels = disambiguateLabelsPy(table.columns.map((c) => c.name));
+      const uniqueRowLabels = disambiguateFrameLabels(table.rowLabels);
+      const uniqueColLabels = disambiguateFrameLabels(table.columns.map((c) => c.name));
       const records: string[] = [];
       const matRows: string[] = [];
       for (let r = 0; r < table.rowLabels.length; r++) {
@@ -626,14 +741,18 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       }
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["outcome", "group", "count", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
         `outcome_order = [${uniqueRowLabels.map(pyStr).join(', ')}]`,
         `group_order = [${uniqueColLabels.map(pyStr).join(', ')}]`,
         'ct_full = pd.DataFrame([',
-        ...matRows,
+      );
+      pushLines(lines, matRows);
+      lines.push(
         '], index=outcome_order, columns=group_order, dtype=float)',
         'ct = ct_full.loc[ct_full.sum(axis=1) > 0, ct_full.sum(axis=0) > 0].copy()',
         'outcome_order = ct.index.tolist()',
@@ -649,7 +768,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
       });
       lines.push(
         'df_raw = pd.DataFrame([',
-        ...records,
+      );
+      pushLines(lines, records);
+      lines.push(
         '], columns=["slice", "value", "excluded"])',
         ...(records.length === 0 ? ['df_raw["excluded"] = df_raw["excluded"].astype(bool)'] : []),
         'df = df_raw[~df_raw["excluded"]].copy()',
@@ -659,9 +780,7 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
 
     case 'multiple_variables': {
       const nRows = table.columns.reduce((m, c) => Math.max(m, c.values.length), 0);
-      const colNames = disambiguateLabelsPy(
-        table.columns.map((col, idx) => col.name || `col_${idx + 1}`),
-      );
+      const colNames = multipleVariablesFrameLabels(table);
       const records: string[] = [];
       for (let r = 0; r < nRows; r++) {
         const fields = table.columns.map((col, idx) => {
@@ -678,7 +797,9 @@ function buildInlineDataPython(table: DataTable, analysis?: AnalysisNode): strin
         records.push(`    {${fields.join(', ')}},`);
       }
       const cols = `[${colNames.map(pyStr).join(', ')}]`;
-      lines.push('df = pd.DataFrame([', ...records, `], columns=${cols})`);
+      lines.push('df = pd.DataFrame([');
+      pushLines(lines, records);
+      lines.push(`], columns=${cols})`);
       break;
     }
 
@@ -1619,6 +1740,14 @@ function buildAnalysisAndPlotPython(
     plot?.yAxis?.title ||
     ('yTitle' in table && table.yTitle ? table.yTitle : table.kind === 'survival' ? 'Survival (%)' : 'Value');
 
+  // Tick/legend text is converted only where it is drawn: frame values and parity keys stay raw.
+  const displayLabels = uniqueStrings(scriptTickLabels(table, analysis)).filter(
+    (label) => label.includes('$') || stripRichTextMarkup(label) !== label,
+  );
+  const disp = (expr: string): string => (displayLabels.length > 0 ? `_disp(${expr})` : expr);
+  const dispList = (expr: string): string =>
+    displayLabels.length > 0 ? `[_disp(v) for v in ${expr}]` : expr;
+
   const lines: string[] = [
     '',
     `PALETTE = [${paletteHex.map(pyStr).join(', ')}]`,
@@ -1638,7 +1767,20 @@ function buildAnalysisAndPlotPython(
     '    "axes.linewidth": 0.625,',
     '    "axes.spines.top": False,',
     '    "axes.spines.right": False,',
+    '    "mathtext.default": "regular",',
     '})',
+    ...(displayLabels.length > 0
+      ? [
+          '',
+          '# Display text for labels with sub/superscript markup (data frame values stay raw)',
+          'DISPLAY_LABELS = {',
+          ...displayLabels.map((label) => `    ${pyStr(label)}: ${pyStr(toMathtext(label))},`),
+          '}',
+          '',
+          'def _disp(label):',
+          '    return DISPLAY_LABELS.get(str(label), str(label))',
+        ]
+      : []),
     '',
     'fig, ax = plt.subplots(figsize=(WIDTH_MM / 25.4, HEIGHT_MM / 25.4), dpi=300)',
   ];
@@ -1657,16 +1799,16 @@ function buildAnalysisAndPlotPython(
             '    yerr_low = np.clip(sub["y"] - sub["ci_lower"].fillna(sub["y"]), 0, None)',
             '    yerr_high = np.clip(sub["ci_upper"].fillna(sub["y"]) - sub["y"], 0, None)',
             '    ax.errorbar(sub["x"], sub["y"], yerr=[yerr_low, yerr_high],',
-            '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+            `                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=${disp('name')})`,
           ]
         : [
             '    ax.errorbar(sub["x"], sub["y"], yerr=sub["err"].fillna(0),',
-            '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+            `                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=${disp('name')})`,
           ]
       : [
           '    summary = sub.groupby("x")["y"].agg(["mean", "std"]).reset_index()',
           '    ax.errorbar(summary["x"], summary["mean"], yerr=summary["std"].fillna(0),',
-          '                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=name)',
+          `                fmt="o", color=color, markersize=3.5, elinewidth=0.75, capsize=2.5, label=${disp('name')})`,
         ];
 
     if (!spec || spec.kind !== 'nonlinear_regression') {
@@ -1719,7 +1861,7 @@ function buildAnalysisAndPlotPython(
         ...(isSummary
           ? plotPointLines
           : [
-              '    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=name)',
+              `    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=${disp('name')})`,
             ]),
         '    if len(sub) >= 2:',
         '        sub_f = sub[np.isfinite(sub["x"]) & np.isfinite(sub["y"])].copy()',
@@ -1832,7 +1974,7 @@ function buildAnalysisAndPlotPython(
         ...(isSummary
           ? plotPointLines
           : [
-              '    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=name)',
+              `    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=${disp('name')})`,
             ]),
         '    if len(sub) >= 3:',
         '        xv = sub["x"].to_numpy(dtype=float)',
@@ -1867,7 +2009,7 @@ function buildAnalysisAndPlotPython(
         ...(isSummary
           ? plotPointLines
           : [
-              '    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=name)',
+              `    ax.scatter(sub["x"], sub["y"], color=color, s=16, alpha=0.85, edgecolors="white", linewidths=0.3, label=${disp('name')})`,
             ]),
         '    if len(sub) >= 3:',
         '        xv = sub["x"].to_numpy(dtype=float)',
@@ -2433,10 +2575,10 @@ function buildAnalysisAndPlotPython(
       'bottom = np.zeros(len(group_order))',
       'for oi, outcome_name in enumerate(outcome_order):',
       '    vals = ct.loc[outcome_name].to_numpy(dtype=float)',
-      '    ax.bar(range(len(group_order)), vals, bottom=bottom, color=PALETTE[oi % len(PALETTE)], width=0.55, label=outcome_name)',
+      `    ax.bar(range(len(group_order)), vals, bottom=bottom, color=PALETTE[oi % len(PALETTE)], width=0.55, label=${disp('outcome_name')})`,
       '    bottom += vals',
       'ax.set_xticks(range(len(group_order)))',
-      'ax.set_xticklabels(group_order)',
+      `ax.set_xticklabels(${dispList('group_order')})`,
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       'ax.set_ylabel("Count")',
       'ax.legend(frameon=False)',
@@ -2505,7 +2647,7 @@ function buildAnalysisAndPlotPython(
       `    kmf.fit(t_arr, event_observed=e_arr, label=arm_name, alpha=${alpha})`,
       '    sf = kmf.survival_function_[arm_name] * 100.0',
       '    ci = kmf.confidence_interval_ * 100.0',
-      '    ax.step(sf.index, sf.values, where="post", color=color, linewidth=1.5, label=arm_name)',
+      `    ax.step(sf.index, sf.values, where="post", color=color, linewidth=1.5, label=${disp('arm_name')})`,
       '    ax.fill_between(ci.index, ci.iloc[:, 0], ci.iloc[:, 1], step="post", color=color, alpha=0.15)',
       `    km_exact = _km_greenwood_loglog(t_arr, e_arr, alpha=${alpha}, ci_type=${pyStr(ciType)})`,
       '    km_exact["arm"] = arm_name',
@@ -2569,7 +2711,7 @@ function buildAnalysisAndPlotPython(
       '            ax.scatter(ci + jitter, bsub, color=color, alpha=0.30, s=12, edgecolors="none")',
       '        bm_b = sub_bm[sub_bm["batch"] == b_name]["value"].to_numpy()',
       '        if len(bm_b) > 0:',
-      '            lbl = b_name if b_name not in labeled_batches else None',
+      `            lbl = ${disp('b_name')} if b_name not in labeled_batches else None`,
       '            if lbl is not None:',
       '                labeled_batches.add(b_name)',
       '            ax.scatter(np.full(len(bm_b), ci), bm_b, color=color, s=36, edgecolors="white", linewidths=0.75, zorder=5, label=lbl)',
@@ -2580,7 +2722,7 @@ function buildAnalysisAndPlotPython(
       '        ax.errorbar(ci, np.mean(bm), yerr=np.std(bm, ddof=1), color="#111114", elinewidth=0.9, capsize=3, zorder=6)',
       '',
       'ax.set_xticks(range(len(condition_order)))',
-      'ax.set_xticklabels(condition_order)',
+      `ax.set_xticklabels(${dispList('condition_order')})`,
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       `ax.set_ylabel(${pyLabelStr(yLabel)})`,
       'if len(labeled_batches) > 0:',
@@ -2816,23 +2958,23 @@ function buildAnalysisAndPlotPython(
               '        lo_v = float(sub["ci_lower"].iloc[0]) if np.isfinite(sub["ci_lower"].iloc[0]) else y_v',
               '        hi_v = float(sub["ci_upper"].iloc[0]) if np.isfinite(sub["ci_upper"].iloc[0]) else y_v',
               '        ax.errorbar(x_pos, y_v, yerr=[[max(0.0, y_v - lo_v)], [max(0.0, hi_v - y_v)]],',
-              '                    fmt="o", color=color, markersize=4.5, elinewidth=0.85, capsize=2.5, label=c_name if ri == 0 else None)',
+              `                    fmt="o", color=color, markersize=4.5, elinewidth=0.85, capsize=2.5, label=${disp('c_name')} if ri == 0 else None)`,
             ]
           : [
               '        ax.errorbar(x_pos, sub["value"].iloc[0], yerr=float(sub["err"].fillna(0).iloc[0]),',
-              '                    fmt="o", color=color, markersize=4.5, elinewidth=0.85, capsize=2.5, label=c_name if ri == 0 else None)',
+              `                    fmt="o", color=color, markersize=4.5, elinewidth=0.85, capsize=2.5, label=${disp('c_name')} if ri == 0 else None)`,
             ]
         : [
             '        vals = sub["value"].to_numpy()',
             '        jitter = rng.uniform(-0.06, 0.06, size=len(vals))',
-            '        ax.scatter(x_pos + jitter, vals, color=color, alpha=0.85, s=14, edgecolors="white", linewidths=0.3, label=c_name if ri == 0 else None)',
+            `        ax.scatter(x_pos + jitter, vals, color=color, alpha=0.85, s=14, edgecolors="white", linewidths=0.3, label=${disp('c_name')} if ri == 0 else None)`,
             '        ax.hlines(np.mean(vals), x_pos - 0.1, x_pos + 0.1, color="#111114", linewidth=1.0)',
             '        if len(vals) > 1:',
             '            ax.errorbar(x_pos, np.mean(vals), yerr=np.std(vals, ddof=1), color="#111114", elinewidth=0.75, capsize=2)',
           ]),
       '',
       'ax.set_xticks(range(len(row_order)))',
-      'ax.set_xticklabels(row_order)',
+      `ax.set_xticklabels(${dispList('row_order')})`,
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       `ax.set_xlabel(${pyLabelStr(xLabel || table.rowFactorName || '')})`,
       `ax.set_ylabel(${pyLabelStr(yLabel)})`,
@@ -2846,18 +2988,13 @@ function buildAnalysisAndPlotPython(
       'colors = [PALETTE[i % len(PALETTE)] for i in range(len(df))]',
       'ax.bar(range(len(df)), df["value"].fillna(0).to_numpy(dtype=float), color=colors, width=0.6)',
       'ax.set_xticks(range(len(df)))',
-      'ax.set_xticklabels(df["slice"].astype(str).tolist())',
+      `ax.set_xticklabels(${dispList('df["slice"].astype(str).tolist()')})`,
       `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       `ax.set_ylabel(${pyLabelStr(valLabel)})`,
     );
   } else if (table.kind === 'multiple_variables') {
-    const selectedVarNames = (colIds: readonly string[] | undefined): string[] => {
-      const filter = colIds && colIds.length > 0 ? new Set(colIds) : null;
-      return table.columns
-        .filter((c) => c.kind === 'numeric' && (!filter || filter.has(c.id)))
-        .map((c) => c.name);
-    };
-
+    const selectedVarNames = (colIds: readonly string[] | undefined): string[] =>
+      selectedNumericFrameLabels(table, colIds);
     if (spec?.kind === 'correlation') {
       const corrMethod = spec.method ?? 'pearson';
       const fdrAdjust = spec.fdrAdjust ?? true;
@@ -2970,8 +3107,8 @@ function buildAnalysisAndPlotPython(
         '    cbar.set_label(f"{corr_method.capitalize()} r")',
         '    ax.set_xticks(range(p_vars))',
         '    ax.set_yticks(range(p_vars))',
-        '    ax.set_xticklabels(var_names, rotation=35, ha="right")',
-        '    ax.set_yticklabels(var_names)',
+        `    ax.set_xticklabels(${dispList('var_names')}, rotation=35, ha="right")`,
+        `    ax.set_yticklabels(${dispList('var_names')})`,
         '    if p_vars <= 10:',
         '        for i in range(p_vars):',
         '            for j in range(p_vars):',
@@ -2986,7 +3123,9 @@ function buildAnalysisAndPlotPython(
       const maxComp = spec.maxComponents;
       const pcaVarNames = selectedVarNames(spec.columnIds);
       const grpColName = spec.groupColumnId
-        ? table.columns.find((c) => c.id === spec.groupColumnId)?.name
+        ? multipleVariablesFrameLabels(table)[
+            table.columns.findIndex((c) => c.id === spec.groupColumnId)
+          ]
         : undefined;
       lines.push(
         '',
@@ -3049,12 +3188,12 @@ function buildAnalysisAndPlotPython(
         '            uniq_grps = [str(g) for g in dict.fromkeys(grp_series.dropna().astype(str))]',
         '            for gi, gv in enumerate(uniq_grps):',
         '                gm = np.array([bool(valid_grp_mask[i]) and str(grp_vals[i]) == gv for i in range(len(grp_vals))], dtype=bool)',
-        '                ax.scatter(scores_arr[gm, 0], scores_arr[gm, 1], color=PALETTE[gi % len(PALETTE)], s=18, alpha=0.85, edgecolors="white", linewidths=0.3, label=gv, zorder=3)',
+        `                ax.scatter(scores_arr[gm, 0], scores_arr[gm, 1], color=PALETTE[gi % len(PALETTE)], s=18, alpha=0.85, edgecolors="white", linewidths=0.3, label=${disp('gv')}, zorder=3)`,
         '            if np.any(~valid_grp_mask):',
         '                um = ~valid_grp_mask',
         '                ax.scatter(scores_arr[um, 0], scores_arr[um, 1], color="#9CA3AF", s=18, alpha=0.65, edgecolors="white", linewidths=0.3, zorder=3)',
         '            if len(uniq_grps) > 0:',
-        '                ax.legend(frameon=False, title=group_col)',
+        `                ax.legend(frameon=False, title=${disp('group_col')})`,
         '        else:',
         '            ax.scatter(scores_arr[:, 0], scores_arr[:, 1], color=PALETTE[0], s=18, alpha=0.85, edgecolors="white", linewidths=0.3, zorder=3)',
         '        # Overlay scaled loading vectors (biplot)',
@@ -3064,7 +3203,7 @@ function buildAnalysisAndPlotPython(
         '        for j, vname in enumerate(pca_cols):',
         '            lx, ly = float(loadings_arr[j, 0]) * arrow_scale, float(loadings_arr[j, 1]) * arrow_scale',
         '            ax.annotate("", xy=(lx, ly), xytext=(0.0, 0.0), arrowprops={"arrowstyle": "->", "color": "#374151", "lw": 0.9}, zorder=4)',
-        '            ax.text(lx * 1.07, ly * 1.07, vname, fontsize=6.5, color="#111114", ha="center", va="center", zorder=5)',
+        `            ax.text(lx * 1.07, ly * 1.07, ${disp('vname')}, fontsize=6.5, color="#111114", ha="center", va="center", zorder=5)`,
         '        ax.set_xlabel(f"PC1 ({var_explained[0] * 100:.1f}%)")',
         '        ax.set_ylabel(f"PC2 ({var_explained[1] * 100:.1f}%)")',
         '    else:',
@@ -3113,7 +3252,7 @@ function buildAnalysisAndPlotPython(
         '        labeled_outlier = True',
         `parity_summary = {"analysisKind": "outliers", "method": outlier_method, "qPercent": ${outMethod === 'rout' ? qPercent : 'None'}, "alpha": ${outMethod === 'grubbs' ? alpha : 'None'}, "perGroup": per_group_out}`,
         'ax.set_xticks(range(len(out_cols)))',
-        'ax.set_xticklabels(out_cols)',
+        `ax.set_xticklabels(${dispList('out_cols')})`,
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,
         'if labeled_outlier:',
@@ -3125,12 +3264,12 @@ function buildAnalysisAndPlotPython(
         'num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]',
         'if len(num_cols) >= 2 and len(df) > 0:',
         '    ax.scatter(df[num_cols[0]], df[num_cols[1]], color=PALETTE[0], s=18, alpha=0.85)',
-        '    ax.set_xlabel(str(num_cols[0]))',
-        '    ax.set_ylabel(str(num_cols[1]))',
+        `    ax.set_xlabel(${disp('str(num_cols[0])')})`,
+        `    ax.set_ylabel(${disp('str(num_cols[1])')})`,
         'elif len(num_cols) == 1 and len(df) > 0:',
         '    ax.scatter(range(len(df)), df[num_cols[0]], color=PALETTE[0], s=18, alpha=0.85)',
         '    ax.set_xlabel("Observation")',
-        '    ax.set_ylabel(str(num_cols[0]))',
+        `    ax.set_ylabel(${disp('str(num_cols[0])')})`,
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
       );
     }
@@ -3186,7 +3325,7 @@ function buildAnalysisAndPlotPython(
         '    roc_dl_list.append(dl)',
         '    roc_curves_out.append({"name": cname, "auc": dl["auc"], "se": dl["se"], "ciLower": dl["ciLower"], "ciUpper": dl["ciUpper"]})',
         `    print(f"ROC ({cname}): AUC = {dl['auc']:.4f}, DeLong SE = {dl['se']:.4f}, ${formatCiPctPy(alpha)}% CI = [{dl['ciLower']:.4f}, {dl['ciUpper']:.4f}]")`,
-        '    ax.plot(dl["fpr"], dl["tpr"], color=PALETTE[idx % len(PALETTE)], linewidth=1.5, label=f"{cname} (AUC={dl[\'auc\']:.3f})")',
+        `    ax.plot(dl["fpr"], dl["tpr"], color=PALETTE[idx % len(PALETTE)], linewidth=1.5, label=f"{${disp('cname')}} (AUC={dl['auc']:.3f})")`,
         'roc_cmp_out = None',
         'roc_paired_cmp_out = None',
         'if len(roc_dl_list) >= 2:',
@@ -3253,7 +3392,7 @@ function buildAnalysisAndPlotPython(
         '            ax.errorbar(gi, center_y, yerr=spread_y, color="#111114", elinewidth=0.8, capsize=3, zorder=4)',
         `parity_summary = {"analysisKind": "outliers", "method": outlier_method, "qPercent": ${outMethod === 'rout' ? qPercent : 'None'}, "alpha": ${outMethod === 'grubbs' ? alpha : 'None'}, "perGroup": per_group_out}`,
         'ax.set_xticks(range(len(out_groups)))',
-        'ax.set_xticklabels(out_groups)',
+        `ax.set_xticklabels(${dispList('out_groups')})`,
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_xlabel(${pyLabelStr(xLabel)})`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,
@@ -3262,6 +3401,9 @@ function buildAnalysisAndPlotPython(
       );
     } else {
       const isBeforeAfter = plot?.representation === 'before_after';
+      // Connect the pair compared by the linked two-sample test, else the first two columns.
+      const beforeAfterPair =
+        spec?.kind === 'two_sample_test' ? scriptColumnPair(colTable, spec) : { a: 1, b: 2 };
       lines.push(
         '',
         'groups_data = [df[df["group"] == g]["value"].to_numpy(dtype=float) for g in group_order]',
@@ -3857,10 +3999,15 @@ function buildAnalysisAndPlotPython(
         '',
         ...(isBeforeAfter
           ? [
-              'if len(groups_data) >= 2:',
-              '    n_pairs = min(len(groups_data[0]), len(groups_data[1]))',
-              '    for i in range(n_pairs):',
-              '        ax.plot([0, 1], [groups_data[0][i], groups_data[1][i]], color="#9CA3AF", linewidth=0.8, alpha=0.75, zorder=2)',
+              ...('error' in beforeAfterPair
+                ? []
+                : [
+                    `pair_xi = [${beforeAfterPair.a - 1}, ${beforeAfterPair.b - 1}]`,
+                    'if len(group_order) > max(pair_xi):',
+                    '    pair_a, pair_b = [df[df["group"] == group_order[xi]][["subject", "value"]] for xi in pair_xi]',
+                    '    for _, pr in pd.merge(pair_a, pair_b, on="subject", suffixes=("_a", "_b")).iterrows():',
+                    '        ax.plot(pair_xi, [pr["value_a"], pr["value_b"]], color="#9CA3AF", linewidth=0.8, alpha=0.75, zorder=2)',
+                  ]),
               'for gi, g_name in enumerate(group_order):',
               '    vals = groups_data[gi]',
               '    color = PALETTE[gi % len(PALETTE)]',
@@ -3880,7 +4027,7 @@ function buildAnalysisAndPlotPython(
             ]),
         '',
         'ax.set_xticks(range(len(group_order)))',
-        'ax.set_xticklabels(group_order)',
+        `ax.set_xticklabels(${dispList('group_order')})`,
         `ax.set_title(${pyLabelStr(title)}, fontweight="bold")`,
         `ax.set_xlabel(${pyLabelStr(xLabel)})`,
         `ax.set_ylabel(${pyLabelStr(yLabel)})`,

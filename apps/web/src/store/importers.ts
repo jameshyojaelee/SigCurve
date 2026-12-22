@@ -10,7 +10,7 @@
  * - Microplate & qPCR raw exports: BioTek Gen5, SoftMax Pro, Tecan Magellan, QuantStudio qPCR
  *
  * And exporting:
- * - Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, High-DPI PNG (300/600 DPI), Baseline TIFF
+ * - Layered SVG, Vector PDF 1.4, PostScript Level 2 EPS, High-DPI PNG (300/600/1200 DPI), Baseline TIFF (600/1200 DPI)
  * - Canonical `.sigcurve.json`, `.pzfx`, `.prism`, `.xlsx`, `.csv`
  */
 
@@ -182,7 +182,10 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     ? rows[0].map((h, i) => h.trim() || `Col ${i + 1}`)
     : rows[0].map((_, i) => `Col ${i + 1}`);
   const dataRows = hasHeader ? rows.slice(1) : rows;
-  const numCols = Math.max(...rows.map((r) => r.length));
+  let numCols = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].length > numCols) numCols = rows[i].length;
+  }
 
   // Heuristic: if col 0 header looks like X / Dose / Conc / Time, create XYTable
   const firstHeader = (headers[0] ?? '').toLowerCase();
@@ -671,6 +674,7 @@ function buildSaveFilePickerTypes(
     '.png': 'PNG Image',
     '.tiff': 'TIFF Image',
     '.tif': 'TIFF Image',
+    '.pptx': 'PowerPoint Presentation',
     '.json': 'SigCurve / JSON File',
     '.pzfx': 'GraphPad Prism XML (.pzfx)',
     '.prism': 'GraphPad Prism 10 Archive (.prism)',
@@ -713,19 +717,32 @@ function triggerAnchorDownload(
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-// Open the browser picker during the click, before an expensive render can
-// consume user activation. A browser download only confirms the request.
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+// Generate the file payload BEFORE opening showSaveFilePicker() so a render or
+// validation error can never truncate an existing user file in Chromium. If the
+// picker rejects for a non-abort reason (e.g. SecurityError in an iframe or lost
+// user activation after async generation), fall back to an anchor download.
 export async function saveGeneratedFile(
   filename: string,
   generate: () => Promise<Uint8Array>,
   mimeType: string,
 ): Promise<'saved' | 'cancelled' | 'requested'> {
+  const bytes = await generate();
   if (isDesktopRuntime()) {
-    const path = await saveFileWithDesktopDialog(filename, await generate(), mimeType);
-    return path === null ? 'cancelled' : 'saved';
+    const path = await saveFileWithDesktopDialog(filename, bytes, mimeType);
+    return !path ? 'cancelled' : 'saved';
   }
-  const pickerWin = window as WindowWithSaveFilePicker;
-  if (typeof pickerWin.showSaveFilePicker === 'function' && !navigator.webdriver) {
+  const pickerWin = typeof window !== 'undefined' ? (window as WindowWithSaveFilePicker) : undefined;
+  const isWebdriver = typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
+  if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function' && !isWebdriver) {
     let handle: SaveFilePickerHandle;
     try {
       handle = await pickerWin.showSaveFilePicker({
@@ -733,16 +750,16 @@ export async function saveGeneratedFile(
         types: buildSaveFilePickerTypes(filename, mimeType),
       });
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return 'cancelled';
-      throw err;
+      if (isAbortError(err)) return 'cancelled';
+      triggerAnchorDownload(filename, bytes, mimeType);
+      return 'requested';
     }
-    const bytes = await generate();
     const writable = await handle.createWritable();
     await writable.write(bytes);
     await writable.close();
     return 'saved';
   }
-  triggerAnchorDownload(filename, await generate(), mimeType);
+  triggerAnchorDownload(filename, bytes, mimeType);
   return 'requested';
 }
 
@@ -778,10 +795,20 @@ export function buildFigureProvenanceMetadata(
   });
 }
 
+export type SceneExportFormat =
+  | 'svg'
+  | 'pdf'
+  | 'eps'
+  | 'png300'
+  | 'png600'
+  | 'png1200'
+  | 'tiff600'
+  | 'tiff1200';
+
 export function downloadSceneExport(
   scene: SceneDocument,
   baseName: string,
-  format: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600',
+  format: SceneExportFormat,
   options?: {
     provenanceMetadata?: FigureProvenanceMetadata;
     workspace?: SigCurveWorkspace;
@@ -830,8 +857,18 @@ export function downloadSceneExport(
       triggerFileDownload(slugFilename(baseName, 'png'), png, 'image/png');
       break;
     }
+    case 'png1200': {
+      const png = exportSceneToPng(scene, { dpi: 1200, supersample: 1 });
+      triggerFileDownload(slugFilename(baseName, 'png'), png, 'image/png');
+      break;
+    }
     case 'tiff600': {
       const tiff = exportSceneToTiff(scene, { dpi: 600, supersample: 1, compression: 'deflate' });
+      triggerFileDownload(slugFilename(baseName, 'tiff'), tiff, 'image/tiff');
+      break;
+    }
+    case 'tiff1200': {
+      const tiff = exportSceneToTiff(scene, { dpi: 1200, supersample: 1, compression: 'deflate' });
       triggerFileDownload(slugFilename(baseName, 'tiff'), tiff, 'image/tiff');
       break;
     }

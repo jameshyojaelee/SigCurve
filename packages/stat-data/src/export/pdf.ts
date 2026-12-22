@@ -7,12 +7,17 @@
  * - Native PDF vector paths, cubic/quadratic Bezier curves, dashed lines, square/round caps
  * - PDF `ExtGState` alpha/opacity dictionary (`/ca` fill alpha, `/CA` stroke alpha) so
  *   confidence bands and SuperPlot technical dots stay cleanly translucent in Illustrator/Preview
- * - Standard Type1 Helvetica (`/F1`), Helvetica-Bold (`/F2`), Helvetica-Oblique (`/F3`) live text
- *   with WinAnsiEncoding (`±`, `°`, `µ`, `×`, superscripts) and arbitrary text rotation (Y-axis title)
+ * - Standard Type1 live text with WinAnsiEncoding (`±`, `°`, `µ`, `×`, superscripts) and arbitrary
+ *   rotation (Y-axis title): Helvetica (`/F1`-`/F3`), Times (`/F4`-`/F6`), Courier (`/F7`-`/F9`),
+ *   each regular / bold / italic and chosen from the node's CSS `fontFamily`
+ * - Native subscript / superscript runs (`OD_{600}`, `10^{-6}`) via `Tf` + `Ts` text rise
  */
 
 import {
   MM_TO_PT,
+  hasRichTextMarkup,
+  parseRichTextRuns,
+  stripRichTextMarkup,
   type SceneDocument,
   type SceneNode,
   type SceneStyle,
@@ -231,8 +236,65 @@ function formatPdfDate(iso?: string): string | null {
   return `D:${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
 }
 
-/** Approximate text width in PDF points for Type1 Helvetica (used for middle/end alignment). */
-function approxHelveticaWidthPt(text: string, fontSizePt: number, bold: boolean): number {
+export type StandardFontClass = 'sans' | 'serif' | 'mono';
+
+/**
+ * Map a CSS `font-family` stack to a standard PDF/PostScript font class. The first recognized
+ * family wins, so the generic `sans-serif` fallback is never mistaken for a serif face.
+ */
+export function classifyStandardFont(fontFamily: string | undefined): StandardFontClass {
+  for (const family of (fontFamily ?? '').toLowerCase().split(',')) {
+    if (/courier|mono|consolas|menlo/.test(family)) return 'mono';
+    if (/sans|arial|helvetica/.test(family)) return 'sans';
+    if (/times|georgia|serif/.test(family)) return 'serif';
+  }
+  return 'sans';
+}
+
+/** Standard Type1 fonts in `/F1`..`/F9` order: regular, bold, italic for each font class. */
+const PDF_BASE_FONTS = [
+  'Helvetica',
+  'Helvetica-Bold',
+  'Helvetica-Oblique',
+  'Times-Roman',
+  'Times-Bold',
+  'Times-Italic',
+  'Courier',
+  'Courier-Bold',
+  'Courier-Oblique',
+] as const;
+
+const PDF_FONT_CLASS_OFFSET: Record<StandardFontClass, number> = { sans: 1, serif: 4, mono: 7 };
+
+/** Sub/superscript font scale and baseline shifts, as fractions of the parent font size. */
+export const SCRIPT_FONT_SCALE = 0.72;
+export const SCRIPT_RISE = { plain: 0, sub: -0.22, sup: 0.32 } as const;
+
+/** Approximate rendered width in PDF points (for middle/end alignment), ignoring sub/sup markup. */
+function approxTextWidthPt(
+  text: string,
+  fontSizePt: number,
+  bold: boolean,
+  fontClass: StandardFontClass,
+): number {
+  let w = 0;
+  for (const run of parseRichTextRuns(text)) {
+    const size = run.kind === 'plain' ? fontSizePt : fontSizePt * SCRIPT_FONT_SCALE;
+    w += approxRunWidthPt(run.text, size, bold, fontClass);
+  }
+  return w;
+}
+
+function approxRunWidthPt(
+  text: string,
+  fontSizePt: number,
+  bold: boolean,
+  fontClass: StandardFontClass,
+): number {
+  // Courier is fixed-pitch (600/1000 em) in every weight
+  if (fontClass === 'mono') return text.length * 0.6 * fontSizePt;
+  // Times sets roughly 10% narrower than Helvetica
+  const classScale = fontClass === 'serif' ? 0.9 : 1;
   let w = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -241,7 +303,7 @@ function approxHelveticaWidthPt(text: string, fontSizePt: number, bold: boolean)
     else if (ch >= 'A' && ch <= 'Z') w += 0.67;
     else w += 0.55;
   }
-  return w * fontSizePt * (bold ? 1.05 : 1.0);
+  return w * fontSizePt * (bold ? 1.05 : 1.0) * classScale;
 }
 
 /** Emit a 4-segment cubic Bezier circle path in PDF space (exact kappa = 0.55228475). */
@@ -499,9 +561,10 @@ export function exportSceneToPdf(
           node.fontWeight === 'bold' ||
           (typeof node.fontWeight === 'number' && node.fontWeight >= 600);
         const isItalic = node.fontStyle === 'italic';
-        const fontRef = isBold ? '/F2' : isItalic ? '/F3' : '/F1';
+        const fontClass = classifyStandardFont(node.fontFamily ?? doc.defaultFontFamily);
+        const fontRef = `/F${PDF_FONT_CLASS_OFFSET[fontClass] + (isBold ? 1 : isItalic ? 2 : 0)}`;
         const sizePt = Math.max(2, node.fontSizePt);
-        const approxW = approxHelveticaWidthPt(node.text, sizePt, isBold);
+        const approxW = approxTextWidthPt(node.text, sizePt, isBold, fontClass);
 
         let localDx = 0;
         if (node.textAnchor === 'middle') localDx = -approxW / 2;
@@ -529,8 +592,17 @@ export function exportSceneToPdf(
         cmds.push('q');
         if (gsName) cmds.push(`/${gsName} gs`);
         cmds.push(`${colorToPdfRgb(node.fill ?? '#111114')} rg`);
+        const showOps = hasRichTextMarkup(node.text)
+          ? parseRichTextRuns(node.text)
+              .map((run) => {
+                const runPt = run.kind === 'plain' ? sizePt : sizePt * SCRIPT_FONT_SCALE;
+                const risePt = sizePt * SCRIPT_RISE[run.kind];
+                return `${fontRef} ${fmtPdf(runPt)} Tf ${fmtPdf(risePt)} Ts (${encodePdfWinAnsi(run.text)}) Tj`;
+              })
+              .join(' ')
+          : `(${encodePdfWinAnsi(stripRichTextMarkup(node.text))}) Tj`;
         cmds.push(
-          `BT ${fontRef} ${fmtPdf(sizePt)} Tf ${fmtPdf(cos)} ${fmtPdf(sin)} ${fmtPdf(-sin)} ${fmtPdf(cos)} ${fmtPdf(tx)} ${fmtPdf(ty)} Tm (${encodePdfWinAnsi(node.text)}) Tj ET`,
+          `BT ${fontRef} ${fmtPdf(sizePt)} Tf ${fmtPdf(cos)} ${fmtPdf(sin)} ${fmtPdf(-sin)} ${fmtPdf(cos)} ${fmtPdf(tx)} ${fmtPdf(ty)} Tm ${showOps} ET`,
         );
         cmds.push('Q');
         break;
@@ -567,12 +639,21 @@ export function exportSceneToPdf(
   const enc = new TextEncoder();
   const streamBytes = enc.encode(streamContent);
 
+  // Object layout: 1 catalog, 2 pages, 3 page, 4-6 Helvetica, 7 content stream,
+  // 8-13 Times + Courier, 14+ ExtGState, then optional /Info
+  const fontObjIds = [4, 5, 6, 8, 9, 10, 11, 12, 13];
+  const fontObjects = PDF_BASE_FONTS.map(
+    (name, i) =>
+      `${fontObjIds[i]} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /${name} /Encoding /WinAnsiEncoding >>\nendobj\n`,
+  );
+  const fontResource = fontObjIds.map((id, i) => `/F${i + 1} ${id} 0 R`).join(' ');
+
   // Build ExtGState entries if any alpha states were used
   let extGsResource = '';
   const extraObjects: string[] = [];
   if (gsMap.size > 0) {
     const entries: string[] = [];
-    let objId = 8;
+    let objId = 14;
     for (const gs of gsMap.values()) {
       entries.push(`/${gs.name} ${objId} 0 R`);
       extraObjects.push(
@@ -586,11 +667,10 @@ export function exportSceneToPdf(
   const objects: string[] = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
     '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmtPdf(widthPt)} ${fmtPdf(heightPt)}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>${extGsResource} >> /Contents 7 0 R >>\nendobj\n`,
-    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n',
-    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n',
-    '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>\nendobj\n',
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmtPdf(widthPt)} ${fmtPdf(heightPt)}] /Resources << /Font << ${fontResource} >>${extGsResource} >> /Contents 7 0 R >>\nendobj\n`,
+    ...fontObjects.slice(0, 3),
     `7 0 obj\n<< /Length ${streamBytes.length} >>\nstream\n${streamContent}endstream\nendobj\n`,
+    ...fontObjects.slice(3),
     ...extraObjects,
   ];
 
@@ -642,7 +722,7 @@ export function exportSceneToPdf(
       `  /Creator ${encodePdfInfoString(`SigCurve v${meta.engineVersion}`, 256)}`,
       `  /Producer ${encodePdfInfoString('SigCurve Pure-TS Vector PDF 1.4', 256)}`,
     ];
-    const cleanTitle = (meta.figureTitle ?? meta.workspaceName ?? '')
+    const cleanTitle = stripRichTextMarkup(meta.figureTitle ?? meta.workspaceName ?? '')
       .replace(/[\x00-\x1f\x7f]/g, ' ')
       .trim();
     if (cleanTitle.length > 0) {

@@ -29,6 +29,7 @@ import {
   getOrCreateLayer,
   sha256Hex,
   SIGCURVE_ENGINE_VERSION,
+  stripRichTextMarkup,
   summarizeWorkspaceReproducibility,
   type AnalysisNode,
   type AnalysisResult,
@@ -37,7 +38,6 @@ import {
 } from '@sigcurve/stat-core';
 import {
   countActiveExclusions,
-  type ColumnTable,
   type DataTable,
   type PlotSpec,
   type SigCurveWorkspace,
@@ -49,6 +49,7 @@ import { ejectToRScript } from './eject-r.js';
 import {
   ejectToPythonScript,
   getPythonParitySupport,
+  multipleVariablesFrameLabels,
   type PythonParitySupport,
 } from './eject-python.js';
 import {
@@ -133,7 +134,7 @@ function slugifyBundleName(raw: string, fallback = 'sigcurve-study'): string {
 }
 
 function sanitizeMarkdownInline(raw: string): string {
-  return raw
+  return stripRichTextMarkup(raw)
     .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
     .replace(/[`<>|]/g, (ch) => (ch === '`' ? "'" : ch === '|' ? '/' : ''))
     .trim();
@@ -259,6 +260,16 @@ function computeOneWayAnovaOnBioMeans(groups: number[][]): { f: number; dfDen: n
   const pValue = fSf(f, df1, df2);
   if (!Number.isFinite(f) || !Number.isFinite(pValue)) return null;
   return { f, dfDen: df2, pValue };
+}
+
+/** Column ID -> data-frame label emitted by the ejected scripts (repeated names are disambiguated). */
+function frameLabelById(table: DataTable, analysis: AnalysisNode): Map<string, string> {
+  if (table.kind !== 'column' && table.kind !== 'multiple_variables') return new Map();
+  const labels =
+    table.kind === 'column'
+      ? scriptColumnLabels(table, analysis)
+      : multipleVariablesFrameLabels(table);
+  return new Map(table.columns.map((c, idx) => [c.id, labels[idx]!]));
 }
 
 function buildExpectedParityTarget(
@@ -443,13 +454,14 @@ function buildExpectedParityTarget(
     }
 
     case 'correlation': {
+      const labelById = frameLabelById(table, analysis);
       return {
         analysisKind: 'correlation',
         method: result.method,
         relTol: 1e-4,
         pairs: result.pairs.map((p) => ({
-          varA: p.varAName,
-          varB: p.varBName,
+          varA: labelById.get(p.varAId) ?? p.varAName,
+          varB: labelById.get(p.varBId) ?? p.varBName,
           r: finiteOrNull(p.r),
           pValue: finiteOrNull(p.pValue),
         })),
@@ -466,11 +478,7 @@ function buildExpectedParityTarget(
     }
 
     case 'one_sample_test': {
-      const colTable = table as ColumnTable;
-      const colLabels = scriptColumnLabels(colTable, analysis);
-      const labelById = new Map<string, string>(
-        colTable.columns.map((c, idx) => [c.id, colLabels[idx] ?? c.name]),
-      );
+      const labelById = frameLabelById(table, analysis);
       return {
         analysisKind: 'one_sample_test',
         method: result.method,
@@ -485,21 +493,13 @@ function buildExpectedParityTarget(
     }
 
     case 'outliers': {
-      const colLabelById =
-        table.kind === 'column'
-          ? new Map<string, string>(
-              table.columns.map((c, idx) => [
-                c.id,
-                scriptColumnLabels(table, analysis)[idx] ?? c.name,
-              ]),
-            )
-          : null;
+      const labelById = frameLabelById(table, analysis);
       return {
         analysisKind: 'outliers',
         method: result.method,
         relTol: 1e-4,
         perGroup: result.perGroup.map((g) => ({
-          groupName: colLabelById?.get(g.groupId) ?? g.groupName,
+          groupName: labelById.get(g.groupId) ?? g.groupName,
           outlierCount: g.detected.filter((d) => d.flagged).length,
         })),
       };

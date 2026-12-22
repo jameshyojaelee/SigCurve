@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
+  canonicalBracketPairKey,
   compileCustomEquation,
   getEquation,
   linkTwoSampleBrackets,
   listEquations,
   type AnalysisNode,
   type AxisSpec,
+  type BarFillPattern,
   type ColumnRepresentation,
   type CvdSimulationMode,
   type DataTable,
@@ -18,6 +20,7 @@ import {
   type PlotMarkerShape,
   type PlotSpec,
   type SeriesStyleOverride,
+  type SignificanceBracketOverride,
 } from '@sigcurve/stat-core';
 import {
   auditPublicationSvg,
@@ -32,6 +35,7 @@ import {
   downloadWorkspaceExport,
   slugFilename,
   triggerFileDownload,
+  type SceneExportFormat,
 } from '../store/importers';
 import {
   buildResolvedLayoutScene,
@@ -45,6 +49,12 @@ import {
 } from '../store/workspaceStore';
 import { CollapsibleSection, Icon } from './UI';
 import { formatPanelTag } from './FigureComposer';
+import { listSelectableColumns } from './modals/AnalyzeAndTableModals';
+import {
+  chooseTwoSampleGroup,
+  listTwoSampleGroups,
+  shownTwoSampleGroupIds,
+} from './TwoSampleGroupPicker';
 
 type PlotInspectorTab = 'style' | 'axes_fit' | 'export';
 
@@ -131,6 +141,37 @@ const MARKER_SHAPE_OPTIONS: Array<{ id: PlotMarkerShape; label: string }> = [
   { id: 'plus', label: 'Plus +' },
 ];
 
+const FONT_FAMILY_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'Arial, Helvetica, sans-serif', label: 'Arial / Helvetica (Sans)' },
+  { value: 'Times New Roman, Times, Georgia, serif', label: 'Times New Roman (Serif)' },
+  { value: 'Calibri, Segoe UI, Helvetica Neue, sans-serif', label: 'Calibri / Clean Sans' },
+  { value: 'IBM Plex Sans, Arial, sans-serif', label: 'IBM Plex Sans' },
+  { value: 'Courier New, Courier, monospace', label: 'Courier New (Monospace)' },
+];
+
+const BAR_FILL_PATTERN_OPTIONS: ReadonlyArray<{ id: BarFillPattern; label: string }> = [
+  { id: 'solid', label: 'Solid' },
+  { id: 'open', label: 'Open (White)' },
+  { id: 'diagonal_right', label: 'Diagonal ///' },
+  { id: 'diagonal_left', label: 'Diagonal \\\\\\' },
+  { id: 'crosshatch', label: 'Crosshatch' },
+  { id: 'horizontal', label: 'Horizontal' },
+  { id: 'vertical', label: 'Vertical' },
+  { id: 'dots', label: 'Dots' },
+];
+
+const QUICK_LAB_SYMBOLS = ['µ', '±', '°', 'α', 'β'] as const;
+
+const COLUMN_PICKER_ANALYSIS_KINDS = new Set<AnalysisNode['spec']['kind']>([
+  'one_way_anova',
+  'one_sample_test',
+  'descriptive',
+  'assumptions',
+  'outliers',
+  'correlation',
+  'pca',
+]);
+
 function extractSeriesEntries(table: DataTable | undefined): Array<{ id: string; name: string }> {
   if (!table) return [];
   switch (table.kind) {
@@ -142,6 +183,8 @@ function extractSeriesEntries(table: DataTable | undefined): Array<{ id: string;
       return table.groups.map((grp) => ({ id: grp.id, name: grp.name }));
     case 'nested':
       return table.groups.map((grp) => ({ id: grp.id, name: grp.name }));
+    case 'contingency':
+      return table.columns.map((col) => ({ id: col.id, name: col.name }));
     case 'survival':
       return table.arms.map((arm) => ({ id: arm.id, name: arm.name }));
     case 'parts_of_whole':
@@ -149,6 +192,13 @@ function extractSeriesEntries(table: DataTable | undefined): Array<{ id: string;
     default:
       return [];
   }
+}
+
+function parsePositivePt(raw: string, min: number, max: number): number | undefined | null {
+  if (raw.trim() === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.max(min, Math.min(max, n));
 }
 
 function sectionToPlotTab(sec: InspectorSectionId): PlotInspectorTab {
@@ -523,6 +573,177 @@ function HelpTip({
   );
 }
 
+/** Compact scientific text input with inline subscript/superscript wrap & quick lab symbol helpers. */
+function RichTextInput({
+  value,
+  onChange,
+  testPrefix,
+  ariaLabel,
+  placeholder,
+  title,
+  inputTestId,
+  inputStyle,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  testPrefix: string;
+  ariaLabel?: string;
+  placeholder?: string;
+  title?: string;
+  inputTestId?: string;
+  inputStyle?: CSSProperties;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (pendingCaretRef.current === null) return;
+    const caret = pendingCaretRef.current;
+    pendingCaretRef.current = null;
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    try {
+      el.setSelectionRange(caret, caret);
+    } catch {
+      // ignore unsupported selection APIs
+    }
+  }, [value]);
+
+  const wrapOrInsertScript = (marker: '_' | '^') => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? value.length;
+    const end = el?.selectionEnd ?? value.length;
+    if (end > start) {
+      const selected = value.slice(start, end);
+      // Avoid nested markup like `^{OD_{600}}`: unwrap if the exact selection is already wrapped
+      // with the same marker, or strip inner script markers before wrapping cleanly.
+      const exactSame = selected.startsWith(`${marker}{`) && selected.endsWith('}') && !selected.slice(2, -1).includes('}');
+      if (exactSame) {
+        const unwrapped = selected.slice(2, -1);
+        const next = value.slice(0, start) + unwrapped + value.slice(end);
+        pendingCaretRef.current = start + unwrapped.length;
+        onChange(next);
+        return;
+      }
+      const cleaned = selected.replace(/[_^]\{([^{}]*)\}/g, '$1').replace(/<\/?(?:sub|sup)>/gi, '');
+      const wrapped = `${marker}{${cleaned}}`;
+      const next = value.slice(0, start) + wrapped + value.slice(end);
+      pendingCaretRef.current = start + wrapped.length;
+      onChange(next);
+    } else {
+      const snippet = `${marker}{}`;
+      const next = value.slice(0, start) + snippet + value.slice(end);
+      pendingCaretRef.current = start + 2;
+      onChange(next);
+    }
+  };
+
+  const insertSymbol = (sym: string) => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? value.length;
+    const end = el?.selectionEnd ?? value.length;
+    const next = value.slice(0, start) + sym + value.slice(end);
+    pendingCaretRef.current = start + sym.length;
+    onChange(next);
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3, width: '100%', minWidth: 0 }}>
+      <input
+        ref={inputRef}
+        className="sc-input"
+        aria-label={ariaLabel}
+        data-testid={inputTestId}
+        placeholder={placeholder}
+        title={title}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ width: '100%', minWidth: 0, ...inputStyle }}
+      />
+      <div
+        role="toolbar"
+        aria-label={`${ariaLabel ?? 'Text'} formatting helpers`}
+        data-testid={`${testPrefix}-toolbar`}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 3,
+          flexWrap: 'wrap',
+        }}
+      >
+        <button
+          type="button"
+          className="sc-btn sc-btn-ghost sc-btn-sm"
+          title="Subscript selection or insert _{…} (e.g. OD_{600})"
+          aria-label="Subscript selection or insert subscript"
+          data-testid={`${testPrefix}-sub-btn`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => wrapOrInsertScript('_')}
+          style={{
+            height: 19,
+            minHeight: 19,
+            padding: '0 5px',
+            fontSize: 10.5,
+            fontWeight: 600,
+            border: '1px solid var(--line)',
+            background: 'var(--elev)',
+          }}
+        >
+          x₂
+        </button>
+        <button
+          type="button"
+          className="sc-btn sc-btn-ghost sc-btn-sm"
+          title="Superscript selection or insert ^{…} (e.g. 10^{-6})"
+          aria-label="Superscript selection or insert superscript"
+          data-testid={`${testPrefix}-sup-btn`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => wrapOrInsertScript('^')}
+          style={{
+            height: 19,
+            minHeight: 19,
+            padding: '0 5px',
+            fontSize: 10.5,
+            fontWeight: 600,
+            border: '1px solid var(--line)',
+            background: 'var(--elev)',
+          }}
+        >
+          x²
+        </button>
+        <span
+          aria-hidden="true"
+          style={{ width: 1, height: 12, background: 'var(--line)', marginInline: 1 }}
+        />
+        {QUICK_LAB_SYMBOLS.map((sym) => (
+          <button
+            key={sym}
+            type="button"
+            className="sc-btn sc-btn-ghost sc-btn-sm"
+            title={`Insert ${sym}`}
+            aria-label={`Insert ${sym}`}
+            data-testid={`${testPrefix}-sym-${sym}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => insertSymbol(sym)}
+            style={{
+              height: 19,
+              minHeight: 19,
+              minWidth: 19,
+              padding: '0 4px',
+              fontSize: 11,
+              border: '1px solid var(--line)',
+              background: 'var(--elev)',
+            }}
+          >
+            {sym}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function AxisEditor({
   axis,
   axisKey,
@@ -540,13 +761,15 @@ function AxisEditor({
 
   return (
     <>
-      <div className="sc-field-row-2">
-        <span className="sc-field-label">Title</span>
-        <input
-          className="sc-input"
-          aria-label={`${axisKey.toUpperCase()} axis title`}
+      <div className="sc-field-row-2" style={{ alignItems: 'start' }}>
+        <span className="sc-field-label" style={{ paddingTop: 5 }}>
+          Title
+        </span>
+        <RichTextInput
           value={axis.title}
-          onChange={(e) => onChange({ ...axis, title: e.target.value })}
+          onChange={(title) => onChange({ ...axis, title })}
+          testPrefix={`${axisKey}-axis-title`}
+          ariaLabel={`${axisKey.toUpperCase()} axis title`}
         />
       </div>
 
@@ -846,6 +1069,8 @@ function PlotInspector({
     }
   }, [plot.id, s.selectedElement]);
 
+  const [fontSectionOpen, setFontSectionOpen] = useState(true);
+
   const isOpen = (sec: string) => Boolean(s.inspectorOpenMap[`plot:${sec}`]);
   const toggle = (sec: string) => s.toggleInspectorSection(`plot:${sec}`);
 
@@ -859,17 +1084,113 @@ function PlotInspector({
   const sourceTable =
     s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
   const seriesEntries = extractSeriesEntries(sourceTable);
-  const bracketLinks = linkTwoSampleBrackets(
-    resolvePlotLinkedResults(plot, s.workspace, s.snapshot),
-    plot.brackets,
+  const hasBarsShown =
+    plot.representation === 'bar_points_sd' ||
+    plot.representation === 'bar_points_sem' ||
+    plot.representation === 'bar_only' ||
+    plot.kind === 'contingency';
+  const isViolinOrRaincloud =
+    plot.representation === 'violin_points' || plot.representation === 'raincloud';
+  const showFillPattern =
+    plot.kind === 'contingency' ||
+    ((plot.kind === 'column' || plot.kind === 'grouped') &&
+      (hasBarsShown || plot.representation === 'box_points' || isViolinOrRaincloud));
+  const patternOptionsForPlot = isViolinOrRaincloud
+    ? BAR_FILL_PATTERN_OPTIONS.filter((opt) => opt.id === 'solid' || opt.id === 'open')
+    : BAR_FILL_PATTERN_OPTIONS;
+  const supportsManualBrackets =
+    (plot.kind === 'column' || plot.kind === 'grouped' || plot.kind === 'superplot') &&
+    seriesEntries.length >= 2;
+  const defaultOpenSeriesStyles = seriesEntries.length <= 6 || hasBarsShown;
+
+  const linkedResults = resolvePlotLinkedResults(plot, s.workspace, s.snapshot);
+  const bracketLinks = linkTwoSampleBrackets(linkedResults, plot.brackets);
+
+  const livePostHoc = linkedResults.flatMap((res) =>
+    res.kind === 'one_way_anova' ||
+    res.kind === 'two_way_anova' ||
+    res.kind === 'reml_mixed' ||
+    res.kind === 'nested_model'
+      ? (res.postHoc?.comparisons ?? [])
+      : [],
   );
+  // Current post-hoc p-values by comparison ID and by pair. The pair key includes the slice, because a
+  // two-way post-hoc test compares the same two groups once per row or column. Two-sample tests are left
+  // out: like the figure, the editor links those by ID only (bracketLinks).
+  const liveComparisonPValues = (() => {
+    const map = new Map<string, number>();
+    const add = (key: string, p: number) => {
+      if (Number.isFinite(p) && !map.has(key)) map.set(key, p);
+    };
+    for (const cmp of livePostHoc) {
+      add(cmp.id, cmp.adjustedPValue);
+      // Reordering columns flips the ID of the same comparison.
+      add(
+        cmp.id.replace(`${cmp.groupAId}__vs__${cmp.groupBId}`, () => `${cmp.groupBId}__vs__${cmp.groupAId}`),
+        cmp.adjustedPValue,
+      );
+      add(canonicalBracketPairKey(cmp.groupAId, cmp.groupBId, cmp.sliceLabel), cmp.adjustedPValue);
+    }
+    return map;
+  })();
+
+  /** The p-value the figure draws for a linked bracket. A dragged bracket has blank groups, so try its ID first. */
+  const livePValueFor = (br: SignificanceBracketOverride): number | undefined => {
+    const test = bracketLinks.resultFor(br);
+    if (test) return test.pValue;
+    const byId = liveComparisonPValues.get(br.comparisonId ?? br.id);
+    if (byId !== undefined || (!br.sourceAnalysisId && !br.comparisonId)) return byId;
+    return liveComparisonPValues.get(canonicalBracketPairKey(br.groupAId, br.groupBId, br.sliceLabel));
+  };
+
+  const addManualSignificanceBar = () => {
+    if (!supportsManualBrackets) return;
+    // Ignore slices here: prefer a pair that has no bracket or live comparison in any slice.
+    const livePairs =
+      plot.autoBrackets !== false
+        ? [...linkedResults.filter((res) => res.kind === 'two_sample_test'), ...livePostHoc]
+        : [];
+    const existingPairs = new Set(
+      [...plot.brackets, ...livePairs].map((b) => canonicalBracketPairKey(b.groupAId, b.groupBId)),
+    );
+    let groupAId = seriesEntries[0]!.id;
+    let groupBId = seriesEntries[1]!.id;
+    outer: for (let i = 0; i < seriesEntries.length; i++) {
+      for (let j = i + 1; j < seriesEntries.length; j++) {
+        const a = seriesEntries[i]!.id;
+        const b = seriesEntries[j]!.id;
+        if (!existingPairs.has(canonicalBracketPairKey(a, b))) {
+          groupAId = a;
+          groupBId = b;
+          break outer;
+        }
+      }
+    }
+    const newBracket: SignificanceBracketOverride = {
+      id: `br-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      groupAId,
+      groupBId,
+      labelMode: 'custom',
+      customLabel: '*',
+      visible: true,
+    };
+    s.updatePlot(
+      plot.id,
+      (p) => ({
+        ...p,
+        brackets: [...p.brackets, newBracket],
+      }),
+      'Added manual significance bar',
+    );
+    s.setSelectedElement({ kind: 'bracket', id: newBracket.id });
+  };
 
   const buildCurrentScene = () =>
     buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
       mode: 'export',
     });
 
-  const handleExport = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
+  const handleExport = (fmt: SceneExportFormat) => {
     const doc = buildCurrentScene();
     if (!doc) return;
     const exportMeta = {
@@ -1105,23 +1426,25 @@ function PlotInspector({
                 padding: '10px 12px 8px',
                 borderBottom: '1px solid var(--line)',
                 display: 'flex',
-                alignItems: 'center',
+                alignItems: 'flex-start',
                 gap: 8,
               }}
             >
-              <span className="sc-field-label" style={{ flexShrink: 0 }}>
+              <span className="sc-field-label" style={{ flexShrink: 0, paddingTop: 5 }}>
                 Title
               </span>
-              <input
-                className="sc-input"
-                aria-label="Figure title"
-                data-testid="inspector-quick-title"
-                title={plot.title}
-                value={plot.title ?? ''}
-                placeholder="Add figure title…"
-                onChange={(e) => s.updatePlot(plot.id, (p) => ({ ...p, title: e.target.value }))}
-                style={{ flex: 1, minWidth: 0, textOverflow: 'ellipsis' }}
-              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <RichTextInput
+                  value={plot.title ?? ''}
+                  onChange={(title) => s.updatePlot(plot.id, (p) => ({ ...p, title }))}
+                  testPrefix="plot-title"
+                  ariaLabel="Figure title"
+                  inputTestId="inspector-quick-title"
+                  title={plot.title}
+                  placeholder="Add figure title…"
+                  inputStyle={{ textOverflow: 'ellipsis' }}
+                />
+              </div>
             </div>
 
             {/* 1. Plot Style Visual Thumbnail Grid */}
@@ -1454,10 +1777,18 @@ function PlotInspector({
 
               {seriesEntries.length > 0 && (
                 <SubAccordion
-                  title="Per-Series Color & Symbol"
+                  key={`per-series-${plot.id}`}
+                  title="Series Colors, Fill & Symbols"
+                  defaultOpen={defaultOpenSeriesStyles}
                   badge={
-                    plot.seriesStyles.filter((st) => st.color || st.symbol || st.lineStyle).length > 0
-                      ? `${plot.seriesStyles.filter((st) => st.color || st.symbol || st.lineStyle).length} custom`
+                    plot.seriesStyles.filter(
+                      (st) => st.color || st.symbol || st.lineStyle || st.fillPattern,
+                    ).length > 0
+                      ? `${
+                          plot.seriesStyles.filter(
+                            (st) => st.color || st.symbol || st.lineStyle || st.fillPattern,
+                          ).length
+                        } custom`
                       : `${seriesEntries.length}`
                   }
                   testId="per-series-style-accordion"
@@ -1467,6 +1798,7 @@ function PlotInspector({
                       const ov = plot.seriesStyles.find((st) => st.seriesId === ser.id);
                       const fallbackColor = activePaletteColors[idx % activePaletteColors.length] ?? '#0072B2';
                       const curColor = ov?.color ?? fallbackColor;
+                      const showLineStyle = plot.kind === 'xy' || plot.kind === 'survival';
                       return (
                         <div
                           key={ser.id}
@@ -1519,7 +1851,7 @@ function PlotInspector({
                                   cursor: 'pointer',
                                 }}
                               />
-                              {(ov?.color || ov?.symbol || ov?.lineStyle) && (
+                              {(ov?.color || ov?.symbol || ov?.lineStyle || ov?.fillPattern) && (
                                 <button
                                   type="button"
                                   className="sc-btn sc-btn-ghost sc-btn-sm"
@@ -1528,7 +1860,12 @@ function PlotInspector({
                                   onClick={() =>
                                     updateSeriesStyleById(
                                       ser.id,
-                                      { color: undefined, symbol: undefined, lineStyle: undefined },
+                                      {
+                                        color: undefined,
+                                        symbol: undefined,
+                                        lineStyle: undefined,
+                                        fillPattern: undefined,
+                                      },
                                       `Reset ${ser.name} style`,
                                     )
                                   }
@@ -1542,7 +1879,7 @@ function PlotInspector({
                             style={{
                               display: 'grid',
                               gridTemplateColumns:
-                                plot.kind === 'xy' || plot.kind === 'survival'
+                                showLineStyle || showFillPattern
                                   ? 'minmax(0, 1fr) minmax(0, 1fr)'
                                   : 'minmax(0, 1fr)',
                               gap: 5,
@@ -1574,7 +1911,35 @@ function PlotInspector({
                                 </option>
                               ))}
                             </select>
-                            {(plot.kind === 'xy' || plot.kind === 'survival') && (
+                            {showFillPattern && (
+                              <select
+                                className="sc-select"
+                                aria-label={`${ser.name} fill pattern`}
+                                data-testid={`series-pattern-${idx}`}
+                                value={ov?.fillPattern ?? ''}
+                                onChange={(e) =>
+                                  updateSeriesStyleById(
+                                    ser.id,
+                                    {
+                                      fillPattern:
+                                        e.target.value === ''
+                                          ? undefined
+                                          : (e.target.value as BarFillPattern),
+                                    },
+                                    `Set ${ser.name} fill pattern to ${e.target.value || 'solid'}`,
+                                  )
+                                }
+                                style={{ height: 22, fontSize: 11 }}
+                              >
+                                <option value="">Fill: Solid</option>
+                                {patternOptionsForPlot.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {showLineStyle && (
                               <select
                                 className="sc-select"
                                 aria-label={`${ser.name} line style`}
@@ -1607,6 +1972,71 @@ function PlotInspector({
                   </div>
                 </SubAccordion>
               )}
+            </CollapsibleSection>
+
+            {/* Font & Text */}
+            <CollapsibleSection
+              id="typography"
+              title="Font & Text"
+              badge={`${plot.fontSizePt ?? 7}pt`}
+              open={fontSectionOpen}
+              onToggle={() => setFontSectionOpen((v) => !v)}
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(0, 1fr) 70px',
+                  gap: 6,
+                  alignItems: 'end',
+                }}
+              >
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, color: 'var(--mute)' }}>Font Family</span>
+                  <select
+                    className="sc-select"
+                    aria-label="Plot font family"
+                    data-testid="inspector-font-family"
+                    value={plot.fontFamily ?? 'Arial, Helvetica, sans-serif'}
+                    onChange={(e) =>
+                      s.updatePlot(
+                        plot.id,
+                        (p) => ({ ...p, fontFamily: e.target.value }),
+                        'Updated plot font family',
+                      )
+                    }
+                  >
+                    {FONT_FAMILY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {plot.fontFamily &&
+                      !FONT_FAMILY_OPTIONS.some((opt) => opt.value === plot.fontFamily) && (
+                        <option value={plot.fontFamily}>{plot.fontFamily}</option>
+                      )}
+                  </select>
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, color: 'var(--mute)' }}>Size (pt)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="5"
+                    max="14"
+                    className="sc-input"
+                    aria-label="Base font size (pt)"
+                    data-testid="inspector-font-size"
+                    placeholder="7"
+                    value={plot.fontSizePt ?? ''}
+                    onChange={(e) => {
+                      const parsed = parsePositivePt(e.target.value, 5, 14);
+                      if (parsed === null) return;
+                      s.updatePlot(plot.id, (p) => ({ ...p, fontSizePt: parsed }));
+                    }}
+                    style={{ width: '100%', textAlign: 'right' }}
+                  />
+                </label>
+              </div>
             </CollapsibleSection>
 
             {/* 4. Significance Brackets */}
@@ -1680,11 +2110,25 @@ function PlotInspector({
                 <span>Auto-bind from analysis</span>
               </label>
 
+              {supportsManualBrackets && (
+                <button
+                  type="button"
+                  className="sc-btn sc-btn-sm sc-btn-primary"
+                  data-testid="inspector-add-bracket-btn"
+                  style={{ width: '100%' }}
+                  onClick={addManualSignificanceBar}
+                >
+                  + Add Significance Bar
+                </button>
+              )}
+
               {plot.brackets.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
                   {plot.brackets.map((br, idx) => {
                     const linkedTest = bracketLinks.resultFor(br);
-                    const isUnlinked = !linkedTest && Boolean(br.comparisonId?.startsWith('two-'));
+                    const liveP = livePValueFor(br);
+                    const isLive = liveP !== undefined;
+                    const isUnlinked = !isLive && Boolean(br.comparisonId?.startsWith('two-'));
                     const { groupAId, groupBId } = linkedTest ?? br;
                     const nameA =
                       seriesEntries.find((se) => se.id === groupAId)?.name ?? (groupAId || 'Group A');
@@ -1763,14 +2207,21 @@ function PlotInspector({
                               className="sc-select"
                               aria-label={`Bracket ${idx + 1} group A`}
                               value={br.groupAId}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextA = e.target.value;
                                 s.updatePlot(plot.id, (p) => ({
                                   ...p,
                                   brackets: p.brackets.map((b) =>
-                                    b.id === br.id ? { ...b, groupAId: e.target.value } : b,
+                                    b.id === br.id
+                                      ? {
+                                          ...b,
+                                          groupAId: nextA,
+                                          groupBId: nextA === b.groupBId ? b.groupAId : b.groupBId,
+                                        }
+                                      : b,
                                   ),
-                                }))
-                              }
+                                }));
+                              }}
                               style={{ height: 22, fontSize: 10.5 }}
                             >
                               {seriesEntries.map((se) => (
@@ -1783,14 +2234,21 @@ function PlotInspector({
                               className="sc-select"
                               aria-label={`Bracket ${idx + 1} group B`}
                               value={br.groupBId}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextB = e.target.value;
                                 s.updatePlot(plot.id, (p) => ({
                                   ...p,
                                   brackets: p.brackets.map((b) =>
-                                    b.id === br.id ? { ...b, groupBId: e.target.value } : b,
+                                    b.id === br.id
+                                      ? {
+                                          ...b,
+                                          groupAId: nextB === b.groupAId ? b.groupBId : b.groupAId,
+                                          groupBId: nextB,
+                                        }
+                                      : b,
                                   ),
-                                }))
-                              }
+                                }));
+                              }}
                               style={{ height: 22, fontSize: 10.5 }}
                             >
                               {seriesEntries.map((se) => (
@@ -1857,18 +2315,18 @@ function PlotInspector({
                               className="sc-input sc-mono"
                               aria-label={`Bracket ${idx + 1} p-value`}
                               placeholder="p-value"
-                              readOnly={Boolean(linkedTest)}
+                              readOnly={isLive}
                               title={
-                                linkedTest
+                                isLive
                                   ? 'From the current test. Choose Custom to write your own label.'
                                   : undefined
                               }
                               value={
-                                linkedTest
-                                  ? Number.isFinite(linkedTest.pValue)
-                                    ? Number(linkedTest.pValue.toPrecision(3))
+                                liveP === undefined
+                                  ? (br.pValue ?? '')
+                                  : Number.isFinite(liveP)
+                                    ? Number(liveP.toPrecision(3))
                                     : ''
-                                  : (br.pValue ?? '')
                               }
                               onChange={(e) => {
                                 const val = e.target.value === '' ? undefined : Number(e.target.value);
@@ -1897,6 +2355,36 @@ function PlotInspector({
                             style={{ fontSize: 10.5, color: 'var(--amber)' }}
                           >
                             Not linked to a current test. Any p-value here is fixed.
+                          </div>
+                        )}
+                        {br.labelMode === 'custom' && (
+                          <div className="sc-row" style={{ gap: 3, flexWrap: 'wrap' }}>
+                            {(['*', '**', '***', '****', 'ns'] as const).map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                className={`sc-btn sc-btn-sm ${
+                                  br.customLabel === preset ? 'sc-btn-active' : 'sc-btn-ghost'
+                                }`}
+                                style={{
+                                  height: 18,
+                                  minHeight: 18,
+                                  padding: '0 5px',
+                                  fontSize: 10,
+                                  border: '1px solid var(--line)',
+                                }}
+                                onClick={() =>
+                                  s.updatePlot(plot.id, (p) => ({
+                                    ...p,
+                                    brackets: p.brackets.map((b) =>
+                                      b.id === br.id ? { ...b, customLabel: preset } : b,
+                                    ),
+                                  }))
+                                }
+                              >
+                                {preset}
+                              </button>
+                            ))}
                           </div>
                         )}
                       </div>
@@ -2063,15 +2551,17 @@ function PlotInspector({
                     aria-label="Legend font size"
                     placeholder="Auto"
                     value={plot.legend.fontSizePt ?? ''}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const parsed = parsePositivePt(e.target.value, 4.5, 14);
+                      if (parsed === null) return;
                       s.updatePlot(plot.id, (p) => ({
                         ...p,
                         legend: {
                           ...p.legend,
-                          fontSizePt: e.target.value === '' ? undefined : Number(e.target.value),
+                          fontSizePt: parsed,
                         },
-                      }))
-                    }
+                      }));
+                    }}
                   />
                   <span className="sc-field-unit">pt</span>
                 </div>
@@ -2089,13 +2579,16 @@ function PlotInspector({
               }
               onToggle={() => toggle('title')}
             >
-              <div className="sc-field-row-2">
-                <span className="sc-field-label">Title</span>
-                <input
-                  className="sc-input"
+              <div className="sc-field-row-2" style={{ alignItems: 'start' }}>
+                <span className="sc-field-label" style={{ paddingTop: 5 }}>
+                  Title
+                </span>
+                <RichTextInput
                   value={plot.title ?? ''}
+                  onChange={(title) => s.updatePlot(plot.id, (p) => ({ ...p, title }))}
+                  testPrefix="ann-plot-title"
+                  ariaLabel="Plot title"
                   placeholder="Optional title"
-                  onChange={(e) => s.updatePlot(plot.id, (p) => ({ ...p, title: e.target.value }))}
                 />
               </div>
 
@@ -2107,26 +2600,28 @@ function PlotInspector({
                   </div>
                 )}
 
-              {plot.annotations.map((ann) => (
-                <div key={ann.id} className="sc-row" style={{ gap: 4 }}>
-                  <input
-                    className="sc-input"
-                    style={{ flex: 1, minWidth: 0 }}
-                    aria-label="Annotation text"
-                    value={ann.text}
-                    onChange={(e) =>
-                      s.updatePlot(plot.id, (p) => ({
-                        ...p,
-                        annotations: p.annotations.map((a) =>
-                          a.id === ann.id ? { ...a, text: e.target.value } : a,
-                        ),
-                      }))
-                    }
-                  />
+              {plot.annotations.map((ann, annIdx) => (
+                <div key={ann.id} className="sc-row" style={{ gap: 4, alignItems: 'flex-start' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <RichTextInput
+                      value={ann.text}
+                      onChange={(text) =>
+                        s.updatePlot(plot.id, (p) => ({
+                          ...p,
+                          annotations: p.annotations.map((a) =>
+                            a.id === ann.id ? { ...a, text } : a,
+                          ),
+                        }))
+                      }
+                      testPrefix={`annotation-${annIdx}`}
+                      ariaLabel="Annotation text"
+                    />
+                  </div>
                   <button
                     type="button"
                     className="sc-btn sc-btn-ghost sc-btn-icon"
                     aria-label="Delete annotation"
+                    style={{ marginTop: 2 }}
                     onClick={() =>
                       s.updatePlot(plot.id, (p) => ({
                         ...p,
@@ -2637,12 +3132,11 @@ function PlotInspector({
                   aria-label="Plot base font size pt"
                   placeholder="7"
                   value={plot.fontSizePt ?? ''}
-                  onChange={(e) =>
-                    s.updatePlot(plot.id, (p) => ({
-                      ...p,
-                      fontSizePt: e.target.value === '' ? undefined : Number(e.target.value),
-                    }))
-                  }
+                  onChange={(e) => {
+                    const parsed = parsePositivePt(e.target.value, 5, 14);
+                    if (parsed === null) return;
+                    s.updatePlot(plot.id, (p) => ({ ...p, fontSizePt: parsed }));
+                  }}
                 />
                 <span className="sc-field-unit">pt</span>
               </div>
@@ -2693,6 +3187,7 @@ function PlotInspector({
               <button
                 type="button"
                 className="sc-btn sc-btn-primary"
+                data-testid="export-svg"
                 style={{ width: '100%', height: 30 }}
                 title="Download layered publication-ready vector SVG for Illustrator or Inkscape"
                 onClick={() => handleExport('svg')}
@@ -2705,6 +3200,7 @@ function PlotInspector({
                 <button
                   type="button"
                   className="sc-btn sc-btn-sm"
+                  data-testid="export-pdf"
                   title="Download vector PDF at exact millimeter journal dimensions"
                   onClick={() => handleExport('pdf')}
                 >
@@ -2713,6 +3209,7 @@ function PlotInspector({
                 <button
                   type="button"
                   className="sc-btn sc-btn-sm"
+                  data-testid="export-eps"
                   title="Download print-ready vector EPS for journal production"
                   onClick={() => handleExport('eps')}
                 >
@@ -2721,6 +3218,7 @@ function PlotInspector({
                 <button
                   type="button"
                   className="sc-btn sc-btn-sm"
+                  data-testid="export-png300"
                   title="Download 300 DPI PNG raster image for manuscripts and slides"
                   onClick={() => handleExport('png300')}
                 >
@@ -2729,6 +3227,7 @@ function PlotInspector({
                 <button
                   type="button"
                   className="sc-btn sc-btn-sm"
+                  data-testid="export-png600"
                   title="Download ultra-crisp 600 DPI PNG for print submission"
                   onClick={() => handleExport('png600')}
                 >
@@ -2737,11 +3236,30 @@ function PlotInspector({
                 <button
                   type="button"
                   className="sc-btn sc-btn-sm"
+                  data-testid="export-png1200"
                   style={{ gridColumn: '1 / -1' }}
-                  title="Download lossless 600 DPI TIFF (Deflate) for Nature/Cell/Science production"
+                  title="Download ultra-high-resolution 1200 DPI PNG (uses crisp built-in stroke font; use SVG/PDF for exact custom font faces)"
+                  onClick={() => handleExport('png1200')}
+                >
+                  PNG 1200 DPI
+                </button>
+                <button
+                  type="button"
+                  className="sc-btn sc-btn-sm"
+                  data-testid="export-tiff600"
+                  title="Download lossless 600 DPI TIFF (Deflate; built-in stroke font)"
                   onClick={() => handleExport('tiff600')}
                 >
-                  600 DPI TIFF (Deflate)
+                  600 DPI TIFF
+                </button>
+                <button
+                  type="button"
+                  className="sc-btn sc-btn-sm"
+                  data-testid="export-tiff1200"
+                  title="Download lossless 1200 DPI TIFF (Deflate; built-in stroke font; use SVG/PDF for exact custom font faces)"
+                  onClick={() => handleExport('tiff1200')}
+                >
+                  1200 DPI TIFF
                 </button>
               </div>
             </div>
@@ -2784,7 +3302,7 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
       ? layout.panels.find((p) => p.id === s.selectedElement?.id)
       : layout.panels[0];
 
-  const exportLayout = (fmt: 'svg' | 'pdf' | 'eps' | 'png300' | 'png600' | 'tiff600') => {
+  const exportLayout = (fmt: SceneExportFormat) => {
     const doc = buildResolvedLayoutScene(layout, s.workspace, s.snapshot, s.resolvedTables, {
       mode: 'export',
     });
@@ -2944,6 +3462,7 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
         <button
           type="button"
           className="sc-btn sc-btn-primary"
+          data-testid="export-svg"
           style={{ width: '100%', height: 30 }}
           onClick={() => exportLayout('svg')}
         >
@@ -2951,26 +3470,65 @@ function LayoutInspector({ layout }: { layout: LayoutSpec }) {
           <span>Export SVG</span>
         </button>
         <div className="sc-rep-grid">
-          <button type="button" className="sc-btn sc-btn-sm" onClick={() => exportLayout('pdf')}>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-pdf"
+            onClick={() => exportLayout('pdf')}
+          >
             PDF
           </button>
-          <button type="button" className="sc-btn sc-btn-sm" onClick={() => exportLayout('eps')}>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-eps"
+            onClick={() => exportLayout('eps')}
+          >
             EPS
           </button>
-          <button type="button" className="sc-btn sc-btn-sm" onClick={() => exportLayout('png300')}>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-png300"
+            onClick={() => exportLayout('png300')}
+          >
             PNG 300
           </button>
-          <button type="button" className="sc-btn sc-btn-sm" onClick={() => exportLayout('png600')}>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-png600"
+            onClick={() => exportLayout('png600')}
+          >
             PNG 600
           </button>
           <button
             type="button"
             className="sc-btn sc-btn-sm"
+            data-testid="export-png1200"
             style={{ gridColumn: '1 / -1' }}
+            title="Download ultra-high-resolution 1200 DPI multi-panel PNG for journal line art"
+            onClick={() => exportLayout('png1200')}
+          >
+            PNG 1200 DPI
+          </button>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-tiff600"
             title="Download lossless 600 DPI TIFF (Deflate) for Nature/Cell/Science production"
             onClick={() => exportLayout('tiff600')}
           >
-            600 DPI TIFF (Deflate)
+            600 DPI TIFF
+          </button>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm"
+            data-testid="export-tiff1200"
+            title="Download lossless 1200 DPI TIFF (Deflate) for journal line-art production"
+            onClick={() => exportLayout('tiff1200')}
+          >
+            1200 DPI TIFF
           </button>
         </div>
       </CollapsibleSection>
@@ -3191,6 +3749,62 @@ function TableInspector({ table }: { table: DataTable }) {
 
 function AnalysisInspector({ analysis }: { analysis: AnalysisNode }) {
   const s = useStudio();
+  const sourceTable =
+    s.resolvedTables[analysis.sourceId] ??
+    s.workspace.tables.find((t) => t.id === analysis.sourceId);
+  const analyzableCols = listSelectableColumns(sourceTable, analysis.spec.kind);
+  const supportsColumnIds = COLUMN_PICKER_ANALYSIS_KINDS.has(analysis.spec.kind);
+  const lockedControlGroupId =
+    analysis.spec.kind === 'one_way_anova' && analysis.spec.postHoc?.controlGroupId
+      ? analysis.spec.postHoc.controlGroupId
+      : undefined;
+
+  const twoSampleSpec = analysis.spec.kind === 'two_sample_test' ? analysis.spec : null;
+  const twoSampleGroups = listTwoSampleGroups(sourceTable);
+
+  const selectedColumnIds = (() => {
+    if (!supportsColumnIds || analyzableCols.length < 2) return null;
+    const raw =
+      'columnIds' in analysis.spec && Array.isArray(analysis.spec.columnIds)
+        ? analysis.spec.columnIds
+        : undefined;
+    if (!raw || raw.length === 0) return analyzableCols.map((c) => c.id);
+    const valid = raw.filter((id) => analyzableCols.some((c) => c.id === id));
+    return valid.length > 0 ? valid : analyzableCols.map((c) => c.id);
+  })();
+
+  const minRequiredCols =
+    analysis.spec.kind === 'one_way_anova' ||
+    analysis.spec.kind === 'correlation' ||
+    analysis.spec.kind === 'pca'
+      ? 2
+      : 1;
+
+  const toggleAnalyzedColumn = (colId: string) => {
+    if (!selectedColumnIds) return;
+    const isSelected = selectedColumnIds.includes(colId);
+    if (isSelected && (selectedColumnIds.length <= minRequiredCols || colId === lockedControlGroupId)) return;
+    const nextSelected = isSelected
+      ? selectedColumnIds.filter((id) => id !== colId)
+      : analyzableCols.map((c) => c.id).filter((id) => id === colId || selectedColumnIds.includes(id));
+    const nextColumnIds =
+      nextSelected.length === analyzableCols.length ? undefined : nextSelected;
+    s.updateAnalysis(
+      analysis.id,
+      (a) =>
+        COLUMN_PICKER_ANALYSIS_KINDS.has(a.spec.kind)
+          ? {
+              ...a,
+              spec: {
+                ...a.spec,
+                columnIds: nextColumnIds,
+              } as AnalysisNode['spec'],
+            }
+          : a,
+      'Updated analyzed columns',
+    );
+  };
+
   return (
     <div className="sc-inspector-scroll">
       <CollapsibleSection
@@ -3215,9 +3829,33 @@ function AnalysisInspector({ analysis }: { analysis: AnalysisNode }) {
             className="sc-select"
             aria-label="Analysis source table"
             value={analysis.sourceId}
-            onChange={(e) =>
-              s.updateAnalysis(analysis.id, (a) => ({ ...a, sourceId: e.target.value }))
-            }
+            onChange={(e) => {
+              const nextSourceId = e.target.value;
+              s.updateAnalysis(analysis.id, (a) => {
+                if (a.spec.kind === 'two_sample_test') {
+                  return {
+                    ...a,
+                    sourceId: nextSourceId,
+                    spec: { ...a.spec, groupAId: undefined, groupBId: undefined },
+                  };
+                }
+                if (a.spec.kind === 'roc') {
+                  return {
+                    ...a,
+                    sourceId: nextSourceId,
+                    spec: { ...a.spec, controlColumnId: undefined, caseColumnId: undefined, curves: undefined },
+                  };
+                }
+                if (COLUMN_PICKER_ANALYSIS_KINDS.has(a.spec.kind)) {
+                  return {
+                    ...a,
+                    sourceId: nextSourceId,
+                    spec: { ...a.spec, columnIds: undefined } as AnalysisNode['spec'],
+                  };
+                }
+                return { ...a, sourceId: nextSourceId };
+              });
+            }}
           >
             {s.workspace.tables.map((t) => (
               <option key={t.id} value={t.id}>
@@ -3231,6 +3869,147 @@ function AnalysisInspector({ analysis }: { analysis: AnalysisNode }) {
             ))}
           </select>
         </div>
+
+        {twoSampleSpec &&
+          twoSampleGroups.length > 0 &&
+          (['A', 'B'] as const).map((side) => {
+            const shown = shownTwoSampleGroupIds(twoSampleGroups, twoSampleSpec);
+            const value = shown[side];
+            const partner = shown[side === 'A' ? 'B' : 'A'];
+            const isListed = twoSampleGroups.some((g) => g.id === value);
+            return (
+              <div key={side} className="sc-field-row-2">
+                <span className="sc-field-label">Group {side}</span>
+                <select
+                  className="sc-select"
+                  aria-label={`Inspector Group ${side}`}
+                  data-testid={`inspector-group-${side.toLowerCase()}`}
+                  aria-invalid={!isListed || value === partner}
+                  value={value}
+                  onChange={(e) => {
+                    const next = chooseTwoSampleGroup(twoSampleSpec, twoSampleGroups, side, e.target.value);
+                    if (next === twoSampleSpec) return;
+                    s.updateAnalysis(
+                      analysis.id,
+                      (a) => (a.spec.kind === 'two_sample_test' ? { ...a, spec: next } : a),
+                      'Updated comparison groups',
+                    );
+                  }}
+                >
+                  {!isListed && (
+                    <option value={value} disabled>
+                      {value ? `Missing column (${value})` : 'Choose a group'}
+                    </option>
+                  )}
+                  {twoSampleGroups.map((g) => (
+                    <option key={g.id} value={g.id} disabled={g.id === partner}>
+                      {g.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          })}
+
+        {selectedColumnIds && (
+          <div
+            data-testid="inspector-column-picker"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 5,
+              paddingTop: 4,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <div className="sc-spread" style={{ gap: 6 }}>
+              <span className="sc-field-label">Columns</span>
+              <div className="sc-row" style={{ gap: 5 }}>
+                <span className="sc-badge" style={{ fontSize: 10 }}>
+                  {selectedColumnIds.length}/{analyzableCols.length}
+                </span>
+                {selectedColumnIds.length < analyzableCols.length && (
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-ghost sc-btn-sm"
+                    data-testid="inspector-columns-select-all"
+                    style={{ height: 18, minHeight: 18, padding: '0 5px', fontSize: 10 }}
+                    onClick={() =>
+                      s.updateAnalysis(
+                        analysis.id,
+                        (a) =>
+                          COLUMN_PICKER_ANALYSIS_KINDS.has(a.spec.kind)
+                            ? { ...a, spec: { ...a.spec, columnIds: undefined } as AnalysisNode['spec'] }
+                            : a,
+                        'Selected all columns for analysis',
+                      )
+                    }
+                  >
+                    All
+                  </button>
+                )}
+              </div>
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                padding: '5px 7px',
+                borderRadius: 'var(--radius)',
+                border: '1px solid var(--line)',
+                background: 'var(--elev)',
+                maxHeight: 148,
+                overflowY: 'auto',
+              }}
+            >
+              {analyzableCols.map((col) => {
+                const checked = selectedColumnIds.includes(col.id);
+                const isLockedControl = checked && col.id === lockedControlGroupId;
+                const disableUncheck =
+                  checked && (selectedColumnIds.length <= minRequiredCols || isLockedControl);
+                return (
+                  <label
+                    key={col.id}
+                    className="sc-row"
+                    title={
+                      isLockedControl
+                        ? 'Locked as post-hoc control group'
+                        : disableUncheck
+                          ? `At least ${minRequiredCols} column${minRequiredCols > 1 ? 's' : ''} required`
+                          : col.name
+                    }
+                    style={{
+                      gap: 6,
+                      fontSize: 11.5,
+                      cursor: disableUncheck ? 'not-allowed' : 'pointer',
+                      opacity: disableUncheck ? 0.72 : 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={`Include column ${col.name}`}
+                      data-testid={`inspector-col-check-${col.id}`}
+                      checked={checked}
+                      disabled={disableUncheck}
+                      onChange={() => toggleAnalyzedColumn(col.id)}
+                    />
+                    <span
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {col.name}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className="sc-rep-grid" style={{ marginTop: 4 }}>
           <button
             type="button"

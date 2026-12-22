@@ -28,7 +28,12 @@ import {
   resolveMagneticSnap,
   type SnapTarget,
 } from '../store/geometry';
-import { buildFigureProvenanceMetadata, downloadSceneExport, triggerFileDownload } from '../store/importers';
+import {
+  buildFigureProvenanceMetadata,
+  downloadSceneExport,
+  triggerFileDownload,
+  type SceneExportFormat,
+} from '../store/importers';
 import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
 import { applyPlotStylePatch, extractPlotStyle, useStudio } from '../store/workspaceStore';
 import { Icon } from './UI';
@@ -302,6 +307,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
             xmlDeclaration: false,
             pretty: false,
             svgClassName: 'sc-scene-svg',
+            clipIdPrefix: `thumb-${plotSpec.id}-`,
           }),
         );
       } catch {
@@ -479,6 +485,16 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
       },
     );
     s.notify(`Synced all panel styles from "${sourcePlot.name}"`);
+    setExportMenuOpen(false);
+  };
+
+  const handleComposerExport = (fmt: SceneExportFormat, toastLabel: string) => {
+    downloadSceneExport(buildExportLayoutScene(), layout.name, fmt, {
+      workspace: s.workspace,
+      snapshot: s.snapshot,
+      snapshotFresh: s.snapshotFresh,
+    });
+    s.notify(toastLabel);
     setExportMenuOpen(false);
   };
 
@@ -1455,15 +1471,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 className="sc-popover-item"
                 data-testid="composer-export-svg"
                 title="Download layered publication SVG figure at exact mm dimensions"
-                onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'svg', {
-                    workspace: s.workspace,
-                    snapshot: s.snapshot,
-                    snapshotFresh: s.snapshotFresh,
-                  });
-                  s.notify('Exported Multi-Panel SVG');
-                  setExportMenuOpen(false);
-                }}
+                onClick={() => handleComposerExport('svg', 'Exported Multi-Panel SVG')}
               >
                 <span>SVG Vector</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
@@ -1476,15 +1484,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 className="sc-popover-item"
                 data-testid="composer-export-pdf"
                 title="Download print-ready multi-panel Vector PDF 1.4"
-                onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'pdf', {
-                    workspace: s.workspace,
-                    snapshot: s.snapshot,
-                    snapshotFresh: s.snapshotFresh,
-                  });
-                  s.notify('Exported Multi-Panel Vector PDF');
-                  setExportMenuOpen(false);
-                }}
+                onClick={() => handleComposerExport('pdf', 'Exported Multi-Panel Vector PDF')}
               >
                 <span>PDF Vector</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
@@ -1497,11 +1497,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 className="sc-popover-item"
                 data-testid="composer-export-png"
                 title="Download high-resolution 300 DPI multi-panel PNG raster"
-                onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'png300');
-                  s.notify('Exported Multi-Panel PNG (300 DPI)');
-                  setExportMenuOpen(false);
-                }}
+                onClick={() => handleComposerExport('png300', 'Exported Multi-Panel PNG (300 DPI)')}
               >
                 <span>PNG Raster</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
@@ -1512,17 +1508,39 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                 type="button"
                 role="menuitem"
                 className="sc-popover-item"
+                data-testid="composer-export-png1200"
+                title="Download ultra-high-resolution 1200 DPI multi-panel PNG for line art & print"
+                onClick={() => handleComposerExport('png1200', 'Exported Multi-Panel PNG (1200 DPI)')}
+              >
+                <span>PNG 1200 DPI</span>
+                <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                  1200 DPI
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-popover-item"
                 data-testid="composer-export-tiff"
                 title="Download 600 DPI Deflate-compressed multi-panel TIFF for journal print submission"
-                onClick={() => {
-                  downloadSceneExport(buildExportLayoutScene(), layout.name, 'tiff600');
-                  s.notify('Exported Multi-Panel TIFF (600 DPI)');
-                  setExportMenuOpen(false);
-                }}
+                onClick={() => handleComposerExport('tiff600', 'Exported Multi-Panel TIFF (600 DPI)')}
               >
                 <span>TIFF Print</span>
                 <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
                   600 DPI
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="sc-popover-item"
+                data-testid="composer-export-tiff1200"
+                title="Download lossless 1200 DPI Deflate-compressed multi-panel TIFF for journal line-art production"
+                onClick={() => handleComposerExport('tiff1200', 'Exported Multi-Panel TIFF (1200 DPI)')}
+              >
+                <span>TIFF 1200 DPI</span>
+                <span className="sc-mono" style={{ fontSize: 10.5, color: 'var(--mute)' }}>
+                  1200 DPI
                 </span>
               </button>
               <div className="sc-popover-sep" />

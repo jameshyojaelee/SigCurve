@@ -1421,6 +1421,17 @@ export const PlotMarkerShapeSchema = z.enum([
   'plus',
 ]);
 
+export const BarFillPatternSchema = z.enum([
+  'solid',
+  'open',
+  'diagonal_right',
+  'diagonal_left',
+  'crosshatch',
+  'horizontal',
+  'vertical',
+  'dots',
+]);
+
 export const JournalPresetIdSchema = z.enum([
   'nature-1col',
   'nature-1.5col',
@@ -1536,6 +1547,7 @@ export const SeriesStyleOverrideSchema = z.object({
   label: z.string().optional(),
   color: z.string().optional(),
   fillOpacity: z.number().min(0).max(1).optional(),
+  fillPattern: BarFillPatternSchema.optional(),
   symbol: PlotMarkerShapeSchema.optional(),
   symbolSizePt: z.number().positive().optional(),
   lineStyle: z.enum(['solid', 'dashed', 'dotted', 'none']).optional(),

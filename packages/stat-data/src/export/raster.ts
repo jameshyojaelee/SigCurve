@@ -19,6 +19,7 @@
 import { zlibSync } from 'fflate';
 import {
   PT_TO_MM,
+  parseRichTextRuns,
   type PathCommand,
   type SceneDocument,
   type SceneNode,
@@ -29,11 +30,24 @@ import { hexToRgb } from '../catalogs/palettes.js';
 export interface RasterizeOptions {
   /** Physical resolution in dots per inch. Default: 150 (300 or 600 for publication export). */
   dpi?: number;
-  /** Supersampling factor (1 or 2). Default: 2 for crisp anti-aliased typography & curves. */
+  /**
+   * Supersampling factor (1 or 2). Default: 2 for crisp anti-aliased typography & curves, or 1 at
+   * >= 900 DPI. Outputs above 25 megapixels always render at 1 to bound memory.
+   */
   supersample?: 1 | 2;
-  /** Optional hard cap on output pixel dimension (prevents OOM on extreme custom sizes). Default: 4096. */
+  /**
+   * Hard cap on the longest output side in pixels, honored verbatim when given. Default: 12288 at
+   * >= 900 DPI, otherwise 6144, plus a 100-megapixel total cap. A capped image reports its true DPI.
+   */
   maxDimensionPx?: number;
 }
+
+const MAX_OUTPUT_PIXELS = 105_000_000;
+const MAX_SUPERSAMPLED_OUTPUT_PIXELS = 25_000_000;
+
+/** Sub/superscript glyph scale and baseline shift (y-down), as fractions of the glyph height. */
+const SCRIPT_GLYPH_SCALE = 0.72;
+const SCRIPT_BASELINE_SHIFT = { plain: 0, sub: 0.26, sup: -0.3 } as const;
 
 export interface RasterImage {
   width: number;
@@ -1003,7 +1017,12 @@ class SoftwareCanvas {
     } = {},
   ): void {
     if (!text) return;
-    const totalW = measureVectorTextPx(text, heightPx);
+    const runs = parseRichTextRuns(text).map((run) => ({
+      text: run.text,
+      heightPx: run.kind === 'plain' ? heightPx : heightPx * SCRIPT_GLYPH_SCALE,
+      shiftPx: heightPx * SCRIPT_BASELINE_SHIFT[run.kind],
+    }));
+    const totalW = runs.reduce((w, run) => w + measureVectorTextPx(run.text, run.heightPx), 0);
     let dx = 0;
     if (options.textAnchor === 'middle') dx = -totalW / 2;
     else if (options.textAnchor === 'end') dx = -totalW;
@@ -1018,7 +1037,6 @@ class SoftwareCanvas {
     const rad = ((options.rotateDeg ?? 0) * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
-    const strokeW = Math.max(1.0, heightPx * (options.bold ? 0.145 : 0.105));
 
     const xform = (lx: number, ly: number): [number, number] => {
       const rx = lx * cos - ly * sin;
@@ -1027,39 +1045,44 @@ class SoftwareCanvas {
     };
 
     let cursor = dx;
-    for (const ch of text) {
-      const isSup = ch in SUPER_DIGITS;
-      const isSub = !isSup && ch in SUB_DIGITS;
-      const glyph = isSup
-        ? (GLYPHS[SUPER_DIGITS[ch]] ?? GLYPHS[' '])
-        : isSub
-          ? (GLYPHS[SUB_DIGITS[ch]] ?? GLYPHS[' '])
-          : (GLYPHS[ch] ?? GLYPHS[' ']);
-      const scale = isSup || isSub ? 0.6 : 1.0;
-      const yShift = isSup ? -heightPx * 0.18 : isSub ? heightPx * 0.44 : 0;
+    for (const run of runs) {
+      const strokeW = Math.max(1.0, run.heightPx * (options.bold ? 0.145 : 0.105));
+      // Every run shares the full-size baseline (dy + heightPx), offset by its script shift
+      const top = dy + heightPx - run.heightPx + run.shiftPx;
+      for (const ch of run.text) {
+        const isSup = ch in SUPER_DIGITS;
+        const isSub = !isSup && ch in SUB_DIGITS;
+        const glyph = isSup
+          ? (GLYPHS[SUPER_DIGITS[ch]] ?? GLYPHS[' '])
+          : isSub
+            ? (GLYPHS[SUB_DIGITS[ch]] ?? GLYPHS[' '])
+            : (GLYPHS[ch] ?? GLYPHS[' ']);
+        const scale = isSup || isSub ? 0.6 : 1.0;
+        const yShift = isSup ? -run.heightPx * 0.18 : isSub ? run.heightPx * 0.44 : 0;
 
-      for (const stroke of glyph.strokes) {
-        if (stroke.length === 1) {
-          const [px, py] = xform(
-            cursor + stroke[0][0] * heightPx * scale,
-            dy + yShift + stroke[0][1] * heightPx * scale,
-          );
-          this.drawCircle(px, py, strokeW * 0.65, rgb, alpha, null, 0, 0);
-          continue;
+        for (const stroke of glyph.strokes) {
+          if (stroke.length === 1) {
+            const [px, py] = xform(
+              cursor + stroke[0][0] * run.heightPx * scale,
+              top + yShift + stroke[0][1] * run.heightPx * scale,
+            );
+            this.drawCircle(px, py, strokeW * 0.65, rgb, alpha, null, 0, 0);
+            continue;
+          }
+          for (let i = 0; i < stroke.length - 1; i++) {
+            const [ax, ay] = xform(
+              cursor + stroke[i][0] * run.heightPx * scale,
+              top + yShift + stroke[i][1] * run.heightPx * scale,
+            );
+            const [bx, by] = xform(
+              cursor + stroke[i + 1][0] * run.heightPx * scale,
+              top + yShift + stroke[i + 1][1] * run.heightPx * scale,
+            );
+            this.drawSegment(ax, ay, bx, by, strokeW * (isSup || isSub ? 0.85 : 1), rgb, alpha, 'round');
+          }
         }
-        for (let i = 0; i < stroke.length - 1; i++) {
-          const [ax, ay] = xform(
-            cursor + stroke[i][0] * heightPx * scale,
-            dy + yShift + stroke[i][1] * heightPx * scale,
-          );
-          const [bx, by] = xform(
-            cursor + stroke[i + 1][0] * heightPx * scale,
-            dy + yShift + stroke[i + 1][1] * heightPx * scale,
-          );
-          this.drawSegment(ax, ay, bx, by, strokeW * (isSup || isSub ? 0.85 : 1), rgb, alpha, 'round');
-        }
+        cursor += glyph.advance * run.heightPx * scale;
       }
-      cursor += glyph.advance * heightPx * scale;
     }
   }
 }
@@ -1164,18 +1187,27 @@ export function rasterizeScene(
   options: RasterizeOptions = {},
 ): RasterImage {
   const dpi = Math.max(36, Math.min(1200, options.dpi ?? 150));
-  const ss: 1 | 2 = options.supersample ?? 2;
-  const maxDim = options.maxDimensionPx ?? 4096;
+  const maxDim = options.maxDimensionPx ?? (dpi >= 900 ? 12288 : 6144);
 
   let outW = Math.max(16, Math.round((doc.widthMm / 25.4) * dpi));
   let outH = Math.max(16, Math.round((doc.heightMm / 25.4) * dpi));
   let effectiveDpi = dpi;
-  if (Math.max(outW, outH) > maxDim) {
-    const ratio = maxDim / Math.max(outW, outH);
+  let ratio = Math.min(1, maxDim / Math.max(outW, outH));
+  if (options.maxDimensionPx === undefined) {
+    ratio = Math.min(ratio, Math.sqrt(MAX_OUTPUT_PIXELS / (outW * outH)));
+  }
+  if (ratio < 1) {
     outW = Math.max(16, Math.round(outW * ratio));
     outH = Math.max(16, Math.round(outH * ratio));
+    if (options.maxDimensionPx === undefined && outW * outH > MAX_OUTPUT_PIXELS) {
+      const s = Math.sqrt(MAX_OUTPUT_PIXELS / (outW * outH));
+      outW = Math.max(16, Math.floor(outW * s));
+      outH = Math.max(16, Math.floor(outH * s));
+    }
     effectiveDpi = Math.round(((outW / doc.widthMm) * 25.4) * 10) / 10;
   }
+  const ss: 1 | 2 =
+    outW * outH > MAX_SUPERSAMPLED_OUTPUT_PIXELS ? 1 : (options.supersample ?? (dpi >= 900 ? 1 : 2));
 
   const renderW = outW * ss;
   const renderH = outH * ss;
