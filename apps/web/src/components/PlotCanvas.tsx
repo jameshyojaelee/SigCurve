@@ -21,6 +21,7 @@ import {
   type SceneDocument,
   type SceneNode,
 } from '@sigcurve/stat-core';
+import { triggerOsiHaptic } from '../store/desktopBridge';
 import {
   clampMm,
   DRAG_THRESHOLD_PX,
@@ -28,6 +29,7 @@ import {
   resolveMagneticSnap,
   type SnapTarget,
 } from '../store/geometry';
+import { attachCanvasGestures } from '../store/mobileGestures';
 import {
   downloadSceneExport,
   downloadWorkspaceExport,
@@ -635,6 +637,8 @@ export function PlotCanvas({
   const zoomRafRef = useRef<number | null>(null);
 
   const [zoom, setZoom] = useState<number>(compactSplit ? 1.05 : 1.35);
+  const [canvasContextMenu, setCanvasContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const lastSnapHapticRef = useRef<{ x: number | null; y: number | null }>({ x: null, y: null });
   const zoomRef = useRef<number>(compactSplit ? 1.05 : 1.35);
   const targetZoomRef = useRef<number>(compactSplit ? 1.05 : 1.35);
   const [livePulse, setLivePulse] = useState(false);
@@ -775,8 +779,46 @@ export function PlotCanvas({
       }
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
-    return () => stage.removeEventListener('wheel', onWheel);
+    const detachTouchGestures = attachCanvasGestures(stage, {
+      onPinchZoom: ({ scaleDelta, panDeltaX, panDeltaY }) => {
+        followSplitSize.current = false;
+        setZoomImmediate((prev) => prev * scaleDelta);
+        const nextPan = {
+          x: panOffsetRef.current.x + panDeltaX,
+          y: panOffsetRef.current.y + panDeltaY,
+        };
+        panOffsetRef.current = nextPan;
+        setPan(nextPan);
+      },
+      onLongPress: ({ clientX, clientY }) => {
+        if (dragRef.current?.moved) return;
+        const maxX = typeof window !== 'undefined' ? Math.max(12, window.innerWidth - 210) : clientX;
+        const maxY = typeof window !== 'undefined' ? Math.max(12, window.innerHeight - 220) : clientY;
+        setCanvasContextMenu({
+          x: Math.max(12, Math.min(clientX, maxX)),
+          y: Math.max(12, Math.min(clientY, maxY)),
+        });
+      },
+    });
+    return () => {
+      stage.removeEventListener('wheel', onWheel);
+      detachTouchGestures();
+    };
   }, [setZoomImmediate]);
+
+  useEffect(() => {
+    if (!canvasContextMenu) return;
+    const onClose = () => setCanvasContextMenu(null);
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setCanvasContextMenu(null);
+    };
+    window.addEventListener('pointerdown', onClose);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onClose);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [canvasContextMenu]);
 
   // Subtle non-intrusive live pulse whenever reactive data edits refresh the plot in Split View
   useEffect(() => {
@@ -1223,6 +1265,16 @@ export function PlotCanvas({
       nextDrag = { ...curDrag, moved: true, curBox: nextBox };
     }
 
+    const nextLockX = 'lockX' in nextDrag ? nextDrag.lockX : null;
+    const nextLockY = 'lockY' in nextDrag ? nextDrag.lockY : null;
+    if (
+      (nextLockX !== null && nextLockX !== lastSnapHapticRef.current.x) ||
+      (nextLockY !== null && nextLockY !== lastSnapHapticRef.current.y)
+    ) {
+      void triggerOsiHaptic('selection');
+    }
+    lastSnapHapticRef.current = { x: nextLockX, y: nextLockY };
+
     dragRef.current = nextDrag;
     guidesRef.current = nextGuides;
 
@@ -1246,6 +1298,7 @@ export function PlotCanvas({
     const finished = dragRef.current;
     dragRef.current = null;
     guidesRef.current = { xMm: null, yMm: null };
+    lastSnapHapticRef.current = { x: null, y: null };
     setDrag(null);
     setGuides({ xMm: null, yMm: null });
     if (!finished || !finished.moved) return;
@@ -2675,6 +2728,100 @@ export function PlotCanvas({
               <span>Fit</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {canvasContextMenu && (
+        <div
+          className="sc-context-menu"
+          role="menu"
+          aria-label="Canvas touch actions"
+          data-testid="plot-touch-context-menu"
+          style={{ left: canvasContextMenu.x, top: canvasContextMenu.y, minWidth: 196, zIndex: 92 }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="sc-popover-label">{plot.name}</div>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              fitToStage();
+              setCanvasContextMenu(null);
+            }}
+          >
+            <span>Fit to Screen</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              resetPan();
+              setCanvasContextMenu(null);
+            }}
+          >
+            <span>Reset Pan</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              s.setOpenDrawer('inspector');
+              setCanvasContextMenu(null);
+            }}
+          >
+            <span>Style in Inspector</span>
+          </button>
+          <div className="sc-popover-sep" />
+          {s.isOsiMobile && (
+            <button
+              type="button"
+              role="menuitem"
+              className="sc-context-item"
+              onClick={() => {
+                setCanvasContextMenu(null);
+                void s.sendFigureToFigSmith();
+              }}
+            >
+              <span>Send Figure to FigSmith</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              setCanvasContextMenu(null);
+              if (scene) {
+                downloadSceneExport(scene, plot.name, 'svg', {
+                  workspace: s.workspace,
+                  snapshot: s.snapshot,
+                  snapshotFresh: s.snapshotFresh,
+                });
+              }
+            }}
+          >
+            <span>Export SVG</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              setCanvasContextMenu(null);
+              if (scene) {
+                downloadSceneExport(scene, plot.name, 'pdf', {
+                  workspace: s.workspace,
+                  snapshot: s.snapshot,
+                  snapshotFresh: s.snapshotFresh,
+                });
+              }
+            }}
+          >
+            <span>Export Vector PDF</span>
+          </button>
         </div>
       )}
     </div>

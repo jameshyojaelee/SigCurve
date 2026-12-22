@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-ios/
+apps/web/dist-ios/
 build/
 out/
 coverage/

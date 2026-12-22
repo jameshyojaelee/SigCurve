@@ -22,12 +22,14 @@ import {
   exportSceneToSvg,
   JOURNAL_PRESETS,
 } from '@sigcurve/stat-data';
+import { triggerOsiHaptic } from '../store/desktopBridge';
 import {
   clampMm,
   DRAG_THRESHOLD_PX,
   resolveMagneticSnap,
   type SnapTarget,
 } from '../store/geometry';
+import { attachCanvasGestures } from '../store/mobileGestures';
 import {
   buildFigureProvenanceMetadata,
   downloadSceneExport,
@@ -155,16 +157,35 @@ function GridGlyph({ kind }: { kind: '1x2' | '2x1' | '2x2' | 'fit' }) {
 export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   const s = useStudio();
   const [zoom, setZoom] = useState(1.0);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const [showGrid, setShowGrid] = useState(true);
   const [drag, setDrag] = useState<PanelDragState | null>(null);
   const [hoveredPanelId, setHoveredPanelId] = useState<string | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [panelContextMenu, setPanelContextMenu] = useState<{
+    panelId: string;
+    plotId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<PanelDragState | null>(null);
+  const lastSnapHapticRef = useRef<{ x: number | null; y: number | null }>({ x: null, y: null });
+  const panelLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const clearPanelLongPress = useCallback(() => {
+    if (panelLongPressTimerRef.current !== null) {
+      clearTimeout(panelLongPressTimerRef.current);
+      panelLongPressTimerRef.current = null;
+    }
+    panelLongPressOriginRef.current = null;
+  }, []);
   const [guides, setGuides] = useState<{ xMm: number | null; yMm: number | null }>({
     xMm: null,
     yMm: null,
@@ -175,8 +196,41 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+      clearPanelLongPress();
     };
-  }, []);
+  }, [clearPanelLongPress]);
+
+  // 2-finger pinch-zoom & pan on the Figure Composer stage
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    return attachCanvasGestures(stage, {
+      onPinchZoom: ({ scaleDelta, panDeltaX, panDeltaY }) => {
+        clearPanelLongPress();
+        setZoom((prev) => Math.max(0.45, Math.min(2.2, Math.round(prev * scaleDelta * 100) / 100)));
+        const nextPan = {
+          x: panRef.current.x + panDeltaX,
+          y: panRef.current.y + panDeltaY,
+        };
+        panRef.current = nextPan;
+        setPan(nextPan);
+      },
+    });
+  }, [clearPanelLongPress]);
+
+  useEffect(() => {
+    if (!panelContextMenu) return;
+    const onClose = () => setPanelContextMenu(null);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPanelContextMenu(null);
+    };
+    window.addEventListener('pointerdown', onClose);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onClose);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [panelContextMenu]);
 
   // Dismiss popovers on outside click or Escape
   useEffect(() => {
@@ -231,6 +285,8 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
   const boardH = Math.round(layout.heightMm * pxPerMm);
 
   const fitZoomToStage = useCallback(() => {
+    panRef.current = { x: 0, y: 0 };
+    setPan({ x: 0, y: 0 });
     const el = stageRef.current;
     if (!el) {
       setZoom(1.0);
@@ -529,6 +585,7 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
     const dyPx = e.clientY - curDrag.startClientY;
     const moved = curDrag.moved || Math.hypot(dxPx, dyPx) >= DRAG_THRESHOLD_PX;
     if (!moved) return;
+    clearPanelLongPress();
 
     const dxMm = dxPx / pxPerMm;
     const dyMm = dyPx / pxPerMm;
@@ -640,6 +697,14 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
       };
     }
 
+    if (
+      (nextDrag.lockX !== null && nextDrag.lockX !== lastSnapHapticRef.current.x) ||
+      (nextDrag.lockY !== null && nextDrag.lockY !== lastSnapHapticRef.current.y)
+    ) {
+      void triggerOsiHaptic('selection');
+    }
+    lastSnapHapticRef.current = { x: nextDrag.lockX, y: nextDrag.lockY };
+
     dragRef.current = nextDrag;
     guidesRef.current = nextGuides;
 
@@ -662,6 +727,8 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
     const finished = dragRef.current;
     dragRef.current = null;
     guidesRef.current = { xMm: null, yMm: null };
+    lastSnapHapticRef.current = { x: null, y: null };
+    clearPanelLongPress();
     setDrag(null);
     setGuides({ xMm: null, yMm: null });
     if (!finished || !finished.moved) return;
@@ -994,7 +1061,14 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
         }}
         style={{ paddingBottom: 80 }}
       >
-        <div className="sc-composer-board-wrap">
+        <div
+          className="sc-composer-board-wrap"
+          style={
+            pan.x !== 0 || pan.y !== 0
+              ? { transform: `translate3d(${pan.x}px, ${pan.y}px, 0)` }
+              : undefined
+          }
+        >
           <div className="sc-ruler-corner">mm</div>
 
           {/* Horizontal 20 px Ruler (1 mm minor, 5 mm major) */}
@@ -1166,6 +1240,33 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
                         } catch {
                           // ignore synthetic pointer events
                         }
+                        if (ev.pointerType !== 'mouse') {
+                          clearPanelLongPress();
+                          const cx = ev.clientX;
+                          const cy = ev.clientY;
+                          panelLongPressOriginRef.current = { x: cx, y: cy };
+                          panelLongPressTimerRef.current = setTimeout(() => {
+                            if (panelLongPressOriginRef.current && !dragRef.current?.moved) {
+                              void triggerOsiHaptic('medium');
+                              const maxX =
+                                typeof window !== 'undefined'
+                                  ? Math.max(12, window.innerWidth - 210)
+                                  : cx;
+                              const maxY =
+                                typeof window !== 'undefined'
+                                  ? Math.max(12, window.innerHeight - 200)
+                                  : cy;
+                              setPanelContextMenu({
+                                panelId: p.id,
+                                plotId: p.plotId,
+                                x: Math.max(12, Math.min(cx, maxX)),
+                                y: Math.max(12, Math.min(cy, maxY)),
+                              });
+                              cancelPanelDrag();
+                            }
+                            clearPanelLongPress();
+                          }, 500);
+                        }
                         s.setSelectedElement({ kind: 'panel', id: p.id });
                         startPanelDrag({
                           panelId: p.id,
@@ -1323,7 +1424,11 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
             className="sc-float-btn sc-mono"
             aria-label="Reset zoom to 100%"
             title="Reset zoom to 100%"
-            onClick={() => setZoom(1.0)}
+            onClick={() => {
+              panRef.current = { x: 0, y: 0 };
+              setPan({ x: 0, y: 0 });
+              setZoom(1.0);
+            }}
             style={{ minWidth: 42, padding: '0 5px', fontSize: 11 }}
           >
             {Math.round(zoom * 100)}%
@@ -1575,6 +1680,65 @@ export function FigureComposer({ layout }: { layout: LayoutSpec }) {
           )}
         </div>
       </div>
+      {panelContextMenu && (
+        <div
+          className="sc-context-menu"
+          role="menu"
+          aria-label="Panel touch actions"
+          data-testid="composer-touch-context-menu"
+          style={{ left: panelContextMenu.x, top: panelContextMenu.y, minWidth: 196, zIndex: 92 }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="sc-popover-label">Panel Actions</div>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              s.setSelection('graphs', panelContextMenu.plotId);
+              setPanelContextMenu(null);
+            }}
+          >
+            <span>Edit Linked Graph</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item"
+            onClick={() => {
+              autoFitPanels();
+              setPanelContextMenu(null);
+            }}
+          >
+            <span>Auto-Fit Grid</span>
+          </button>
+          {s.isOsiMobile && (
+            <button
+              type="button"
+              role="menuitem"
+              className="sc-context-item"
+              onClick={() => {
+                setPanelContextMenu(null);
+                void s.sendFigureToFigSmith();
+              }}
+            >
+              <span>Send Figure to FigSmith</span>
+            </button>
+          )}
+          <div className="sc-popover-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="sc-context-item danger"
+            onClick={() => {
+              removePanel(panelContextMenu.panelId);
+              setPanelContextMenu(null);
+            }}
+          >
+            <span>Remove Panel</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

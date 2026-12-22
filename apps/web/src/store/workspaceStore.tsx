@@ -50,6 +50,8 @@ import {
   BIOSUITE_BROADCAST_CHANNEL,
   decodeSuiteHandoffHash,
   detectInstrumentFile,
+  exportSceneToPdf,
+  exportSceneToSvg,
   getWorkspaceHandoffMeta,
   importInstrumentToWorkspace,
   importSuiteHandoffToWorkspace,
@@ -65,12 +67,25 @@ import {
 import { computeClient } from '../workers/computeClient';
 import {
   checkLatestReleaseDesktop,
+  consumeOsiHandoff,
+  createOsiHandoff,
+  getOsiHost,
   getStrictOffline,
   isDesktopRuntime,
+  isOsiMobileHost,
+  isStandaloneDesktopRuntime,
+  listenOsiEvent,
   openReleaseUrlDesktop,
+  pickOsiFiles,
   readOpenedDesktopFile,
+  readOsiVaultBytes,
+  saveOrShareFileOsi,
+  setOsiPlatformStrictOffline,
   setStrictOffline as setDesktopStrictOffline,
+  triggerOsiHaptic,
   watchDesktopOpenedFiles,
+  type OsiHandoffReceivedEvent,
+  type OsiOpenFileEvent,
 } from './desktopBridge';
 import {
   checkForUpdates,
@@ -86,9 +101,11 @@ import {
 } from './updateChecker';
 import { buildStudioFixture, STUDIO_FIXTURES } from './fixtures';
 import {
+  buildFigureProvenanceMetadata,
   buildWorkspaceFromPreview,
   createStarterPlotForTable,
   previewImportFile,
+  slugFilename,
   tryParseSuiteHandoffJson,
   type DryRunImportPreview,
 } from './importers';
@@ -99,7 +116,11 @@ import {
   type WsSyncLogEntry,
   type WsSyncState,
 } from './wsSync';
-import { buildResolvedPlotScene, resolvePlotLinkedResults } from './plotScene';
+import {
+  buildResolvedLayoutScene,
+  buildResolvedPlotScene,
+  resolvePlotLinkedResults,
+} from './plotScene';
 
 export type StudioSection = 'tables' | 'transforms' | 'analyses' | 'graphs' | 'layouts';
 export type ThemeMode = 'light' | 'dark';
@@ -1662,10 +1683,14 @@ export interface StudioContextValue {
   undo: () => void;
   redo: () => void;
 
-  // Desktop & Live WS Sync
+  // Desktop, OSI Mobile Host & Live WS Sync
   isDesktop: boolean;
+  isOsiMobile: boolean;
   strictOffline: boolean;
   toggleStrictOffline: (next: boolean) => Promise<void>;
+  sendFigureToFigSmith: () => Promise<boolean>;
+  shareActiveFigure: () => Promise<boolean>;
+  importFilesWithOsiPicker: () => Promise<boolean>;
   appVersion: string;
   updateStatus: UpdateCheckStatus;
   availableRelease: ReleaseInfo | null;
@@ -2022,11 +2047,15 @@ export function StudioProvider({
   const agentPulseTimerRef = useRef<number | null>(null);
   const agentFeedSeqRef = useRef<number>(0);
 
+  const isOsiMobile = isOsiMobileHost();
   const isDesktop = isDesktopRuntime();
+  const isStandaloneDesktop = isStandaloneDesktopRuntime();
   const [strictOffline, setStrictOfflineState] = useState<boolean>(() =>
     isDesktop ? true : readStorage(STORAGE_STRICT_OFFLINE_KEY) === 'true',
   );
   const [desktopOfflineHydrated, setDesktopOfflineHydrated] = useState<boolean>(() => !isDesktop);
+  const consumedHandoffIdsRef = useRef<Set<string>>(new Set());
+  const snapshotFreshRef = useRef<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateCheckStatus>('idle');
   const [availableRelease, setAvailableRelease] = useState<ReleaseInfo | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -2349,7 +2378,159 @@ export function StudioProvider({
     return () => window.clearTimeout(id);
   }, [workspace]);
 
-  // Desktop strict-offline & opened-files watcher
+  // Desktop & OSI Mobile strict-offline, opened-files, cross-studio handoff, and memory-warning watcher
+  const importIncomingBytesIntoWorkspace = useCallback(
+    (
+      name: string,
+      bytes: Uint8Array,
+      options?: {
+        fromStudio?: string;
+        label?: string;
+        appendAsNewTable?: boolean;
+      },
+    ) => {
+      const handoffPayload = tryParseSuiteHandoffJson(bytes);
+      if (handoffPayload) {
+        receiveSuiteHandoffRef.current(handoffPayload, 'file');
+        return;
+      }
+
+      if (!isExplicitWorkspaceOrPrismFile(name)) {
+        const detected = detectInstrumentFile(bytes, name);
+        if (detected && detected.matched && detected.confidence >= 0.7) {
+          const imported = importInstrumentToWorkspace(bytes, name, detected.instrumentId);
+          resetHistoryAndSetWorkspace(imported.workspace);
+          setActiveFixtureId('custom');
+          if (imported.workspace.computedSnapshot) {
+            snapshotRef.current = imported.workspace.computedSnapshot;
+            setSnapshot(imported.workspace.computedSnapshot);
+          }
+          setResolvedTables(Object.fromEntries(imported.workspace.tables.map((t) => [t.id, t])));
+          const nextPlotId = imported.primaryPlotId || imported.workspace.plots[0]?.id || '';
+          sectionRef.current = 'graphs';
+          activeIdRef.current = nextPlotId;
+          setSection('graphs');
+          setActiveId(nextPlotId);
+          setSelectedElement(null);
+          if (!isOsiMobile) {
+            setSplitViewState(true);
+            writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+          }
+          runEvaluation(imported.workspace);
+          notify(
+            options?.fromStudio
+              ? `Imported handoff from ${options.fromStudio}: ${options.label ?? name}`
+              : formatInstrumentImportToast(imported),
+          );
+          return;
+        }
+      }
+
+      const preview = previewImportFile(name, bytes);
+      const importedWs = buildWorkspaceFromPreview(preview);
+
+      // When receiving a FlowCyto .pzfx or Pixelogy .csv handoff into an active workspace,
+      // append the imported table(s) & starter plot(s) with collision-free IDs and preserve Undo.
+      if (
+        options?.appendAsNewTable &&
+        preview.detectedFormat !== 'sigcurve' &&
+        importedWs.tables.length > 0 &&
+        workspaceRef.current.tables.length > 0
+      ) {
+        const suffix = Date.now().toString(36);
+        const idMap = new Map<string, string>();
+        const existingTableIds = new Set(workspaceRef.current.tables.map((t) => t.id));
+        const existingPlotIds = new Set(workspaceRef.current.plots.map((p) => p.id));
+
+        const remappedTables = importedWs.tables.map((t, idx) => {
+          const nextId = existingTableIds.has(t.id) ? `${t.id}-ho-${suffix}-${idx}` : t.id;
+          idMap.set(t.id, nextId);
+          return {
+            ...t,
+            id: nextId,
+            name: options.label && importedWs.tables.length === 1 ? options.label : t.name,
+          };
+        });
+
+        const remappedPlots = (
+          importedWs.plots.length > 0
+            ? importedWs.plots
+            : remappedTables.slice(0, 1).map((t, i) => createStarterPlotForTable(t, i))
+        ).map((p, idx) => {
+          const nextPlotId = existingPlotIds.has(p.id) ? `${p.id}-ho-${suffix}-${idx}` : p.id;
+          const mappedSource = idMap.get(p.sourceId) ?? remappedTables[0]?.id ?? p.sourceId;
+          return {
+            ...p,
+            id: nextPlotId,
+            sourceId: mappedSource,
+          };
+        });
+
+        const mergedWs: SigCurveWorkspace = {
+          ...workspaceRef.current,
+          updatedAt: new Date().toISOString(),
+          tables: [...workspaceRef.current.tables, ...remappedTables],
+          plots: [...workspaceRef.current.plots, ...remappedPlots],
+          provenance: [
+            ...workspaceRef.current.provenance,
+            {
+              id: `prov-ho-${suffix}`,
+              timestamp: new Date().toISOString(),
+              actor: 'system',
+              action: 'osi:handoff_import',
+              targetId: remappedTables[0]?.id,
+              summary: `Imported ${options.label ?? name}${options.fromStudio ? ` from ${options.fromStudio}` : ''}`,
+            },
+          ],
+        };
+
+        lastUndoCoalesceRef.current = null;
+        pushHistoryAndSetWorkspace(mergedWs, workspaceRef.current);
+        setActiveFixtureId('custom');
+        setResolvedTables(Object.fromEntries(mergedWs.tables.map((t) => [t.id, t])));
+        const targetPlotId = remappedPlots[0]?.id ?? '';
+        const targetSection: StudioSection = targetPlotId ? 'graphs' : 'tables';
+        const targetId = targetPlotId || remappedTables[0]?.id || '';
+        sectionRef.current = targetSection;
+        activeIdRef.current = targetId;
+        setSection(targetSection);
+        setActiveId(targetId);
+        setSelectedElement(null);
+        runEvaluation(mergedWs);
+        notify(
+          options.fromStudio
+            ? `Imported handoff from ${options.fromStudio}: ${options.label ?? name}`
+            : `Imported ${name}`,
+        );
+        return;
+      }
+
+      const { workspace: ws, selection: sel } = openWorkspaceSelection(importedWs);
+      if (preview.detectedFormat === 'sigcurve' || options?.appendAsNewTable) {
+        lastUndoCoalesceRef.current = null;
+        pushHistoryAndSetWorkspace(ws, workspaceRef.current);
+      } else {
+        resetHistoryAndSetWorkspace(ws);
+      }
+      setActiveFixtureId('custom');
+      setResolvedTables(Object.fromEntries(ws.tables.map((t) => [t.id, t])));
+      sectionRef.current = sel.section;
+      activeIdRef.current = sel.id;
+      setSection(sel.section);
+      setActiveId(sel.id);
+      setSelectedElement(null);
+      runEvaluation(ws);
+      notify(
+        options?.fromStudio
+          ? `Imported handoff from ${options.fromStudio}: ${options.label ?? name}`
+          : preview.detectedFormat === 'sigcurve'
+            ? `Opened ${name}. Undo to return to the previous workspace.`
+            : `Opened ${name}`,
+      );
+    },
+    [isOsiMobile, notify, pushHistoryAndSetWorkspace, resetHistoryAndSetWorkspace, runEvaluation],
+  );
+
   useEffect(() => {
     if (!isDesktop) return;
     void getStrictOffline()
@@ -2367,72 +2548,105 @@ export function StudioProvider({
         void (async () => {
           for (const entry of entries) {
             const { name, bytes } = await readOpenedDesktopFile(entry);
-            const handoffPayload = tryParseSuiteHandoffJson(bytes);
-            if (handoffPayload) {
-              receiveSuiteHandoffRef.current(handoffPayload, 'file');
-              continue;
-            }
-            if (!isExplicitWorkspaceOrPrismFile(name)) {
-              const detected = detectInstrumentFile(bytes, name);
-              if (detected && detected.matched && detected.confidence >= 0.7) {
-                const imported = importInstrumentToWorkspace(bytes, name, detected.instrumentId);
-                resetHistoryAndSetWorkspace(imported.workspace);
-                setActiveFixtureId('custom');
-                if (imported.workspace.computedSnapshot) {
-                  snapshotRef.current = imported.workspace.computedSnapshot;
-                  setSnapshot(imported.workspace.computedSnapshot);
-                }
-                setResolvedTables(
-                  Object.fromEntries(imported.workspace.tables.map((t) => [t.id, t])),
-                );
-                const nextPlotId = imported.primaryPlotId || imported.workspace.plots[0]?.id || '';
-                sectionRef.current = 'graphs';
-                activeIdRef.current = nextPlotId;
-                setSection('graphs');
-                setActiveId(nextPlotId);
-                setSelectedElement(null);
-                setSplitViewState(true);
-                writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
-                runEvaluation(imported.workspace);
-                notify(formatInstrumentImportToast(imported));
-                continue;
-              }
-            }
-            const preview = previewImportFile(name, bytes);
-            const { workspace: ws, selection: sel } = openWorkspaceSelection(buildWorkspaceFromPreview(preview));
-            // A slide link can open a project while another study is being edited.
-            // Match Import and let Undo restore the previous workspace.
-            if (preview.detectedFormat === 'sigcurve') {
-              lastUndoCoalesceRef.current = null;
-              pushHistoryAndSetWorkspace(ws, workspaceRef.current);
-            } else {
-              resetHistoryAndSetWorkspace(ws);
-            }
-            setActiveFixtureId('custom');
-            setResolvedTables(Object.fromEntries(ws.tables.map((t) => [t.id, t])));
-            sectionRef.current = sel.section;
-            activeIdRef.current = sel.id;
-            setSection(sel.section);
-            setActiveId(sel.id);
-            setSelectedElement(null);
-            runEvaluation(ws);
-            notify(preview.detectedFormat === 'sigcurve'
-              ? `Opened ${name}. Undo to return to the previous workspace.`
-              : `Opened ${name}`);
+            importIncomingBytesIntoWorkspace(name, bytes);
           }
         })().catch((e) => notify(`Failed to open file: ${String(e)}`));
       },
       (warn) => notify(warn),
     );
-  }, [isDesktop, notify, pushHistoryAndSetWorkspace, resetHistoryAndSetWorkspace, runEvaluation]);
+  }, [isDesktop, importIncomingBytesIntoWorkspace, notify]);
 
-  // Live localhost :47841 WS canvas sync client (disabled in frameless Notion embed).
-  // Auto-connect ONLY inside Tauri Desktop runtime; in standalone browser mode, stay silent
+  // OpenScienceInfra-iOS incoming handoffs (FlowCyto .pzfx, Pixelogy .csv),
+  // osi:open-file routing, and osi:memory-warning Jetsam mitigation.
+  useEffect(() => {
+    if (!isOsiMobile) return;
+    const host = getOsiHost();
+    if (!host) return;
+    let disposed = false;
+
+    const handleConsumeHandoff = async (handoffId: string) => {
+      if (!handoffId || consumedHandoffIdsRef.current.has(handoffId)) return;
+      consumedHandoffIdsRef.current.add(handoffId);
+      try {
+        const { payload, bytes } = await consumeOsiHandoff(handoffId);
+        if (disposed) return;
+        const fileName =
+          payload.fileName ||
+          (payload.mimeType.includes('pzfx') ? 'flowcyto-handoff.pzfx' : 'pixelogy-handoff.csv');
+        importIncomingBytesIntoWorkspace(fileName, bytes, {
+          fromStudio: payload.fromStudio,
+          label: payload.label || fileName,
+          appendAsNewTable: true,
+        });
+        void triggerOsiHaptic('success');
+      } catch (err) {
+        consumedHandoffIdsRef.current.delete(handoffId);
+        notify(`Handoff import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+
+    const handleOpenVaultPath = async (filePath: string) => {
+      if (!filePath) return;
+      const baseName = filePath.split(/[\\/]/).pop() || 'imported.csv';
+      try {
+        let bytes: Uint8Array;
+        try {
+          bytes = await readOsiVaultBytes(filePath);
+        } catch {
+          const fallback = await readOpenedDesktopFile({ path: filePath, name: baseName });
+          bytes = fallback.bytes;
+        }
+        if (disposed) return;
+        importIncomingBytesIntoWorkspace(baseName, bytes, { appendAsNewTable: true });
+      } catch (err) {
+        notify(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+
+    if (host.pendingHandoffId) {
+      void handleConsumeHandoff(host.pendingHandoffId);
+    } else if (host.pendingOpenFile) {
+      void handleOpenVaultPath(host.pendingOpenFile);
+    }
+
+    const unlisteners: Array<() => void> = [];
+    void Promise.all([
+      listenOsiEvent<OsiHandoffReceivedEvent>('osi:handoff-received', (ev) => {
+        if (!ev?.handoffId) return;
+        if (ev.toStudio && ev.toStudio.toLowerCase() !== 'sigcurve') return;
+        void handleConsumeHandoff(ev.handoffId);
+      }),
+      listenOsiEvent<OsiOpenFileEvent>('osi:open-file', (ev) => {
+        if (!ev?.path) return;
+        if (ev.targetStudio && ev.targetStudio.toLowerCase() !== 'sigcurve') return;
+        void handleOpenVaultPath(ev.path);
+      }),
+      listenOsiEvent<unknown>('osi:memory-warning', () => {
+        setPast([]);
+        setFuture([]);
+        notify('Cleared undo history to conserve iOS memory');
+      }),
+    ]).then((fns) => {
+      if (disposed) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [isOsiMobile, importIncomingBytesIntoWorkspace, notify]);
+
+  // Live localhost :47841 WS canvas sync client (disabled in frameless Notion embed and on OSI iOS).
+  // Auto-connect ONLY inside standalone Tauri Desktop runtime; in standalone browser mode, stay silent
   // until the user explicitly clicks Connect (eliminating console ERR_CONNECTION_REFUSED spam).
   useEffect(() => {
-    if (typeof window === 'undefined' || isNotionEmbedMode()) return;
+    if (typeof window === 'undefined' || isNotionEmbedMode() || isOsiMobile) return;
     const isLocalHost =
-      isDesktop ||
+      isStandaloneDesktop ||
       window.location.hostname === 'localhost' ||
       window.location.hostname === '127.0.0.1' ||
       window.location.hostname === 'tauri.localhost';
@@ -2619,10 +2833,10 @@ export function StudioProvider({
           }
         },
       },
-      { autoReconnect: isDesktop },
+      { autoReconnect: isStandaloneDesktop },
     );
     wsClientRef.current = client;
-    if (isDesktop) {
+    if (isStandaloneDesktop) {
       client.connect();
     }
     return () => {
@@ -2630,7 +2844,7 @@ export function StudioProvider({
       wsClientRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDesktop]);
+  }, [isStandaloneDesktop, isOsiMobile]);
 
   const setSelection = useCallback(
     (
@@ -3957,6 +4171,9 @@ export function StudioProvider({
     async (next: boolean) => {
       if (isDesktop) {
         const val = await setDesktopStrictOffline(next);
+        if (isOsiMobile) {
+          await setOsiPlatformStrictOffline(val);
+        }
         strictOfflineRef.current = val;
         setStrictOfflineState(val);
         if (val) {
@@ -3979,8 +4196,147 @@ export function StudioProvider({
       }
       notify(next ? 'Strict Offline Mode enabled' : 'Strict Offline Mode disabled');
     },
-    [isDesktop, notify],
+    [isDesktop, isOsiMobile, notify],
   );
+
+  const sendFigureToFigSmith = useCallback(async (): Promise<boolean> => {
+    const host = getOsiHost();
+    const ws = workspaceRef.current;
+    const snap = snapshotRef.current;
+    const targetLayout =
+      sectionRef.current === 'layouts'
+        ? ws.layouts.find((l) => l.id === activeIdRef.current)
+        : undefined;
+    const targetPlot =
+      ws.plots.find((p) => p.id === activeIdRef.current) ??
+      ws.plots.find((p) => p.sourceId === activeIdRef.current) ??
+      ws.plots[0];
+
+    const scene = targetLayout
+      ? buildResolvedLayoutScene(targetLayout, ws, snap, resolvedTables, { mode: 'export' })
+      : targetPlot
+        ? buildResolvedPlotScene(targetPlot, ws, snap, resolvedTables, { mode: 'export' })
+        : null;
+
+    if (!scene) {
+      notify('Create a graph or figure layout before sending to FigSmith');
+      return false;
+    }
+
+    const label = targetLayout?.name || targetPlot?.name || ws.name || 'SigCurve Figure';
+    const fileName = slugFilename(label, 'svg');
+    const provenanceMetadata = buildFigureProvenanceMetadata(
+      ws,
+      snapshotFreshRef.current ? snap : undefined,
+      label,
+    );
+    const svg = exportSceneToSvg(scene, {
+      includeGeneratorComment: true,
+      provenanceMetadata,
+    });
+    const bytes = new TextEncoder().encode(svg);
+
+    if (!host) {
+      notify('Send to FigSmith is available inside Open Science Infra for iOS/iPadOS');
+      return false;
+    }
+
+    try {
+      const handoff = await createOsiHandoff({
+        fromStudio: 'sigcurve',
+        toStudio: 'figsmith',
+        mimeType: 'image/svg+xml',
+        label,
+        fileName,
+        bytes,
+        metadata: {
+          workspaceName: ws.name,
+          widthMm: scene.widthMm,
+          heightMm: scene.heightMm,
+          kind: targetLayout ? 'layout' : 'plot',
+        },
+      });
+      void triggerOsiHaptic('success');
+      notify(`Sending "${label}" to FigSmith…`);
+      await host.openStudio('figsmith', { handoffId: handoff.handoffId });
+      return true;
+    } catch (err) {
+      notify(`Failed to send to FigSmith: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }, [notify, resolvedTables]);
+
+  const shareActiveFigure = useCallback(async (): Promise<boolean> => {
+    const ws = workspaceRef.current;
+    const snap = snapshotRef.current;
+    const targetLayout =
+      sectionRef.current === 'layouts'
+        ? ws.layouts.find((l) => l.id === activeIdRef.current)
+        : undefined;
+    const targetPlot =
+      ws.plots.find((p) => p.id === activeIdRef.current) ??
+      ws.plots.find((p) => p.sourceId === activeIdRef.current) ??
+      ws.plots[0];
+
+    const scene = targetLayout
+      ? buildResolvedLayoutScene(targetLayout, ws, snap, resolvedTables, { mode: 'export' })
+      : targetPlot
+        ? buildResolvedPlotScene(targetPlot, ws, snap, resolvedTables, { mode: 'export' })
+        : null;
+
+    try {
+      if (scene) {
+        const label = targetLayout?.name || targetPlot?.name || ws.name || 'SigCurve Figure';
+        const provenanceMetadata = buildFigureProvenanceMetadata(
+          ws,
+          snapshotFreshRef.current ? snap : undefined,
+          label,
+        );
+        const pdfBytes = exportSceneToPdf(scene, { provenanceMetadata });
+        const fileName = slugFilename(label, 'pdf');
+        if (isOsiMobile) {
+          await saveOrShareFileOsi(fileName, pdfBytes, 'application/pdf');
+          void triggerOsiHaptic('success');
+        }
+        notify(`Shared ${fileName}`);
+        return true;
+      }
+
+      const jsonBytes = new TextEncoder().encode(
+        serializeWorkspace(ws, { stripComputedSnapshot: true }),
+      );
+      const fileName = slugFilename(ws.name || 'sigcurve-project', 'sigcurve.json');
+      if (isOsiMobile) {
+        await saveOrShareFileOsi(fileName, jsonBytes, 'application/json');
+        void triggerOsiHaptic('success');
+      }
+      notify(`Shared ${fileName}`);
+      return true;
+    } catch (err) {
+      notify(`Share failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }, [isOsiMobile, notify, resolvedTables]);
+
+  const importFilesWithOsiPicker = useCallback(async (): Promise<boolean> => {
+    if (!isOsiMobile) return false;
+    try {
+      const picked = await pickOsiFiles(
+        ['sigcurve', 'json', 'pzfx', 'prism', 'xlsx', 'csv', 'tsv', 'txt', 'xml'],
+        true,
+      );
+      if (!picked || picked.length === 0) return false;
+      for (const file of picked) {
+        const bytes = await readOsiVaultBytes(file.path);
+        importIncomingBytesIntoWorkspace(file.name, bytes, { appendAsNewTable: true });
+      }
+      void triggerOsiHaptic('success');
+      return true;
+    } catch (err) {
+      notify(`File import failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }, [isOsiMobile, importIncomingBytesIntoWorkspace, notify]);
 
   const setCheckUpdatesOnStartup = useCallback((enabled: boolean) => {
     setCheckUpdatesOnStartupState(enabled);
@@ -4052,9 +4408,10 @@ export function StudioProvider({
     [isDesktop, notify],
   );
 
-  // Opt-in startup update check ONLY (strictly zero background requests by default)
+  // Opt-in startup update check ONLY (strictly zero background requests by default; disabled on OSI iOS)
   useEffect(() => {
     if (
+      isOsiMobile ||
       !desktopOfflineHydrated ||
       !checkUpdatesOnStartup ||
       strictOffline ||
@@ -4065,9 +4422,10 @@ export function StudioProvider({
     }
     startupUpdateCheckedRef.current = true;
     void checkForUpdatesNow();
-  }, [desktopOfflineHydrated, checkUpdatesOnStartup, strictOffline, checkForUpdatesNow]);
+  }, [isOsiMobile, desktopOfflineHydrated, checkUpdatesOnStartup, strictOffline, checkForUpdatesNow]);
 
   const hasVisibleUpdateBanner =
+    !isOsiMobile &&
     updateStatus === 'update-available' &&
     availableRelease !== null &&
     !isUpdateDismissed(availableRelease.version, dismissedUpdateVersion);
@@ -4132,6 +4490,7 @@ export function StudioProvider({
     snapshotSource.tables === workspace.tables &&
     snapshotSource.transforms === workspace.transforms &&
     snapshotSource.analyses === workspace.analyses;
+  snapshotFreshRef.current = snapshotFresh;
 
   const integrityAudit = useMemo<StudyIntegrityAudit>(
     () => auditStudyIntegrity(workspace),
@@ -4475,8 +4834,12 @@ export function StudioProvider({
       undo,
       redo,
       isDesktop,
+      isOsiMobile,
       strictOffline,
       toggleStrictOffline,
+      sendFigureToFigSmith,
+      shareActiveFigure,
+      importFilesWithOsiPicker,
       appVersion: SIGCURVE_APP_VERSION,
       updateStatus,
       availableRelease,
@@ -4598,8 +4961,12 @@ export function StudioProvider({
       undo,
       redo,
       isDesktop,
+      isOsiMobile,
       strictOffline,
       toggleStrictOffline,
+      sendFigureToFigSmith,
+      shareActiveFigure,
+      importFilesWithOsiPicker,
       updateStatus,
       availableRelease,
       updateError,

@@ -18,6 +18,7 @@ import {
   type SubcolumnFormat,
   type SurvivalEventStatus,
 } from '@sigcurve/stat-core';
+import { triggerOsiHaptic } from '../store/desktopBridge';
 import { downloadWorkspaceExport } from '../store/importers';
 import { useStudio } from '../store/workspaceStore';
 import { copyToClipboard, Icon } from './UI';
@@ -968,6 +969,7 @@ export function DataGrid({
   compactSplit?: boolean;
 }) {
   const s = useStudio();
+  const rowHeight = s.isOsiMobile ? 44 : ROW_HEIGHT;
   const { groups, columns, rowCount } = useMemo(() => buildGridColumns(table), [table]);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const excludeInputRef = useRef<HTMLInputElement | null>(null);
@@ -975,6 +977,18 @@ export function DataGrid({
   const editHandledRef = useRef(false);
   const headerEditHandledRef = useRef(false);
   const isDraggingRangeRef = useRef(false);
+  const cellLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cellLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const clearCellLongPress = useCallback(() => {
+    if (cellLongPressTimerRef.current !== null) {
+      clearTimeout(cellLongPressTimerRef.current);
+      cellLongPressTimerRef.current = null;
+    }
+    cellLongPressOriginRef.current = null;
+  }, []);
+
+  useEffect(() => clearCellLongPress, [clearCellLongPress]);
   const isDraggingRowsRef = useRef(false);
   const rowDragAnchorRef = useRef<number | null>(null);
   const rowDraggedMultiRef = useRef(false);
@@ -998,7 +1012,7 @@ export function DataGrid({
   } | null>(null);
   const [lastEditedCell, setLastEditedCell] = useState<string | null>(null);
   const [parseErrors, setParseErrors] = useState<Record<string, string>>({});
-  const [formulaOpen, setFormulaOpen] = useState(false);
+  const [formulaOpen, setFormulaOpen] = useState<boolean>(() => s.isOsiMobile);
   const [moreMenuPos, setMoreMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [subcolMenuPos, setSubcolMenuPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -1215,13 +1229,13 @@ export function DataGrid({
   }, [safeRow, safeCol]);
 
   // Row virtualization with 8-row overscan per side
-  const visibleRowStart = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - ROW_OVERSCAN);
+  const visibleRowStart = Math.max(0, Math.floor(scrollTop / rowHeight) - ROW_OVERSCAN);
   const visibleRowEnd = Math.min(
     rowCount,
-    Math.ceil((scrollTop + viewportSize.height) / ROW_HEIGHT) + ROW_OVERSCAN,
+    Math.ceil((scrollTop + viewportSize.height) / rowHeight) + ROW_OVERSCAN,
   );
-  const topSpacerHeight = visibleRowStart * ROW_HEIGHT;
-  const bottomSpacerHeight = Math.max(0, (rowCount - visibleRowEnd) * ROW_HEIGHT);
+  const topSpacerHeight = visibleRowStart * rowHeight;
+  const bottomSpacerHeight = Math.max(0, (rowCount - visibleRowEnd) * rowHeight);
 
   // Column virtualization for wide matrices (> 24 cols)
   const shouldVirtCols = columns.length > 24;
@@ -2448,6 +2462,7 @@ export function DataGrid({
           <input
             ref={formulaInputRef}
             type="text"
+            inputMode={activeColDesc?.isText ? 'text' : 'decimal'}
             className="sc-formula-input"
             aria-label="Formula or cell value"
             readOnly={readOnly}
@@ -2921,7 +2936,7 @@ export function DataGrid({
                         style={{
                           width: col.width,
                           minWidth: col.width,
-                          height: ROW_HEIGHT,
+                          height: rowHeight,
                           fontVariantNumeric: col.isText ? undefined : 'lining-nums tabular-nums',
                           background: inRange && !isSel ? 'var(--active)' : undefined,
                         }}
@@ -2958,8 +2973,36 @@ export function DataGrid({
                             beginEdit(r, c, raw === null ? '' : String(raw));
                           }
                         }}
+                        onPointerDown={(ev) => {
+                          if (ev.pointerType === 'mouse' || isEdit) return;
+                          clearCellLongPress();
+                          const cx = ev.clientX;
+                          const cy = ev.clientY;
+                          cellLongPressOriginRef.current = { x: cx, y: cy };
+                          cellLongPressTimerRef.current = setTimeout(() => {
+                            if (cellLongPressOriginRef.current) {
+                              void triggerOsiHaptic('medium');
+                              setSelected({ row: r, col: c });
+                              setMoreMenuPos(null);
+                              setSubcolMenuPos(null);
+                              setExcludePopover(null);
+                              setContextMenu({ x: cx, y: cy, row: r, col: c });
+                            }
+                            clearCellLongPress();
+                          }, 500);
+                        }}
+                        onPointerMove={(ev) => {
+                          const orig = cellLongPressOriginRef.current;
+                          if (!orig) return;
+                          if (Math.hypot(ev.clientX - orig.x, ev.clientY - orig.y) > 10) {
+                            clearCellLongPress();
+                          }
+                        }}
+                        onPointerUp={clearCellLongPress}
+                        onPointerCancel={clearCellLongPress}
                         onContextMenu={(ev: MouseEvent<HTMLTableCellElement>) => {
                           ev.preventDefault();
+                          clearCellLongPress();
                           setSelected({ row: r, col: c });
                           setMoreMenuPos(null);
                           setSubcolMenuPos(null);
@@ -2970,6 +3013,7 @@ export function DataGrid({
                         {isEdit ? (
                           <input
                             autoFocus
+                            inputMode={col.isText ? 'text' : 'decimal'}
                             className={`sc-grid-cell-editor ${col.isText ? 'text-cell' : ''}`}
                             value={editing.draft}
                             onChange={(ev) => setEditing({ row: r, col: c, draft: ev.target.value })}

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   countActiveExclusions,
   type AnalysisNode,
   type DataTable,
   type WorkspaceNote,
 } from '@sigcurve/stat-core';
+import { triggerOsiHaptic } from '../store/desktopBridge';
 import { useStudio, type StudioSection } from '../store/workspaceStore';
 import { Icon, type IconName } from './UI';
 
@@ -109,6 +110,18 @@ export function NavigatorSidebar() {
     y: number;
   } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const clearNavLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }, []);
+
+  useEffect(() => clearNavLongPress, [clearNavLongPress]);
 
   useEffect(() => {
     if (!itemMenu) return;
@@ -332,8 +345,32 @@ export function NavigatorSidebar() {
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          clearNavLongPress();
           openEntityMenu(sec, id, name, e.clientX, e.clientY);
         }}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse') return;
+          clearNavLongPress();
+          const cx = e.clientX;
+          const cy = e.clientY;
+          longPressOriginRef.current = { x: cx, y: cy };
+          longPressTimerRef.current = setTimeout(() => {
+            if (longPressOriginRef.current) {
+              void triggerOsiHaptic('medium');
+              openEntityMenu(sec, id, name, cx, cy);
+            }
+            clearNavLongPress();
+          }, 500);
+        }}
+        onPointerMove={(e) => {
+          const orig = longPressOriginRef.current;
+          if (!orig) return;
+          if (Math.hypot(e.clientX - orig.x, e.clientY - orig.y) > 10) {
+            clearNavLongPress();
+          }
+        }}
+        onPointerUp={clearNavLongPress}
+        onPointerCancel={clearNavLongPress}
       >
         <button
           type="button"
@@ -342,7 +379,15 @@ export function NavigatorSidebar() {
           data-family-linked={familyLinked ? 'true' : undefined}
           title={`${name} — hover for linked family, double-click to rename, right-click for actions`}
           style={{ marginBottom: 0, paddingRight: showActions ? 30 : 8 }}
-          onClick={() => s.setSelection(sec, id)}
+          onClick={() => {
+            s.setSelection(sec, id);
+            if (
+              typeof window !== 'undefined' &&
+              (window.innerWidth <= (s.isOsiMobile ? 1023 : 820) || s.openDrawer === 'navigator')
+            ) {
+              s.setOpenDrawer('none');
+            }
+          }}
           onDoubleClick={(e) => {
             e.stopPropagation();
             setRenaming({ sec, id, draft: name });
@@ -822,7 +867,13 @@ export function NavigatorSidebar() {
           data-testid="nav-import-dropzone"
           title="Import GraphPad Prism (.pzfx/.prism), Excel, tidy CSV, or plate reader files"
           style={{ whiteSpace: 'normal', textAlign: 'center', lineHeight: '15px' }}
-          onClick={() => s.setActiveModal('import-wizard')}
+          onClick={() => {
+            if (s.isOsiMobile) {
+              void s.importFilesWithOsiPicker();
+            } else {
+              s.setActiveModal('import-wizard');
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             setDragOver(true);

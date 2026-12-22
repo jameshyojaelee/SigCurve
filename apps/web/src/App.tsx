@@ -17,6 +17,7 @@ import { DataGrid } from './components/DataGrid';
 import { FigureComposer } from './components/FigureComposer';
 import { GuardrailRibbon } from './components/GuardrailRibbon';
 import { Inspector } from './components/Inspector';
+import { MobileHostBar } from './components/MobileHostBar';
 import { NavigatorSidebar } from './components/NavigatorSidebar';
 import { PlotCanvas } from './components/PlotCanvas';
 import { StatusBar } from './components/StatusBar';
@@ -567,7 +568,8 @@ function HelpGuideModal({ close }: { close: () => void }) {
         </div>
       )}
 
-      {/* Version & Privacy-Respecting Release Update Checker */}
+      {/* Version & Privacy-Respecting Release Update Checker (hidden under OSI iOS host) */}
+      {!s.isOsiMobile && (
       <div className="sc-updates-card" data-testid="updates-section">
         <div className="sc-spread" style={{ gap: 10, flexWrap: 'wrap' }}>
           <div className="sc-row" style={{ gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
@@ -725,6 +727,7 @@ function HelpGuideModal({ close }: { close: () => void }) {
           Local-first by design: zero background network requests unless you opt in above, and always disabled in Strict Offline Mode.
         </div>
       </div>
+      )}
     </Modal>
   );
 }
@@ -949,9 +952,10 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
   useEffect(() => {
     if (typeof window === 'undefined' || s.openDrawer === 'none') return;
     const onResize = () => {
+      const navBreakpoint = s.isOsiMobile ? 1023 : 820;
       if (s.openDrawer === 'inspector' && window.innerWidth > 1100) {
         s.setOpenDrawer('none');
-      } else if (s.openDrawer === 'navigator' && window.innerWidth > 820) {
+      } else if (s.openDrawer === 'navigator' && window.innerWidth > navBreakpoint) {
         s.setOpenDrawer('none');
       }
     };
@@ -965,6 +969,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
 
   const appClasses = [
     'app',
+    s.isOsiMobile ? 'osi-mobile-shell' : '',
     s.openDrawer === 'navigator' ? 'drawer-navigator' : '',
     s.openDrawer === 'inspector' ? 'drawer-inspector' : '',
   ]
@@ -1021,6 +1026,7 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
         }
       }}
     >
+      <MobileHostBar />
       <TopToolbar onOpenCommandPalette={openCommandPalette} />
       <NavigatorSidebar />
 
@@ -1034,11 +1040,19 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
             }}
             onImport={() => {
               setQuickStartVisible(false);
-              s.setActiveModal('import-wizard');
+              if (s.isOsiMobile) {
+                void s.importFilesWithOsiPicker();
+              } else {
+                s.setActiveModal('import-wizard');
+              }
             }}
             onOpenAi={() => {
               setQuickStartVisible(false);
-              s.setActiveModal('agent-hub');
+              if (s.isOsiMobile) {
+                s.openAssistant('auto-analyze');
+              } else {
+                s.setActiveModal('agent-hub');
+              }
             }}
             onDismiss={() => {
               setQuickStartVisible(false);
@@ -1175,7 +1189,9 @@ export function StudioShell({ forceEmbed }: { forceEmbed?: boolean } = {}) {
         <ImportWizardModal close={() => s.setActiveModal(null)} />
       )}
       {s.activeModal === 'notion' && <NotionModal close={() => s.setActiveModal(null)} />}
-      {s.activeModal === 'agent-hub' && <AgentHubModal close={() => s.setActiveModal(null)} />}
+      {s.activeModal === 'agent-hub' && !s.isOsiMobile && (
+        <AgentHubModal close={() => s.setActiveModal(null)} />
+      )}
       {s.activeModal === 'help-guide' && <HelpGuideModal close={() => s.setActiveModal(null)} />}
       {s.activeModal === 'guide-book' && <GuideBookModal close={() => s.setActiveModal(null)} />}
 

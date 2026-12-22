@@ -10,12 +10,15 @@
     <a href="https://jameshyojaelee.github.io/SigCurve/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
   </p>
 
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/sigcurve-commercial-poster.png" />
-    <img src="assets/sigcurve-commercial.webp" alt="SigCurve workbench: live 4PL dose-response editing, raw lab instrument auto-plotting, style copy, multi-panel figure composition, and reproducible R/Python export." width="100%" />
-  </picture>
+  <a href="https://openscienceinfra.com/sigcurve/demos">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="assets/sigcurve-commercial-poster.png" />
+      <img src="assets/sigcurve-commercial.webp" alt="SigCurve workbench: live 4PL dose-response editing, raw lab instrument auto-plotting, style copy, multi-panel figure composition, and reproducible R/Python export." width="100%" />
+    </picture>
+  </a>
 
   <p>
+    <sub><a href="https://openscienceinfra.com/sigcurve/demos"><strong>Watch in 1440p HD (with pause &amp; scrubber)</strong></a> · <a href="https://openscienceinfra.com/sigcurve"><strong>Website</strong></a> · Part of <a href="https://openscienceinfra.com"><strong>Open Science Infra</strong></a></sub><br/>
     <sub>Direct download: <a href="https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Windows-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://jameshyojaelee.github.io/SigCurve/download/#linux-x64"><strong>Linux (.deb / .AppImage / .rpm)</strong></a> · <a href="https://github.com/jameshyojaelee/SigCurve/releases/latest">All releases</a></sub>
   </p>
 

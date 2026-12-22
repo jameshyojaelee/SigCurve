@@ -21,6 +21,7 @@ import {
   type TidyColumnMapping,
   type TidyTargetKind,
 } from '@sigcurve/stat-data';
+import { isOsiMobileHost, pickOsiFiles, readOsiVaultBytes } from '../../store/desktopBridge';
 import {
   buildWorkspaceFromPreview,
   createStarterPlotForTable,
@@ -831,7 +832,33 @@ export function ImportWizardModal({ close }: { close: () => void }) {
       <div
         className={`sc-dropzone-lg ${dragOver ? 'drag-over' : ''}`}
         style={preview ? { padding: '14px 18px', gap: 6 } : undefined}
-        onClick={() => fileInputRef.current?.click()}
+        onClick={() => {
+          if (isOsiMobileHost()) {
+            void (async () => {
+              try {
+                const picked = await pickOsiFiles(
+                  ['sigcurve', 'json', 'pzfx', 'prism', 'xlsx', 'csv', 'tsv', 'txt', 'xml'],
+                  true,
+                );
+                if (!picked || picked.length === 0) return;
+                const files: File[] = [];
+                for (const item of picked) {
+                  const bytes = await readOsiVaultBytes(item.path);
+                  const copy = new Uint8Array(bytes.byteLength);
+                  copy.set(bytes);
+                  files.push(new File([copy.buffer], item.name));
+                }
+                if (files.length > 0) {
+                  await handleFiles(files);
+                }
+              } catch {
+                fileInputRef.current?.click();
+              }
+            })();
+            return;
+          }
+          fileInputRef.current?.click();
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           setDragOver(true);

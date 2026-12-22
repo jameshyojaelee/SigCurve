@@ -26,6 +26,8 @@ use ws_bridge::{
 };
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const OPENSCIENCEINFRA_UPDATES_URL: &str =
+    "https://openscienceinfra.com/api/updates/sigcurve";
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest";
 pub const SIGCURVE_DOWNLOAD_URL: &str = "https://jameshyojaelee.github.io/SigCurve/download/";
@@ -78,25 +80,44 @@ fn parse_strict_https_url(raw_url: &str, label: &str) -> Result<url::Url, String
     }
 }
 
-/// Strictly allowlists ONLY SigCurve's GitHub Releases API endpoint on HTTPS port 443.
+/// Strictly allowlists ONLY SigCurve's Open Science Infra proxy or GitHub Releases API endpoint on HTTPS port 443.
 pub fn validate_github_release_api_url(raw_url: &str) -> Result<url::Url, String> {
     let parsed = parse_strict_https_url(raw_url, "GitHub release API")?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "GitHub release API URL is missing a host".to_string())?
         .to_ascii_lowercase();
-    if host != "api.github.com" {
+    let is_github =
+        host == "api.github.com" && parsed.path() == "/repos/jameshyojaelee/SigCurve/releases/latest";
+    let is_osi = host == "openscienceinfra.com" && parsed.path() == "/api/updates/sigcurve";
+    if !is_github && !is_osi {
         return Err(format!(
-            "Host '{host}' is not allowed: update checks may only contact api.github.com"
-        ));
-    }
-    if parsed.path() != "/repos/jameshyojaelee/SigCurve/releases/latest" {
-        return Err(format!(
-            "Path '{}' is not allowed for SigCurve release checks",
+            "Endpoint '{host}{}' is not allowed for SigCurve release checks",
             parsed.path()
         ));
     }
     Ok(parsed)
+}
+
+pub fn build_osi_update_check_url(current_version: &str) -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        "unknown"
+    };
+    format!(
+        "{OPENSCIENCEINFRA_UPDATES_URL}?v={}&os={os}&arch={arch}",
+        current_version.trim()
+    )
 }
 
 /// Strictly allowlists ONLY SigCurve's GitHub Releases pages or official GitHub Pages download URL.
@@ -1899,8 +1920,16 @@ pub mod commands {
         state: tauri::State<'_, IntegrationState>,
     ) -> Result<LatestReleaseInfo, String> {
         require_main_window(&window)?;
-        fetch_latest_release_checked(&state, GITHUB_LATEST_RELEASE_URL, env!("CARGO_PKG_VERSION"))
-            .await
+        let current_version = env!("CARGO_PKG_VERSION");
+        let osi_url = build_osi_update_check_url(current_version);
+        match fetch_latest_release_checked(&state, &osi_url, current_version).await {
+            Ok(info) => Ok(info),
+            Err(_) if !state.is_strict_offline() => {
+                fetch_latest_release_checked(&state, GITHUB_LATEST_RELEASE_URL, current_version)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[tauri::command]
@@ -2542,8 +2571,9 @@ mod tests {
 
     #[test]
     fn validates_github_release_api_and_sigcurve_release_links_strictly() {
-        // GitHub API endpoint allowlist
+        // GitHub API & Open Science Infra endpoint allowlist
         assert!(validate_github_release_api_url(GITHUB_LATEST_RELEASE_URL).is_ok());
+        assert!(validate_github_release_api_url(&build_osi_update_check_url("0.3.0")).is_ok());
         assert!(validate_github_release_api_url(
             "https://api.github.com:443/repos/jameshyojaelee/SigCurve/releases/latest"
         )
@@ -2553,6 +2583,7 @@ mod tests {
             "https://api.github.com:8443/repos/jameshyojaelee/SigCurve/releases/latest",
             "https://user:pass@api.github.com/repos/jameshyojaelee/SigCurve/releases/latest",
             "https://api.github.com/repos/other/repo/releases/latest",
+            "https://openscienceinfra.com/api/updates/other",
             "https://evil.example.com/repos/jameshyojaelee/SigCurve/releases/latest",
             "https://api.github.com.evil.com/repos/jameshyojaelee/SigCurve/releases/latest",
             "",

@@ -302,9 +302,12 @@ export function CommandPalette({
     void copyToClipboard(pack.prompt).then((ok) => {
       if (ok) {
         toast.success('Copied AI Context Pack', 'Paste directly into Claude.ai, ChatGPT, or Gemini');
-      } else {
+      } else if (!s.isOsiMobile) {
         s.setActiveModal('agent-hub');
         toast.info('Opened Agent Hub to copy AI Context Pack');
+      } else {
+        s.openAssistant('auto-analyze');
+        toast.info('Opened Assistant to copy AI Context Pack');
       }
     });
   }, [s, toast, contextTargets]);
@@ -924,15 +927,32 @@ export function CommandPalette({
         keywords: 'export overleaf latex tex booktabs manuscript table figure',
         run: () => openElnTarget('overleaf'),
       },
-      {
-        id: 'tool-agent-hub',
-        group: 'Tools & Export',
-        label: 'Agent Hub',
-        subtitle: 'Live Canvas WS (:47841) & local MCP server (:47842)',
-        icon: 'cpu',
-        keywords: 'agent hub mcp claude codex cursor live canvas bridge websocket',
-        run: () => s.setActiveModal('agent-hub'),
-      },
+      ...(s.isOsiMobile
+        ? [
+            {
+              id: 'tool-send-figsmith',
+              group: 'Tools & Export' as const,
+              label: 'Send Figure to FigSmith',
+              subtitle: 'Hand off the active publication SVG straight into FigSmith',
+              badge: 'Handoff',
+              icon: 'external-link' as const,
+              keywords: 'figsmith handoff send figure svg plate multi-panel ios',
+              run: () => {
+                void s.sendFigureToFigSmith();
+              },
+            },
+          ]
+        : [
+            {
+              id: 'tool-agent-hub',
+              group: 'Tools & Export' as const,
+              label: 'Agent Hub',
+              subtitle: 'Live Canvas WS (:47841) & local MCP server (:47842)',
+              icon: 'cpu' as const,
+              keywords: 'agent hub mcp claude codex cursor live canvas bridge websocket',
+              run: () => s.setActiveModal('agent-hub'),
+            },
+          ]),
       {
         id: 'tool-guide-book',
         group: 'Tools & Export',

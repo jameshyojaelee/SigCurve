@@ -5,17 +5,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const webDir = path.dirname(fileURLToPath(import.meta.url));
+const isOsiMobileBuild = process.env.VITE_OSI_MOBILE === '1';
 
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   build: {
+    outDir: isOsiMobileBuild ? path.resolve(webDir, 'dist-ios') : path.resolve(webDir, 'dist'),
+    emptyOutDir: true,
     rollupOptions: {
-      input: {
-        main: path.resolve(webDir, 'index.html'),
-        download: path.resolve(webDir, 'download/index.html'),
-        guide: path.resolve(webDir, 'guide/index.html'),
-      },
+      input: isOsiMobileBuild
+        ? {
+            main: path.resolve(webDir, 'index.html'),
+          }
+        : {
+            main: path.resolve(webDir, 'index.html'),
+            download: path.resolve(webDir, 'download/index.html'),
+            guide: path.resolve(webDir, 'guide/index.html'),
+          },
     },
   },
   resolve: {

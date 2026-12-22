@@ -1,0 +1,19 @@
+[default]
+description = "Default permissions for the SigCurve mobile studio plugin"
+permissions = [
+  "allow-vault-get-root",
+  "allow-vault-set-root",
+  "allow-vault-read-workspace",
+  "allow-vault-write-workspace",
+  "allow-vault-read-bytes",
+  "allow-vault-write-bytes",
+  "allow-vault-list-files",
+  "allow-get-strict-offline",
+  "allow-set-strict-offline",
+  "allow-notion-api-request",
+  "allow-eln-api-request",
+  "allow-llm-api-request",
+  "allow-get-opened-files",
+  "allow-read-opened-file",
+  "allow-get-platform-info",
+]

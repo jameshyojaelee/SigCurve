@@ -4653,3 +4653,268 @@ button.sc-magic-pill:hover:not(:disabled) {
   padding: 10px 14px;
   border-bottom: 1px solid var(--edge);
 }
+
+/* ============================================================================
+ * OpenScienceInfra-iOS Mobile Host Bar, Safe Areas, Touch Ergonomics & Drawers
+ * ============================================================================ */
+
+:root {
+  --osi-sat: env(safe-area-inset-top, 0px);
+  --osi-sab: env(safe-area-inset-bottom, 0px);
+  --osi-sal: env(safe-area-inset-left, 0px);
+  --osi-sar: env(safe-area-inset-right, 0px);
+  --osi-host-bar-h: 0px;
+}
+
+html.osi-mobile-host,
+body.osi-mobile-host {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sc-osi-host-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: max(var(--osi-sat), 8px);
+  padding-left: max(var(--osi-sal), 12px);
+  padding-right: max(var(--osi-sar), 12px);
+  padding-bottom: 8px;
+  background: rgba(11, 13, 18, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  color: #eef1f6;
+  font-size: 13.5px;
+  font-family: -apple-system, BlinkMacSystemFont, var(--font-sans);
+  z-index: 60;
+  flex-shrink: 0;
+}
+
+.sc-osi-host-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.sc-osi-host-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #60a5fa;
+  flex-shrink: 0;
+}
+
+.sc-osi-host-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sc-osi-host-btn {
+  min-height: 36px;
+  min-width: 44px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #eef1f6;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sc-osi-host-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sc-osi-host-share {
+  border-color: transparent;
+  background: #60a5fa;
+  color: #050608;
+  font-weight: 700;
+}
+
+.app.osi-mobile-shell {
+  --osi-host-bar-h: calc(max(var(--osi-sat), 8px) + 45px);
+  height: 100dvh;
+  max-height: 100dvh;
+  grid-template-rows: auto var(--toolbar) minmax(0, 1fr) calc(var(--status) + var(--osi-sab));
+}
+
+.app.osi-mobile-shell .sc-status {
+  padding-bottom: var(--osi-sab);
+  padding-left: max(var(--osi-sal), 10px);
+  padding-right: max(var(--osi-sar), 10px);
+}
+
+.app.osi-mobile-shell .sc-toolbar {
+  padding-left: max(var(--osi-sal), 10px);
+  padding-right: max(var(--osi-sar), 10px);
+}
+
+.app.osi-mobile-shell .sc-brand,
+.app.osi-mobile-shell [data-testid='toolbar-cmdk-btn'],
+.app.osi-mobile-shell [data-testid='status-cmdk-btn'] {
+  display: none;
+}
+
+/* Pointer-Events Canvas Surfaces: prevent native iOS page pinch/scroll fight */
+.sc-canvas-stage,
+.sc-composer-stage {
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.sc-canvas-stage .sc-paper-sheet,
+.sc-composer-stage .sc-paper-sheet,
+.sc-overlay-svg {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Touch Ergonomics (>= 44x44px hit targets on coarse pointers) */
+@media (pointer: coarse) {
+  .sc-osi-host-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .app.osi-mobile-shell .sc-btn,
+  .app.osi-mobile-shell .sc-workflow-step,
+  .app.osi-mobile-shell .sc-drawer-btn,
+  .app.osi-mobile-shell .sc-float-btn,
+  .app.osi-mobile-shell .sc-nav-row,
+  .app.osi-mobile-shell .sc-context-item,
+  .app.osi-mobile-shell .sc-popover-item {
+    min-height: 44px;
+  }
+
+  .app.osi-mobile-shell .sc-btn-icon,
+  .app.osi-mobile-shell .sc-drawer-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sc-grid-cell,
+  .sc-grid-row-idx,
+  .sc-grid-th-group,
+  .sc-grid-th-sub,
+  .sc-grid-th-corner {
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .sc-grid-cell-editor {
+    min-height: 42px;
+    font-size: 16px; /* Prevents iOS WKWebView auto-zoom on focus */
+  }
+
+  .sc-formula-input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+}
+
+/* iPad Portrait & Split View (640px - 1023px) inside OSI Mobile Host:
+   Both Navigator and Inspector collapse into swipe-clean slide-over drawers */
+@media (max-width: 1023px) {
+  .app.osi-mobile-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app.osi-mobile-shell .sc-drawer-btn-navigator,
+  .app.osi-mobile-shell .sc-drawer-btn-inspector {
+    display: inline-flex;
+  }
+
+  .app.osi-mobile-shell .sc-navigator {
+    position: fixed;
+    top: calc(var(--osi-host-bar-h) + var(--toolbar));
+    left: 0;
+    bottom: calc(var(--status) + var(--osi-sab));
+    width: min(300px, 86vw);
+    padding-left: var(--osi-sal);
+    z-index: 45;
+    transform: translateX(-100%);
+    transition: transform var(--dur-med) var(--ease-spring);
+    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.18);
+  }
+
+  .app.osi-mobile-shell.drawer-navigator .sc-navigator {
+    transform: translateX(0);
+  }
+
+  .app.osi-mobile-shell .sc-inspector {
+    position: fixed;
+    top: calc(var(--osi-host-bar-h) + var(--toolbar));
+    right: 0;
+    bottom: calc(var(--status) + var(--osi-sab));
+    width: min(350px, 92vw);
+    padding-right: var(--osi-sar);
+    z-index: 45;
+    transform: translateX(100%);
+    transition: transform var(--dur-med) var(--ease-spring);
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.18);
+  }
+
+  .app.osi-mobile-shell.drawer-inspector .sc-inspector {
+    transform: translateX(0);
+  }
+
+  .app.osi-mobile-shell .sc-drawer-backdrop {
+    inset: calc(var(--osi-host-bar-h) + var(--toolbar)) 0 calc(var(--status) + var(--osi-sab)) 0;
+  }
+}
+
+/* iPhone (< 640px): compact single-row toolbar & focused full-bleed canvas/grid */
+@media (max-width: 639px) {
+  .sc-osi-host-bar {
+    gap: 5px;
+    padding-left: max(var(--osi-sal), 8px);
+    padding-right: max(var(--osi-sar), 8px);
+  }
+
+  .sc-osi-host-btn {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  .app.osi-mobile-shell .sc-toolbar-switcher,
+  .app.osi-mobile-shell .sc-toolbar-split-btn,
+  .app.osi-mobile-shell .sc-toolbar-label-secondary {
+    display: none;
+  }
+
+  .app.osi-mobile-shell .sc-workflow-step span {
+    display: none;
+  }
+
+  .app.osi-mobile-shell .sc-float-bar {
+    bottom: calc(10px + var(--osi-sab));
+    max-width: calc(100vw - 16px);
+    overflow-x: auto;
+  }
+
+  .app.osi-mobile-shell .sc-modal {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - var(--osi-sat) - var(--osi-sab) - 24px);
+  }
+}

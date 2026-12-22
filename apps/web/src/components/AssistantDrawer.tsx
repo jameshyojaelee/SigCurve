@@ -335,9 +335,9 @@ export function AssistantDrawer({
     return () => window.cancelAnimationFrame(raf);
   }, [open, initialTab]);
 
-  // Detect locally installed AI CLIs on Desktop as soon as drawer opens
+  // Detect locally installed AI CLIs on standalone Desktop as soon as drawer opens
   useEffect(() => {
-    if (!open || !s.isDesktop) return;
+    if (!open || !s.isDesktop || s.isOsiMobile) return;
     let active = true;
     void detectLocalAiClis()
       .then((list) => {
@@ -2790,19 +2790,21 @@ export function AssistantDrawer({
                         <span>Undo</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="sc-btn sc-btn-primary sc-btn-sm"
-                      data-testid="assistant-open-agent-hub"
-                      title="Open AI Agent Hub for 1-Click MCP setup and subscription chat workflows"
-                      onClick={() => {
-                        onClose();
-                        s.setActiveModal('agent-hub');
-                      }}
-                    >
-                      <Icon name="cpu" size={12} />
-                      <span>Agent Hub</span>
-                    </button>
+                    {!s.isOsiMobile && (
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-primary sc-btn-sm"
+                        data-testid="assistant-open-agent-hub"
+                        title="Open AI Agent Hub for 1-Click MCP setup and subscription chat workflows"
+                        onClick={() => {
+                          onClose();
+                          s.setActiveModal('agent-hub');
+                        }}
+                      >
+                        <Icon name="cpu" size={12} />
+                        <span>Agent Hub</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -2880,16 +2882,18 @@ export function AssistantDrawer({
                       </button>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    onClick={() => {
-                      onClose();
-                      s.setActiveModal('agent-hub');
-                    }}
-                  >
-                    Open Agent Hub
-                  </button>
+                  {!s.isOsiMobile && (
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      onClick={() => {
+                        onClose();
+                        s.setActiveModal('agent-hub');
+                      }}
+                    >
+                      Open Agent Hub
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

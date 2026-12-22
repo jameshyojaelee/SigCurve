@@ -60,7 +60,12 @@ import {
   type PlateOverflowWell,
   type SuiteHandoffPayload,
 } from '@sigcurve/stat-data';
-import { isDesktopRuntime, saveFileWithDesktopDialog } from './desktopBridge';
+import {
+  isDesktopRuntime,
+  isOsiMobileHost,
+  saveFileWithDesktopDialog,
+  saveOrShareFileOsi,
+} from './desktopBridge';
 
 export type DetectedImportKind =
   | 'sigcurve'
@@ -736,6 +741,10 @@ export async function saveGeneratedFile(
   mimeType: string,
 ): Promise<'saved' | 'cancelled' | 'requested'> {
   const bytes = await generate();
+  if (isOsiMobileHost()) {
+    const res = await saveOrShareFileOsi(filename, bytes, mimeType);
+    return res.shared || res.path ? 'saved' : 'cancelled';
+  }
   if (isDesktopRuntime()) {
     const path = await saveFileWithDesktopDialog(filename, bytes, mimeType);
     return !path ? 'cancelled' : 'saved';

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { App } from '../src/App';
 import {
+  buildOsiUpdateCheckUrl,
   checkForUpdates,
   compareSemver,
   GITHUB_LATEST_RELEASE_API_URL,
@@ -113,9 +114,9 @@ describe('SigCurve Update Checker — SemVer, Offline Guard & Privacy', () => {
   });
 
   it('distinguishes up-to-date vs newer-version states on both Web Studio and Desktop', async () => {
-    // 1. Web Studio: up to date
+    // 1. Web Studio: up to date (uses openscienceinfra.com edge proxy)
     const sameFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      expect(String(input)).toBe(GITHUB_LATEST_RELEASE_API_URL);
+      expect(String(input)).toBe(buildOsiUpdateCheckUrl('0.2.0'));
       expect((init?.headers as Record<string, string>)?.Accept).toBe(
         'application/vnd.github+json',
       );
@@ -188,7 +189,35 @@ describe('SigCurve Update Checker — SemVer, Offline Guard & Privacy', () => {
     expect(desktopCheck).toHaveBeenCalledTimes(1);
     expect(unusedFetch).not.toHaveBeenCalled();
 
-    // 4. Graceful error handling on HTTP 403 rate limit
+    // 4. Automatic fallback to GitHub API when openscienceinfra.com is unreachable
+    const seenUrls: string[] = [];
+    const fallbackFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      seenUrls.push(u);
+      if (u.startsWith('https://openscienceinfra.com/')) {
+        throw new Error('DNS blocked');
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v0.3.1',
+          html_url: 'https://github.com/jameshyojaelee/SigCurve/releases/tag/v0.3.1',
+          published_at: '2026-04-16T00:00:00Z',
+          body: 'Fallback OK',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    const fallbackRes = await checkForUpdates({
+      currentVersion: '0.2.0',
+      strictOffline: false,
+      isDesktop: false,
+      fetchImpl: fallbackFetch as unknown as typeof fetch,
+    });
+    expect(fallbackRes.status).toBe('update-available');
+    expect(fallbackRes.release?.version).toBe('0.3.1');
+    expect(seenUrls).toEqual([buildOsiUpdateCheckUrl('0.2.0'), GITHUB_LATEST_RELEASE_API_URL]);
+
+    // 5. Graceful error handling on HTTP 403 rate limit
     const rateLimited = await checkForUpdates({
       currentVersion: '0.2.0',
       strictOffline: false,

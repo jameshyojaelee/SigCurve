@@ -709,6 +709,24 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                     </span>
                     <span className="sc-section-muted">PPTX / ZIP</span>
                   </button>
+                  {s.isOsiMobile && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sc-popover-item"
+                      data-testid="export-menu-figsmith"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void s.sendFigureToFigSmith();
+                      }}
+                    >
+                      <span className="sc-row" style={{ gap: 7 }}>
+                        <Icon name="external-link" size={13} />
+                        <span>Send Figure to FigSmith</span>
+                      </span>
+                      <span className="sc-section-muted">Handoff</span>
+                    </button>
+                  )}
                   <div className="sc-popover-sep" />
                 </>
               )}
@@ -909,19 +927,21 @@ export function TopToolbar({ onOpenCommandPalette }: TopToolbarProps = {}) {
                 <span className="sc-section-muted">⇧⌘E</span>
               </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                className="sc-popover-item"
-                data-testid="toolbar-agent-btn"
-                onClick={() => openToolModal('agent-hub')}
-              >
-                <span className="sc-row" style={{ gap: 7 }}>
-                  <Icon name="cpu" size={14} />
-                  <span>Agent Hub</span>
-                </span>
-                <span className="sc-section-muted">MCP</span>
-              </button>
+              {!s.isOsiMobile && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="sc-popover-item"
+                  data-testid="toolbar-agent-btn"
+                  onClick={() => openToolModal('agent-hub')}
+                >
+                  <span className="sc-row" style={{ gap: 7 }}>
+                    <Icon name="cpu" size={14} />
+                    <span>Agent Hub</span>
+                  </span>
+                  <span className="sc-section-muted">MCP</span>
+                </button>
+              )}
 
               <button
                 type="button"

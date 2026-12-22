@@ -133,19 +133,31 @@ export function StatusBar({ onOpenCommandPalette }: StatusBarProps = {}) {
           <span>Command Palette</span>
         </button>
 
-        <button
-          type="button"
-          className="sc-btn sc-btn-ghost sc-btn-sm"
-          data-testid="status-sync-btn"
-          style={{ height: 20, minHeight: 20, padding: '0 6px', fontSize: 11 }}
-          onClick={() => s.setActiveModal('agent-hub')}
-          title={`Local compute · Live Canvas bridge :47841 (${s.wsStatus})`}
-        >
+        {s.isOsiMobile ? (
           <span
-            className={`sc-status-dot ${s.wsStatus === 'connected' ? 'online' : ''}`}
-          />
-          <span>{syncLabel}</span>
-        </button>
+            className="sc-row"
+            data-testid="status-sync-btn"
+            style={{ height: 20, padding: '0 6px', fontSize: 11, gap: 5, color: 'var(--mute)' }}
+            title="Local on-device compute"
+          >
+            <span className="sc-status-dot online" />
+            <span>{s.strictOffline ? 'Offline' : 'Proxy Ready'}</span>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="sc-btn sc-btn-ghost sc-btn-sm"
+            data-testid="status-sync-btn"
+            style={{ height: 20, minHeight: 20, padding: '0 6px', fontSize: 11 }}
+            onClick={() => s.setActiveModal('agent-hub')}
+            title={`Local compute · Live Canvas bridge :47841 (${s.wsStatus})`}
+          >
+            <span
+              className={`sc-status-dot ${s.wsStatus === 'connected' ? 'online' : ''}`}
+            />
+            <span>{syncLabel}</span>
+          </button>
+        )}
       </div>
     </footer>
   );

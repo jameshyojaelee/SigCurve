@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-eln-api-request"
+description = "Enables the eln_api_request command without any pre-configured scope."
+commands.allow = ["eln_api_request"]
+
+[[permission]]
+identifier = "deny-eln-api-request"
+description = "Denies the eln_api_request command without any pre-configured scope."
+commands.deny = ["eln_api_request"]

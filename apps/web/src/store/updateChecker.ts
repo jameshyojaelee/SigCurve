@@ -6,8 +6,14 @@ export const SIGCURVE_APP_VERSION: string =
     : '0.3.2';
 
 export const SIGCURVE_REPO = 'jameshyojaelee/SigCurve';
+export const OPENSCIENCEINFRA_UPDATES_API_URL =
+  'https://openscienceinfra.com/api/updates/sigcurve';
 export const GITHUB_LATEST_RELEASE_API_URL =
   'https://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest';
+
+export function buildOsiUpdateCheckUrl(currentVersion: string): string {
+  return `${OPENSCIENCEINFRA_UPDATES_API_URL}?v=${encodeURIComponent(currentVersion)}&os=web&arch=unknown`;
+}
 export const SIGCURVE_DOWNLOAD_PAGE_URL = 'https://jameshyojaelee.github.io/SigCurve/download/';
 export const SIGCURVE_RELEASES_PAGE_URL = 'https://github.com/jameshyojaelee/SigCurve/releases';
 export const UPDATE_CHECK_TIMEOUT_MS = 5000;
@@ -355,24 +361,37 @@ export async function checkForUpdates(
       }
 
       const timeoutMs = options.timeoutMs ?? UPDATE_CHECK_TIMEOUT_MS;
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      if (controller && timeoutMs > 0) {
-        timer = setTimeout(() => controller.abort(), timeoutMs);
-      }
+      const fetchOne = async (targetUrl: string): Promise<Response> => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        if (controller && timeoutMs > 0) {
+          timer = setTimeout(() => controller.abort(), timeoutMs);
+        }
+        try {
+          return await fetchFn(targetUrl, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/vnd.github+json',
+            },
+            cache: 'no-store',
+            signal: controller?.signal,
+          });
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      };
 
+      const osiUrl = buildOsiUpdateCheckUrl(currentVersion);
       let response: Response;
       try {
-        response = await fetchFn(GITHUB_LATEST_RELEASE_API_URL, {
-          method: 'GET',
-          headers: {
-            Accept: 'application/vnd.github+json',
-          },
-          cache: 'no-store',
-          signal: controller?.signal,
-        });
-      } finally {
-        if (timer !== null) clearTimeout(timer);
+        const primary = await fetchOne(osiUrl);
+        if (primary.ok || primary.status === 404 || primary.status === 403 || primary.status === 429) {
+          response = primary;
+        } else {
+          response = await fetchOne(GITHUB_LATEST_RELEASE_API_URL);
+        }
+      } catch {
+        response = await fetchOne(GITHUB_LATEST_RELEASE_API_URL);
       }
 
       if (response.status === 404) {

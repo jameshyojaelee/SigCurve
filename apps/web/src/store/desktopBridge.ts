@@ -1,14 +1,76 @@
 /**
- * Typed Tauri v2 Desktop IPC Bridge for SigCurve.
+ * Typed Tauri v2 Desktop & OpenScienceInfra-iOS Bridge for SigCurve.
  *
- * Mirrors the exact command surface in `apps/desktop/src-tauri/src/lib.rs`:
- * - Strict Offline Privacy Mode (`get_strict_offline` / `set_strict_offline`)
- * - Strictly allowlisted `https://api.notion.com` native proxy (`notion_api_request`)
- * - 11-client AI agent installer (`detect_agent_configs` / `install_agent_configs`)
- * - Embedded localhost `:47841` WS bridge status & broadcast (`ws_bridge_status` / `ws_bridge_broadcast`)
- * - Pinned workspace vault (`vault_get_root`, `vault_list_files`, `vault_read_workspace`, `vault_write_workspace`)
- * - OS file association listener (`sigcurve:open-file`, `get_opened_files`, `read_opened_file`)
+ * - Standalone Desktop (`apps/desktop/src-tauri/src/lib.rs`): calls unprefixed commands (`invoke(cmd, args)`).
+ * - Unified OpenScienceInfra-iOS Host (`window.__OSI_HOST__`):
+ *   - Automatically prefixes SigCurve studio commands with `plugin:sigcurve|`
+ *   - Routes native file picking, Share Sheet export, cross-studio handoffs, and haptics
+ *     through `plugin:osi-platform|*`
+ *   - Disables desktop-only local CLI spawners, MCP Agent Hub installers, localhost WS bridge,
+ *     and desktop release update checks.
  */
+
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface OsiHostContext {
+  readonly schemaVersion: 1;
+  readonly hostVersion: string;
+  readonly platform: 'ios' | 'ipados';
+  readonly studioSlug: string;
+  readonly vaultRoot: string;
+  readonly safeAreaInsets: SafeAreaInsets;
+  readonly applePencilConnected: boolean;
+  readonly pendingOpenFile?: string | null;
+  readonly pendingHandoffId?: string | null;
+  readonly returnToHub: () => void;
+  readonly openStudio: (
+    slug: string,
+    options?: { handoffId?: string; filePath?: string },
+  ) => Promise<void>;
+}
+
+export interface OsiPickedFile {
+  path: string;
+  name: string;
+  extension: string;
+  sizeBytes: number;
+}
+
+export interface OsiHandoffPayload {
+  handoffId: string;
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  filePath: string;
+  createdAtIso: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface OsiOpenFileEvent {
+  path: string;
+  extension?: string;
+  targetStudio?: string | null;
+}
+
+export interface OsiHandoffReceivedEvent {
+  handoffId: string;
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  filePath?: string;
+  label?: string;
+}
+
+export type OsiHapticStyle = 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning';
+
+export const SIGCURVE_PLUGIN_SLUG = 'sigcurve';
 
 export interface OpenedFileEntry {
   path: string;
@@ -108,22 +170,215 @@ interface TauriGlobal {
 
 declare global {
   interface Window {
+    __OSI_HOST__?: OsiHostContext;
     __TAURI__?: TauriGlobal;
+    __TAURI_INTERNALS__?: {
+      invoke?: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+    };
   }
 }
 
-export function isDesktopRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.__TAURI__?.core?.invoke);
+export function getOsiHost(): OsiHostContext | null {
+  if (typeof window === 'undefined') return null;
+  return window.__OSI_HOST__ ?? null;
 }
 
+export function isOsiMobileHost(): boolean {
+  return getOsiHost() !== null;
+}
+
+/**
+ * Mark document root with `osi-mobile-host` class when running inside OpenScienceInfra-iOS.
+ */
+export function initOsiMobileDocument(): OsiHostContext | null {
+  const host = getOsiHost();
+  if (host && typeof document !== 'undefined') {
+    document.documentElement.classList.add('osi-mobile-host');
+    document.body?.classList.add('osi-mobile-host');
+    document.documentElement.dataset.osiStudio = SIGCURVE_PLUGIN_SLUG;
+  }
+  return host;
+}
+
+function getRawTauriInvoke():
+  | (<T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>)
+  | null {
+  if (typeof window === 'undefined') return null;
+  return window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke ?? null;
+}
+
+export function isDesktopRuntime(): boolean {
+  return getRawTauriInvoke() !== null;
+}
+
+export function isStandaloneDesktopRuntime(): boolean {
+  return isDesktopRuntime() && !isOsiMobileHost();
+}
+
+/**
+ * Invokes a SigCurve Tauri command:
+ * - Standalone Desktop: `invoke(command, args)` (unchanged)
+ * - Inside OpenScienceInfra-iOS (`window.__OSI_HOST__`): `invoke("plugin:sigcurve|<command>", args)`
+ */
 export async function invokeDesktop<T>(
   command: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
-  if (!isDesktopRuntime()) {
+  const rawInvoke = getRawTauriInvoke();
+  if (!rawInvoke) {
     throw new Error(`Desktop IPC command "${command}" is unavailable in Web mode`);
   }
-  return window.__TAURI__!.core.invoke<T>(command, args);
+  const qualified =
+    isOsiMobileHost() && !command.startsWith('plugin:')
+      ? `plugin:${SIGCURVE_PLUGIN_SLUG}|${command}`
+      : command;
+  return rawInvoke<T>(qualified, args);
+}
+
+/**
+ * Invokes a shared OpenScienceInfra-iOS platform command (`plugin:osi-platform|<command>`).
+ */
+export async function invokeOsiPlatform<T>(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const rawInvoke = getRawTauriInvoke();
+  if (!rawInvoke) {
+    throw new Error(`OSI platform IPC command "${command}" is unavailable outside native host`);
+  }
+  return rawInvoke<T>(`plugin:osi-platform|${command}`, args);
+}
+
+export async function listenOsiEvent<T = unknown>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (typeof window === 'undefined') return () => {};
+  const tauriListen = window.__TAURI__?.event?.listen;
+  const domHandler = (ev: Event) => {
+    handler((ev as CustomEvent<T>).detail);
+  };
+  window.addEventListener(eventName, domHandler);
+  let unlistenTauri: (() => void) | undefined;
+  if (tauriListen) {
+    try {
+      unlistenTauri = await tauriListen<T>(eventName, ({ payload }) => handler(payload));
+    } catch {
+      // Fallback to DOM CustomEvent listener
+    }
+  }
+  return () => {
+    window.removeEventListener(eventName, domHandler);
+    unlistenTauri?.();
+  };
+}
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function base64ToUint8(b64: string): Uint8Array {
+  const clean = b64.replace(/\s+/g, '');
+  const binary = atob(clean);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export async function pickOsiFiles(
+  extensions: string[],
+  multiple = true,
+): Promise<OsiPickedFile[]> {
+  if (!isOsiMobileHost()) return [];
+  return invokeOsiPlatform<OsiPickedFile[]>('pick_files', { extensions, multiple });
+}
+
+export async function readOsiVaultBytes(path: string): Promise<Uint8Array> {
+  const res = await invokeOsiPlatform<{ bytesBase64: string; sizeBytes: number }>(
+    'vault_read_bytes',
+    { path },
+  );
+  return base64ToUint8(res.bytesBase64);
+}
+
+export async function saveOrShareFileOsi(
+  suggestedName: string,
+  bytes: Uint8Array,
+  mimeType = 'application/octet-stream',
+): Promise<{ path: string; shared: boolean }> {
+  return invokeOsiPlatform<{ path: string; shared: boolean }>('save_or_share_file', {
+    suggestedName,
+    bytesBase64: uint8ToBase64(bytes),
+    mimeType,
+    anchorRect: null,
+  });
+}
+
+export async function createOsiHandoff(input: {
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  bytes: Uint8Array;
+  metadata?: Record<string, unknown>;
+}): Promise<OsiHandoffPayload> {
+  return invokeOsiPlatform<OsiHandoffPayload>('create_handoff', {
+    input: {
+      fromStudio: input.fromStudio,
+      toStudio: input.toStudio,
+      mimeType: input.mimeType,
+      label: input.label,
+      fileName: input.fileName,
+      bytesBase64: uint8ToBase64(input.bytes),
+      metadata: input.metadata,
+    },
+  });
+}
+
+export async function consumeOsiHandoff(
+  handoffId: string,
+): Promise<{ payload: OsiHandoffPayload; bytes: Uint8Array }> {
+  const res = await invokeOsiPlatform<{ payload: OsiHandoffPayload; bytesBase64: string }>(
+    'consume_handoff',
+    { handoffId },
+  );
+  return {
+    payload: res.payload,
+    bytes: base64ToUint8(res.bytesBase64),
+  };
+}
+
+export async function listOsiHandoffs(toStudio?: string): Promise<OsiHandoffPayload[]> {
+  if (!isOsiMobileHost()) return [];
+  return invokeOsiPlatform<OsiHandoffPayload[]>('list_handoffs', {
+    toStudio: toStudio ?? null,
+  });
+}
+
+export async function triggerOsiHaptic(style: OsiHapticStyle = 'light'): Promise<void> {
+  if (!isOsiMobileHost()) return;
+  try {
+    await invokeOsiPlatform<void>('trigger_haptic', { style });
+  } catch {
+    // Non-fatal on simulators or web previews
+  }
+}
+
+export async function setOsiPlatformStrictOffline(enabled: boolean): Promise<void> {
+  if (!isOsiMobileHost()) return;
+  try {
+    await invokeOsiPlatform<boolean>('set_strict_offline', { enabled });
+  } catch {
+    // Non-fatal if host plugin has not mounted osi-platform yet
+  }
 }
 
 export async function getPlatformInfo(): Promise<PlatformInfo | null> {
@@ -142,17 +397,20 @@ export async function setStrictOffline(enabled: boolean): Promise<boolean> {
 }
 
 export async function checkLatestReleaseDesktop(): Promise<DesktopReleaseInfo> {
+  if (isOsiMobileHost()) {
+    throw new Error('Desktop release update checks are disabled inside OpenScienceInfra-iOS.');
+  }
   return invokeDesktop<DesktopReleaseInfo>('check_latest_release');
 }
 
 export async function openReleaseUrlDesktop(url: string): Promise<boolean> {
-  if (!isDesktopRuntime()) return false;
+  if (!isStandaloneDesktopRuntime()) return false;
   await invokeDesktop<void>('open_release_url', { url });
   return true;
 }
 
 export async function detectAgentConfigs(): Promise<AgentTargetStatus[]> {
-  if (!isDesktopRuntime()) return [];
+  if (!isStandaloneDesktopRuntime()) return [];
   return invokeDesktop<AgentTargetStatus[]>('detect_agent_configs');
 }
 
@@ -160,6 +418,7 @@ export async function installAgentConfigs(
   targets: AgentTargetId[],
   dryRun = false,
 ): Promise<AgentInstallReport[]> {
+  if (!isStandaloneDesktopRuntime()) return [];
   return invokeDesktop<AgentInstallReport[]>('install_agent_configs', {
     targets,
     configDir: null,
@@ -168,12 +427,12 @@ export async function installAgentConfigs(
 }
 
 export async function getWsBridgeStatus(): Promise<WsBridgeStatusInfo | null> {
-  if (!isDesktopRuntime()) return null;
+  if (!isStandaloneDesktopRuntime()) return null;
   return invokeDesktop<WsBridgeStatusInfo>('ws_bridge_status');
 }
 
 export async function broadcastWsBridge(payload: string): Promise<void> {
-  if (!isDesktopRuntime()) return;
+  if (!isStandaloneDesktopRuntime()) return;
   await invokeDesktop<void>('ws_bridge_broadcast', { payload });
 }
 
@@ -237,24 +496,20 @@ export function watchDesktopOpenedFiles(
   };
 }
 
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
 /**
  * Open the native OS "Save As..." dialog via Tauri Desktop IPC (`save_file_with_dialog`),
  * remembering the user's last export directory. Returns the saved file path or `null` if cancelled.
+ * Under OpenScienceInfra-iOS, delegates to `plugin:osi-platform|save_or_share_file`.
  */
 export async function saveFileWithDesktopDialog(
   filename: string,
   bytes: Uint8Array,
   mimeType: string,
 ): Promise<string | null> {
+  if (isOsiMobileHost()) {
+    const res = await saveOrShareFileOsi(filename, bytes, mimeType);
+    return res.path || filename;
+  }
   if (!isDesktopRuntime()) return null;
   return invokeDesktop<string | null>('save_file_with_dialog', {
     suggestedFilename: filename,
@@ -343,7 +598,7 @@ export interface LocalCliPromptResult {
 }
 
 export async function detectLocalAiClis(): Promise<LocalAiCliInfo[]> {
-  if (!isDesktopRuntime()) return [];
+  if (!isStandaloneDesktopRuntime()) return [];
   return invokeDesktop<LocalAiCliInfo[]>('detect_local_ai_clis');
 }
 
@@ -357,7 +612,7 @@ export async function runLocalCliPrompt(
   prompt: string,
   options?: LocalCliPromptOptions,
 ): Promise<LocalCliPromptResult> {
-  if (!isDesktopRuntime()) {
+  if (!isStandaloneDesktopRuntime()) {
     throw new Error('Local AI CLI runner is only available in SigCurve Desktop.');
   }
   const payload: Record<string, unknown> = {

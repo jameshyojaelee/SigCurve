@@ -21,11 +21,13 @@ import '@fontsource/source-code-pro/700.css';
 
 import './styles/studio.css';
 import { App } from './App';
+import { initOsiMobileDocument } from './store/desktopBridge';
 import { getInitialFontPreset, getInitialTheme } from './store/workspaceStore';
 
 // Restore persisted appearance preferences synchronously before first React paint
 // (kept in module script rather than inline HTML script to honor strict Tauri CSP `script-src 'self'`)
 if (typeof document !== 'undefined') {
+  initOsiMobileDocument();
   const initialTheme = getInitialTheme();
   const initialFont = getInitialFontPreset();
   document.documentElement.setAttribute('data-font-preset', initialFont);
