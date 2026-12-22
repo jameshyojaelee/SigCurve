@@ -35,7 +35,7 @@ function createMemoryStorage(): StorageLike {
 
 describe('SigCurve Update Checker — SemVer, Offline Guard & Privacy', () => {
   it('compares semantic versions accurately including v-prefixes, pre-releases, and build metadata', () => {
-    expect(SIGCURVE_APP_VERSION).toBe('0.3.1');
+    expect(SIGCURVE_APP_VERSION).toBe('0.3.2');
 
     expect(compareSemver('v0.2.0', '0.2.0')).toBe(0);
     expect(compareSemver('V0.2.0+build.42', '0.2.0+other')).toBe(0);

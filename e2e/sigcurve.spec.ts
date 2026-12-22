@@ -3066,7 +3066,7 @@ test.describe('Algorithm Provenance Pill, Registry Modal & GxP SHA-256 Validatio
     const certRaw = fs.readFileSync((await certDownload.path())!, 'utf8');
     const cert = JSON.parse(certRaw) as Record<string, unknown>;
     expect(cert.schema).toBe('sigcurve-validation-certificate-v1');
-    expect(cert.engineVersion).toBe('0.3.1');
+    expect(cert.engineVersion).toBe('0.3.2');
     expect(cert.status).toBe('PASS');
 
     const summary = cert.summary as {
@@ -3144,7 +3144,7 @@ test.describe('25. GitHub Release Update Checker', () => {
     await page.getByTestId('toolbar-help-btn').click();
     const guide = page.getByTestId('help-guide-modal');
     await expect(guide).toBeVisible();
-    await expect(guide.getByTestId('app-version-badge')).toHaveText('v0.3.1');
+    await expect(guide.getByTestId('app-version-badge')).toHaveText('v0.3.2');
     await expect(guide.getByTestId('startup-update-toggle')).not.toBeChecked();
 
     // Enable Strict Offline Mode -> button disabled, status says Offline mode active, 0 API calls

@@ -3,5 +3,5 @@
  * Leaf module with zero internal dependencies to prevent circular imports.
  */
 
-export const SIGCURVE_ENGINE_VERSION = '0.3.1';
+export const SIGCURVE_ENGINE_VERSION = '0.3.2';
 export const SIGCURVE_SCHEMA_VERSION_CONST = '1.0.0' as const;
