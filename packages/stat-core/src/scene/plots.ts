@@ -52,9 +52,9 @@ import {
   type SignificanceBracketOverride,
   type SurvivalAnalysisResult,
   type SurvivalTable,
-  type TwoSampleTestResult,
   type XYTable,
 } from '../schema/index.js';
+import { linkTwoSampleBrackets, twoSampleComparisonId } from './bracket-links.js';
 import {
   DEFAULT_TYPOGRAPHY,
   computeBeeswarmOffsetsMm,
@@ -852,6 +852,7 @@ function collectAutoBracketsFromAnalyses(
   }
 
   const seenIds = new Set<string>();
+  const twoSampleLinks = linkTwoSampleBrackets(analyses, overrides);
 
   if (autoBrackets && analyses) {
     const pushPostHoc = (comparisons: readonly PostHocComparison[] | undefined) => {
@@ -878,18 +879,16 @@ function collectAutoBracketsFromAnalyses(
 
     for (const res of analyses) {
       if (res.kind === 'two_sample_test') {
-        const two = res as TwoSampleTestResult;
-        const id = `two-${two.groupAId}-${two.groupBId}`;
-        const ov = overrideMap.get(id);
+        const ov = twoSampleLinks.overrideFor(res);
         if (ov && !ov.visible) continue;
-        seenIds.add(id);
         const mode = ov?.labelMode ?? defaultBracketLabelMode;
         out.push({
-          id: ov?.id ?? id,
-          groupAId: two.groupAId,
-          groupBId: two.groupBId,
+          id: ov?.id ?? twoSampleComparisonId(res),
+          groupAId: res.groupAId,
+          groupBId: res.groupBId,
           sliceLabel: ov?.sliceLabel,
-          pValue: ov?.pValue ?? two.pValue,
+          // A saved p-value is a copy from an earlier run, possibly in the other direction.
+          pValue: res.pValue,
           label: mode === 'custom' ? ov?.customLabel : undefined,
           labelStyle: mode === 'custom' ? 'exact' : mode,
           overrideYMm: ov?.yMmOffset,
@@ -912,13 +911,16 @@ function collectAutoBracketsFromAnalyses(
     if (!ov.visible) continue;
     const key = ov.comparisonId ?? ov.id;
     if (seenIds.has(key)) continue;
+    const linked = twoSampleLinks.resultFor(ov);
+    // Already handled above, or replaced by an edit saved in the current direction.
+    if (linked && (autoBrackets || twoSampleLinks.overrideFor(linked) !== ov)) continue;
     const mode = ov.labelMode;
     out.push({
       id: ov.id,
       groupAId: ov.groupAId,
       groupBId: ov.groupBId,
       sliceLabel: ov.sliceLabel,
-      pValue: ov.pValue,
+      pValue: linked ? linked.pValue : ov.pValue,
       label: mode === 'custom' ? ov.customLabel : undefined,
       labelStyle: mode === 'custom' ? 'exact' : mode,
       overrideYMm: ov.yMmOffset,

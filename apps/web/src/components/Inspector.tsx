@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import {
   compileCustomEquation,
   getEquation,
+  linkTwoSampleBrackets,
   listEquations,
   type AnalysisNode,
   type AxisSpec,
@@ -32,7 +33,11 @@ import {
   slugFilename,
   triggerFileDownload,
 } from '../store/importers';
-import { buildResolvedLayoutScene, buildResolvedPlotScene } from '../store/plotScene';
+import {
+  buildResolvedLayoutScene,
+  buildResolvedPlotScene,
+  resolvePlotLinkedResults,
+} from '../store/plotScene';
 import {
   useStudio,
   type InspectorSectionId,
@@ -854,6 +859,10 @@ function PlotInspector({
   const sourceTable =
     s.resolvedTables[plot.sourceId] ?? s.workspace.tables.find((t) => t.id === plot.sourceId);
   const seriesEntries = extractSeriesEntries(sourceTable);
+  const bracketLinks = linkTwoSampleBrackets(
+    resolvePlotLinkedResults(plot, s.workspace, s.snapshot),
+    plot.brackets,
+  );
 
   const buildCurrentScene = () =>
     buildResolvedPlotScene(plot, s.workspace, s.snapshot, s.resolvedTables, {
@@ -1674,10 +1683,13 @@ function PlotInspector({
               {plot.brackets.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
                   {plot.brackets.map((br, idx) => {
+                    const linkedTest = bracketLinks.resultFor(br);
+                    const isUnlinked = !linkedTest && Boolean(br.comparisonId?.startsWith('two-'));
+                    const { groupAId, groupBId } = linkedTest ?? br;
                     const nameA =
-                      seriesEntries.find((se) => se.id === br.groupAId)?.name ?? (br.groupAId || 'Group A');
+                      seriesEntries.find((se) => se.id === groupAId)?.name ?? (groupAId || 'Group A');
                     const nameB =
-                      seriesEntries.find((se) => se.id === br.groupBId)?.name ?? (br.groupBId || 'Group B');
+                      seriesEntries.find((se) => se.id === groupBId)?.name ?? (groupBId || 'Group B');
                     return (
                       <div
                         key={br.id}
@@ -1845,7 +1857,19 @@ function PlotInspector({
                               className="sc-input sc-mono"
                               aria-label={`Bracket ${idx + 1} p-value`}
                               placeholder="p-value"
-                              value={br.pValue ?? ''}
+                              readOnly={Boolean(linkedTest)}
+                              title={
+                                linkedTest
+                                  ? 'From the current test. Choose Custom to write your own label.'
+                                  : undefined
+                              }
+                              value={
+                                linkedTest
+                                  ? Number.isFinite(linkedTest.pValue)
+                                    ? Number(linkedTest.pValue.toPrecision(3))
+                                    : ''
+                                  : (br.pValue ?? '')
+                              }
                               onChange={(e) => {
                                 const val = e.target.value === '' ? undefined : Number(e.target.value);
                                 s.updatePlot(plot.id, (p) => ({
@@ -1867,6 +1891,14 @@ function PlotInspector({
                             />
                           )}
                         </div>
+                        {isUnlinked && (
+                          <div
+                            data-testid={`bracket-unlinked-${idx}`}
+                            style={{ fontSize: 10.5, color: 'var(--amber)' }}
+                          >
+                            Not linked to a current test. Any p-value here is fixed.
+                          </div>
+                        )}
                       </div>
                     );
                   })}

@@ -9,7 +9,9 @@ import {
   type PointerEvent,
 } from 'react';
 import {
+  linkTwoSampleBrackets,
   renderSceneToSvg,
+  twoSampleComparisonId,
   type AnalysisResult,
   type ColumnRepresentation,
   type CvdSimulationMode,
@@ -314,7 +316,7 @@ function collectRealComparisons(results: readonly AnalysisResult[]): RealCompari
     if (res.kind === 'two_sample_test') {
       if (Number.isFinite(res.pValue)) {
         out.push({
-          comparisonId: `two-${res.groupAId}-${res.groupBId}`,
+          comparisonId: twoSampleComparisonId(res),
           groupAId: res.groupAId,
           groupBId: res.groupBId,
           pValue: res.pValue,
@@ -341,6 +343,28 @@ function collectRealComparisons(results: readonly AnalysisResult[]): RealCompari
     }
   }
   return out;
+}
+
+/** The next analysis comparison without a saved bracket. Prefers one that is not drawn yet. */
+export function pickComparisonForNewBracket(
+  results: readonly AnalysisResult[],
+  brackets: PlotSpec['brackets'],
+  renderedIds: ReadonlySet<string>,
+): RealComparisonEntry | undefined {
+  const savedIds = new Set(brackets.flatMap((b) => (b.comparisonId ? [b.id, b.comparisonId] : [b.id])));
+  // An edit made before the groups were swapped still belongs to the live comparison.
+  const links = linkTwoSampleBrackets(results, brackets);
+  for (const res of results) {
+    if (res.kind === 'two_sample_test' && links.overrideFor(res)) savedIds.add(twoSampleComparisonId(res));
+  }
+  const savedPairs = new Set(brackets.map((b) => `${b.groupAId}::${b.groupBId}`));
+  const available = collectRealComparisons(results).filter(
+    (c) =>
+      !savedIds.has(c.comparisonId) &&
+      !savedPairs.has(`${c.groupAId}::${c.groupBId}`) &&
+      !savedPairs.has(`${c.groupBId}::${c.groupAId}`),
+  );
+  return available.find((c) => !renderedIds.has(c.comparisonId)) ?? available[0];
 }
 
 interface BracketHitBox {
@@ -1472,29 +1496,11 @@ export function PlotCanvas({
       return;
     }
 
-    const existingOverrideIds = new Set(
-      plot.brackets.flatMap((b) => [b.id, b.comparisonId].filter((x): x is string => Boolean(x))),
-    );
     const existingPairs = new Set(
       plot.brackets.map((b) => `${b.groupAId}::${b.groupBId}`),
     );
     const renderedIds = new Set(hitGeom.brackets.map((b) => b.id));
-
-    const realComparisons = collectRealComparisons(linkedResults);
-    const nextReal =
-      realComparisons.find(
-        (c) =>
-          !existingOverrideIds.has(c.comparisonId) &&
-          !renderedIds.has(c.comparisonId) &&
-          !existingPairs.has(`${c.groupAId}::${c.groupBId}`) &&
-          !existingPairs.has(`${c.groupBId}::${c.groupAId}`),
-      ) ??
-      realComparisons.find(
-        (c) =>
-          !existingOverrideIds.has(c.comparisonId) &&
-          !existingPairs.has(`${c.groupAId}::${c.groupBId}`) &&
-          !existingPairs.has(`${c.groupBId}::${c.groupAId}`),
-      );
+    const nextReal = pickComparisonForNewBracket(linkedResults, plot.brackets, renderedIds);
 
     if (nextReal) {
       const id = `br-${Date.now().toString(36)}`;
