@@ -3,7 +3,7 @@
  *
  * Inspects rendered physical-millimeter `SceneDocument` bounding boxes alongside
  * `PlotSpec` and optional linked `AnalysisResult`(s) to detect and auto-patch:
- *  1. Legend vs data-point / curve / significance-bracket overlap & canvas clipping
+ *  1. Legend vs bar / data-point / curve / significance-bracket overlap & canvas clipping
  *  2. Axis tick label crowding or Y-tick / Y-title collision
  *  3. Survival risk-table arm-label vs t=0 risk-count proximity or left-edge clipping
  *  4. Non-colorblind-safe palette (e.g. red-green collisions)
@@ -11,6 +11,7 @@
  *  6. Missing significance brackets on significant group comparisons
  *  7. Overly tall/narrow or extreme aspect ratios
  *  8. Bar-only continuous plot / tiny illegible print typography
+ *  9. Bars cut off by a manual Y-axis limit
  *
  * Pure TypeScript (zero DOM, zero Node builtins, zero `eval`).
  */
@@ -45,9 +46,11 @@ export interface FigureCritiqueIssue {
     | 'significance_brackets'
     | 'aspect_ratio'
     | 'representation'
-    | 'typography';
+    | 'typography'
+    | 'axis_range';
   readonly title: string;
   readonly detail: string;
+  readonly safeAutoFix?: boolean;
   readonly patchLabel: string;
   readonly plotPatch: Partial<PlotSpec>;
 }
@@ -387,7 +390,7 @@ export function proposeFigureCritique(
   };
 
   // ==========================================================================
-  // 1. Legend vs Data / Curve / Bracket Overlap & Canvas Clipping
+  // 1. Legend vs Bar / Data / Curve / Bracket Overlap & Canvas Clipping
   // ==========================================================================
   const legendLayer = scene.layers.find((l) => l.id === 'legend');
   let legendBox: BBox | null = null;
@@ -402,13 +405,31 @@ export function proposeFigureCritique(
 
   let legendHasProblem = false;
   if (legendBox) {
-    // Collect bracket bboxes, data marker bboxes, and fit-curve polylines
+    // Collect bracket bboxes, visible bar bboxes, data marker bboxes, and fit-curve polylines
     const bracketBoxes: BBox[] = [];
     const bracketsLayer = scene.layers.find((l) => l.id === 'brackets');
     for (const n of bracketsLayer?.nodes ?? []) {
       const b = computeNodeBBox(n);
       if (b) bracketBoxes.push(b);
     }
+
+    // Only the part of a bar inside its clip is visible, and zero-height bars cover nothing.
+    const barBoxes: BBox[] = [];
+    walkLayerNodes(scene, 'bars', (n, tx, ty) => {
+      if (n.kind !== 'rect') return;
+      const b = computeNodeBBox(n, tx, ty);
+      if (!b) return;
+      const clip = scene.clips?.find((c) => c.id === n.clipId);
+      const visible: BBox = clip
+        ? {
+            x1: Math.max(b.x1, clip.x + tx),
+            y1: Math.max(b.y1, clip.y + ty),
+            x2: Math.min(b.x2, clip.x + clip.width + tx),
+            y2: Math.min(b.y2, clip.y + clip.height + ty),
+          }
+        : b;
+      if (visible.x2 > visible.x1 && visible.y2 > visible.y1) barBoxes.push(visible);
+    });
 
     const dataBoxes: BBox[] = [];
     walkLayerNodes(scene, 'data-points', (n, tx, ty) => {
@@ -429,10 +450,16 @@ export function proposeFigureCritique(
       }
     });
 
-    const countOverlap = (box: BBox): { brackets: number; data: number; curves: number } => {
+    const countOverlap = (
+      box: BBox,
+    ): { brackets: number; bars: number; data: number; curves: number } => {
       let brackets = 0;
       for (const bb of bracketBoxes) {
         if (boxesOverlap(box, bb, 0.3)) brackets++;
+      }
+      let bars = 0;
+      for (const bar of barBoxes) {
+        if (boxesOverlap(box, bar, 0.2)) bars++;
       }
       let data = 0;
       for (const db of dataBoxes) {
@@ -451,7 +478,7 @@ export function proposeFigureCritique(
         }
         if (hit) curves++;
       }
-      return { brackets, data, curves };
+      return { brackets, bars, data, curves };
     };
 
     const hits = countOverlap(legendBox);
@@ -461,7 +488,8 @@ export function proposeFigureCritique(
       legendBox.x2 > scene.widthMm - 0.3 ||
       legendBox.y2 > scene.heightMm - 0.3;
 
-    if (hits.brackets > 0 || hits.data >= 2 || hits.curves > 0 || clipsCanvas) {
+    // One covered bar hides a whole value, so unlike points it needs no minimum count.
+    if (hits.brackets > 0 || hits.bars > 0 || hits.data >= 2 || hits.curves > 0 || clipsCanvas) {
       legendHasProblem = true;
       const legW = legendBox.x2 - legendBox.x1;
       const legH = legendBox.y2 - legendBox.y1;
@@ -495,7 +523,7 @@ export function proposeFigureCritique(
       for (const c of candidates) {
         if (c.pos === plotSpec.legend.position) continue;
         const ch = countOverlap(c.box);
-        if (ch.brackets === 0 && ch.data === 0 && ch.curves === 0) {
+        if (ch.brackets === 0 && ch.bars === 0 && ch.data === 0 && ch.curves === 0) {
           bestPos = c.pos;
           bestLabel = c.label;
           break;
@@ -504,6 +532,7 @@ export function proposeFigureCritique(
 
       const reasons: string[] = [];
       if (hits.brackets > 0) reasons.push(`${hits.brackets} significance bracket${hits.brackets === 1 ? '' : 's'}`);
+      if (hits.bars > 0) reasons.push(`${hits.bars} bar${hits.bars === 1 ? '' : 's'}`);
       if (hits.data >= 2) reasons.push(`${hits.data} data points`);
       if (hits.curves > 0) reasons.push(`${hits.curves} fitted curve${hits.curves === 1 ? '' : 's'}`);
       if (clipsCanvas) reasons.push('figure artboard boundary');
@@ -527,7 +556,7 @@ export function proposeFigureCritique(
     }
   }
   if (!legendHasProblem) {
-    passedChecks.push('Legend placement clear of data points, curves, and brackets');
+    passedChecks.push('Legend placement clear of bars, data points, curves, and brackets');
   }
 
   // ==========================================================================
@@ -823,6 +852,37 @@ export function proposeFigureCritique(
     });
   }
 
+  // ==========================================================================
+  // 9. Bars Cut Off by a Manual Y-Axis Limit
+  // ==========================================================================
+  const cutBars: string[] = [];
+  const cutLimits = new Set<string>();
+  walkLayerNodes(scene, 'annotations', (n) => {
+    if (n.dataAttr?.role !== 'off-scale-bar') return;
+    cutBars.push(`${n.dataAttr.label} (${Number(Number(n.dataAttr.value).toPrecision(4))})`);
+    cutLimits.add(n.dataAttr.limit!);
+  });
+  if (cutBars.length > 0) {
+    const shown = cutBars.slice(0, 5).join('; ');
+    const more = cutBars.length > 5 ? `; and ${cutBars.length - 5} more` : '';
+    issues.push({
+      id: 'off-scale-bars',
+      safeAutoFix: false,
+      severity: 'warning',
+      category: 'axis_range',
+      title: `${cutBars.length} bar${cutBars.length === 1 ? ' extends' : 's extend'} beyond the Y-axis range`,
+      detail: `Bars are cut at the axis limit and marked with an arrowhead: ${shown}${more}. Extend the axis, or explain the arrowheads in the figure legend.`,
+      patchLabel: 'Fit the Y-axis range to the data',
+      plotPatch: {
+        yAxis: {
+          ...plotSpec.yAxis,
+          ...(cutLimits.has('max') ? { max: undefined } : {}),
+          ...(cutLimits.has('min') ? { min: undefined } : {}),
+        },
+      },
+    });
+  }
+
   // Score & Grade
   const penalty = issues.reduce(
     (sum, iss) => sum + (iss.severity === 'critical' ? 20 : iss.severity === 'warning' ? 12 : 4),
@@ -849,8 +909,9 @@ export function proposeFigureCritique(
       legend_overlap: 7,
       tick_crowding: 8,
       survival_risk_table: 9,
+      axis_range: 10,
     };
-    const ordered = [...issues].sort((a, b) => priority[a.category] - priority[b.category]);
+    const ordered = issues.filter((issue) => issue.safeAutoFix !== false).sort((a, b) => priority[a.category] - priority[b.category]);
     let next = spec;
     for (const iss of ordered) {
       next = applyPlotPatch(next, iss.plotPatch);

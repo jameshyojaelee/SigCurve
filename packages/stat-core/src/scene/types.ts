@@ -13,6 +13,7 @@ export const MM_TO_PT = 72 / 25.4;
 export type SemanticLayerId =
   | 'background'
   | 'grid'
+  | 'bars'
   | 'axes'
   | 'confidence-bands'
   | 'fit-curves'
@@ -25,6 +26,7 @@ export type SemanticLayerId =
 export const SEMANTIC_LAYER_ORDER: readonly SemanticLayerId[] = [
   'background',
   'grid',
+  'bars',
   'axes',
   'confidence-bands',
   'fit-curves',

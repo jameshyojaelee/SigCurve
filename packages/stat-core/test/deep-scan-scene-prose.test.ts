@@ -297,7 +297,7 @@ describe('Deep-Scan Probe 2: SVG Geometry, Plot Builders & Methods Prose (All 19
         },
       });
       const invR = makeYInv(docRange);
-      const barR = collectNodes(docRange, 'confidence-bands').find(
+      const barR = collectNodes(docRange, 'bars').find(
         (n): n is Extract<SceneNode, { kind: 'rect' }> => n.kind === 'rect',
       )!;
       const stemR = collectNodes(docRange, 'error-bars').find(
@@ -316,7 +316,7 @@ describe('Deep-Scan Probe 2: SVG Geometry, Plot Builders & Methods Prose (All 19
         },
       });
       const invI = makeYInv(docIqr);
-      const barI = collectNodes(docIqr, 'confidence-bands').find(
+      const barI = collectNodes(docIqr, 'bars').find(
         (n): n is Extract<SceneNode, { kind: 'rect' }> => n.kind === 'rect',
       )!;
       const stemI = collectNodes(docIqr, 'error-bars').find(
@@ -964,7 +964,7 @@ describe('Deep-Scan Probe 2: SVG Geometry, Plot Builders & Methods Prose (All 19
         ],
       };
       const doc = buildContingencyPlotScene(table);
-      const excludedBar = collectNodes(doc, 'data-points').find(
+      const excludedBar = collectNodes(doc, 'bars').find(
         (n): n is Extract<SceneNode, { kind: 'rect' }> =>
           n.kind === 'rect' && n.dataAttr?.row === '1' && n.dataAttr?.col === '0',
       )!;

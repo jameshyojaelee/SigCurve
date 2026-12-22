@@ -814,10 +814,11 @@ export function AssistantDrawer({
     setLastExecuted(issue.patchLabel);
   };
 
+  const safeFigureFixes = figureCritique?.issues.filter((issue) => issue.safeAutoFix !== false) ?? [];
   const handleFixAllSafe = () => {
     const safeStudyCount =
       integrityAudit?.issues.filter((i) => i.safeAutoFix && i.applyFix).length ?? 0;
-    const critiqueCount = figureCritique?.issues.length ?? 0;
+    const critiqueCount = safeFigureFixes.length;
     if (safeStudyCount === 0 && critiqueCount === 0) {
       s.notify('All safe checks already pass');
       return;
@@ -849,7 +850,7 @@ export function AssistantDrawer({
         ),
       };
       totalFixes += critiqueCount;
-      const labels = figureCritique.issues
+      const labels = safeFigureFixes
         .map((issue) => issue.patchLabel)
         .filter(Boolean)
         .slice(0, 3);
@@ -909,13 +910,13 @@ export function AssistantDrawer({
       }
       case 'critique_figure': {
         setTab('reviewer');
-        if (params.applyFixes && figureCritique && activeOrFirstPlot) {
+        if (params.applyFixes && figureCritique && activeOrFirstPlot && safeFigureFixes.length > 0) {
           s.updatePlot(
             activeOrFirstPlot.id,
             (p) => figureCritique.applyCritiqueFixes(p),
-            'Applied all figure critique fixes',
+            'Applied safe figure critique fixes',
           );
-          s.notify(`Applied ${figureCritique.issues.length} figure critique fix(es)`);
+          s.notify(`Applied ${safeFigureFixes.length} figure critique fix(es)`);
         } else {
           s.notify(
             `Figure Critique: ${figureCritique?.score ?? '—'}/100 (${figureCritique?.issues.length ?? 0} issue(s))`,
@@ -1124,7 +1125,7 @@ export function AssistantDrawer({
     (integrityAudit?.issues.length ?? 0) + (figureCritique?.issues.length ?? 0);
   const safeFixableCount =
     (integrityAudit?.issues.filter((i) => i.safeAutoFix && i.applyFix).length ?? 0) +
-    (figureCritique?.issues.length ?? 0);
+    safeFigureFixes.length;
 
   return (
     <>

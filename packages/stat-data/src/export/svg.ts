@@ -3,7 +3,7 @@
  *
  * Guarantees publication vector fidelity:
  * - Physical `mm` width/height + matching numeric `viewBox`
- * - Semantic `<g id="layer-...">` hierarchy (background, grid, axes, confidence-bands,
+ * - Semantic `<g id="layer-...">` hierarchy (background, grid, bars, axes, confidence-bands,
  *   fit-curves, error-bars, data-points, brackets, legend, annotations)
  * - Live editable `<text>` (never wrapped in superfluous `<clipPath>`, never outlined unless opt-in)
  * - `stroke-linecap="square"` on axis L-joins so corners never notch

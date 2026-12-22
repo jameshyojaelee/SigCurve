@@ -1716,6 +1716,52 @@ export interface ColumnPlotRenderInput {
   typography?: Partial<TypographySpec>;
 }
 
+/** Overshoot (mm) below which a bar still reads as ending on the axis limit. */
+const OFF_SCALE_TOLERANCE_MM = 0.1;
+
+/**
+ * Mark a bar whose value lies outside the visible Y range with a small arrowhead at the
+ * cut edge, pointing toward the hidden end. Returns true when a marker was drawn.
+ */
+function markOffScaleBar(
+  doc: SceneDocument,
+  bar: { centerX: number; width: number; endY: number; value: number; label: string },
+  yAxis: AxisMapper,
+  box: PlotBoxMm,
+  typo: TypographySpec,
+): boolean {
+  const bottom = box.y + box.height;
+  const above = bar.endY < box.y - OFF_SCALE_TOLERANCE_MM;
+  const below = bar.endY > bottom + OFF_SCALE_TOLERANCE_MM;
+  if (!above && !below) return false;
+
+  const width = Math.min(3, bar.width * 0.8);
+  const inward = above ? 1 : -1;
+  const tipY = (above ? box.y : bottom) + inward * 0.3;
+  const baseY = tipY + inward * width * 0.75;
+  // Topmost layer: overlaid points and whiskers must not hide the marker.
+  getOrCreateLayer(doc, 'annotations').nodes.push({
+    kind: 'polygon',
+    points: [
+      [bar.centerX, tipY],
+      [bar.centerX + width / 2, baseY],
+      [bar.centerX - width / 2, baseY],
+    ],
+    fill: typo.inkColor,
+    // Background-colored outline keeps the marker visible on black or dark bars.
+    stroke: typo.backgroundColor,
+    strokeWidth: 0.5 * PT_TO_MM,
+    strokeLinejoin: 'round',
+    dataAttr: {
+      role: 'off-scale-bar',
+      label: bar.label,
+      value: String(bar.value),
+      limit: bar.value > yAxis.domainMax ? 'max' : 'min',
+    },
+  });
+  return true;
+}
+
 /** Draw one vertical distribution group at `centerX` according to `representation`. */
 function renderDistributionGroup(
   doc: SceneDocument,
@@ -1834,8 +1880,10 @@ function renderDistributionGroup(
     const rectH = Math.abs(baselineY - centerY);
     topYMm = Math.min(topYMm, rectTop, centerY);
 
-    bandLayer.nodes.push({
+    const barClipId = registerPlotClip(doc, 'bar-clip', box);
+    getOrCreateLayer(doc, 'bars').nodes.push({
       kind: 'rect',
+      clipId: barClipId,
       x: centerX - barW / 2,
       y: rectTop,
       width: barW,
@@ -1846,7 +1894,15 @@ function renderDistributionGroup(
       strokeWidth: 0.75 * PT_TO_MM,
       dataAttr: { role: 'bar', groupId: meta.groupId },
     });
+    const isOffScale = markOffScaleBar(
+      doc,
+      { centerX, width: barW, endY: centerY, value: interval.center, label: meta.groupLabel },
+      yAxis,
+      box,
+      typo,
+    );
 
+    const firstErrorNode = errorLayer.nodes.length;
     if (interval.hasBar) {
       const capW = Math.min(barW * 0.3, 2.2);
       if (representation === 'bar_only' && !interval.isAsymmetric) {
@@ -1859,6 +1915,12 @@ function renderDistributionGroup(
       } else {
         // Full interval [low, high] for bar_points_* AND asymmetric iqr/range/4-subcol CI
         drawVerticalInterval(interval.low, interval.high, capW);
+      }
+    }
+    if (isOffScale) {
+      // Cut the whisker with its bar so it cannot float outside the plot on its own.
+      for (const node of errorLayer.nodes.slice(firstErrorNode)) {
+        if (node.kind === 'line') node.clipId = barClipId;
       }
     }
   }
@@ -2696,7 +2758,7 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
         typo,
         {
           groupId: `${table.rowLabels[r]}::${grp.id}`,
-          groupLabel: grp.name,
+          groupLabel: `${table.rowLabels[r]}, ${grp.name}`,
           showExcluded,
           preSummarized: cellPreSummarized[r][g],
           precomputedKde: cellKdes[r][g],
@@ -3678,10 +3740,12 @@ export function buildContingencyPlotScene(
 
   // Respect non-destructive table.exclusions via getEffectiveCellValue
   const effCounts: number[][] = [];
+  const hasCount: boolean[][] = [];
   const allPosCounts: number[] = [];
   let maxCount = 0;
   for (let r = 0; r < table.rowLabels.length; r++) {
     effCounts[r] = [];
+    hasCount[r] = [];
     for (let c = 0; c < table.columns.length; c++) {
       const eff = getEffectiveCellValue(table, {
         columnId: table.columns[c]!.id,
@@ -3690,6 +3754,7 @@ export function buildContingencyPlotScene(
       });
       const val = typeof eff === 'number' && Number.isFinite(eff) && eff > 0 ? eff : 0;
       effCounts[r]![c] = val;
+      hasCount[r]![c] = typeof eff === 'number' && Number.isFinite(eff) && eff >= 0;
       if (val > maxCount) maxCount = val;
       if (val > 0) allPosCounts.push(val);
     }
@@ -3767,7 +3832,8 @@ export function buildContingencyPlotScene(
   renderTitle(doc, spec?.title, box, typo);
   renderReferenceLines(doc, spec?.referenceLines, box, null, yAxis, typo);
 
-  const dataLayer = getOrCreateLayer(doc, 'data-points');
+  const barLayer = getOrCreateLayer(doc, 'bars');
+  const clipId = registerPlotClip(doc, 'bar-clip', box);
   const nCols = Math.max(1, table.columns.length);
   const barW = Math.min((rowSlotW * 0.72) / nCols, 10.0);
   const baseVal = yAxis.domainMin <= 0 && yAxis.domainMax >= 0 ? 0 : yAxis.domainMin;
@@ -3780,8 +3846,9 @@ export function buildContingencyPlotScene(
       const topY = val <= 0 && isLogY ? baseY : yAxis.toMm(val);
       const rectTop = Math.min(topY, baseY);
       const rectH = Math.abs(baseY - topY);
-      dataLayer.nodes.push({
+      barLayer.nodes.push({
         kind: 'rect',
+        clipId,
         x: startX + c * barW + 0.2,
         y: rectTop,
         width: Math.max(0.8, barW - 0.4),
@@ -3792,6 +3859,22 @@ export function buildContingencyPlotScene(
         strokeWidth: 0.16,
         dataAttr: { role: 'contingency-bar', row: String(r), col: String(c) },
       });
+      // Excluded and missing cells draw as zero but have no value to report.
+      if (hasCount[r]![c]) {
+        markOffScaleBar(
+          doc,
+          {
+            centerX: startX + (c + 0.5) * barW,
+            width: Math.max(0.8, barW - 0.4),
+            endY: topY,
+            value: val,
+            label: `${table.rowLabels[r]}, ${table.columns[c]!.name}`,
+          },
+          yAxis,
+          box,
+          typo,
+        );
+      }
     }
   }
 
