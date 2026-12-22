@@ -10,6 +10,15 @@ on:
         description: 'Release tag name (e.g. v0.2.0)'
         required: false
         default: ''
+      macos_runner:
+        description: 'macOS runner label (macos-15-intel avoids arm64 capacity queue timeouts)'
+        type: choice
+        required: false
+        default: 'macos-15-intel'
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: read
@@ -95,11 +104,14 @@ jobs:
           python-version: '3.12'
 
       - name: Install Linux Tauri v2 & R differential oracle dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
+            pkg-config \
             curl \
             wget \
             file \
@@ -208,7 +220,7 @@ jobs:
       matrix:
         include:
           - label: macOS Universal
-            platform: macos-latest
+            platform: ${{ inputs.macos_runner || 'macos-15-intel' }}
             rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             artifact_name: 'desktop-macos-universal'
           - label: Windows x64
@@ -247,11 +259,14 @@ jobs:
 
       - name: Install Linux desktop bundler dependencies
         if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
+            pkg-config \
             curl \
             wget \
             file \
@@ -262,9 +277,10 @@ jobs:
             patchelf \
             rpm \
             squashfs-tools \
-            libfuse2t64 || sudo apt-get install -y \
+            libfuse2t64 || sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
+            pkg-config \
             curl \
             wget \
             file \
@@ -301,6 +317,9 @@ jobs:
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
           cp -R "$APP_PATH" "$STAGE_DIR/"
+          xattr -cr "$STAGE_DIR/SigCurve.app"
+          codesign --force --deep --sign - "$STAGE_DIR/SigCurve.app"
+          codesign --verify --deep --strict "$STAGE_DIR/SigCurve.app"
           ln -s /Applications "$STAGE_DIR/Applications"
           mkdir -p release-artifacts
           hdiutil create -volname "SigCurve" -srcfolder "$STAGE_DIR" -ov -format UDZO "release-artifacts/SigCurve_${PKG_VER}_universal.dmg"
