@@ -3115,8 +3115,9 @@ test.describe('25. GitHub Release Update Checker', () => {
     page,
   }) => {
     let releaseApiCalls = 0;
+    // openscienceinfra.com is asked first; GitHub is only the fallback. Any extra data in the URL fails the test.
     await page.route(
-      'https://api.github.com/repos/jameshyojaelee/SigCurve/releases/latest',
+      /^https:\/\/(openscienceinfra\.com\/api\/updates\/sigcurve\?v=[\d.]+&os=web&arch=unknown|api\.github\.com\/repos\/jameshyojaelee\/SigCurve\/releases\/latest)$/,
       async (route) => {
         releaseApiCalls += 1;
         await route.fulfill({
