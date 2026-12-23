@@ -284,7 +284,12 @@ export function AssistantDrawer({
   });
   const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
   const [selectedCli, setSelectedCli] = useState<LocalAiCliId>('claude');
-  const [byokApiKey, setByokApiKey] = useState('');
+  // One key per provider, so a key typed for one is never sent to another.
+  const [byokApiKeys, setByokApiKeys] = useState<Record<ByokProvider, string>>({
+    anthropic: '',
+    openai: '',
+    gemini: '',
+  });
   const [llmBusy, setLlmBusy] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ tone: 'success' | 'warn'; text: string } | null>(null);
   const [llmReplyPreview, setLlmReplyPreview] = useState<string | null>(null);
@@ -293,6 +298,7 @@ export function AssistantDrawer({
   const byokProvider = aiPrefs.byokProvider;
   const byokModel = aiPrefs.byokModels[byokProvider];
   const byokEffort = aiPrefs.byokEfforts[byokProvider];
+  const byokApiKey = byokApiKeys[byokProvider];
   const cliModel = aiPrefs.cliModels[selectedCli];
   const cliEffort = aiPrefs.cliEfforts[selectedCli];
 
@@ -2666,7 +2672,9 @@ export function AssistantDrawer({
                           aria-label="Memory-only API key"
                           placeholder="API key (memory-only, never saved)"
                           value={byokApiKey}
-                          onChange={(e) => setByokApiKey(e.target.value)}
+                          onChange={(e) =>
+                            setByokApiKeys((prev) => ({ ...prev, [byokProvider]: e.target.value }))
+                          }
                         />
                         <div className="sc-row" style={{ gap: 6 }}>
                           <button
