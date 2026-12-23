@@ -505,7 +505,12 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         groupBId: { type: 'string', description: 'Group ID for B. Defaults to the first group other than A.' },
         columnIds: { type: 'array', items: { type: 'string' } },
         hypotheticalMean: { type: 'number' },
-        tail: { type: 'string', enum: ['two_sided', 'greater', 'less'] },
+        tail: {
+          type: 'string',
+          enum: ['two_sided', 'greater', 'less'],
+          description:
+            'Direction of the test. For student_t, welch_t and mann_whitney, greater means A > B. The paired methods (paired_t, ratio_paired_t, wilcoxon_signed_rank) subtract A from B, so there greater means B > A. For one-sample tests, greater means above hypotheticalMean.',
+        },
         continuityCorrection: { type: 'boolean' },
         zeroHandling: { type: 'string', enum: ['wilcoxon', 'pratt'] },
         alpha: { type: 'number' },

@@ -23,6 +23,7 @@ import {
 } from '../schema/index.js';
 import { getMethodSignatureForAnalysis } from './provenance.js';
 import { stripRichTextMarkup } from '../scene/rich-text.js';
+import { describeTwoSampleDirection } from '../stats/direction.js';
 import { SIGCURVE_ENGINE_VERSION } from '../version.js';
 
 export interface MethodsProseOptions {
@@ -394,9 +395,13 @@ export function generateMethodsParagraph(
         result.method === 'one_sample_t'
           ? 'one-sample Student t-test'
           : 'one-sample Wilcoxon signed-rank test';
-      const tailLabel = result.tail === 'two_sided' ? 'two-sided' : `one-sided (${result.tail})`;
+      // Every group is tested against the same value, so any result can supply it.
+      const reference = result.results[0]?.hypotheticalMean;
+      const against = reference === undefined ? 'the hypothetical value' : `the hypothetical value of ${reference}`;
+      const tailLabel =
+        result.tail === 'two_sided' ? 'two-sided' : `one-sided (${result.tail} than ${reference ?? 'the hypothetical value'})`;
       sentences.push(
-        `Group distributions${hasSelection ? ` (${joinNames(result.results.map((r) => r.groupName))})` : ''} were compared against the hypothetical value using a ${tailLabel} ${methodLabel} (alpha = ${result.alpha}).`,
+        `Group distributions${hasSelection ? ` (${joinNames(result.results.map((r) => r.groupName))})` : ''} were compared against ${against} using a ${tailLabel} ${methodLabel} (alpha = ${result.alpha}).`,
       );
       break;
     }
@@ -410,7 +415,13 @@ export function generateMethodsParagraph(
         mann_whitney: 'nonparametric Mann-Whitney U test with Hodges-Lehmann shift estimate',
         wilcoxon_signed_rank: 'nonparametric Wilcoxon matched-pairs signed-rank test',
       };
-      const tailLabel = result.tail === 'two_sided' ? 'two-sided' : `one-sided (${result.tail})`;
+      const { alternative } = describeTwoSampleDirection(
+        result.method,
+        result.tail,
+        stripRichTextMarkup(result.groupAName),
+        stripRichTextMarkup(result.groupBName),
+      );
+      const tailLabel = alternative === null ? 'two-sided' : `one-sided (${result.tail}, ${alternative})`;
       const effectParts: string[] = [];
       if (result.effectSize.hedgesG !== undefined && Number.isFinite(result.effectSize.hedgesG)) {
         effectParts.push(`Hedges' g = ${fmtNum(result.effectSize.hedgesG, 2)}`);

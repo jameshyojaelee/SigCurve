@@ -7,6 +7,7 @@ export * from './descriptive.js';
 export * from './assumptions.js';
 export * from './outliers.js';
 export * from './ttest.js';
+export * from './direction.js';
 export * from './nonparametric.js';
 export * from './posthoc.js';
 export * from './anova.js';
