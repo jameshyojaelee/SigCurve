@@ -184,7 +184,13 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
     const root = makeTempDir();
     const stdin = new PassThrough();
     const stdout = new PassThrough();
-    startStdioMcpServer({ workspaceRoot: root, input: stdin, output: stdout });
+    startStdioMcpServer({
+      workspaceRoot: root,
+      input: stdin,
+      output: stdout,
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
+    });
 
     const lines: string[] = [];
     stdout.on('data', (chunk: Buffer) => {
@@ -270,7 +276,7 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
 
   it('executes core scientific tools, codec I/O, code ejection, self-test, and Notion export', async () => {
     const root = makeTempDir();
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
 
     const info = await engine.executeTool('workspace_info', { includeResults: true });
     expect(info.isError).toBeUndefined();
@@ -333,7 +339,11 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
 
   it('executes remaining table, transform, statistics, survival, ROC, PCA, plot, and layout tools', async () => {
     const root = makeTempDir();
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+    const engine = new SigCurveMcpEngine({
+      workspaceRoot: root,
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
+    });
 
     // 1. create_table (column) + update_cells + toggle_exclusion
     const createdCol = await engine.executeTool('create_table', {
@@ -473,7 +483,7 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
     const lay = await engine.executeTool('compose_layout', {
       id: 'layout-fig1',
       name: 'Figure 1',
-      preset: 'nature-2col',
+      journalPreset: 'nature-2col',
       plotIds: [engine.getWorkspace().plots[0]!.id, 'plot-col-1'],
     });
     expect(lay.isError).toBeUndefined();
@@ -533,6 +543,8 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
       workspaceRoot: root,
       wsBridge: mockBridge,
       notionFetch: mockNotionFetch,
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
     });
 
     // 1. notion_import (Markdown pipe-table + Database Query JSON)
@@ -741,7 +753,11 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
         return 1;
       },
     };
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root, wsBridge: mockBridge });
+    const engine = new SigCurveMcpEngine({
+      workspaceRoot: root,
+      wsBridge: mockBridge,
+      preloadStarterFixture: true,
+    });
 
     // 1. clone_family_template (with data & with clearData: true)
     const srcTableId = engine.getWorkspace().tables[0]!.id;
@@ -940,7 +956,7 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
 
   it('auto-detects and imports all 11 bench instruments + Trace/XML/LightCycler/Seahorse .xlsx via MCP import_file & renders valid publication SVGs', async () => {
     const root = makeTempDir('sigcurve-mcp-instruments-');
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root, privacyTier: 'open_local_default' });
 
     const allIds: readonly InstrumentId[] = [
       'tapestation',
@@ -1069,6 +1085,8 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
       port: 0,
       workspaceRoot: root,
       token: 'top-secret-token',
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
     });
     cleanups.push(() => srv.close());
 
@@ -1359,8 +1377,11 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
     );
     expect(dupWsResp).toContain('403 Forbidden');
 
-    // createWsBridgeOrRelay falls back to client relay mode on EADDRINUSE and forwards events
-    const secondary = await createWsBridgeOrRelay({ port });
+    // createWsBridgeOrRelay refuses unauthenticated relay on EADDRINUSE (port-squat defense)
+    await expect(createWsBridgeOrRelay({ port })).rejects.toThrow(/refusing unauthenticated/i);
+
+    // createWsBridgeOrRelay falls back to client relay mode on EADDRINUSE when verified token matches
+    const secondary = await createWsBridgeOrRelay({ port, authToken: primary.token });
     expect(secondary.mode).toBe('relay');
     secondary.bridge.broadcast({ type: 'workspace:update', payload: { fromRelay: true } });
     await secondary.bridge.flush?.();
@@ -1370,7 +1391,7 @@ describe('@sigcurve/mcp-server Streamable HTTP hardening & WS bridge relay', () 
 
   it('attaches methodSignature provenance to MCP analysis tools and SHA-256 certificate digest to run_self_test', async () => {
     const root = makeTempDir('sigcurve-mcp-provenance-');
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
 
     // 1. fit_curve returns methodSignature on top-level and inside result
     const fitRes = await engine.executeTool('fit_curve', {

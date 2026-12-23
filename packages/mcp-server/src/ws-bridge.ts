@@ -1,11 +1,17 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  generateAndSaveMcpHttpToken,
   hasDuplicateHostHeader,
   hasDuplicateOriginHeader,
   isAllowedHost,
   isAllowedOrigin,
+  SecurityError,
+  verifyBearerToken,
 } from './security.js';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -196,7 +202,101 @@ export interface CanvasWsBridgeOptions {
   maxPayloadBytes?: number;
   maxClients?: number;
   allowedOrigins?: readonly string[];
+  /** Explicit per-launch Bearer/query token (auto-generated 32-byte hex when omitted unless `insecureNoAuth` is true). */
+  authToken?: string;
+  /** Optional `0600` file path where the per-launch WS token is persisted. */
+  tokenFilePath?: string;
+  /** Explicit opt-in for isolated test harnesses only; disables WS upgrade token check. */
+  insecureNoAuth?: boolean;
+  /** Optional custom path to Desktop runtime discovery file (`~/.sigcurve/desktop-runtime.json`) for relay auth verification. */
+  desktopRuntimePath?: string;
   onMessage?: (msg: WsBridgeMessage) => void;
+}
+
+export interface VerifiedDesktopRuntimeInfo {
+  version: string;
+  pid: number;
+  wsUrl: string;
+  handoffToken: string;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+/**
+ * Safely read and verify `~/.sigcurve/desktop-runtime.json` (non-symlink, regular file,
+ * owner-only `0600` permissions on Unix, live PID, valid loopback wsUrl + 64-hex token).
+ */
+export function readVerifiedDesktopRuntimeFile(
+  runtimePath?: string,
+): VerifiedDesktopRuntimeInfo | null {
+  const target =
+    runtimePath ?? path.join(os.homedir(), '.sigcurve', 'desktop-runtime.json');
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      return null;
+    }
+    const raw = fs.readFileSync(target, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.version !== 'string' ||
+      typeof parsed.pid !== 'number' ||
+      typeof parsed.wsUrl !== 'string' ||
+      typeof parsed.handoffToken !== 'string'
+    ) {
+      return null;
+    }
+    if (!/^[0-9a-f]{32,128}$/i.test(parsed.handoffToken)) return null;
+    if (!isProcessAlive(parsed.pid)) return null;
+    const ep = resolveWsBridgeEndpoint({ wsUrl: parsed.wsUrl });
+    if (!isLoopbackHost(ep.host)) return null;
+    return {
+      version: parsed.version,
+      pid: parsed.pid,
+      wsUrl: parsed.wsUrl,
+      handoffToken: parsed.handoffToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function constantTimeTokenMatch(provided: string | undefined, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyWsUpgradeAuth(
+  req: http.IncomingMessage,
+  expectedToken: string | undefined,
+): boolean {
+  if (expectedToken === undefined) return true;
+  if (verifyBearerToken(req.headers.authorization, expectedToken)) {
+    return true;
+  }
+  try {
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const qTok = parsedUrl.searchParams.get('token') ?? undefined;
+    if (constantTimeTokenMatch(qTok, expectedToken)) {
+      return true;
+    }
+  } catch {
+    // malformed URL
+  }
+  return false;
 }
 
 interface WsClient {
@@ -278,6 +378,8 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly maxOutboundBytes: number;
   private readonly maxClients: number;
   private readonly allowedOrigins?: readonly string[];
+  private readonly authToken?: string;
+  private readonly tokenPath?: string;
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
   private server: http.Server | null = null;
   private clients = new Set<WsClient>();
@@ -296,6 +398,28 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     this.maxClients = options.maxClients ?? 16;
     this.allowedOrigins = options.allowedOrigins;
     this.onMessage = options.onMessage;
+    if (options.insecureNoAuth) {
+      this.authToken = undefined;
+    } else if (options.authToken !== undefined) {
+      if (options.authToken.trim().length === 0) {
+        throw new SecurityError('WS bridge authToken must not be empty', 400);
+      }
+      this.authToken = options.authToken.trim();
+    } else if (options.tokenFilePath) {
+      const saved = generateAndSaveMcpHttpToken(options.tokenFilePath);
+      this.authToken = saved.token;
+      this.tokenPath = saved.tokenPath;
+    } else {
+      this.authToken = crypto.randomBytes(32).toString('hex');
+    }
+  }
+
+  get token(): string | undefined {
+    return this.authToken;
+  }
+
+  get tokenFilePath(): string | undefined {
+    return this.tokenPath;
   }
 
   get port(): number {
@@ -347,6 +471,14 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       ) {
         socket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden Origin or Host',
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (!verifyWsUpgradeAuth(req, this.authToken)) {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized: missing or invalid WS bridge token',
         );
         socket.destroy();
         return;
@@ -612,10 +744,12 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       return;
     }
 
+    // Strip any embedded token before broadcasting so secrets never leak to connected peers
+    const { token: _stripToken, ...sanitized } = msg as WsBridgeMessage & { token?: unknown };
     const enriched: WsBridgeMessage = {
-      ...msg,
-      id: msg.id ?? crypto.randomUUID(),
-      timestamp: msg.timestamp ?? new Date().toISOString(),
+      ...sanitized,
+      id: sanitized.id ?? crypto.randomUUID(),
+      timestamp: sanitized.timestamp ?? new Date().toISOString(),
     };
 
     const notified = this.broadcast(enriched, sender.id);
@@ -692,7 +826,14 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
  */
 export async function pushWsBridgeEvent(
   event: WsBridgeMessage,
-  options: { host?: string; port?: number; wsUrl?: string; origin?: string; timeoutMs?: number } = {},
+  options: {
+    host?: string;
+    port?: number;
+    wsUrl?: string;
+    origin?: string;
+    token?: string;
+    timeoutMs?: number;
+  } = {},
 ): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
   const endpoint = resolveWsBridgeEndpoint({
     host: options.host,
@@ -703,6 +844,21 @@ export async function pushWsBridgeEvent(
   const hostHeader = formatHostForAuthority(host);
   const port = endpoint.port;
   const timeoutMs = options.timeoutMs ?? 2000;
+  const effectiveToken =
+    options.token ??
+    (() => {
+      const rt = readVerifiedDesktopRuntimeFile();
+      if (!rt) return undefined;
+      try {
+        const rtEp = resolveWsBridgeEndpoint({ wsUrl: rt.wsUrl });
+        if (rtEp.port === port && rtEp.host === endpoint.host) {
+          return rt.handoffToken;
+        }
+      } catch {
+        // ignore
+      }
+      return undefined;
+    })();
 
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port });
@@ -737,6 +893,9 @@ export async function pushWsBridgeEvent(
         `Sec-WebSocket-Key: ${key}`,
         'Sec-WebSocket-Version: 13',
       ];
+      if (effectiveToken) {
+        headers.push(`Authorization: Bearer ${effectiveToken}`);
+      }
       if (options.origin !== undefined) {
         headers.push(`Origin: ${options.origin}`);
       }
@@ -829,14 +988,18 @@ export async function pushWsBridgeEvent(
 export class WsBridgeClientRelay implements WsBridgeBroadcaster {
   readonly host: string;
   readonly port: number;
+  private readonly token?: string;
   private readonly timeoutMs: number;
   private readonly pending = new Set<Promise<void>>();
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
+  constructor(
+    options: { host?: string; port?: number; wsUrl?: string; token?: string; timeoutMs?: number } = {},
+  ) {
     const endpoint = resolveWsBridgeEndpoint(options);
     this.host = endpoint.host;
     this.port = endpoint.port;
+    this.token = options.token;
     this.timeoutMs = options.timeoutMs ?? 2000;
   }
 
@@ -850,6 +1013,7 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
       pushWsBridgeEvent(enriched, {
         host: this.host,
         port: this.port,
+        token: this.token,
         timeoutMs: this.timeoutMs,
       })
         .then(() => undefined)
@@ -875,13 +1039,23 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
 }
 
 /**
- * Start a local WS bridge server on `host:port`; if the port is already bound
- * (`EADDRINUSE`, e.g., by SigCurve Desktop), automatically fall back to a
- * `WsBridgeClientRelay` pointing at the existing bridge.
+ * Start an authenticated local WS bridge server on `host:port`.
+ *
+ * P0-SC-3 Port-Squat Defense: If the port is already bound (`EADDRINUSE`), we ONLY enter
+ * client-relay mode when we hold a verified per-launch token (explicit `authToken` or verified
+ * `0600` `~/.sigcurve/desktop-runtime.json` matching the endpoint + live PID) AND an authenticated
+ * `ping` handshake succeeds. Otherwise we fail closed instead of leaking workspace data to a
+ * local port squatter.
  */
 export async function createWsBridgeOrRelay(
   options: CanvasWsBridgeOptions = {},
-): Promise<{ mode: 'server' | 'relay'; host: string; port: number; bridge: WsBridgeBroadcaster }> {
+): Promise<{
+  mode: 'server' | 'relay';
+  host: string;
+  port: number;
+  token?: string;
+  bridge: WsBridgeBroadcaster;
+}> {
   const endpoint = resolveWsBridgeEndpoint({
     host: options.host,
     port: options.port,
@@ -890,15 +1064,66 @@ export async function createWsBridgeOrRelay(
   const server = new CanvasWsBridge(options);
   try {
     const boundPort = await server.start();
-    return { mode: 'server', host: endpoint.host, port: boundPort, bridge: server };
+    return {
+      mode: 'server',
+      host: endpoint.host,
+      port: boundPort,
+      token: server.token,
+      bridge: server,
+    };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'EADDRINUSE' && endpoint.port > 0) {
+      let relayToken = options.authToken?.trim() || undefined;
+      if (!relayToken) {
+        const rt = readVerifiedDesktopRuntimeFile(options.desktopRuntimePath);
+        if (rt) {
+          try {
+            const rtEp = resolveWsBridgeEndpoint({ wsUrl: rt.wsUrl });
+            if (rtEp.port === endpoint.port && rtEp.host === endpoint.host) {
+              relayToken = rt.handoffToken;
+            }
+          } catch {
+            // ignore malformed runtime URL
+          }
+        }
+      }
+
+      if (!relayToken) {
+        throw new SecurityError(
+          `WS bridge port ${endpoint.host}:${endpoint.port} is already occupied and no verified per-launch auth token is available; refusing unauthenticated port-squat relay`,
+          401,
+        );
+      }
+
+      const probe = await pushWsBridgeEvent(
+        { type: 'ping' },
+        {
+          host: endpoint.host,
+          port: endpoint.port,
+          token: relayToken,
+          timeoutMs: 1500,
+        },
+      );
+      if (!probe.ok || probe.ack?.type !== 'ack') {
+        throw new SecurityError(
+          `WS bridge listener on ${endpoint.host}:${endpoint.port} failed authenticated handshake (${probe.error ?? `status ${probe.statusCode ?? 'unknown'}`}); refusing relay`,
+          401,
+        );
+      }
+
       const relay = new WsBridgeClientRelay({
         host: endpoint.host,
         port: endpoint.port,
+        token: relayToken,
       });
-      return { mode: 'relay', host: endpoint.host, port: endpoint.port, bridge: relay };
+      return {
+        mode: 'relay',
+        host: endpoint.host,
+        port: endpoint.port,
+        token: relayToken,
+        bridge: relay,
+      };
     }
     throw err;
   }

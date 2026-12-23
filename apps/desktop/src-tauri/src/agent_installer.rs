@@ -1046,6 +1046,12 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
         return Err(InstallerError::Io(err));
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+    }
+
     Ok(())
 }
 

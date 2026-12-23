@@ -42,6 +42,7 @@ import {
   leveneTest,
   shapiroWilk,
 } from '../stats/assumptions.js';
+import { validateLogConcentrationX } from '../nlreg/equations.js';
 
 export interface EvaluateGuardrailsInput {
   readonly workspace: SigCurveWorkspace;
@@ -918,6 +919,31 @@ export function evaluateGuardrails(input: EvaluateGuardrailsInput): GuardrailDia
           message: `Robust Lorentzian regression in "${node.name}" identified ${flaggedResiduals} outlying observation${flaggedResiduals === 1 ? '' : 's'} relative to the fitted curve.`,
           citation: 'Motulsky & Brown (2006) BMC Bioinformatics 7:123',
         });
+      }
+
+      const nlSourceTable = resolvedTables[node.sourceId];
+      if (nlSourceTable && nlSourceTable.kind === 'xy') {
+        const concCheck = validateLogConcentrationX({
+          equationId: rNl.equationId,
+          xValues: nlSourceTable.xValues,
+          xScale: nlSourceTable.xScale,
+          xUnits: nlSourceTable.xUnits,
+          xTitle: nlSourceTable.xTitle,
+          xLog10Applied: nlSourceTable.metadata?.xLog10Applied === true,
+        });
+        if (concCheck.suspectedLinearX) {
+          diagnostics.push({
+            id: nextId('nl-conc-scale'),
+            code: 'concentration_scale_warning',
+            severity: 'warning',
+            targetType: 'analysis',
+            targetId: node.id,
+            title: 'Suspected linear concentration axis on log10 dose-response model',
+            message:
+              concCheck.warnings[0] ??
+              `Verify that X values in "${nlSourceTable.name}" are log10-transformed concentrations.`,
+          });
+        }
       }
     }
   }

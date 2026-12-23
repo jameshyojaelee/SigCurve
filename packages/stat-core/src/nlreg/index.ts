@@ -32,14 +32,20 @@ export {
   getEquation,
   invOnePlusPow10,
   invOnePlusPow10PowS,
+  isLogConcentrationEquationId,
   listEquations,
   log1pExp,
+  prepareLogConcentrationSeries,
   safeExp,
   sigmoid,
+  validateLogConcentrationX,
   type CustomEquationSpec,
   type EquationCategory,
   type EquationDefinition,
+  type LogConcentrationValidationInput,
+  type LogConcentrationValidationResult,
   type ParameterSpec,
+  type PreparedLogConcentrationSeries,
 } from './equations.js';
 
 export {

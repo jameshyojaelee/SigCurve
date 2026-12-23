@@ -58,6 +58,7 @@ export interface WsSyncCallbacks {
 
 export interface WsSyncOptions {
   autoReconnect?: boolean;
+  authToken?: string | null;
 }
 
 export class SigCurveWsSyncClient {
@@ -67,6 +68,7 @@ export class SigCurveWsSyncClient {
   private disposed = false;
   private hasConnectedOnce = false;
   private autoReconnect: boolean;
+  private authToken: string | null;
   private seq = 0;
 
   constructor(
@@ -75,6 +77,23 @@ export class SigCurveWsSyncClient {
     options: WsSyncOptions = {},
   ) {
     this.autoReconnect = options.autoReconnect ?? true;
+    this.authToken = options.authToken ?? null;
+  }
+
+  setAuthToken(token: string | null): void {
+    this.authToken = token;
+  }
+
+  private buildConnectUrl(): string {
+    if (!this.authToken) return this.url;
+    try {
+      const u = new URL(this.url);
+      u.searchParams.set('token', this.authToken);
+      return u.toString();
+    } catch {
+      const sep = this.url.includes('?') ? '&' : '?';
+      return `${this.url}${sep}token=${encodeURIComponent(this.authToken)}`;
+    }
   }
 
   private log(direction: WsSyncLogEntry['direction'], eventType: string, summary: string): void {
@@ -100,7 +119,7 @@ export class SigCurveWsSyncClient {
 
     this.callbacks.onStatusChange('connecting');
     try {
-      const ws = new WebSocket(this.url);
+      const ws = new WebSocket(this.buildConnectUrl());
       this.ws = ws;
 
       ws.onopen = () => {

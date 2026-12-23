@@ -32,12 +32,19 @@ export interface HttpMcpServerOptions extends McpServerOptions {
   allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
   maxConnections?: number;
+  /** Per-session idle TTL in ms (default 15 minutes). */
+  sessionTtlMs?: number;
+  /** Maximum concurrent isolated MCP sessions (default 128). */
+  maxSessions?: number;
 }
 
 export interface RunningHttpMcpServer {
   port: number;
   host: string;
+  /** Default stateless fallback engine (each `Mcp-Session-Id` receives its own isolated engine). */
   engine: SigCurveMcpEngine;
+  /** Inspect the current active session count (for diagnostics & tests). */
+  getSessionCount: () => number;
   token?: string;
   tokenPath?: string;
   close: () => Promise<void>;
@@ -97,15 +104,49 @@ export async function startHttpMcpServer(
     tokenPath = generated.tokenPath;
   }
 
-  const engine = new SigCurveMcpEngine(options);
-  const MAX_ISSUED_SESSIONS = 1024;
-  const issuedSessions = new Set<string>();
-  let boundPort = requestedPort;
-  let dispatchQueue: Promise<void> = Promise.resolve();
+  // P0-SC-4: Per-Mcp-Session-Id isolated engines with TTL sweeper and max-session cap so
+  // concurrent HTTP agents never share or corrupt each other's active workspace.
+  const defaultEngine = new SigCurveMcpEngine(options);
+  const sessionTtlMs = options.sessionTtlMs ?? 15 * 60 * 1000;
+  const maxSessions = options.maxSessions ?? 128;
 
-  const enqueueDispatch = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = dispatchQueue.then(fn, fn);
-    dispatchQueue = next.then(
+  interface HttpMcpSessionEntry {
+    engine: SigCurveMcpEngine;
+    lastActiveAt: number;
+    dispatchQueue: Promise<void>;
+  }
+
+  const sessions = new Map<string, HttpMcpSessionEntry>();
+  let boundPort = requestedPort;
+  let defaultDispatchQueue: Promise<void> = Promise.resolve();
+
+  const evictExpiredSessions = (now = Date.now()): void => {
+    for (const [sid, entry] of sessions.entries()) {
+      if (now - entry.lastActiveAt > sessionTtlMs) {
+        entry.engine.disconnectClient();
+        sessions.delete(sid);
+      }
+    }
+  };
+
+  const sweepIntervalMs = Math.max(50, Math.min(60_000, Math.floor(sessionTtlMs / 2)));
+  const sessionSweeper = setInterval(() => evictExpiredSessions(), sweepIntervalMs);
+  sessionSweeper.unref?.();
+
+  const enqueueSessionDispatch = <T>(
+    entry: HttpMcpSessionEntry | null,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    if (!entry) {
+      const next = defaultDispatchQueue.then(fn, fn);
+      defaultDispatchQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    }
+    const next = entry.dispatchQueue.then(fn, fn);
+    entry.dispatchQueue = next.then(
       () => undefined,
       () => undefined,
     );
@@ -180,18 +221,21 @@ export async function startHttpMcpServer(
     }
 
     if (req.method === 'DELETE') {
+      evictExpiredSessions();
       const incomingSession = req.headers['mcp-session-id'];
       if (typeof incomingSession !== 'string' || incomingSession.length === 0) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Missing Mcp-Session-Id header' }));
         return;
       }
-      if (!issuedSessions.has(incomingSession)) {
+      const existing = sessions.get(incomingSession);
+      if (!existing) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
-      issuedSessions.delete(incomingSession);
+      existing.engine.disconnectClient();
+      sessions.delete(incomingSession);
       res.writeHead(204);
       res.end();
       return;
@@ -213,13 +257,17 @@ export async function startHttpMcpServer(
       return;
     }
 
+    evictExpiredSessions();
     const incomingSession = req.headers['mcp-session-id'];
+    let boundSessionEntry: HttpMcpSessionEntry | null = null;
     if (incomingSession !== undefined) {
-      if (typeof incomingSession !== 'string' || !issuedSessions.has(incomingSession)) {
+      if (typeof incomingSession !== 'string' || !sessions.has(incomingSession)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
+      boundSessionEntry = sessions.get(incomingSession)!;
+      boundSessionEntry.lastActiveAt = Date.now();
     }
 
     const rawContentLength = req.headers['content-length'];
@@ -282,29 +330,56 @@ export async function startHttpMcpServer(
             return;
           }
 
-          // Serialize tool calls / engine mutations on a promise chain to avoid concurrent workspace races.
-          const resp = await enqueueDispatch(() => engine.handleRequestAsync(parsed));
-          if (aborted || res.writableEnded || res.destroyed) return;
-
-          let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
-          if (
-            !activeSession &&
+          const isNewInitialize =
+            !boundSessionEntry &&
             parsed &&
             typeof parsed === 'object' &&
             !Array.isArray(parsed) &&
             (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
             (parsed as { method?: unknown }).method === 'initialize' &&
             Object.prototype.hasOwnProperty.call(parsed, 'id') &&
-            (parsed as { id?: unknown }).id !== undefined &&
-            resp &&
-            !resp.error
-          ) {
-            activeSession = crypto.randomUUID();
-            if (issuedSessions.size >= MAX_ISSUED_SESSIONS) {
-              const oldest = issuedSessions.values().next().value;
-              if (oldest !== undefined) issuedSessions.delete(oldest);
+            (parsed as { id?: unknown }).id !== undefined;
+
+          let targetEntry: HttpMcpSessionEntry | null = boundSessionEntry;
+          let createdSessionId: string | undefined;
+          if (isNewInitialize) {
+            evictExpiredSessions();
+            if (sessions.size >= maxSessions) {
+              // Evict least-recently-active session to honor hard session cap cleanly
+              let oldestSid: string | undefined;
+              let oldestTs = Infinity;
+              for (const [sid, entry] of sessions.entries()) {
+                if (entry.lastActiveAt < oldestTs) {
+                  oldestTs = entry.lastActiveAt;
+                  oldestSid = sid;
+                }
+              }
+              if (oldestSid !== undefined) {
+                sessions.get(oldestSid)?.engine.disconnectClient();
+                sessions.delete(oldestSid);
+              }
             }
-            issuedSessions.add(activeSession);
+            createdSessionId = crypto.randomUUID();
+            targetEntry = {
+              engine: new SigCurveMcpEngine(options),
+              lastActiveAt: Date.now(),
+              dispatchQueue: Promise.resolve(),
+            };
+          }
+
+          const targetEngine = targetEntry ? targetEntry.engine : defaultEngine;
+          const resp = await enqueueSessionDispatch(targetEntry, () =>
+            targetEngine.handleRequestAsync(parsed),
+          );
+          if (aborted || res.writableEnded || res.destroyed) return;
+
+          let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
+          if (isNewInitialize && createdSessionId && targetEntry && resp && !resp.error) {
+            targetEntry.lastActiveAt = Date.now();
+            sessions.set(createdSessionId, targetEntry);
+            activeSession = createdSessionId;
+          } else if (boundSessionEntry) {
+            boundSessionEntry.lastActiveAt = Date.now();
           }
           const headers: Record<string, string> = {};
           if (resp) headers['Content-Type'] = 'application/json';
@@ -343,9 +418,22 @@ export async function startHttpMcpServer(
   return {
     port: boundPort,
     host,
-    engine,
+    engine: defaultEngine,
+    getSessionCount: () => {
+      evictExpiredSessions();
+      return sessions.size;
+    },
     ...(expectedToken !== undefined ? { token: expectedToken } : {}),
     ...(tokenPath !== undefined ? { tokenPath } : {}),
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        clearInterval(sessionSweeper);
+        for (const entry of sessions.values()) {
+          entry.engine.disconnectClient();
+        }
+        sessions.clear();
+        defaultEngine.disconnectClient();
+        server.close(() => resolve());
+      }),
   };
 }

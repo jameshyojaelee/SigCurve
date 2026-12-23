@@ -35,6 +35,7 @@ import {
   interpolateYFromX,
   passingBablokRegression,
   resolveEquation,
+  validateLogConcentrationX,
   type EquationDefinition,
   type GlobalDatasetInput,
   type NlregParameterConstraint,
@@ -690,6 +691,19 @@ function evaluateNonlinearRegressionSpec(
   const seriesData = extractXYSeriesData(table, spec.seriesIds, confidenceLevel);
   if (seriesData.length === 0) {
     throw new Error('No XY series available for nonlinear regression');
+  }
+
+  // P0-SC-7: Validate log10 concentration scale & units before fitting log-dose-response models.
+  const concValidation = validateLogConcentrationX({
+    equationId: spec.equationId,
+    xValues: table.xValues,
+    xScale: table.xScale,
+    xUnits: table.xUnits,
+    xTitle: table.xTitle,
+    xLog10Applied: table.metadata?.xLog10Applied === true,
+  });
+  if (!concValidation.ok) {
+    throw new Error(concValidation.error ?? `Invalid concentration scale for ${spec.equationId}`);
   }
 
   // Method-comparison Deming Type II or Passing-Bablok regression

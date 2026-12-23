@@ -58,9 +58,21 @@ interface PrismNativeDataSetJson {
   title?: PrismRichTitle;
   format?: string;
   attributes?: string[];
+  excluded?: Array<number | string | { row?: number; rowIndex?: number; subcolumn?: number; replicate?: number }>;
+  excludedRows?: number[];
+  cellAttributes?: Array<{
+    row?: number;
+    rowIndex?: number;
+    subcolumn?: number;
+    replicate?: number;
+    excluded?: boolean;
+    attributes?: string[];
+  }>;
   replicates?: Array<{
     valueType?: string;
     title?: PrismRichTitle;
+    excluded?: number[];
+    excludedRows?: number[];
   }>;
   'replicate ranges'?: Array<{
     range?: string;
@@ -154,6 +166,15 @@ interface PrismTableContentJson {
     nativeFormat?: string;
   }>;
   exclusions?: CellExclusion[];
+  excluded?: unknown[];
+  excludedCells?: unknown[];
+  cellAttributes?: unknown[];
+  nativeExclusionHints?: Array<{
+    columnId: string;
+    subcolumnIndex: number;
+    rowIndex: number;
+    ruleDetail?: string;
+  }>;
   numberOfColumns?: number;
   numberOfRows?: number;
 }
@@ -431,22 +452,274 @@ function extractPrism10DataSheetUids(docJson: PrismDocumentJson | undefined): st
   return undefined;
 }
 
+function collectUnimportedPrism10SheetWarnings(
+  docJson: PrismDocumentJson | undefined,
+  warnings: string[],
+): void {
+  const sheets = docJson?.sheets;
+  if (!sheets || Array.isArray(sheets) || typeof sheets !== 'object') return;
+  const record = sheets as Record<string, unknown>;
+  const skippedCategories: string[] = [];
+  for (const key of ['info', 'graphs', 'analyses', 'layouts']) {
+    const val = record[key];
+    if (Array.isArray(val) && val.length > 0) {
+      skippedCategories.push(`${key} (${val.length})`);
+    }
+  }
+  for (const [key, val] of Object.entries(record)) {
+    if (key === 'data' || key === 'info' || key === 'graphs' || key === 'analyses' || key === 'layouts') {
+      continue;
+    }
+    if (Array.isArray(val) && val.length > 0) {
+      skippedCategories.push(`${key} (${val.length})`);
+    }
+  }
+  if (skippedCategories.length > 0) {
+    warnings.push(
+      `Prism 10 archive contains unimported sheet(s): ${skippedCategories.join(', ')} (only data tables are imported).`,
+    );
+  }
+}
+
+/**
+ * Parse a Prism 10 CSV numeric cell, detecting Prism's `*` excluded-value marker
+ * (e.g. `42.5*` or `*42.5`) while preserving the underlying numeric value for non-destructive exclusion.
+ */
+function parsePrismNumericCell(raw: string | undefined): { value: CellValue; excluded: boolean } {
+  if (raw === undefined || raw === null) return { value: null, excluded: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, excluded: false };
+
+  const trailingStar = trimmed.endsWith('*') && trimmed.length > 1;
+  const leadingStar = !trailingStar && trimmed.startsWith('*') && trimmed.length > 1;
+  if (trailingStar || leadingStar) {
+    const core = trailingStar ? trimmed.slice(0, -1).trim() : trimmed.slice(1).trim();
+    const num = parseLocaleNumber(core, '.');
+    if (num !== null) {
+      return { value: num, excluded: true };
+    }
+  }
+  return { value: parseLocaleNumber(trimmed, '.'), excluded: false };
+}
+
+function extractNativeDataSetExclusionHints(
+  dsId: string,
+  dsJson: PrismNativeDataSetJson | undefined,
+): Array<{ columnId: string; subcolumnIndex: number; rowIndex: number; ruleDetail?: string }> {
+  const hints: Array<{ columnId: string; subcolumnIndex: number; rowIndex: number; ruleDetail?: string }> = [];
+  if (!dsJson) return hints;
+
+  const pushHint = (subcolumnIndex: number, rowIndex: number, ruleDetail?: string) => {
+    if (!Number.isInteger(subcolumnIndex) || subcolumnIndex < 0) return;
+    if (!Number.isInteger(rowIndex) || rowIndex < 0) return;
+    hints.push({ columnId: dsId, subcolumnIndex, rowIndex, ...(ruleDetail ? { ruleDetail } : {}) });
+  };
+
+  if (Array.isArray(dsJson.excludedRows)) {
+    for (const r of dsJson.excludedRows) {
+      if (typeof r === 'number') pushHint(0, r, 'Prism 10 dataset excludedRows');
+    }
+  }
+  if (Array.isArray(dsJson.excluded)) {
+    for (const item of dsJson.excluded) {
+      if (typeof item === 'number') {
+        pushHint(0, item, 'Prism 10 dataset excluded');
+      } else if (item && typeof item === 'object') {
+        const row = typeof item.rowIndex === 'number' ? item.rowIndex : item.row;
+        const sub = typeof item.subcolumn === 'number' ? item.subcolumn : (typeof item.replicate === 'number' ? item.replicate : 0);
+        if (typeof row === 'number') pushHint(sub, row, 'Prism 10 dataset excluded cell');
+      }
+    }
+  }
+  if (Array.isArray(dsJson.replicates)) {
+    dsJson.replicates.forEach((rep, repIdx) => {
+      if (Array.isArray(rep?.excluded)) {
+        for (const r of rep.excluded) {
+          if (typeof r === 'number') pushHint(repIdx, r, 'Prism 10 replicate excluded');
+        }
+      }
+      if (Array.isArray(rep?.excludedRows)) {
+        for (const r of rep.excludedRows) {
+          if (typeof r === 'number') pushHint(repIdx, r, 'Prism 10 replicate excludedRows');
+        }
+      }
+    });
+  }
+  if (Array.isArray(dsJson.cellAttributes)) {
+    for (const attr of dsJson.cellAttributes) {
+      const isExcl =
+        attr?.excluded === true ||
+        (Array.isArray(attr?.attributes) &&
+          attr.attributes.some((a) => typeof a === 'string' && a.toLowerCase() === 'excluded'));
+      if (!isExcl) continue;
+      const row = typeof attr.rowIndex === 'number' ? attr.rowIndex : attr.row;
+      const sub = typeof attr.subcolumn === 'number' ? attr.subcolumn : (typeof attr.replicate === 'number' ? attr.replicate : 0);
+      if (typeof row === 'number') pushHint(sub, row, 'Prism 10 dataset cellAttributes');
+    }
+  }
+  return hints;
+}
+
+function collectRawTableExclusionCoords(
+  rawList: unknown,
+): Array<{ colIdx: number; rowIdx: number; subIdx?: number; dataSetId?: string }> {
+  const out: Array<{ colIdx: number; rowIdx: number; subIdx?: number; dataSetId?: string }> = [];
+  if (!Array.isArray(rawList)) return out;
+  for (const item of rawList) {
+    if (Array.isArray(item) && item.length >= 2 && typeof item[0] === 'number' && typeof item[1] === 'number') {
+      out.push({ colIdx: item[0], rowIdx: item[1] });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    // Skip entries that are already canonical SigCurve CellExclusion objects
+    if (rec.cellRef && typeof rec.cellRef === 'object') continue;
+    if (rec.excluded === false) continue;
+    if (
+      Array.isArray(rec.attributes) &&
+      !rec.attributes.some((a) => typeof a === 'string' && a.toLowerCase() === 'excluded') &&
+      rec.excluded !== true
+    ) {
+      continue;
+    }
+    const row =
+      typeof rec.rowIndex === 'number'
+        ? rec.rowIndex
+        : typeof rec.row === 'number'
+          ? rec.row
+          : undefined;
+    if (row === undefined || !Number.isInteger(row) || row < 0) continue;
+    const dsId =
+      typeof rec.dataSet === 'string'
+        ? rec.dataSet
+        : typeof rec.columnId === 'string'
+          ? rec.columnId
+          : undefined;
+    const col =
+      typeof rec.column === 'number'
+        ? rec.column
+        : typeof rec.col === 'number'
+          ? rec.col
+          : typeof rec.columnIndex === 'number'
+            ? rec.columnIndex
+            : -1;
+    const sub =
+      typeof rec.subcolumn === 'number'
+        ? rec.subcolumn
+        : typeof rec.subcolumnIndex === 'number'
+          ? rec.subcolumnIndex
+          : typeof rec.replicate === 'number'
+            ? rec.replicate
+            : undefined;
+    if (dsId || col >= 0) {
+      out.push({ colIdx: col, rowIdx: row, ...(sub !== undefined ? { subIdx: sub } : {}), ...(dsId ? { dataSetId: dsId } : {}) });
+    }
+  }
+  return out;
+}
+
 function reconstructTableFromPrismParts(
   uid: string,
   title: string,
   content: PrismTableContentJson | undefined,
   csvText: string | undefined,
   warnings: string[],
+  now = new Date().toISOString(),
 ): DataTable {
   const kind = content?.kind ?? normalizePrismTableKind(content?.tableType);
   const hasHeader = content?.hasHeader ?? true;
   const grid = csvText ? parseCsvGrid(csvText, { delimiter: ',', hasHeader }) : { headers: [], rows: [] };
-  const exclusions: CellExclusion[] = Array.isArray(content?.exclusions) ? content.exclusions : [];
+  const exclusions: CellExclusion[] = Array.isArray(content?.exclusions) ? [...content.exclusions] : [];
   const subcolumnFormat: SubcolumnFormat = content?.subcolumnFormat ?? 'replicates';
   const normalizedDataSets = content?.dataSets ?? content?.columns;
 
-  const colAt = (colIdx: number): CellValue[] =>
-    grid.rows.map((r) => parseLocaleNumber(r[colIdx], '.'));
+  const exclusionKeySet = new Set<string>(
+    exclusions.map((e) => `${e.cellRef.columnId}\u0000${e.cellRef.subcolumnIndex}\u0000${e.cellRef.rowIndex}`),
+  );
+  let prismExclSeq = 1;
+  const addPrismExclusion = (
+    columnId: string,
+    subcolumnIndex: number,
+    rowIndex: number,
+    ruleDetail = 'Excluded cell in GraphPad Prism 10 archive',
+  ): void => {
+    const key = `${columnId}\u0000${subcolumnIndex}\u0000${rowIndex}`;
+    if (exclusionKeySet.has(key)) return;
+    exclusionKeySet.add(key);
+    exclusions.push({
+      id: `excl-prism-${prismExclSeq++}`,
+      cellRef: { columnId, subcolumnIndex, rowIndex },
+      active: true,
+      source: 'manual',
+      reason: 'prism_excluded',
+      ruleDetail,
+      timestamp: now,
+    });
+  };
+
+  if (Array.isArray(content?.nativeExclusionHints)) {
+    for (const hint of content.nativeExclusionHints) {
+      addPrismExclusion(
+        hint.columnId,
+        hint.subcolumnIndex,
+        hint.rowIndex,
+        hint.ruleDetail ?? 'Excluded in GraphPad Prism 10 dataset metadata',
+      );
+    }
+  }
+
+  // Track mapping from raw CSV column index -> SigCurve (columnId, subcolumnIndex) for JSON table exclusions
+  const csvColToCellTarget = new Map<number, { columnId: string; subcolumnIndex: number }>();
+
+  const colAt = (
+    colIdx: number,
+    target?: { columnId: string; subcolumnIndex: number },
+  ): CellValue[] => {
+    if (target) {
+      csvColToCellTarget.set(colIdx, target);
+    }
+    return grid.rows.map((r, rowIdx) => {
+      const parsed = parsePrismNumericCell(r[colIdx]);
+      if (parsed.excluded && target) {
+        addPrismExclusion(
+          target.columnId,
+          target.subcolumnIndex,
+          rowIdx,
+          'Marked excluded (*) in GraphPad Prism 10 CSV',
+        );
+      }
+      return parsed.value;
+    });
+  };
+
+  const applyTableLevelJsonExclusions = () => {
+    const rawCoords = [
+      ...collectRawTableExclusionCoords(content?.excludedCells),
+      ...collectRawTableExclusionCoords(content?.excluded),
+      ...collectRawTableExclusionCoords(content?.cellAttributes),
+    ];
+    for (const c of rawCoords) {
+      if (c.dataSetId) {
+        addPrismExclusion(
+          c.dataSetId,
+          c.subIdx ?? 0,
+          c.rowIdx,
+          'Excluded in GraphPad Prism 10 table metadata',
+        );
+      } else if (c.colIdx >= 0) {
+        const mapped = csvColToCellTarget.get(c.colIdx);
+        if (mapped) {
+          addPrismExclusion(
+            mapped.columnId,
+            c.subIdx ?? mapped.subcolumnIndex,
+            c.rowIdx,
+            'Excluded in GraphPad Prism 10 table metadata',
+          );
+        }
+      }
+    }
+  };
+
   const rawColAt = (colIdx: number): (string | null)[] =>
     grid.rows.map((r) => {
       const s = (r[colIdx] ?? '').trim();
@@ -465,14 +738,14 @@ function reconstructTableFromPrismParts(
             ? rawRowTitles
             : undefined;
       let cursor = offset;
-      const xValues = colAt(cursor++);
+      const xValues = colAt(cursor++, { columnId: '__x__', subcolumnIndex: 0 });
       let xError: CellValue[] | undefined;
       let xErrorUpper: CellValue[] | undefined;
       if (grid.headers[cursor] === '__xError__' || content?.hasXError) {
-        xError = colAt(cursor++);
+        xError = colAt(cursor++, { columnId: '__x__', subcolumnIndex: 1 });
       }
       if (grid.headers[cursor] === '__xErrorUpper__' || content?.hasXErrorUpper) {
-        xErrorUpper = colAt(cursor++);
+        xErrorUpper = colAt(cursor++, { columnId: '__x__', subcolumnIndex: 2 });
       }
       if (content?.nativePrism10 && xError && xErrorUpper) {
         const xf = (content.nativeXDataFormat ?? '').toLowerCase().trim();
@@ -506,10 +779,11 @@ function reconstructTableFromPrismParts(
       if (dataSets && dataSets.length > 0) {
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
+          const seriesId = ds.id ?? `ser-${i}`;
           const scCount = Math.max(1, ds.subcolumns ?? content?.subcolumnCount ?? 1);
           let subcolumns: CellValue[][] = [];
           for (let sc = 0; sc < scCount; sc++) {
-            subcolumns.push(colAt(cursor++));
+            subcolumns.push(colAt(cursor++, { columnId: seriesId, subcolumnIndex: sc }));
           }
           if (content?.nativePrism10) {
             subcolumns = normalizeNativeAsymSubcolumns(
@@ -518,7 +792,7 @@ function reconstructTableFromPrismParts(
             );
           }
           series.push({
-            id: ds.id ?? `ser-${i}`,
+            id: seriesId,
             name: ds.name ?? ds.title ?? `Series ${i + 1}`,
             subcolumns,
             ...(ds.subcolumnLabels ? { subcolumnLabels: ds.subcolumnLabels } : {}),
@@ -527,14 +801,16 @@ function reconstructTableFromPrismParts(
       } else {
         // Fallback: each remaining CSV column is a 1-replicate XY series
         for (let c = cursor; c < grid.headers.length; c++) {
+          const seriesId = `ser-${c - cursor}`;
           series.push({
-            id: `ser-${c - cursor}`,
+            id: seriesId,
             name: hasHeader ? grid.headers[c] || `Series ${c - cursor + 1}` : `Series ${c - cursor + 1}`,
-            subcolumns: [colAt(c)],
+            subcolumns: [colAt(c, { columnId: seriesId, subcolumnIndex: 0 })],
           });
         }
       }
 
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -571,9 +847,12 @@ function reconstructTableFromPrismParts(
       if (dataSets && dataSets.length > 0) {
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
+          const grpId = ds.id ?? `grp-${i}`;
           const scCount = Math.max(1, ds.subcolumns ?? content?.subcolumnCount ?? 1);
           let subcolumns: CellValue[][] = [];
-          for (let sc = 0; sc < scCount; sc++) subcolumns.push(colAt(cursor++));
+          for (let sc = 0; sc < scCount; sc++) {
+            subcolumns.push(colAt(cursor++, { columnId: grpId, subcolumnIndex: sc }));
+          }
           if (content?.nativePrism10) {
             subcolumns = normalizeNativeAsymSubcolumns(
               ds.nativeFormat ?? content.nativeDataFormat,
@@ -581,7 +860,7 @@ function reconstructTableFromPrismParts(
             );
           }
           groups.push({
-            id: ds.id ?? `grp-${i}`,
+            id: grpId,
             name: ds.name ?? ds.title ?? `Group ${i + 1}`,
             subcolumns,
             ...(ds.subcolumnLabels ? { subcolumnLabels: ds.subcolumnLabels } : {}),
@@ -589,10 +868,11 @@ function reconstructTableFromPrismParts(
         }
       } else {
         for (let c = cursor; c < grid.headers.length; c++) {
+          const grpId = `grp-${c - cursor}`;
           groups.push({
-            id: `grp-${c - cursor}`,
+            id: grpId,
             name: hasHeader ? grid.headers[c] || `Group ${c - cursor + 1}` : `Group ${c - cursor + 1}`,
-            subcolumns: [colAt(c)],
+            subcolumns: [colAt(c, { columnId: grpId, subcolumnIndex: 0 })],
           });
         }
       }
@@ -601,6 +881,7 @@ function reconstructTableFromPrismParts(
         warnings.push(`Grouped table "${title}" had no columns in data.csv.`);
       }
 
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -625,10 +906,11 @@ function reconstructTableFromPrismParts(
       if (dataSets && dataSets.length > 0) {
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
+          const grpId = ds.id ?? `grp-${i}`;
           const repCount = Math.max(1, ds.subcolumns ?? 1);
           const replicates = [];
           for (let ri = 0; ri < repCount; ri++) {
-            const rawVals = colAt(cursor);
+            const rawVals = colAt(cursor, { columnId: grpId, subcolumnIndex: ri });
             const savedLen = ds.replicateLengths?.[ri];
             let values: CellValue[];
             if (typeof savedLen === 'number' && savedLen >= 0) {
@@ -648,7 +930,7 @@ function reconstructTableFromPrismParts(
               ? (ds.batchIds![ri] ?? undefined)
               : repLabel;
             replicates.push({
-              id: ds.replicateIds?.[ri] ?? `${ds.id ?? `grp-${i}`}-rep-${ri}`,
+              id: ds.replicateIds?.[ri] ?? `${grpId}-rep-${ri}`,
               name: repLabel,
               ...(resolvedBatchId !== undefined ? { batchId: resolvedBatchId } : {}),
               values,
@@ -656,12 +938,13 @@ function reconstructTableFromPrismParts(
             cursor++;
           }
           groups.push({
-            id: ds.id ?? `grp-${i}`,
+            id: grpId,
             name: ds.name ?? ds.title ?? `Group ${i + 1}`,
             replicates,
           });
         }
       }
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -689,22 +972,25 @@ function reconstructTableFromPrismParts(
       if (dataSets && dataSets.length > 0) {
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
+          const colId = ds.id ?? `ccol-${i}`;
           columns.push({
-            id: ds.id ?? `ccol-${i}`,
+            id: colId,
             name: ds.name ?? ds.title ?? `Col ${i + 1}`,
-            counts: colAt(cursor),
+            counts: colAt(cursor, { columnId: colId, subcolumnIndex: 0 }),
           });
           cursor += Math.max(1, ds.subcolumns ?? 1);
         }
       } else {
         for (let c = cursor; c < grid.headers.length; c++) {
+          const colId = `ccol-${c - cursor}`;
           columns.push({
-            id: `ccol-${c - cursor}`,
+            id: colId,
             name: hasHeader ? grid.headers[c] ?? `Col ${c - cursor + 1}` : `Col ${c - cursor + 1}`,
-            counts: colAt(c),
+            counts: colAt(c, { columnId: colId, subcolumnIndex: 0 }),
           });
         }
       }
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -727,7 +1013,8 @@ function reconstructTableFromPrismParts(
         if (dataSets && dataSets.length > 0) {
           for (let i = 0; i < dataSets.length; i++) {
             const ds = dataSets[i];
-            const stCol = colAt(cursor);
+            const armId = ds.id ?? `arm-${i}`;
+            const stCol = colAt(cursor, { columnId: armId, subcolumnIndex: 0 });
             cursor += Math.max(1, ds.subcolumns ?? 1);
             const times: CellValue[] = [];
             const status: SurvivalEventStatus[] = [];
@@ -737,7 +1024,7 @@ function reconstructTableFromPrismParts(
               status.push(stCol[r] === 1 ? 1 : stCol[r] === 0 ? 0 : null);
             }
             arms.push({
-              id: ds.id ?? `arm-${i}`,
+              id: armId,
               name: ds.name ?? ds.title ?? `Arm ${i + 1}`,
               times,
               status,
@@ -816,6 +1103,7 @@ function reconstructTableFromPrismParts(
           });
         }
       }
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -925,6 +1213,7 @@ function reconstructTableFromPrismParts(
             });
       const mvRowTitles =
         content?.rowTitles && content.rowTitles.length > 0 ? content.rowTitles : undefined;
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -948,7 +1237,8 @@ function reconstructTableFromPrismParts(
       if (dataSets && dataSets.length > 0) {
         for (let i = 0; i < dataSets.length; i++) {
           const ds = dataSets[i];
-          const vals = colAt(cursor);
+          const colId = ds.id ?? `col-${i}`;
+          const vals = colAt(cursor, { columnId: colId, subcolumnIndex: 0 });
           cursor += Math.max(1, ds.subcolumns ?? 1);
           let colValues: CellValue[];
           if (typeof ds.rowCount === 'number' && ds.rowCount >= 0) {
@@ -959,23 +1249,25 @@ function reconstructTableFromPrismParts(
             colValues = vals.slice(0, end);
           }
           columns.push({
-            id: ds.id ?? `col-${i}`,
+            id: colId,
             name: ds.name ?? ds.title ?? (hasHeader ? grid.headers[i] : undefined) ?? `Column ${i + 1}`,
             values: colValues,
           });
         }
       } else {
         for (let c = cursor; c < grid.headers.length; c++) {
-          const vals = colAt(c);
+          const colId = `col-${c - cursor}`;
+          const vals = colAt(c, { columnId: colId, subcolumnIndex: 0 });
           let end = vals.length;
           while (end > 0 && vals[end - 1] === null) end--;
           columns.push({
-            id: `col-${c - cursor}`,
+            id: colId,
             name: hasHeader ? grid.headers[c] || `Column ${c - cursor + 1}` : `Column ${c - cursor + 1}`,
             values: vals.slice(0, end),
           });
         }
       }
+      applyTableLevelJsonExclusions();
       return {
         id: uid,
         name: title,
@@ -1013,6 +1305,9 @@ export function readPrismArchive(
   // Detect real GraphPad Prism 10 categorized sheets map: { data: [...], graphs: [...], info: [...], analyses: [...] }
   const prism10DataSheetUids = extractPrism10DataSheetUids(docJson);
   const isNativePrism10Doc = prism10DataSheetUids !== undefined;
+  if (isNativePrism10Doc) {
+    collectUnimportedPrism10SheetWarnings(docJson, warnings);
+  }
 
   // 1. Traverse data/sheets/*/sheet.json, honoring document.json sheet order when present
   const discoveredSheetPaths = Object.keys(entries)
@@ -1091,6 +1386,7 @@ export function readPrismArchive(
       let xTitle: string | undefined;
       let xSubCount = 0;
       let resolvedXFormatRaw: string | undefined = nativeTable.xDataSetFormat;
+      const nativeExclusionHints: NonNullable<PrismTableContentJson['nativeExclusionHints']> = [];
       if (nativeTable.xDataSet && isSafeUid(nativeTable.xDataSet)) {
         const xDsJson = parseJsonEntry<PrismNativeDataSetJson>(
           entries,
@@ -1099,6 +1395,7 @@ export function readPrismArchive(
         xTitle = unwrapPrismTitle(xDsJson?.title);
         resolvedXFormatRaw = xDsJson?.format ?? nativeTable.xDataSetFormat;
         xSubCount = countNativeDataSetSubcolumns(xDsJson, undefined, nativeTable.xDataSetFormat);
+        nativeExclusionHints.push(...extractNativeDataSetExclusionHints('__x__', xDsJson));
       }
 
       // Resolve Y dataSets metadata from data/sets/<dsUid>.json
@@ -1110,6 +1407,7 @@ export function readPrismArchive(
         if (dsJson?.format && !fallbackDsFormat) {
           fallbackDsFormat = dsJson.format;
         }
+        nativeExclusionHints.push(...extractNativeDataSetExclusionHints(dsUid, dsJson));
         const scCount = countNativeDataSetSubcolumns(
           dsJson,
           nativeTable.replicatesCount,
@@ -1149,6 +1447,17 @@ export function readPrismArchive(
           ? nativeTable.dataFormat
           : (firstSummaryDsFormat ?? fallbackDsFormat ?? nativeTable.dataFormat);
 
+      const sidecarExclusions =
+        parseJsonEntry<unknown>(entries, `data/tables/${tableUid}/exclusions.json`) ??
+        parseJsonEntry<unknown>(entries, `data/tables/${tableUid}/excluded.json`);
+      const sidecarExclArray = Array.isArray(sidecarExclusions)
+        ? sidecarExclusions
+        : sidecarExclusions &&
+            typeof sidecarExclusions === 'object' &&
+            Array.isArray((sidecarExclusions as { excluded?: unknown[] }).excluded)
+          ? (sidecarExclusions as { excluded: unknown[] }).excluded
+          : undefined;
+
       const nativeContent: PrismTableContentJson = {
         uid: tableUid,
         title: sheetTitle,
@@ -1172,11 +1481,18 @@ export function readPrismArchive(
         ...(xSubCount >= 2 ? { hasXError: true } : {}),
         ...(xSubCount >= 3 ? { hasXErrorUpper: true } : {}),
         dataSets: resolvedDataSets,
+        ...(Array.isArray(storageContent?.exclusions) ? { exclusions: storageContent.exclusions } : {}),
+        ...(Array.isArray(storageContent?.excludedCells) ? { excludedCells: storageContent.excludedCells } : {}),
+        ...(Array.isArray(storageContent?.excluded) || sidecarExclArray
+          ? { excluded: [...(storageContent?.excluded ?? []), ...(sidecarExclArray ?? [])] }
+          : {}),
+        ...(Array.isArray(storageContent?.cellAttributes) ? { cellAttributes: storageContent.cellAttributes } : {}),
+        ...(nativeExclusionHints.length > 0 ? { nativeExclusionHints } : {}),
       };
 
       const csvText = csvEntry ? strFromU8(csvEntry) : undefined;
       tables.push(
-        reconstructTableFromPrismParts(tableUid, sheetTitle, nativeContent, csvText, warnings),
+        reconstructTableFromPrismParts(tableUid, sheetTitle, nativeContent, csvText, warnings, now),
       );
       continue;
     }

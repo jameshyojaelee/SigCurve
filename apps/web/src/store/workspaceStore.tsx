@@ -71,6 +71,7 @@ import {
   createOsiHandoff,
   getOsiHost,
   getStrictOffline,
+  getWsBridgeAuthToken,
   isDesktopRuntime,
   isOsiMobileHost,
   isStandaloneDesktopRuntime,
@@ -84,6 +85,7 @@ import {
   setStrictOffline as setDesktopStrictOffline,
   triggerOsiHaptic,
   watchDesktopOpenedFiles,
+  writeOsiHandoffToDesktopVault,
   type OsiHandoffReceivedEvent,
   type OsiOpenFileEvent,
 } from './desktopBridge';
@@ -2836,10 +2838,16 @@ export function StudioProvider({
       { autoReconnect: isStandaloneDesktop },
     );
     wsClientRef.current = client;
+    let cancelled = false;
     if (isStandaloneDesktop) {
-      client.connect();
+      void getWsBridgeAuthToken().then((tok) => {
+        if (cancelled) return;
+        if (tok) client.setAuthToken(tok);
+        client.connect();
+      });
     }
     return () => {
+      cancelled = true;
       client.dispose();
       wsClientRef.current = null;
     };
@@ -4236,35 +4244,61 @@ export function StudioProvider({
     });
     const bytes = new TextEncoder().encode(svg);
 
-    if (!host) {
-      notify('Send to FigSmith is available inside Open Science Infra for iOS/iPadOS');
-      return false;
+    if (host) {
+      try {
+        const handoff = await createOsiHandoff({
+          fromStudio: 'sigcurve',
+          toStudio: 'figsmith',
+          mimeType: 'image/svg+xml',
+          label,
+          fileName,
+          bytes,
+          metadata: {
+            protocol: 'osi-handoff-v2',
+            payloadContract: 'osi.panel.svg/1',
+            workspaceName: ws.name,
+            widthMm: scene.widthMm,
+            heightMm: scene.heightMm,
+            paletteId: targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito',
+            kind: targetLayout ? 'layout' : 'plot',
+          },
+        });
+        if (host.platform === 'ios' || host.platform === 'ipados') {
+          void triggerOsiHaptic('success');
+        }
+        notify(`Sending "${label}" to FigSmith…`);
+        await host.openStudio('figsmith', { handoffId: handoff.handoffId });
+        return true;
+      } catch (err) {
+        notify(`Failed to send to FigSmith: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
     }
 
-    try {
-      const handoff = await createOsiHandoff({
-        fromStudio: 'sigcurve',
-        toStudio: 'figsmith',
-        mimeType: 'image/svg+xml',
-        label,
-        fileName,
-        bytes,
-        metadata: {
-          workspaceName: ws.name,
+    if (isStandaloneDesktop) {
+      try {
+        const saved = await writeOsiHandoffToDesktopVault({
+          toApp: 'figsmith',
+          payloadContract: 'osi.panel.svg/1',
+          mimeType: 'image/svg+xml',
+          label,
+          fileName,
+          bytes,
           widthMm: scene.widthMm,
           heightMm: scene.heightMm,
-          kind: targetLayout ? 'layout' : 'plot',
-        },
-      });
-      void triggerOsiHaptic('success');
-      notify(`Sending "${label}" to FigSmith…`);
-      await host.openStudio('figsmith', { handoffId: handoff.handoffId });
-      return true;
-    } catch (err) {
-      notify(`Failed to send to FigSmith: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+          paletteId: targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito',
+        });
+        notify(`Sent "${label}" to OSI Vault for FigSmith (${saved.handoffId})`);
+        return true;
+      } catch (err) {
+        notify(`Failed to save FigSmith handoff: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
     }
-  }, [notify, resolvedTables]);
+
+    notify('Send to FigSmith is available in SigCurve Desktop and Open Science Infra');
+    return false;
+  }, [isStandaloneDesktop, notify, resolvedTables]);
 
   const shareActiveFigure = useCallback(async (): Promise<boolean> => {
     const ws = workspaceRef.current;

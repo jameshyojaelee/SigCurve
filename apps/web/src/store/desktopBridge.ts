@@ -17,10 +17,12 @@ export interface SafeAreaInsets {
   left: number;
 }
 
+export type OsiHostPlatform = 'macos' | 'windows' | 'linux' | 'ios' | 'ipados';
+
 export interface OsiHostContext {
   readonly schemaVersion: 1;
   readonly hostVersion: string;
-  readonly platform: 'ios' | 'ipados';
+  readonly platform: OsiHostPlatform;
   readonly studioSlug: string;
   readonly vaultRoot: string;
   readonly safeAreaInsets: SafeAreaInsets;
@@ -183,18 +185,34 @@ export function getOsiHost(): OsiHostContext | null {
   return window.__OSI_HOST__ ?? null;
 }
 
-export function isOsiMobileHost(): boolean {
+export function isOsiHost(): boolean {
   return getOsiHost() !== null;
 }
 
+export function isOsiDesktopHost(): boolean {
+  const host = getOsiHost();
+  return (
+    host !== null &&
+    (host.platform === 'macos' || host.platform === 'windows' || host.platform === 'linux')
+  );
+}
+
+export function isOsiMobileHost(): boolean {
+  const host = getOsiHost();
+  return host !== null && (host.platform === 'ios' || host.platform === 'ipados');
+}
+
 /**
- * Mark document root with `osi-mobile-host` class when running inside OpenScienceInfra-iOS.
+ * Mark document root with `osi-mobile-host` class when running inside OpenScienceInfra-iOS,
+ * and annotate `data-osi-studio` on both Desktop and Mobile unified OSI hosts.
  */
 export function initOsiMobileDocument(): OsiHostContext | null {
   const host = getOsiHost();
   if (host && typeof document !== 'undefined') {
-    document.documentElement.classList.add('osi-mobile-host');
-    document.body?.classList.add('osi-mobile-host');
+    if (host.platform === 'ios' || host.platform === 'ipados') {
+      document.documentElement.classList.add('osi-mobile-host');
+      document.body?.classList.add('osi-mobile-host');
+    }
     document.documentElement.dataset.osiStudio = SIGCURVE_PLUGIN_SLUG;
   }
   return host;
@@ -212,13 +230,13 @@ export function isDesktopRuntime(): boolean {
 }
 
 export function isStandaloneDesktopRuntime(): boolean {
-  return isDesktopRuntime() && !isOsiMobileHost();
+  return isDesktopRuntime() && !isOsiHost();
 }
 
 /**
  * Invokes a SigCurve Tauri command:
  * - Standalone Desktop: `invoke(command, args)` (unchanged)
- * - Inside OpenScienceInfra-iOS (`window.__OSI_HOST__`): `invoke("plugin:sigcurve|<command>", args)`
+ * - Unified OSI Host (`window.__OSI_HOST__` on Desktop or iOS/iPadOS): `invoke("plugin:sigcurve|<command>", args)`
  */
 export async function invokeDesktop<T>(
   command: string,
@@ -229,7 +247,7 @@ export async function invokeDesktop<T>(
     throw new Error(`Desktop IPC command "${command}" is unavailable in Web mode`);
   }
   const qualified =
-    isOsiMobileHost() && !command.startsWith('plugin:')
+    isOsiHost() && !command.startsWith('plugin:')
       ? `plugin:${SIGCURVE_PLUGIN_SLUG}|${command}`
       : command;
   return rawInvoke<T>(qualified, args);
@@ -429,6 +447,48 @@ export async function installAgentConfigs(
 export async function getWsBridgeStatus(): Promise<WsBridgeStatusInfo | null> {
   if (!isStandaloneDesktopRuntime()) return null;
   return invokeDesktop<WsBridgeStatusInfo>('ws_bridge_status');
+}
+
+export async function getWsBridgeAuthToken(): Promise<string | null> {
+  if (!isStandaloneDesktopRuntime()) return null;
+  try {
+    return await invokeDesktop<string | null>('get_ws_bridge_auth_token');
+  } catch {
+    return null;
+  }
+}
+
+export interface DesktopVaultHandoffResult {
+  handoffId: string;
+  envelopePath: string;
+  payloadPath: string;
+  rawSha256: string;
+}
+
+export async function writeOsiHandoffToDesktopVault(input: {
+  toApp: string;
+  payloadContract: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  bytes: Uint8Array;
+  widthMm?: number;
+  heightMm?: number;
+  paletteId?: string;
+}): Promise<DesktopVaultHandoffResult> {
+  return invokeDesktop<DesktopVaultHandoffResult>('write_osi_handoff_to_vault', {
+    input: {
+      toApp: input.toApp,
+      payloadContract: input.payloadContract,
+      mimeType: input.mimeType,
+      label: input.label,
+      fileName: input.fileName,
+      bytesBase64: uint8ToBase64(input.bytes),
+      widthMm: input.widthMm ?? null,
+      heightMm: input.heightMm ?? null,
+      paletteId: input.paletteId ?? 'okabe-ito',
+    },
+  });
 }
 
 export async function broadcastWsBridge(payload: string): Promise<void> {

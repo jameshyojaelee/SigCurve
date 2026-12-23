@@ -48,8 +48,10 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     '--port',
     '--ws-port',
     '--ws-url',
+    '--ws-token',
     '--workspace-root',
     '--allowed-origin',
+    '--privacy',
   ]);
   const flagValues = new Map<string, string>();
   const boolFlags = new Set<string>();
@@ -97,6 +99,34 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     throw new Error('--workspace-root must not be empty');
   }
 
+  const rawWsToken = flagValues.get('--ws-token');
+  if (rawWsToken !== undefined && rawWsToken.trim().length === 0) {
+    throw new Error('--ws-token must not be empty');
+  }
+  const wsToken =
+    rawWsToken ??
+    (process.env.SIGCURVE_WS_TOKEN && process.env.SIGCURVE_WS_TOKEN.trim().length > 0
+      ? process.env.SIGCURVE_WS_TOKEN.trim()
+      : undefined);
+
+  const rawPrivacy = (
+    flagValues.get('--privacy') ??
+    process.env.SIGCURVE_PRIVACY_TIER ??
+    'summary_only'
+  )
+    .trim()
+    .toLowerCase();
+  if (
+    rawPrivacy !== 'summary_only' &&
+    rawPrivacy !== 'open_local_default' &&
+    rawPrivacy !== 'strict_offline'
+  ) {
+    throw new Error(
+      `Invalid --privacy value "${rawPrivacy}": expected summary_only, open_local_default, or strict_offline`,
+    );
+  }
+  const privacyTier = rawPrivacy as 'summary_only' | 'open_local_default' | 'strict_offline';
+
   const wsEndpoint = resolveWsBridgeEndpoint({
     port: wsPort,
     wsUrl: rawWsUrl,
@@ -113,10 +143,13 @@ export async function runMcpCli(argv: string[]): Promise<void> {
         .filter(Boolean)
     : undefined;
   const noWs = boolFlags.has('--no-ws');
+  const explicitDemo = boolFlags.has('--demo');
   const noFixtures =
     boolFlags.has('--no-fixtures') ||
     process.env.SIGCURVE_NO_FIXTURES === '1' ||
     process.env.SIGCURVE_NO_FIXTURES === 'true';
+  // P0-SC-6: Never preload demo fixtures by default; require explicit `--demo` (and honor `--no-fixtures`).
+  const preloadStarterFixture = explicitDemo && !noFixtures;
 
   if (isHttp && token !== undefined && token.trim().length === 0) {
     throw new Error('SIGCURVE_MCP_TOKEN must not be empty');
@@ -128,16 +161,17 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       const resolved = await createWsBridgeOrRelay({
         host: wsEndpoint.host,
         port: wsEndpoint.port,
+        ...(wsToken ? { authToken: wsToken } : {}),
       });
       wsBridge = resolved.bridge;
       const wsDisplayHost = formatUrlHost(resolved.host);
       if (resolved.mode === 'server') {
         process.stderr.write(
-          `[sigcurve-mcp] Canvas WS bridge listening on ws://${wsDisplayHost}:${resolved.port}\n`,
+          `[sigcurve-mcp] Authenticated Canvas WS bridge listening on ws://${wsDisplayHost}:${resolved.port}\n`,
         );
       } else {
         process.stderr.write(
-          `[sigcurve-mcp] Canvas WS bridge already hosted on ws://${wsDisplayHost}:${resolved.port}; relaying live updates in client mode\n`,
+          `[sigcurve-mcp] Verified Canvas WS bridge on ws://${wsDisplayHost}:${resolved.port}; relaying authenticated live updates\n`,
         );
       }
     } catch (err) {
@@ -169,7 +203,8 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       insecureNoAuth,
       allowedOrigins,
       wsBridge,
-      preloadStarterFixture: !noFixtures,
+      preloadStarterFixture,
+      privacyTier,
     });
     const onSignal = () => {
       void srv.close().finally(() => shutdownBridge()).finally(() => process.exit(0));
@@ -197,7 +232,8 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     startStdioMcpServer({
       workspaceRoot,
       wsBridge,
-      preloadStarterFixture: !noFixtures,
+      preloadStarterFixture,
+      privacyTier,
       onClose: shutdownBridge,
     });
   }

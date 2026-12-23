@@ -142,6 +142,9 @@ function backupIfExists(filePath: string): string | undefined {
     }
     try {
       fs.writeFileSync(bak, data, { flag: 'wx', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        fs.chmodSync(bak, 0o600);
+      }
       return bak;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue;

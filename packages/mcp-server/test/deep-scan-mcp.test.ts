@@ -446,7 +446,7 @@ describe('Deep-Scan Probe 4: MCP Server & AI Patch Hardening (9 Bug Clusters)', 
   describe('H8: clone_family_template preserves non-destructive exclusions when clearData is false', () => {
     it('preserves active exclusions and produces identical LogIC50 when clearData is false, clears when true', async () => {
       const root = makeTempDir();
-      const engine = new SigCurveMcpEngine({ workspaceRoot: root }); // preloads dose-response-4pl with 1 ROUT exclusion
+      const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true }); // preloads dose-response-4pl with 1 ROUT exclusion
       const origWs = engine.getWorkspace();
       const srcTable = origWs.tables[0]!;
       const activeOrig = srcTable.exclusions.filter((e) => e.active);
@@ -491,7 +491,7 @@ describe('Deep-Scan Probe 4: MCP Server & AI Patch Hardening (9 Bug Clusters)', 
   describe('H9: eln_export permits .html output for Benchling', () => {
     it('exports Benchling HTML to disk while keeping disallowed extensions blocked', async () => {
       const root = makeTempDir();
-      const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+      const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
 
       const htmlRes = await engine.executeTool('eln_export', {
         format: 'benchling',
@@ -674,7 +674,7 @@ describe('Deep-Scan Probe 4: MCP Server & AI Patch Hardening (9 Bug Clusters)', 
 
     it('rejects nonexistent tableId, plotId, layoutId, and analysisId across MCP tools and apply_ai_patch', async () => {
       const root = makeTempDir();
-      const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+      const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
 
       expect((await engine.executeTool('eject_code', { language: 'r', tableId: 'tbl-missing' })).isError).toBe(true);
       expect((await engine.executeTool('eject_code', { language: 'r', plotId: 'plot-missing' })).isError).toBe(true);
@@ -769,7 +769,7 @@ describe('Deep-Scan Probe 4: MCP Server & AI Patch Hardening (9 Bug Clusters)', 
 
     it('returns a structured MCP error on malformed apply_transform steps without leaving corrupt nodes', async () => {
       const root = makeTempDir();
-      const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+      const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
 
       const badStep = await engine.executeTool('apply_transform', {
         id: 'tr-bad',

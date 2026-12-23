@@ -22,6 +22,7 @@ import {
   EquationIdSchema,
   ErrorBarStyleSchema,
   evaluateAnalysisNode,
+  evaluateGuardrails,
   evaluateWorkspace,
   fitNonlinear,
   generateWorkspaceMethodsSection,
@@ -31,18 +32,22 @@ import {
   getSummarySubcolumnLayout,
   interpolateUnknowns,
   isCellExcluded,
+  isInferentialAnalysisSpec,
   isSummarySubcolumnFormat,
   listAlgorithmRegistry,
   listEquations,
   normalQuantile,
+  normalizePaletteId,
   PaletteIdSchema,
   ParameterConstraintSchema,
   proposeFigureCritique,
   RobustLossModeSchema,
   runScientificSelfTest,
   SIGCURVE_ENGINE_VERSION,
+  StudyDesignSchema,
   tQuantile,
   TransformStepSchema,
+  validateStudyDesignForInference,
   WeightingModeSchema,
   type AnalysisNode,
   type AnalysisResult,
@@ -71,11 +76,13 @@ import {
   type RobustLossMode,
   type SceneDocument,
   type SigCurveWorkspace,
+  type StudyDesign,
   type StudyIntegrityAudit,
   type TableKind,
   type TransformNode,
   type TransformStep,
   type WeightingMode,
+  type XScaleMode,
   type XYTable,
 } from '@sigcurve/stat-core';
 import {
@@ -272,7 +279,7 @@ export interface McpToolDefinition {
   annotations: McpToolAnnotations;
 }
 
-export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   // --- Workspace & I/O (6) ---
   {
     name: 'workspace_info',
@@ -305,6 +312,12 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         id: { type: 'string', description: 'Optional stable table ID' },
         name: { type: 'string', description: 'Human-readable table title' },
         xValues: { type: 'array', items: { type: ['number', 'null'] } },
+        xScale: { type: 'string', enum: ['linear', 'log10'], description: 'Explicit X-axis concentration scale for XY tables' },
+        xTitle: { type: 'string', description: 'X-axis column title for XY tables' },
+        xUnits: { type: 'string', description: 'Concentration / X-axis physical units (e.g. M, mM, uM, nM)' },
+        yTitle: { type: 'string', description: 'Y-axis measurement title' },
+        yUnits: { type: 'string', description: 'Y-axis measurement units' },
+        design: { type: 'object', description: 'Optional OSI v2 design.v1 experimental unit & condition assignment metadata' },
         series: { type: 'array', description: 'XY series array' },
         columns: { type: 'array', description: 'Column / Contingency / MultipleVariables columns array' },
         groups: { type: 'array', description: 'Grouped or Nested groups array' },
@@ -312,6 +325,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         arms: { type: 'array', description: 'Survival arms array' },
         slices: { type: 'array', description: 'Parts-of-whole slices array' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
@@ -447,8 +461,10 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         columnIds: { type: 'array', items: { type: 'string' } },
         alpha: { type: 'number' },
         ciLevel: { type: 'number' },
+        confidenceLevel: { type: 'number' },
         saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default false)' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -517,9 +533,11 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         confidenceLevel: { type: 'number' },
         ciMethod: { type: 'string', enum: ['baptista_pike', 'woolf'] },
         yatesCorrection: { type: 'boolean' },
-        saveAnalysis: { type: 'boolean' },
+        design: { type: 'object', description: 'Optional OSI v2 design.v1 metadata (source="user_confirmed" required for p-values when supplied)' },
+        saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true; all runs logged to Attempt Ledger)' },
       },
       required: ['kind', 'method'],
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -540,9 +558,11 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         postHoc: { type: 'object', description: 'Optional PostHocSpec (method, family, controlGroupId, alpha, fdrQ)' },
         alpha: { type: 'number' },
         confidenceLevel: { type: 'number' },
-        saveAnalysis: { type: 'boolean' },
+        studyDesign: { type: 'object', description: 'Optional OSI v2 design.v1 metadata (source="user_confirmed" required for p-values when supplied)' },
+        saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true; all runs logged to Attempt Ledger)' },
       },
       required: ['kind'],
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -575,11 +595,13 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         sourceId: { type: 'string' },
         controlColumnId: { type: 'string' },
         caseColumnId: { type: 'string' },
+        curves: { type: 'array', items: { type: 'object' } },
         seMethod: { type: 'string', enum: ['delong', 'hanley_mcneil'] },
         direction: { type: 'string', enum: ['higher_is_positive', 'lower_is_positive', 'auto'] },
         alpha: { type: 'number' },
-        saveAnalysis: { type: 'boolean' },
+        saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true)' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -626,8 +648,14 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         routQPercent: { type: 'number' },
         ciMethod: { type: 'string', enum: ['profile_likelihood', 'asymptotic'] },
         alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
+        compareWith: { type: 'object' },
+        interpolateUnknowns: { type: 'object' },
+        demingVarianceRatio: { type: 'number' },
+        includeArrays: { type: 'boolean', description: 'Include full curvePoints and per-point residuals arrays in tool response (default false for compact summary)' },
         saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true)' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -638,14 +666,24 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        analysisId: { type: 'string' },
         sourceId: { type: 'string' },
         nullEquationId: { type: 'string', description: 'Simpler / null equation ID (e.g., log_inhibitor_3pl)' },
         altEquationId: { type: 'string', description: 'Alternative equation ID (e.g., log_inhibitor_4pl)' },
+        customExpression: { type: 'string' },
+        nullCustomExpression: { type: 'string' },
+        altCustomExpression: { type: 'string' },
         seriesId: { type: 'string' },
         method: { type: 'string', enum: ['extra_ss_f', 'aicc'] },
+        weighting: { type: 'string', enum: ['none', '1/Y', '1/Y2', '1/X', '1/X2', '1/SD2'] },
+        robustLoss: { type: 'string', enum: ['none', 'lorentzian', 'huber', 'tukey'] },
+        constraints: { type: 'object' },
+        routQPercent: { type: 'number' },
         alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
       },
       required: ['nullEquationId', 'altEquationId'],
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -660,8 +698,11 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         seriesId: { type: 'string' },
         direction: { type: 'string', enum: ['x_from_y', 'y_from_x'] },
         values: { type: 'array', items: { type: 'number' } },
+        alpha: { type: 'number' },
+        confidenceLevel: { type: 'number' },
       },
       required: ['direction', 'values'],
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -690,7 +731,7 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         errorBar: { type: 'string', enum: ['sd', 'sem', 'ci95', 'iqr', 'range', 'none'] },
         palette: {
           type: 'string',
-          enum: ['okabe_ito', 'viridis', 'nature_npg', 'science_aaas', 'lancet', 'prism_classic', 'tol_bright', 'grayscale', 'custom'],
+          enum: ['okabe_ito', 'okabe-ito', 'viridis', 'nature_npg', 'nature-npg', 'science_aaas', 'science-aaas', 'lancet', 'prism_classic', 'prism-classic', 'tol_bright', 'tol-bright', 'grayscale', 'custom'],
         },
         journalPreset: { type: 'string' },
         widthMm: { type: 'number' },
@@ -724,14 +765,17 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'render_plot',
     description:
-      'Render a PlotSpec or multi-panel LayoutSpec using the pure-TS headless software rasterizer and return a native multimodal image/png content block for visual AI inspection (zero Chromium dependency).',
+      'Render a PlotSpec or multi-panel LayoutSpec using the pure-TS headless software rasterizer. Under OSI Summary-Only privacy (default), saves the PNG artifact inside the workspace and omits inline image pixels until hash-bound approval (`approvedSha256`) or open_local_default tier is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
         plotId: { type: 'string', description: 'PlotSpec ID (defaults to first plot; auto-creates default plot if workspace has none)' },
         layoutId: { type: 'string', description: 'Optional LayoutSpec ID to render a multi-panel figure' },
         dpi: { type: 'number', description: 'Raster DPI (72..1200, default 150 for fast crisp AI vision)' },
+        outPath: { type: 'string', description: 'Optional workspace-contained PNG output path' },
+        approvedSha256: { type: 'string', description: 'Optional hash-bound human approval SHA-256 unlocking inline image/png emission under Summary-Only privacy' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -895,10 +939,15 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         },
         includeVisualConfirmation: {
           type: 'boolean',
-          description: 'Include rendered before (and after when applyFixes=true) image/png blocks for AI visual QA (default true)',
+          description: 'Include rendered before (and after when applyFixes=true) image/png blocks for AI visual QA when privacy tier allows (default true)',
+        },
+        approvedSha256: {
+          type: 'string',
+          description: 'Optional hash-bound approval SHA-256 unlocking inline image/png emission under Summary-Only privacy',
         },
         dpi: { type: 'number', description: 'Raster DPI for visual confirmation PNGs (72..300, default 120)' },
       },
+      additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -1138,6 +1187,122 @@ export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
 ] as const;
+
+// Ensure every MCP tool advertises a strictly closed inputSchema (`additionalProperties: false`).
+export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] =
+  RAW_SIGCURVE_TOOL_DEFINITIONS.map((def) => ({
+    ...def,
+    inputSchema: {
+      ...def.inputSchema,
+      additionalProperties: false,
+    },
+  }));
+
+const TOOL_DEFINITION_BY_NAME = new Map<string, McpToolDefinition>(
+  SIGCURVE_TOOL_DEFINITIONS.map((def) => [def.name, def]),
+);
+
+function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i]![0] = i;
+  for (let j = 0; j <= n; j++) dp[0]![j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(dp[i - 1]![j]! + 1, dp[i]![j - 1]! + 1, dp[i - 1]![j - 1]! + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2]![j - 2]! + 1);
+      }
+      dp[i]![j] = val;
+    }
+  }
+  return dp[m]![n]!;
+}
+
+export class ClosedSchemaValidationError extends Error {
+  readonly code: 'UNKNOWN_ARGUMENT' | 'NOT_FOUND';
+  readonly tool: string;
+  readonly unknownArguments: string[];
+  readonly didYouMean: string[];
+  constructor(
+    code: 'UNKNOWN_ARGUMENT' | 'NOT_FOUND',
+    tool: string,
+    message: string,
+    unknownArguments: string[] = [],
+    didYouMean: string[] = [],
+  ) {
+    super(message);
+    this.name = 'ClosedSchemaValidationError';
+    this.code = code;
+    this.tool = tool;
+    this.unknownArguments = unknownArguments;
+    this.didYouMean = didYouMean;
+  }
+}
+
+export class PolicyRefusalError extends Error {
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'PolicyRefusalError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function validateToolArgsClosedSchema(
+  toolName: string,
+  args: Record<string, unknown>,
+): void {
+  const def = TOOL_DEFINITION_BY_NAME.get(toolName);
+  if (!def) {
+    throw new ClosedSchemaValidationError(
+      'NOT_FOUND',
+      toolName,
+      `Unknown tool: "${toolName}"`,
+    );
+  }
+  const propsObj =
+    def.inputSchema && typeof def.inputSchema.properties === 'object' && def.inputSchema.properties !== null
+      ? (def.inputSchema.properties as Record<string, unknown>)
+      : {};
+  const allowedKeys = Object.keys(propsObj);
+  const allowedSet = new Set(allowedKeys);
+  const unknownKeys = Object.keys(args).filter((k) => !allowedSet.has(k));
+  if (unknownKeys.length === 0) return;
+
+  const suggestions: string[] = [];
+  for (const unk of unknownKeys) {
+    const unkLower = unk.toLowerCase();
+    let bestKey: string | undefined;
+    let bestDist = 4;
+    for (const candidate of allowedKeys) {
+      const dist = damerauLevenshtein(unkLower, candidate.toLowerCase());
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestKey = candidate;
+      }
+    }
+    if (bestKey && !suggestions.includes(bestKey)) {
+      suggestions.push(bestKey);
+    }
+  }
+
+  const hint =
+    suggestions.length > 0 ? ` Did you mean: ${suggestions.join(', ')}?` : '';
+  throw new ClosedSchemaValidationError(
+    'UNKNOWN_ARGUMENT',
+    toolName,
+    `Unknown argument(s) [${unknownKeys.join(', ')}] for tool "${toolName}".${hint}`,
+    unknownKeys,
+    suggestions,
+  );
+}
 
 export const ALL_SIGCURVE_TOOL_NAMES: readonly SigCurveToolName[] = SIGCURVE_TOOL_DEFINITIONS.map(
   (t) => t.name,
@@ -1537,18 +1702,38 @@ export function buildSceneForWorkspace(
 // SigCurve MCP Engine
 // ---------------------------------------------------------------------------
 
+export type McpPrivacyTier = 'summary_only' | 'open_local_default' | 'strict_offline';
+
+export interface AttemptLedgerEntry {
+  seq: number;
+  timestamp: string;
+  tool: SigCurveToolName;
+  analysisKind: string;
+  sourceId: string;
+  analysisId?: string;
+  saved: boolean;
+  argsSha256: string;
+  prevHash: string;
+  entryHash: string;
+}
+
 export interface McpServerOptions {
   workspaceRoot?: string;
   wsBridge?: WsBridgeBroadcaster;
+  /** Default `false` (P0-SC-6): empty session with lazy evaluation; set `true` only for explicit demo opt-in. */
   preloadStarterFixture?: boolean;
+  /** OSI v2 Privacy Tier (default `'summary_only'`: zero inline image pixels unless hash-bound approval). */
+  privacyTier?: McpPrivacyTier;
   notionFetch?: typeof fetch;
 }
 
 export class SigCurveMcpEngine {
   readonly workspaceRoot: string;
+  readonly privacyTier: McpPrivacyTier;
   private workspace: SigCurveWorkspace;
   private readonly wsBridge?: WsBridgeBroadcaster;
   private readonly notionFetch?: typeof fetch;
+  private readonly attemptLedger: AttemptLedgerEntry[] = [];
   private connectedClient: {
     clientId: string;
     clientName: string;
@@ -1558,13 +1743,58 @@ export class SigCurveMcpEngine {
 
   constructor(options: McpServerOptions = {}) {
     this.workspaceRoot = resolveCanonicalPath(options.workspaceRoot ?? process.cwd());
+    this.privacyTier = options.privacyTier ?? 'summary_only';
     this.wsBridge = options.wsBridge;
     this.notionFetch = options.notionFetch;
-    this.workspace =
-      options.preloadStarterFixture === false
-        ? createEmptyWorkspace({ id: 'ws-session', name: 'SigCurve Session' })
-        : createDoseResponseWorkspace();
-    this.recompute();
+    const shouldPreload = options.preloadStarterFixture === true;
+    this.workspace = shouldPreload
+      ? createDoseResponseWorkspace()
+      : createEmptyWorkspace({ id: 'ws-session', name: 'SigCurve Session' });
+    if (shouldPreload) {
+      this.recompute();
+    }
+  }
+
+  getAttemptLedger(): readonly AttemptLedgerEntry[] {
+    return this.attemptLedger;
+  }
+
+  private appendAttemptLedger(input: {
+    tool: SigCurveToolName;
+    analysisKind: string;
+    sourceId: string;
+    analysisId?: string;
+    saved: boolean;
+    spec: unknown;
+  }): AttemptLedgerEntry {
+    const seq = this.attemptLedger.length + 1;
+    const prevHash =
+      this.attemptLedger.length > 0
+        ? this.attemptLedger[this.attemptLedger.length - 1]!.entryHash
+        : '0'.repeat(64);
+    const timestamp = new Date().toISOString();
+    const argsSha256 = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(input.spec), 'utf8')
+      .digest('hex');
+    const body = {
+      seq,
+      timestamp,
+      tool: input.tool,
+      analysisKind: input.analysisKind,
+      sourceId: input.sourceId,
+      ...(input.analysisId ? { analysisId: input.analysisId } : {}),
+      saved: input.saved,
+      argsSha256,
+      prevHash,
+    };
+    const entryHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(body), 'utf8')
+      .digest('hex');
+    const entry: AttemptLedgerEntry = { ...body, entryHash };
+    this.attemptLedger.push(entry);
+    return entry;
   }
 
   getWorkspace(): SigCurveWorkspace {
@@ -1968,6 +2198,7 @@ export class SigCurveMcpEngine {
     args: Record<string, unknown> = {},
   ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
     try {
+      validateToolArgsClosedSchema(String(name), args);
       const res = await this.dispatchTool(name, args);
       if (
         res &&
@@ -1981,6 +2212,51 @@ export class SigCurveMcpEngine {
         content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
       };
     } catch (err) {
+      if (err instanceof ClosedSchemaValidationError) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                schemaVersion: 'error.v1',
+                code: err.code,
+                executed: false,
+                tool: err.tool,
+                ...(err.unknownArguments.length > 0
+                  ? { unknownArguments: err.unknownArguments }
+                  : {}),
+                ...(err.didYouMean.length > 0
+                  ? {
+                      did_you_mean: err.didYouMean[0],
+                      didYouMean: err.didYouMean,
+                    }
+                  : {}),
+                error: err.message,
+              }),
+            },
+          ],
+        };
+      }
+      if (err instanceof PolicyRefusalError) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                schemaVersion: 'error.v1',
+                status: 'refused',
+                code: err.code,
+                executed: false,
+                tool: name,
+                ...(err.details ?? {}),
+                error: err.message,
+              }),
+            },
+          ],
+        };
+      }
       return {
         isError: true,
         content: [
@@ -2556,11 +2832,16 @@ export class SigCurveMcpEngine {
           );
         }
         const spec = validateAnalysisSpec(rawSpec, 'run_hypothesis_test');
+        const overrideDesign =
+          args.design !== undefined ? StudyDesignSchema.parse(args.design) : undefined;
         return this.runAdHocOrSavedAnalysis(
           args.sourceId as string | undefined,
           spec,
           `Hypothesis Test (${String(args.method ?? kind)})`,
-          Boolean(args.saveAnalysis),
+          args.saveAnalysis !== false,
+          undefined,
+          'run_hypothesis_test',
+          { overrideDesign },
         );
       }
 
@@ -2610,11 +2891,16 @@ export class SigCurveMcpEngine {
           );
         }
         const spec = validateAnalysisSpec(rawSpec, 'run_anova_reml');
+        const overrideDesign =
+          args.studyDesign !== undefined ? StudyDesignSchema.parse(args.studyDesign) : undefined;
         return this.runAdHocOrSavedAnalysis(
           args.sourceId as string | undefined,
           spec,
           `ANOVA / REML (${kind})`,
-          Boolean(args.saveAnalysis),
+          args.saveAnalysis !== false,
+          undefined,
+          'run_anova_reml',
+          { overrideDesign },
         );
       }
 
@@ -2635,7 +2921,9 @@ export class SigCurveMcpEngine {
           args.sourceId as string | undefined,
           spec,
           'Kaplan-Meier Survival Analysis',
-          Boolean(args.saveAnalysis),
+          args.saveAnalysis !== false,
+          undefined,
+          'run_survival',
         );
       }
 
@@ -2659,7 +2947,9 @@ export class SigCurveMcpEngine {
           args.sourceId as string | undefined,
           spec,
           'ROC Curve Analysis',
-          Boolean(args.saveAnalysis),
+          args.saveAnalysis !== false,
+          undefined,
+          'run_roc',
         );
       }
 
@@ -2739,7 +3029,9 @@ export class SigCurveMcpEngine {
           typeof args.name === 'string' && args.name.trim().length > 0
             ? args.name.trim()
             : `Nonlinear Fit (${equationId})`;
-        const out = this.runAdHocOrSavedAnalysis(table.id, spec, label, save, id, 'fit_curve');
+        const out = this.runAdHocOrSavedAnalysis(table.id, spec, label, save, id, 'fit_curve', {
+          includeArrays: Boolean(args.includeArrays),
+        });
         if (save) {
           const summary = `Fitted ${equationId} on "${table.name}"`;
           this.emitBridge('curve:fit', {
@@ -2999,8 +3291,13 @@ export class SigCurveMcpEngine {
         if (args.errorBar !== undefined && !ErrorBarStyleSchema.safeParse(args.errorBar).success) {
           throw new Error(`Invalid errorBar "${String(args.errorBar)}" for configure_plot`);
         }
-        if (args.palette !== undefined && !PaletteIdSchema.safeParse(args.palette).success) {
-          throw new Error(`Invalid palette "${String(args.palette)}" for configure_plot`);
+        let resolvedPalette: PaletteId | undefined;
+        if (args.palette !== undefined) {
+          const normalized = normalizePaletteId(String(args.palette));
+          if (!normalized || !PaletteIdSchema.safeParse(normalized).success) {
+            throw new Error(`Invalid palette "${String(args.palette)}" for configure_plot`);
+          }
+          resolvedPalette = normalized;
         }
         if (args.xScale !== undefined && !ALLOWED_AXIS_SCALES.has(String(args.xScale))) {
           throw new Error(`Invalid xScale "${String(args.xScale)}" for configure_plot`);
@@ -3047,7 +3344,7 @@ export class SigCurveMcpEngine {
               this.workspace.analyses.filter((a) => a.sourceId === table.id).map((a) => a.id),
             representation: args.representation as ColumnRepresentation | undefined,
             errorBar: args.errorBar as ErrorBarStyle | undefined,
-            palette: args.palette as PaletteId | undefined,
+            palette: resolvedPalette,
             journalPreset: preset?.id,
             widthMm: typeof args.widthMm === 'number' ? args.widthMm : preset?.widthMm,
             heightMm: typeof args.heightMm === 'number' ? args.heightMm : preset?.defaultHeightMm,
@@ -3073,7 +3370,7 @@ export class SigCurveMcpEngine {
               : {}),
           ...(args.representation ? { representation: args.representation as ColumnRepresentation } : {}),
           ...(args.errorBar ? { errorBar: args.errorBar as ErrorBarStyle } : {}),
-          ...(args.palette ? { palette: args.palette as PaletteId } : {}),
+          ...(resolvedPalette ? { palette: resolvedPalette } : {}),
           ...(preset ? { journalPreset: preset.id, widthMm: preset.widthMm, heightMm: preset.defaultHeightMm } : {}),
           ...(typeof args.widthMm === 'number' ? { widthMm: args.widthMm } : {}),
           ...(typeof args.heightMm === 'number' ? { heightMm: args.heightMm } : {}),
@@ -3180,35 +3477,67 @@ export class SigCurveMcpEngine {
         });
         const img = rasterizeScene(scene, { dpi, supersample: dpi >= 600 ? 1 : 2 });
         const pngBytes = encodeRgbaToPng(img.width, img.height, img.rgba, img.dpi);
-        const base64Png = Buffer.from(pngBytes).toString('base64');
-        return {
-          content: [
-            {
-              type: 'image',
-              data: base64Png,
-              mimeType: 'image/png',
-            },
-            {
-              type: 'text',
-              text: JSON.stringify(
-                {
-                  ok: true,
-                  targetType,
-                  targetId,
-                  widthMm: scene.widthMm,
-                  heightMm: scene.heightMm,
-                  dpi: img.dpi,
-                  widthPx: img.width,
-                  heightPx: img.height,
-                  byteLength: pngBytes.byteLength,
-                  layers: scene.layers.map((l) => ({ id: l.id, nodeCount: l.nodes.length })),
-                },
-                null,
-                2,
-              ),
-            },
-          ],
+        const sha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
+
+        const safeTarget = targetId.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 64) || 'figure';
+        const requestedOut =
+          typeof args.outPath === 'string' && args.outPath.trim().length > 0
+            ? args.outPath.trim()
+            : undefined;
+        let savedPath: string | undefined;
+        if (requestedOut) {
+          savedPath = resolveSafeWorkspacePath(this.workspaceRoot, requestedOut);
+          assertAllowedOutputExtension(savedPath, ['.png'], 'render_plot');
+          writeFileAtomicSafe(savedPath, pngBytes);
+        } else if (this.privacyTier !== 'open_local_default') {
+          savedPath = resolveSafeWorkspacePath(
+            this.workspaceRoot,
+            path.join('osi-renders', `${safeTarget}-${sha256.slice(0, 12)}.png`),
+          );
+          writeFileAtomicSafe(savedPath, pngBytes);
+        }
+
+        const approvedSha =
+          typeof args.approvedSha256 === 'string' ? args.approvedSha256.trim().toLowerCase() : '';
+        const allowInlinePixels =
+          this.privacyTier === 'open_local_default' ||
+          (this.privacyTier === 'summary_only' && approvedSha.length === 64 && approvedSha === sha256);
+
+        const summaryPayload = {
+          ok: true,
+          targetType,
+          targetId,
+          widthMm: scene.widthMm,
+          heightMm: scene.heightMm,
+          dpi: img.dpi,
+          widthPx: img.width,
+          heightPx: img.height,
+          byteLength: pngBytes.byteLength,
+          sha256,
+          privacyTier: this.privacyTier,
+          pixelsOmitted: !allowInlinePixels,
+          ...(savedPath ? { artifactPath: savedPath } : {}),
+          ...(!allowInlinePixels
+            ? {
+                approvalHint: `Summary-Only privacy active: pass approvedSha256="${sha256}" to release inline image pixels.`,
+              }
+            : {}),
+          layers: scene.layers.map((l) => ({ id: l.id, nodeCount: l.nodes.length })),
         };
+
+        const content: Array<Record<string, unknown>> = [];
+        if (allowInlinePixels) {
+          content.push({
+            type: 'image',
+            data: Buffer.from(pngBytes).toString('base64'),
+            mimeType: 'image/png',
+          });
+        }
+        content.push({
+          type: 'text',
+          text: JSON.stringify(summaryPayload, null, 2),
+        });
+        return { content };
       }
 
       case 'export_figure': {
@@ -3406,6 +3735,12 @@ export class SigCurveMcpEngine {
           };
         }
 
+        if (this.privacyTier === 'strict_offline') {
+          throw new PolicyRefusalError(
+            'STRICT_OFFLINE_BLOCKED',
+            'Notion network publish is blocked in Strict Offline privacy mode (use mode="export" for local Markdown).',
+          );
+        }
         const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
         if (envVar !== 'NOTION_TOKEN' && envVar !== 'SIGCURVE_NOTION_TOKEN') {
           throw new Error('tokenEnvVar must be NOTION_TOKEN or SIGCURVE_NOTION_TOKEN');
@@ -3605,13 +3940,34 @@ export class SigCurveMcpEngine {
         const beforeCritique = proposeFigureCritique(plot, beforeBuilt.scene, linkedResults);
 
         const content: Array<Record<string, unknown>> = [];
+        const approvedSha =
+          typeof args.approvedSha256 === 'string' ? args.approvedSha256.trim().toLowerCase() : '';
+        const emitVisualForPng = (pngBytes: Uint8Array, tag: string): { sha256: string; inline: boolean } => {
+          const sha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
+          const inline =
+            this.privacyTier === 'open_local_default' ||
+            (this.privacyTier === 'summary_only' && approvedSha.length === 64 && approvedSha === sha256);
+          if (inline) {
+            content.push({
+              type: 'image',
+              data: Buffer.from(pngBytes).toString('base64'),
+              mimeType: 'image/png',
+            });
+          } else {
+            const safePlot = plot.id.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 48) || 'plot';
+            const outFile = resolveSafeWorkspacePath(
+              this.workspaceRoot,
+              path.join('osi-renders', `${safePlot}-${tag}-${sha256.slice(0, 12)}.png`),
+            );
+            writeFileAtomicSafe(outFile, pngBytes);
+          }
+          return { sha256, inline };
+        };
+
+        let beforeVisualInfo: { sha256: string; inline: boolean } | undefined;
         if (includeVisual) {
           const beforePng = exportSceneToPng(beforeBuilt.scene, { dpi });
-          content.push({
-            type: 'image',
-            data: Buffer.from(beforePng).toString('base64'),
-            mimeType: 'image/png',
-          });
+          beforeVisualInfo = emitVisualForPng(beforePng, 'before');
         }
 
         if (applyFixes) {
@@ -3667,13 +4023,10 @@ export class SigCurveMcpEngine {
             plotId: updatedPlot.id,
           });
 
+          let afterVisualInfo: { sha256: string; inline: boolean } | undefined;
           if (includeVisual) {
             const afterPng = exportSceneToPng(afterBuilt.scene, { dpi });
-            content.push({
-              type: 'image',
-              data: Buffer.from(afterPng).toString('base64'),
-              mimeType: 'image/png',
-            });
+            afterVisualInfo = emitVisualForPng(afterPng, 'after');
           }
 
           content.push({
@@ -3693,7 +4046,13 @@ export class SigCurveMcpEngine {
                 beforeIssues: beforeCritique.issues,
                 afterIssues: afterCritique.issues,
                 updatedPlot,
-                visualImages: includeVisual ? ['before', 'after'] : [],
+                privacyTier: this.privacyTier,
+                visualImages: [
+                  ...(beforeVisualInfo?.inline ? ['before'] : []),
+                  ...(afterVisualInfo?.inline ? ['after'] : []),
+                ],
+                ...(beforeVisualInfo ? { beforeImageSha256: beforeVisualInfo.sha256 } : {}),
+                ...(afterVisualInfo ? { afterImageSha256: afterVisualInfo.sha256 } : {}),
               },
               null,
               2,
@@ -3714,7 +4073,9 @@ export class SigCurveMcpEngine {
               passedChecks: beforeCritique.passedChecks,
               summary: beforeCritique.summary,
               issues: beforeCritique.issues,
-              visualImages: includeVisual ? ['before'] : [],
+              privacyTier: this.privacyTier,
+              visualImages: beforeVisualInfo?.inline ? ['before'] : [],
+              ...(beforeVisualInfo ? { beforeImageSha256: beforeVisualInfo.sha256 } : {}),
             },
             null,
             2,
@@ -3887,6 +4248,12 @@ export class SigCurveMcpEngine {
           };
         }
 
+        if (this.privacyTier === 'strict_offline') {
+          throw new PolicyRefusalError(
+            'STRICT_OFFLINE_BLOCKED',
+            'Notion database publish is blocked in Strict Offline privacy mode (use dryRun=true for local preview).',
+          );
+        }
         const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
         if (envVar !== 'NOTION_TOKEN' && envVar !== 'SIGCURVE_NOTION_TOKEN') {
           throw new Error('tokenEnvVar must be NOTION_TOKEN or SIGCURVE_NOTION_TOKEN');
@@ -4332,8 +4699,39 @@ export class SigCurveMcpEngine {
     save: boolean,
     explicitId?: string,
     toolName?: SigCurveToolName,
-  ): { analysisId?: string; sourceId: string; methodSignature: MethodSignature; result: AnalysisResult } {
+    options: { overrideDesign?: StudyDesign; includeArrays?: boolean } = {},
+  ): {
+    analysisId?: string;
+    sourceId: string;
+    methodSignature: MethodSignature;
+    result: AnalysisResult | Record<string, unknown>;
+    attemptIndex: number;
+    attemptCount: number;
+    attemptEntryHash: string;
+    pseudoreplicationDiagnostics: ReturnType<typeof evaluateGuardrails>;
+    designWarnings?: string[];
+  } {
     const table = this.resolveSourceTable(sourceId);
+    const effectiveDesign = options.overrideDesign ?? table.design;
+    let designWarnings: string[] | undefined;
+
+    if (effectiveDesign && isInferentialAnalysisSpec(spec)) {
+      const check = validateStudyDesignForInference(effectiveDesign, table, spec);
+      if (!check.ok) {
+        throw new PolicyRefusalError(
+          check.code ?? 'DESIGN_UNCONFIRMED',
+          check.message ?? 'Experimental design failed validation for inferential analysis',
+          {
+            biologicalUnitCountByCondition: check.biologicalUnitCountByCondition,
+            crossedUnitIds: check.crossedUnitIds,
+          },
+        );
+      }
+      if (check.warnings.length > 0) {
+        designWarnings = check.warnings;
+      }
+    }
+
     const id = explicitId ?? `an-${spec.kind}-${crypto.randomBytes(3).toString('hex')}`;
     const node: AnalysisNode = {
       id,
@@ -4342,6 +4740,41 @@ export class SigCurveMcpEngine {
       spec,
       enabled: true,
     };
+    const actorTool: SigCurveToolName = toolName ?? inferAnalysisToolName(spec.kind);
+
+    const compactResultForResponse = (
+      res: AnalysisResult,
+    ): AnalysisResult | Record<string, unknown> => {
+      if (options.includeArrays || res.kind !== 'nonlinear_regression') {
+        return res;
+      }
+      const compact: Record<string, unknown> = {
+        ...res,
+        fits: res.fits.map((f) => {
+          const { curvePoints, residuals, ...rest } = f;
+          return {
+            ...rest,
+            curvePointsCount: curvePoints.length,
+            residualsCount: residuals.length,
+          };
+        }),
+      };
+      return compact;
+    };
+
+    const collectPseudorepDiagnostics = (
+      evalResults: Readonly<Record<string, AnalysisResult>>,
+      resolvedTablesMap: Readonly<Record<string, DataTable>>,
+    ) =>
+      evaluateGuardrails({
+        workspace: this.workspace,
+        resolvedTables: resolvedTablesMap,
+        results: evalResults,
+      }).filter(
+        (d) =>
+          (d.code === 'suspected_pseudoreplication' || d.code === 'concentration_scale_warning') &&
+          (d.targetId === table.id || d.targetId === id),
+      );
 
     if (save) {
       const idx = this.workspace.analyses.findIndex((a) => a.id === id);
@@ -4361,9 +4794,20 @@ export class SigCurveMcpEngine {
       const enrichedResult: AnalysisResult = result.methodSignature
         ? result
         : { ...result, methodSignature };
-      const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}"`;
-      this.appendProvenance('run_analysis', summary, id);
-      const actorTool: SigCurveToolName = toolName ?? inferAnalysisToolName(spec.kind);
+      const ledgerEntry = this.appendAttemptLedger({
+        tool: actorTool,
+        analysisKind: spec.kind,
+        sourceId: table.id,
+        analysisId: id,
+        saved: true,
+        spec,
+      });
+      const summary = `Saved ${spec.kind} analysis "${defaultName}" on "${table.name}" (attempt #${ledgerEntry.seq})`;
+      this.appendProvenance('run_analysis', summary, id, {
+        attemptIndex: ledgerEntry.seq,
+        attemptEntryHash: ledgerEntry.entryHash,
+        saved: true,
+      });
       this.emitBridge('analysis:complete', {
         agentAction: actorTool,
         summary,
@@ -4373,7 +4817,21 @@ export class SigCurveMcpEngine {
         workspace: this.workspace,
       });
       this.emitAgentActivity(actorTool, summary, { tableId: table.id });
-      return { analysisId: id, sourceId: table.id, methodSignature, result: enrichedResult };
+      const pseudoreplicationDiagnostics = collectPseudorepDiagnostics(
+        evalRes.snapshot.results,
+        evalRes.resolvedTables,
+      );
+      return {
+        analysisId: id,
+        sourceId: table.id,
+        methodSignature,
+        result: compactResultForResponse(enrichedResult),
+        attemptIndex: ledgerEntry.seq,
+        attemptCount: this.attemptLedger.length,
+        attemptEntryHash: ledgerEntry.entryHash,
+        pseudoreplicationDiagnostics,
+        ...(designWarnings ? { designWarnings } : {}),
+      };
     }
 
     const result = evaluateAnalysisNode(node, table);
@@ -4382,7 +4840,38 @@ export class SigCurveMcpEngine {
     const enrichedResult: AnalysisResult = result.methodSignature
       ? result
       : { ...result, methodSignature };
-    return { sourceId: table.id, methodSignature, result: enrichedResult };
+    const ledgerEntry = this.appendAttemptLedger({
+      tool: actorTool,
+      analysisKind: spec.kind,
+      sourceId: table.id,
+      saved: false,
+      spec,
+    });
+    // Always log even unsaved hypothesis test attempts to provenance so p-hacking cannot go unrecorded.
+    this.appendProvenance(
+      'run_analysis_adhoc',
+      `Ran ad-hoc ${spec.kind} analysis "${defaultName}" on "${table.name}" (attempt #${ledgerEntry.seq}, saveAnalysis=false)`,
+      table.id,
+      {
+        attemptIndex: ledgerEntry.seq,
+        attemptEntryHash: ledgerEntry.entryHash,
+        saved: false,
+      },
+    );
+    const pseudoreplicationDiagnostics = collectPseudorepDiagnostics(
+      { [id]: enrichedResult },
+      { [table.id]: table },
+    );
+    return {
+      sourceId: table.id,
+      methodSignature,
+      result: compactResultForResponse(enrichedResult),
+      attemptIndex: ledgerEntry.seq,
+      attemptCount: this.attemptLedger.length,
+      attemptEntryHash: ledgerEntry.entryHash,
+      pseudoreplicationDiagnostics,
+      ...(designWarnings ? { designWarnings } : {}),
+    };
   }
 }
 
@@ -4749,20 +5238,36 @@ function buildTableFromShorthand(
   name: string,
   args: Record<string, unknown>,
 ): DataTable {
+  const parsedDesign =
+    args.design !== undefined ? StudyDesignSchema.parse(args.design) : undefined;
+  const designField = parsedDesign ? { design: parsedDesign } : {};
+  const yTitleField = typeof args.yTitle === 'string' ? { yTitle: args.yTitle } : {};
+  const yUnitsField = typeof args.yUnits === 'string' ? { yUnits: args.yUnits } : {};
+
   switch (kind) {
     case 'xy': {
       const series = (args.series as XYTable['series'] | undefined) ?? [];
       const maxSub = Math.max(1, ...series.map((s) => s.subcolumns.length));
+      const xScale =
+        args.xScale === 'linear' || args.xScale === 'log10'
+          ? (args.xScale as XScaleMode)
+          : undefined;
       return {
         id,
         name,
         kind: 'xy',
+        ...(typeof args.xTitle === 'string' ? { xTitle: args.xTitle } : {}),
+        ...(typeof args.xUnits === 'string' ? { xUnits: args.xUnits } : {}),
+        ...(xScale ? { xScale } : {}),
+        ...yTitleField,
+        ...yUnitsField,
         xFormat: 'numbers',
         xValues: (args.xValues as (number | null)[] | undefined) ?? [],
         subcolumnFormat: 'replicates',
         subcolumnCount: maxSub,
         series,
         exclusions: [],
+        ...designField,
       };
     }
     case 'column':
@@ -4770,8 +5275,11 @@ function buildTableFromShorthand(
         id,
         name,
         kind: 'column',
+        ...yTitleField,
+        ...yUnitsField,
         columns: (args.columns as ColumnTable['columns'] | undefined) ?? [],
         exclusions: [],
+        ...designField,
       };
     case 'grouped': {
       const groups = (args.groups as Array<{ id: string; name: string; subcolumns: (number | null)[][] }> | undefined) ?? [];
@@ -4780,11 +5288,14 @@ function buildTableFromShorthand(
         id,
         name,
         kind: 'grouped',
+        ...yTitleField,
+        ...yUnitsField,
         rowLabels: (args.rowLabels as string[] | undefined) ?? [],
         subcolumnFormat: 'replicates',
         subcolumnCount: maxSub,
         groups,
         exclusions: [],
+        ...designField,
       };
     }
     case 'nested':
@@ -4792,8 +5303,11 @@ function buildTableFromShorthand(
         id,
         name,
         kind: 'nested',
+        ...yTitleField,
+        ...yUnitsField,
         groups: (args.groups as never) ?? [],
         exclusions: [],
+        ...designField,
       };
     case 'contingency':
       return {
@@ -4803,6 +5317,7 @@ function buildTableFromShorthand(
         rowLabels: (args.rowLabels as string[] | undefined) ?? [],
         columns: (args.columns as never) ?? [],
         exclusions: [],
+        ...designField,
       };
     case 'survival': {
       const rawArms = Array.isArray(args.arms) ? (args.arms as Array<Record<string, unknown>>) : [];
@@ -4838,6 +5353,7 @@ function buildTableFromShorthand(
         kind: 'survival',
         arms,
         exclusions: [],
+        ...designField,
       };
     }
     case 'parts_of_whole':
@@ -4847,6 +5363,7 @@ function buildTableFromShorthand(
         kind: 'parts_of_whole',
         slices: (args.slices as never) ?? [],
         exclusions: [],
+        ...designField,
       };
     case 'multiple_variables':
       return {
@@ -4855,6 +5372,7 @@ function buildTableFromShorthand(
         kind: 'multiple_variables',
         columns: (args.columns as never) ?? [],
         exclusions: [],
+        ...designField,
       };
   }
 }

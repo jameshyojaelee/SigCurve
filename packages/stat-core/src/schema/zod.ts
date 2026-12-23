@@ -23,6 +23,7 @@ import {
   type ProvenanceEntry,
   type ReproducibilityLock,
   type SigCurveWorkspace,
+  type StudyDesign,
   type TransformNode,
   type TransformStep,
 } from './types.js';
@@ -78,6 +79,38 @@ export const SubcolumnFormatSchema = z.enum([
 
 export const XColumnFormatSchema = z.enum(['numbers', 'mean_sd', 'mean_sem', 'mean_ci']);
 
+export const XScaleModeSchema = z.enum(['linear', 'log10']);
+
+export const StudyDesignSampleRoleSchema = z.enum([
+  'test',
+  'control_baseline',
+  'control_treatment',
+  'fmo',
+  'unstained',
+  'qc_anchor',
+  'excluded',
+]);
+
+export const StudyDesignSampleSchema = z.object({
+  sampleId: z.string().min(1).max(128),
+  unitId: z.string().min(1).max(128),
+  condition: z.string().min(1).max(128),
+  batch: z.string().max(128).optional(),
+  cage: z.string().max(128).optional(),
+  timepoint: z.string().max(128).optional(),
+  technicalRepOf: z.string().max(128).optional(),
+  role: StudyDesignSampleRoleSchema.optional(),
+  exclusionReason: z.string().max(256).optional(),
+});
+
+export const StudyDesignSchema = z.object({
+  schemaVersion: z.literal('design.v1').optional(),
+  experimentalUnit: z.string().min(1).max(128),
+  unitVsCondition: z.enum(['nested', 'crossed']),
+  source: z.enum(['user_confirmed', 'inferred_from_filename']),
+  samples: z.array(StudyDesignSampleSchema).min(1),
+}) satisfies z.ZodType<StudyDesign>;
+
 const BaseDataTableShape = {
   id: z.string().min(1),
   name: z.string().min(1),
@@ -85,6 +118,7 @@ const BaseDataTableShape = {
   sourceFile: z.string().optional(),
   rowTitles: z.array(z.string()).optional(),
   exclusions: z.array(CellExclusionSchema),
+  design: StudyDesignSchema.optional(),
   metadata: MetadataMapSchema.optional(),
 };
 
@@ -101,6 +135,7 @@ export const XYTableSchema = z.object({
   kind: z.literal('xy'),
   xTitle: z.string().optional(),
   xUnits: z.string().optional(),
+  xScale: XScaleModeSchema.optional(),
   xFormat: XColumnFormatSchema,
   xValues: z.array(CellValueSchema),
   xError: z.array(CellValueSchema).optional(),
@@ -1664,6 +1699,7 @@ export const GuardrailDiagnosticSchema = z.object({
     'sem_vs_sd_caution',
     'low_sample_size',
     'ambiguous_fit',
+    'concentration_scale_warning',
   ]),
   severity: z.enum(['info', 'warning', 'critical']),
   targetType: z.enum(['table', 'analysis', 'plot', 'layout', 'workspace']),

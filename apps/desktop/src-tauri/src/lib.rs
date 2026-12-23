@@ -357,12 +357,286 @@ pub struct HandoffRuntimeInfo {
     pub runtime_file_path: String,
 }
 
-fn default_vault_root() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        PathBuf::from(home).join(".sigcurve").join("vault")
-    } else {
-        std::env::temp_dir().join("sigcurve-vault")
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopVaultHandoffInput {
+    pub to_app: String,
+    pub payload_contract: String,
+    pub mime_type: String,
+    pub label: String,
+    pub file_name: String,
+    pub bytes_base64: String,
+    pub width_mm: Option<f64>,
+    pub height_mm: Option<f64>,
+    pub palette_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopVaultHandoffResult {
+    pub handoff_id: String,
+    pub envelope_path: String,
+    pub payload_path: String,
+    pub raw_sha256: String,
+}
+
+/// Default Desktop Project Vault root (`~/OSI-Vault`, overridable via `OSI_VAULT_ROOT`).
+/// Never defaults to `~/Documents` on desktop to avoid iCloud/OneDrive auto-sync of unpublished data.
+pub fn default_osi_vault_root() -> PathBuf {
+    if let Some(override_root) = std::env::var_os("OSI_VAULT_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_root);
     }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        PathBuf::from(home).join("OSI-Vault")
+    } else {
+        std::env::temp_dir().join("OSI-Vault")
+    }
+}
+
+fn default_vault_root() -> PathBuf {
+    default_osi_vault_root().join("Stats")
+}
+
+/// Minimal pure-Rust FIPS 180-4 SHA-256 hex digest (zero external dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC, zero external deps).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Atomically writes an `osi-handoff-v2` envelope & payload bytes into
+/// `<osi_vault_root>/Handoff/<handoff_id>/{envelope.json, payload/<fileName>}`.
+/// Never embeds absolute filesystem paths inside `envelope.json`.
+pub fn write_osi_handoff_v2_to_dir(
+    osi_vault_root: &Path,
+    input: &DesktopVaultHandoffInput,
+) -> Result<DesktopVaultHandoffResult, String> {
+    use base64::Engine as _;
+
+    let to_app = input.to_app.trim().to_ascii_lowercase();
+    if to_app.is_empty()
+        || to_app.len() > 64
+        || !to_app
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!("Invalid target app slug '{to_app}'"));
+    }
+
+    let valid_contract = matches!(
+        input.payload_contract.as_str(),
+        "osi.panel.svg/1"
+            | "osi.panel.svg-raster/1"
+            | "osi.panel.png/1"
+            | "osi.table/1"
+            | "osi.plate/1"
+            | "osi.roi/1"
+            | "osi.design/1"
+    );
+    if !valid_contract {
+        return Err(format!(
+            "Unsupported OSI handoff v2 payload contract '{}'",
+            input.payload_contract
+        ));
+    }
+
+    let clean_name = input.file_name.trim();
+    if clean_name.is_empty()
+        || clean_name.len() > 255
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+        || clean_name.contains('\0')
+        || clean_name == "."
+        || clean_name == ".."
+        || clean_name == "envelope.json"
+        || clean_name == "handoff.json"
+    {
+        return Err(format!("Invalid handoff fileName '{clean_name}'"));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(input.bytes_base64.trim())
+        .map_err(|e| format!("Invalid base64 payload: {e}"))?;
+    let raw_sha256 = sha256_hex(&bytes);
+
+    let rand_hex = generate_handoff_token();
+    let handoff_id = format!(
+        "{}-{}-{}-{}-{}",
+        &rand_hex[0..8],
+        &rand_hex[8..12],
+        &rand_hex[12..16],
+        &rand_hex[16..20],
+        &rand_hex[20..32]
+    );
+    let artifact_id = format!("art-{}", &rand_hex[32..48]);
+
+    let handoff_root = osi_vault_root.join("Handoff");
+    fs::create_dir_all(&handoff_root)
+        .map_err(|e| format!("Failed to create Handoff directory: {e}"))?;
+
+    let stage_dir = handoff_root.join(format!(".partial-{handoff_id}"));
+    let final_dir = handoff_root.join(&handoff_id);
+    let stage_payload_dir = stage_dir.join("payload");
+    fs::create_dir_all(&stage_payload_dir)
+        .map_err(|e| format!("Failed to create staging handoff directory: {e}"))?;
+
+    let stage_payload_file = stage_payload_dir.join(clean_name);
+    fs::write(&stage_payload_file, &bytes)
+        .map_err(|e| format!("Failed to write handoff payload bytes: {e}"))?;
+
+    let created_at_iso = {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format_unix_secs_iso8601(secs)
+    };
+
+    let palette_id = input
+        .palette_id
+        .as_deref()
+        .map(|p| p.replace('_', "-"))
+        .unwrap_or_else(|| "okabe-ito".to_string());
+
+    let envelope = serde_json::json!({
+        "schemaVersion": "osi-handoff-v2",
+        "handoffId": handoff_id,
+        "fromApp": "sigcurve",
+        "toApp": to_app,
+        "payloadContract": input.payload_contract,
+        "mimeType": input.mime_type,
+        "label": input.label.trim().chars().take(512).collect::<String>(),
+        "artifactId": artifact_id,
+        "fileName": clean_name,
+        "sizeBytes": bytes.len(),
+        "rawSha256": raw_sha256,
+        "styleContract": {
+            "paletteId": palette_id,
+            "fontFloorPt": 7.0
+        },
+        "provenance": {
+            "sourceSha256": raw_sha256,
+            "rawInputSha256s": [],
+            "appVersion": env!("CARGO_PKG_VERSION")
+        },
+        "createdAtIso": created_at_iso
+    });
+
+    let stage_env_file = stage_dir.join("envelope.json");
+    let env_bytes = serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| format!("Failed to serialize handoff envelope: {e}"))?;
+    fs::write(&stage_env_file, env_bytes)
+        .map_err(|e| format!("Failed to write handoff envelope.json: {e}"))?;
+
+    if let Err(e) = fs::rename(&stage_dir, &final_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Failed to finalize handoff directory: {e}"));
+    }
+
+    Ok(DesktopVaultHandoffResult {
+        handoff_id,
+        envelope_path: final_dir.join("envelope.json").display().to_string(),
+        payload_path: final_dir
+            .join("payload")
+            .join(clean_name)
+            .display()
+            .to_string(),
+        raw_sha256,
+    })
 }
 
 /// Strips Windows verbatim path prefixes (`\\?\`, `\\?\UNC\`, `//?/`, `//?/UNC/`) so
@@ -1876,6 +2150,29 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn get_ws_bridge_auth_token(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<Option<String>, String> {
+        require_main_window(&window)?;
+        let guard = state
+            .ws_bridge
+            .lock()
+            .map_err(|_| "failed to lock ws_bridge state".to_string())?;
+        Ok(guard.as_ref().map(|h| h.handoff_token().to_string()))
+    }
+
+    #[tauri::command]
+    pub fn write_osi_handoff_to_vault(
+        window: tauri::WebviewWindow,
+        input: DesktopVaultHandoffInput,
+    ) -> Result<DesktopVaultHandoffResult, String> {
+        require_main_window(&window)?;
+        let osi_root = default_osi_vault_root();
+        write_osi_handoff_v2_to_dir(&osi_root, &input)
+    }
+
+    #[tauri::command]
     pub fn get_strict_offline(
         window: tauri::WebviewWindow,
         state: tauri::State<'_, IntegrationState>,
@@ -2110,6 +2407,8 @@ pub fn run() {
                 commands::ws_bridge_status,
                 commands::ws_bridge_broadcast,
                 commands::get_handoff_runtime_info,
+                commands::get_ws_bridge_auth_token,
+                commands::write_osi_handoff_to_vault,
                 commands::get_strict_offline,
                 commands::set_strict_offline,
                 commands::notion_api_request,
@@ -2946,5 +3245,96 @@ mod tests {
             "timeout watchdog must kill child promptly (took {:?})",
             elapsed
         );
+    }
+
+    #[test]
+    fn write_osi_handoff_v2_creates_atomic_envelope_without_absolute_paths_and_validates_inputs() {
+        use base64::Engine as _;
+
+        // Standard FIPS 180-4 SHA-256 test vector
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>";
+        let input = DesktopVaultHandoffInput {
+            to_app: "figsmith".to_string(),
+            payload_contract: "osi.panel.svg/1".to_string(),
+            mime_type: "image/svg+xml".to_string(),
+            label: "Figure 1 Panel A".to_string(),
+            file_name: "panel.svg".to_string(),
+            bytes_base64: base64::engine::general_purpose::STANDARD.encode(svg_bytes),
+            palette_id: Some("okabe_ito".to_string()),
+            width_mm: Some(89.0),
+            height_mm: Some(65.0),
+        };
+
+        let out = write_osi_handoff_v2_to_dir(tmp.path(), &input).expect("valid handoff succeeds");
+        assert_eq!(out.raw_sha256, sha256_hex(svg_bytes));
+        assert!(Path::new(&out.envelope_path).is_file());
+        assert!(Path::new(&out.payload_path).is_file());
+        assert_eq!(fs::read(&out.payload_path).unwrap(), svg_bytes);
+
+        let env_text = fs::read_to_string(&out.envelope_path).unwrap();
+        // Zero absolute host paths may leak into envelope.json
+        assert!(!env_text.contains(&tmp.path().display().to_string()));
+        let env_json: serde_json::Value = serde_json::from_str(&env_text).unwrap();
+        assert_eq!(env_json["schemaVersion"], "osi-handoff-v2");
+        assert_eq!(env_json["fromApp"], "sigcurve");
+        assert_eq!(env_json["toApp"], "figsmith");
+        assert_eq!(env_json["payloadContract"], "osi.panel.svg/1");
+        assert_eq!(env_json["fileName"], "panel.svg");
+        assert_eq!(env_json["rawSha256"], out.raw_sha256);
+        assert_eq!(env_json["styleContract"]["paletteId"], "okabe-ito");
+        assert!(env_json["createdAtIso"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z'));
+
+        // No stray .partial-* staging dirs remain
+        let handoff_entries: Vec<String> = fs::read_dir(tmp.path().join("Handoff"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(handoff_entries.len(), 1);
+        assert!(!handoff_entries[0].starts_with(".partial-"));
+
+        // Invalid slug, contract, and traversal filename are rejected
+        assert!(write_osi_handoff_v2_to_dir(
+            tmp.path(),
+            &DesktopVaultHandoffInput {
+                to_app: "../evil".to_string(),
+                ..input.clone()
+            },
+        )
+        .is_err());
+        assert!(write_osi_handoff_v2_to_dir(
+            tmp.path(),
+            &DesktopVaultHandoffInput {
+                payload_contract: "osi.unknown/9".to_string(),
+                ..input.clone()
+            },
+        )
+        .is_err());
+        assert!(write_osi_handoff_v2_to_dir(
+            tmp.path(),
+            &DesktopVaultHandoffInput {
+                file_name: "../escape.svg".to_string(),
+                ..input.clone()
+            },
+        )
+        .is_err());
+        assert!(write_osi_handoff_v2_to_dir(
+            tmp.path(),
+            &DesktopVaultHandoffInput {
+                file_name: "envelope.json".to_string(),
+                ..input
+            },
+        )
+        .is_err());
     }
 }

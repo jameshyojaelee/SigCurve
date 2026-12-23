@@ -19,6 +19,7 @@ import {
 import {
   ALL_AGENT_TARGETS,
   EXIT_OK,
+  EXIT_USAGE,
   EXIT_VERIFY_FAIL,
   installAgentConfigs,
   runCli,
@@ -852,5 +853,49 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
       if (prevR === undefined) delete process.env.SIGCURVE_RSCRIPT;
       else process.env.SIGCURVE_RSCRIPT = prevR;
     }
+  });
+
+  it('P0-SC-1: sigcurve pivot --target nested auto-recognizes biological_replicate_id and refuses flat CSV without bio-replicate column', async () => {
+    const dir = makeTempDir('sigcurve-cli-pivot-nested-');
+    const nestedCsv = path.join(dir, 'cytocount.csv');
+    fs.writeFileSync(
+      nestedCsv,
+      [
+        'condition,biological_replicate_id,count',
+        'Ctrl,M1,100',
+        'Ctrl,M1,102',
+        'Ctrl,M2,110',
+        'Ctrl,M2,112',
+        'Ctrl,M3,95',
+        'Ctrl,M3,98',
+        'Ctrl,M4,104',
+        'Ctrl,M4,106',
+        'Drug,M5,150',
+        'Drug,M5,154',
+        'Drug,M6,160',
+        'Drug,M6,162',
+        'Drug,M7,145',
+        'Drug,M7,148',
+        'Drug,M8,155',
+        'Drug,M8,158',
+      ].join('\n'),
+    );
+    const outNested = path.join(dir, 'nested.sigcurve.json');
+    const okRes = await execCli(['pivot', nestedCsv, '--target', 'nested', '--out', outNested, '--json']);
+    expect(okRes.code).toBe(EXIT_OK);
+    const ws = JSON.parse(fs.readFileSync(outNested, 'utf8'));
+    expect(ws.tables[0].kind).toBe('nested');
+    expect(ws.tables[0].groups[0].replicates).toHaveLength(4);
+    expect(ws.tables[0].groups[1].replicates).toHaveLength(4);
+
+    // Refuses --target nested when no biological replicate column exists
+    const flatCsv = path.join(dir, 'flat.csv');
+    fs.writeFileSync(flatCsv, 'condition,count\nCtrl,100\nCtrl,105\nDrug,150\nDrug,160\n');
+    await expect(
+      execCli(['pivot', flatCsv, '--target', 'nested', '--out', path.join(dir, 'bad.sigcurve.json'), '--json']),
+    ).rejects.toMatchObject({
+      exitCode: EXIT_USAGE,
+      message: expect.stringMatching(/biological replicate/i),
+    });
   });
 });

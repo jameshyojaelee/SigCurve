@@ -26,6 +26,8 @@ import {
   createDefaultLayoutSpec,
   createDefaultPlotSpec,
   createEmptyWorkspace,
+  normalizePaletteId,
+  StudyDesignSchema,
   type AnalysisNode,
   type CellValue,
   type ColumnTable,
@@ -34,9 +36,12 @@ import {
   type NestedGroupColumn,
   type NestedTable,
   type NumericDataColumn,
+  type PaletteId,
   type PlotSpec,
   type SigCurveWorkspace,
+  type StudyDesign,
   type WorkspaceNote,
+  type XYTable,
 } from '@sigcurve/stat-core/schema';
 
 // ---------------------------------------------------------------------------
@@ -44,8 +49,21 @@ import {
 // ---------------------------------------------------------------------------
 
 export const SUITE_HANDOFF_PROTOCOL = 'sigcurve-handoff-v1' as const;
+export const OSI_HANDOFF_V2_PROTOCOL = 'osi-handoff-v2' as const;
 export const BIOSUITE_BROADCAST_CHANNEL = 'biosuite-handoff-v1' as const;
 export const SUITE_HANDOFF_HASH_PREFIX = 'z1.' as const;
+
+export const OSI_HANDOFF_V2_PAYLOAD_CONTRACTS = [
+  'osi.panel.svg/1',
+  'osi.panel.svg-raster/1',
+  'osi.panel.png/1',
+  'osi.table/1',
+  'osi.plate/1',
+  'osi.roi/1',
+  'osi.design/1',
+] as const;
+
+export type OsiHandoffV2PayloadContract = (typeof OSI_HANDOFF_V2_PAYLOAD_CONTRACTS)[number];
 
 export const MAX_HANDOFF_TABLES = 24;
 export const MAX_HANDOFF_ROWS = 5000;
@@ -87,7 +105,11 @@ export const SuiteHandoffTableSchema = z
     title: z.string().min(1).max(200),
     yTitle: z.string().max(200),
     yUnits: z.string().max(64).optional(),
-    kind: z.literal('column'),
+    xTitle: z.string().max(200).optional(),
+    xUnits: z.string().max(64).optional(),
+    xScale: z.enum(['linear', 'log10']).optional(),
+    xValues: z.array(FiniteNumberOrNullSchema).max(MAX_HANDOFF_ROWS).optional(),
+    kind: z.enum(['column', 'xy']),
     rowTitles: z.array(z.string().max(200)).max(MAX_HANDOFF_ROWS),
     columns: z.array(SuiteHandoffColumnSchema).min(1).max(MAX_HANDOFF_COLS),
   })
@@ -98,23 +120,152 @@ export const SuiteHandoffConditionAssignmentSchema = z
     sampleName: z.string().min(1).max(200),
     condition: z.string().min(1).max(128),
     donor: z.string().max(128).optional(),
+    biologicalReplicateId: z.string().max(128).optional(),
+    unitId: z.string().max(128).optional(),
+    batch: z.string().max(128).optional(),
+    timepoint: z.string().max(128).optional(),
+  })
+  .strict();
+
+export const OsiHandoffV2SampleMetadataSchema = z
+  .object({
+    sampleId: z.string().min(1).max(200),
+    unitId: z.string().min(1).max(128).optional(),
+    biologicalReplicateId: z.string().min(1).max(128).optional(),
+    biological_replicate_id: z.string().min(1).max(128).optional(),
+    donor: z.string().min(1).max(128).optional(),
+    condition: z.string().min(1).max(128),
+    batch: z.string().max(128).optional(),
+    cage: z.string().max(128).optional(),
+    timepoint: z.string().max(128).optional(),
+    technicalRepOf: z.string().max(128).optional(),
+    qcPassed: z.boolean().optional(),
+    role: z
+      .enum([
+        'test',
+        'control_baseline',
+        'control_treatment',
+        'fmo',
+        'unstained',
+        'qc_anchor',
+        'excluded',
+      ])
+      .optional(),
+  })
+  .strict();
+
+export const OsiHandoffV2VisualAssetSchema = z
+  .object({
+    artifactId: z.string().min(1).max(128).optional(),
+    payloadContract: z.enum(OSI_HANDOFF_V2_PAYLOAD_CONTRACTS),
+    label: z.string().min(1).max(256),
+    vaultUri: z.string().min(1).max(512).optional(),
+    fileName: z.string().min(1).max(256).optional(),
+    mimeType: z.string().min(1).max(128),
+    rawSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    cleanSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    widthMm: z.number().positive().optional(),
+    heightMm: z.number().positive().optional(),
+  })
+  .strict();
+
+export const OsiHandoffV2ProvenanceSchema = z
+  .object({
+    sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    sourceSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    sourceUri: z.string().max(512).optional(),
+    sourceRev: z.string().max(128).optional(),
+    appVersion: z.string().max(64).optional(),
+    recipeSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    rawInputSha256s: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(1024).optional(),
+    attachedFiles: z.array(z.string().max(256)).max(256).optional(),
+    reproScriptSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    runId: z.string().max(128).optional(),
+    designRef: z.string().max(256).optional(),
+  })
+  .strict();
+
+export const OsiHandoffV2StyleContractSchema = z
+  .object({
+    paletteId: z.string().min(1).max(64).default('okabe-ito'),
+    fontFloorPt: z.number().min(5).max(36).optional(),
+    journalPreset: z.string().max(64).optional(),
+  })
+  .strict();
+
+const OSI_APP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+export const OsiHandoffV2EnvelopeSchema = z
+  .object({
+    schemaVersion: z.literal(OSI_HANDOFF_V2_PROTOCOL),
+    handoffId: z.string().min(1).max(128),
+    fromApp: z.string().regex(OSI_APP_SLUG_RE),
+    toApp: z.string().regex(OSI_APP_SLUG_RE),
+    payloadContract: z.enum(OSI_HANDOFF_V2_PAYLOAD_CONTRACTS),
+    mimeType: z.string().min(1).max(128),
+    label: z.string().min(1).max(512),
+    artifactId: z.string().min(1).max(128),
+    fileName: z
+      .string()
+      .min(1)
+      .max(255)
+      .refine((n) => !n.includes('/') && !n.includes('\\') && n !== 'envelope.json' && n !== 'handoff.json', {
+        message: 'fileName must be a plain relative filename',
+      }),
+    sizeBytes: z.number().int().min(0),
+    rawSha256: z.string().regex(SHA256_RE),
+    cleanSha256: z.string().regex(SHA256_RE).optional(),
+    calibration: z
+      .object({
+        umPerPx: z.number().positive().nullable(),
+        status: z.enum(['measured', 'bound', 'refused']),
+        renderedWidthPx: z.number().int().positive().optional(),
+        renderedHeightPx: z.number().int().positive().optional(),
+        umPerExportedPx: z.number().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    styleContract: OsiHandoffV2StyleContractSchema.optional(),
+    provenance: z
+      .object({
+        sourceSha256: z.string().regex(SHA256_RE),
+        rawInputSha256s: z.array(z.string().regex(SHA256_RE)),
+        sourceUri: z.string().max(512).optional(),
+        sourceRev: z.string().max(128).optional(),
+        appVersion: z.string().max(64).optional(),
+        recipeSha256: z.string().regex(SHA256_RE).optional(),
+        reproScriptSha256: z.string().regex(SHA256_RE).optional(),
+        attachedFiles: z.array(z.string().max(256)).optional(),
+        runId: z.string().max(128).optional(),
+        designRef: z.string().max(256).optional(),
+      })
+      .strict(),
+    createdAtIso: z.string().min(1).max(64),
+    consumedAtIso: z.string().max(64).optional(),
   })
   .strict();
 
 export const SuiteHandoffPayloadSchema = z
   .object({
-    protocol: z.literal(SUITE_HANDOFF_PROTOCOL),
+    protocol: z.enum([SUITE_HANDOFF_PROTOCOL, OSI_HANDOFF_V2_PROTOCOL]),
     sourceApp: z.string().min(1).max(64),
     sourceVersion: z.string().max(32).optional(),
     handoffId: z.string().min(1).max(128),
     sentAt: z.string().max(64),
     studyTitle: z.string().min(1).max(200),
     metricChannel: z.string().max(120).optional(),
+    payloadContract: z.enum(OSI_HANDOFF_V2_PAYLOAD_CONTRACTS).optional(),
     tables: z.array(SuiteHandoffTableSchema).min(1).max(MAX_HANDOFF_TABLES),
     conditionAssignments: z
       .array(SuiteHandoffConditionAssignmentSchema)
       .max(MAX_HANDOFF_ROWS)
       .optional(),
+    sampleMetadata: z.array(OsiHandoffV2SampleMetadataSchema).max(MAX_HANDOFF_ROWS).optional(),
+    design: StudyDesignSchema.optional(),
+    provenance: OsiHandoffV2ProvenanceSchema.optional(),
+    visualAssets: z.array(OsiHandoffV2VisualAssetSchema).max(64).optional(),
+    styleContract: OsiHandoffV2StyleContractSchema.optional(),
     pzfxXml: z.string().max(MAX_HANDOFF_DECODED_BYTES).optional(),
   })
   .strict();
@@ -124,12 +275,17 @@ export type SuiteHandoffTable = z.infer<typeof SuiteHandoffTableSchema>;
 export type SuiteHandoffConditionAssignment = z.infer<
   typeof SuiteHandoffConditionAssignmentSchema
 >;
+export type OsiHandoffV2SampleMetadata = z.infer<typeof OsiHandoffV2SampleMetadataSchema>;
+export type OsiHandoffV2VisualAsset = z.infer<typeof OsiHandoffV2VisualAssetSchema>;
+export type OsiHandoffV2Provenance = z.infer<typeof OsiHandoffV2ProvenanceSchema>;
+export type OsiHandoffV2StyleContract = z.infer<typeof OsiHandoffV2StyleContractSchema>;
+export type OsiHandoffV2Envelope = z.infer<typeof OsiHandoffV2EnvelopeSchema>;
 export type SuiteHandoffPayload = z.infer<typeof SuiteHandoffPayloadSchema>;
 
-export type HandoffBiologicalMode = 'superplot' | 'condition_grouped' | 'direct';
+export type HandoffBiologicalMode = 'superplot' | 'paired_crossed' | 'condition_grouped' | 'direct';
 
 export interface WorkspaceHandoffMeta {
-  protocol: typeof SUITE_HANDOFF_PROTOCOL;
+  protocol: typeof SUITE_HANDOFF_PROTOCOL | typeof OSI_HANDOFF_V2_PROTOCOL;
   handoffId: string;
   sourceApp: string;
   sourceVersion?: string;
@@ -515,9 +671,14 @@ export function getWorkspaceHandoffMeta(
   if (!ws) return null;
 
   const meta = ws.metadata;
+  const metaProtocol =
+    meta?.suiteHandoffProtocol === SUITE_HANDOFF_PROTOCOL ||
+    meta?.suiteHandoffProtocol === OSI_HANDOFF_V2_PROTOCOL
+      ? meta.suiteHandoffProtocol
+      : null;
   if (
     meta &&
-    meta.suiteHandoffProtocol === SUITE_HANDOFF_PROTOCOL &&
+    metaProtocol &&
     typeof meta.suiteHandoffId === 'string' &&
     meta.suiteHandoffId.length > 0 &&
     typeof meta.suiteHandoffSourceApp === 'string' &&
@@ -525,11 +686,14 @@ export function getWorkspaceHandoffMeta(
   ) {
     const modeVal = meta.suiteHandoffMode;
     const mode: HandoffBiologicalMode | undefined =
-      modeVal === 'superplot' || modeVal === 'condition_grouped' || modeVal === 'direct'
+      modeVal === 'superplot' ||
+      modeVal === 'paired_crossed' ||
+      modeVal === 'condition_grouped' ||
+      modeVal === 'direct'
         ? modeVal
         : undefined;
     return {
-      protocol: SUITE_HANDOFF_PROTOCOL,
+      protocol: metaProtocol,
       handoffId: meta.suiteHandoffId,
       sourceApp: meta.suiteHandoffSourceApp,
       ...(typeof meta.suiteHandoffSourceVersion === 'string' &&
@@ -555,9 +719,14 @@ export function getWorkspaceHandoffMeta(
 
   const note = ws.notes?.find((n) => n.id === HANDOFF_NOTE_ID);
   const constants = note?.constants;
+  const noteProtocol =
+    constants?.protocol === SUITE_HANDOFF_PROTOCOL ||
+    constants?.protocol === OSI_HANDOFF_V2_PROTOCOL
+      ? constants.protocol
+      : null;
   if (
     constants &&
-    constants.protocol === SUITE_HANDOFF_PROTOCOL &&
+    noteProtocol &&
     typeof constants.handoffId === 'string' &&
     constants.handoffId.length > 0 &&
     typeof constants.sourceApp === 'string' &&
@@ -565,11 +734,14 @@ export function getWorkspaceHandoffMeta(
   ) {
     const modeVal = constants.mode;
     const mode: HandoffBiologicalMode | undefined =
-      modeVal === 'superplot' || modeVal === 'condition_grouped' || modeVal === 'direct'
+      modeVal === 'superplot' ||
+      modeVal === 'paired_crossed' ||
+      modeVal === 'condition_grouped' ||
+      modeVal === 'direct'
         ? modeVal
         : undefined;
     return {
-      protocol: SUITE_HANDOFF_PROTOCOL,
+      protocol: noteProtocol,
       handoffId: constants.handoffId,
       sourceApp: constants.sourceApp,
       ...(constants.sourceVersion ? { sourceVersion: constants.sourceVersion } : {}),
@@ -629,27 +801,39 @@ function stripSampleExtension(name: string): string {
 }
 
 function buildAssignmentLookup(
-  assignments?: readonly SuiteHandoffConditionAssignment[],
+  payload: SuiteHandoffPayload,
 ): Map<string, NormalizedAssignment> {
   const map = new Map<string, NormalizedAssignment>();
-  if (!assignments) return map;
-  for (const item of assignments) {
-    const condition = item.condition.trim();
-    if (!condition) continue;
-    const donor = item.donor?.trim() || undefined;
-    const norm: NormalizedAssignment = donor ? { condition, donor } : { condition };
-
-    const exact = item.sampleName.trim();
-    if (exact && !map.has(exact)) {
-      map.set(exact, norm);
-    }
+  const register = (sampleName: string, condition: string, donor?: string) => {
+    const cleanCond = condition.trim();
+    if (!cleanCond) return;
+    const cleanDonor = donor?.trim() || undefined;
+    const norm: NormalizedAssignment = cleanDonor ? { condition: cleanCond, donor: cleanDonor } : { condition: cleanCond };
+    const exact = sampleName.trim();
+    if (exact && !map.has(exact)) map.set(exact, norm);
     const lower = exact.toLowerCase();
-    if (lower && !map.has(lower)) {
-      map.set(lower, norm);
-    }
+    if (lower && !map.has(lower)) map.set(lower, norm);
     const noExt = stripSampleExtension(exact).toLowerCase();
-    if (noExt && !map.has(noExt)) {
-      map.set(noExt, norm);
+    if (noExt && !map.has(noExt)) map.set(noExt, norm);
+  };
+
+  if (payload.design?.samples) {
+    for (const s of payload.design.samples) {
+      if (s.role === 'excluded') continue;
+      register(s.sampleId, s.condition, s.unitId);
+    }
+  }
+  if (payload.sampleMetadata) {
+    for (const s of payload.sampleMetadata) {
+      if (s.role === 'excluded' || s.qcPassed === false) continue;
+      const unit = s.unitId ?? s.biologicalReplicateId ?? s.biological_replicate_id ?? s.donor;
+      register(s.sampleId, s.condition, unit);
+    }
+  }
+  if (payload.conditionAssignments) {
+    for (const item of payload.conditionAssignments) {
+      const unit = item.donor ?? item.biologicalReplicateId ?? item.unitId;
+      register(item.sampleName, item.condition, unit);
     }
   }
   return map;
@@ -673,7 +857,7 @@ function detectBiologicalMode(
   payload: SuiteHandoffPayload,
   lookup: Map<string, NormalizedAssignment>,
 ): { mode: HandoffBiologicalMode; conditions: string[]; donors: string[] } {
-  if (!payload.conditionAssignments || payload.conditionAssignments.length === 0) {
+  if (lookup.size === 0) {
     return { mode: 'direct', conditions: [], donors: [] };
   }
 
@@ -681,27 +865,66 @@ function detectBiologicalMode(
   const donorSet = new Set<string>();
   const matchedConditions = new Set<string>();
   const matchedDonors = new Set<string>();
+  const condsPerDonor = new Map<string, Set<string>>();
+  const primaryTblIdx = selectPrimaryTableIndex(payload.tables);
+  const primaryTbl = payload.tables[primaryTblIdx];
+  const obsPerDonorCond = new Map<string, number>();
 
-  for (const a of payload.conditionAssignments) {
-    const cond = a.condition.trim();
-    const donor = a.donor?.trim();
-    if (cond) conditionSet.add(cond);
-    if (donor) donorSet.add(donor);
+  for (const val of lookup.values()) {
+    conditionSet.add(val.condition);
+    if (val.donor) donorSet.add(val.donor);
   }
 
   // Verify assignments match actual rows across payload tables
   for (const tbl of payload.tables) {
+    if (tbl.kind === 'xy') continue;
     for (const rowTitle of tbl.rowTitles) {
       const hit = lookupSampleAssignment(rowTitle, lookup);
       if (hit) {
         matchedConditions.add(hit.condition);
-        if (hit.donor) matchedDonors.add(hit.donor);
+        if (hit.donor) {
+          matchedDonors.add(hit.donor);
+          let set = condsPerDonor.get(hit.donor);
+          if (!set) {
+            set = new Set<string>();
+            condsPerDonor.set(hit.donor, set);
+          }
+          set.add(hit.condition);
+          if (tbl === primaryTbl) {
+            const key = `${hit.donor}\u0000${hit.condition}`;
+            obsPerDonorCond.set(key, (obsPerDonorCond.get(key) ?? 0) + 1);
+          }
+        }
       }
     }
   }
 
   const effectiveConditions = matchedConditions.size >= 2 ? [...matchedConditions] : [];
   const effectiveDonors = matchedDonors.size >= 2 ? [...matchedDonors] : [];
+
+  let maxObsPerDonorCond = 0;
+  for (const c of obsPerDonorCond.values()) {
+    if (c > maxObsPerDonorCond) maxObsPerDonorCond = c;
+  }
+  let crossedDonorCount = 0;
+  for (const conds of condsPerDonor.values()) {
+    if (conds.size >= 2) crossedDonorCount += 1;
+  }
+
+  // P0-SC-1: Crossed paired donors MUST preserve donor pairing (matchedRows + paired_t / rm_one_way)
+  // rather than dropping pairing into unpaired Welch's t-test.
+  if (
+    effectiveConditions.length >= 2 &&
+    effectiveDonors.length >= 2 &&
+    (payload.design?.unitVsCondition === 'crossed' ||
+      (crossedDonorCount >= 2 && maxObsPerDonorCond === 1))
+  ) {
+    return {
+      mode: 'paired_crossed',
+      conditions: effectiveConditions,
+      donors: effectiveDonors,
+    };
+  }
 
   if (effectiveConditions.length >= 2 && effectiveDonors.length >= 2) {
     return {
@@ -903,7 +1126,131 @@ function buildConditionPivotedColumnTable(
   };
 }
 
-function buildDirectColumnTable(tbl: SuiteHandoffTable, tableId: string): ColumnTable {
+function buildCrossedPairedColumnTable(
+  tbl: SuiteHandoffTable,
+  tableId: string,
+  primaryCol: SuiteHandoffColumn,
+  lookup: Map<string, NormalizedAssignment>,
+  conditionOrder: readonly string[],
+  donorOrder: readonly string[],
+  design?: StudyDesign,
+): ColumnTable {
+  // donor -> condition -> values[] (if multiple technical obs per donor×condition, average them to biological unit mean!)
+  const donorMap = new Map<string, Map<string, number[]>>();
+  const orderedDonors: string[] = [];
+  for (const d of donorOrder) {
+    donorMap.set(d, new Map());
+    orderedDonors.push(d);
+  }
+
+  const rowCount = Math.max(tbl.rowTitles.length, primaryCol.values.length);
+  for (let r = 0; r < rowCount; r += 1) {
+    const val = primaryCol.values[r] ?? null;
+    if (val === null || !Number.isFinite(val)) continue;
+    const assigned = lookupSampleAssignment(tbl.rowTitles[r], lookup);
+    if (!assigned?.donor) continue;
+    let condMap = donorMap.get(assigned.donor);
+    if (!condMap) {
+      condMap = new Map();
+      donorMap.set(assigned.donor, condMap);
+      orderedDonors.push(assigned.donor);
+    }
+    let list = condMap.get(assigned.condition);
+    if (!list) {
+      list = [];
+      condMap.set(assigned.condition, list);
+    }
+    list.push(val);
+  }
+
+  const activeDonors = orderedDonors.filter((d) => {
+    const cm = donorMap.get(d);
+    return cm && cm.size > 0;
+  });
+
+  const usedColIds = new Set<string>();
+  const columns: NumericDataColumn[] = conditionOrder.map((condName) => {
+    const colId = makeUniqueId(`col-${slugifyId(condName, 'cond')}`, usedColIds);
+    const values: CellValue[] = activeDonors.map((d) => {
+      const list = donorMap.get(d)?.get(condName);
+      if (!list || list.length === 0) return null;
+      if (list.length === 1) return list[0]!;
+      return list.reduce((a, b) => a + b, 0) / list.length;
+    });
+    return {
+      id: colId,
+      name: condName,
+      values,
+    };
+  });
+
+  return {
+    id: tableId,
+    name: buildTableDisplayName(tbl, primaryCol),
+    kind: 'column',
+    matchedRows: true,
+    yTitle: tbl.yTitle,
+    ...(tbl.yUnits ? { yUnits: tbl.yUnits } : {}),
+    rowTitles: activeDonors,
+    columns,
+    exclusions: [],
+    ...(design ? { design } : {}),
+    metadata: {
+      handoffSourceTableId: tbl.id,
+      handoffColumnId: primaryCol.id,
+      handoffColumnName: primaryCol.name,
+      handoffMode: 'paired_crossed',
+    },
+  };
+}
+
+function buildDirectXYTable(
+  tbl: SuiteHandoffTable,
+  tableId: string,
+  design?: StudyDesign,
+): XYTable {
+  const usedSerIds = new Set<string>();
+  const xVals: CellValue[] =
+    tbl.xValues && tbl.xValues.length > 0
+      ? tbl.xValues.map((v) => (v !== null && Number.isFinite(v) ? v : null))
+      : Array.from(
+          { length: Math.max(0, ...tbl.columns.map((c) => c.values.length)) },
+          (_, i) => i,
+        );
+  const series = tbl.columns.map((col, idx) => ({
+    id: makeUniqueId(slugifyId(col.id, `ser-${idx + 1}`), usedSerIds),
+    name: col.name,
+    subcolumns: [col.values.map((v) => (v !== null && Number.isFinite(v) ? v : null))],
+  }));
+  return {
+    id: tableId,
+    name: tbl.title,
+    kind: 'xy',
+    xTitle: tbl.xTitle ?? 'X',
+    ...(tbl.xUnits ? { xUnits: tbl.xUnits } : {}),
+    ...(tbl.xScale ? { xScale: tbl.xScale } : {}),
+    xFormat: 'numbers',
+    xValues: xVals,
+    yTitle: tbl.yTitle,
+    ...(tbl.yUnits ? { yUnits: tbl.yUnits } : {}),
+    subcolumnFormat: 'replicates',
+    subcolumnCount: 1,
+    series,
+    ...(tbl.rowTitles.length > 0 ? { rowTitles: [...tbl.rowTitles] } : {}),
+    exclusions: [],
+    ...(design ? { design } : {}),
+    metadata: {
+      handoffSourceTableId: tbl.id,
+      handoffMode: 'direct',
+    },
+  };
+}
+
+function buildDirectColumnTable(
+  tbl: SuiteHandoffTable,
+  tableId: string,
+  design?: StudyDesign,
+): ColumnTable {
   const usedColIds = new Set<string>();
   const columns: NumericDataColumn[] = tbl.columns.map((col, idx) => {
     const baseId = slugifyId(col.id, `col-${idx + 1}`);
@@ -924,6 +1271,7 @@ function buildDirectColumnTable(tbl: SuiteHandoffTable, tableId: string): Column
     rowTitles: [...tbl.rowTitles],
     columns,
     exclusions: [],
+    ...(design ? { design } : {}),
     metadata: {
       handoffSourceTableId: tbl.id,
       handoffMode: 'direct',
@@ -960,6 +1308,39 @@ function buildDefaultAnalysisForTable(
 
   if (table.kind === 'column') {
     const colCount = table.columns.length;
+    if (biologicalMode === 'paired_crossed' || table.matchedRows) {
+      if (colCount === 2) {
+        return {
+          id: analysisId,
+          name: `Paired t-Test — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'two_sample_test',
+            method: 'paired_t',
+            groupAId: table.columns[0]!.id,
+            groupBId: table.columns[1]!.id,
+            alpha: 0.05,
+            tail: 'two_sided',
+          },
+          enabled: true,
+        };
+      }
+      if (colCount >= 3) {
+        return {
+          id: analysisId,
+          name: `1-Way RM ANOVA — ${table.name}`,
+          sourceId: table.id,
+          spec: {
+            kind: 'one_way_anova',
+            method: 'rm_one_way',
+            sphericityCorrection: 'geisser_greenhouse',
+            postHoc: { method: 'tukey', family: 'all_pairs', alpha: 0.05 },
+            alpha: 0.05,
+          },
+          enabled: true,
+        };
+      }
+    }
     if (biologicalMode === 'condition_grouped' || biologicalMode === 'superplot') {
       if (colCount === 2) {
         return {
@@ -1044,11 +1425,30 @@ function buildDefaultPlotForTable(
   plotId: string,
   analysisId: string,
   biologicalMode: HandoffBiologicalMode,
+  paletteOverride?: PaletteId,
 ): PlotSpec {
+  const palette: PaletteId = paletteOverride ?? 'okabe_ito';
   const yTitle =
-    table.kind === 'nested' || table.kind === 'column'
+    table.kind === 'nested' || table.kind === 'column' || table.kind === 'xy'
       ? formatYAxisTitle(table.yTitle ?? '', table.yUnits)
       : '';
+
+  if (table.kind === 'xy') {
+    return createDefaultPlotSpec({
+      id: plotId,
+      name: table.name,
+      title: table.name,
+      sourceId: table.id,
+      kind: 'xy',
+      analysisIds: [analysisId],
+      xTitle: formatYAxisTitle(table.xTitle ?? 'X', table.xUnits),
+      yTitle,
+      journalPreset: 'nature-1col',
+      widthMm: 86,
+      heightMm: 65,
+      palette,
+    });
+  }
 
   if (table.kind === 'nested') {
     return createDefaultPlotSpec({
@@ -1064,7 +1464,7 @@ function buildDefaultPlotForTable(
       journalPreset: 'nature-1col',
       widthMm: 86,
       heightMm: 65,
-      palette: 'okabe_ito',
+      palette,
     });
   }
 
@@ -1074,14 +1474,14 @@ function buildDefaultPlotForTable(
     title: table.name,
     sourceId: table.id,
     kind: 'column',
-    representation: 'points_mean_sd',
+    representation: biologicalMode === 'paired_crossed' ? 'before_after' : 'points_mean_sd',
     analysisIds: [analysisId],
     xTitle: biologicalMode === 'direct' ? 'Population' : 'Condition',
     yTitle,
     journalPreset: 'nature-1col',
     widthMm: 86,
     heightMm: 65,
-    palette: 'okabe_ito',
+    palette,
   });
 }
 
@@ -1143,9 +1543,55 @@ function buildIncomingBundles(
   const usedPlotIds = new Set<string>();
   const bundles: GeneratedTableBundle[] = [];
 
+  const paletteOverride = normalizePaletteId(payload.styleContract?.paletteId);
   for (let idx = 0; idx < payload.tables.length; idx += 1) {
     const srcTbl = payload.tables[idx]!;
     const slug = slugifyId(srcTbl.id, `table-${idx + 1}`);
+
+    if (srcTbl.kind === 'xy') {
+      const tableId = makeUniqueId(`tbl-handoff-${slug}`, usedTableIds);
+      const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
+      const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
+      const table = buildDirectXYTable(srcTbl, tableId, payload.design);
+      const analysis = buildDefaultAnalysisForTable(table, analysisId, 'direct');
+      const plot = buildDefaultPlotForTable(table, plotId, analysisId, 'direct', paletteOverride);
+      bundles.push({ sourceTableId: srcTbl.id, table, analysis, plot });
+      continue;
+    }
+
+    if (biologicalMode === 'paired_crossed') {
+      const primaryCol = pickPrimaryPopulationColumn(srcTbl);
+      const orderedCols: SuiteHandoffColumn[] = [
+        primaryCol,
+        ...srcTbl.columns.filter((c) => c !== primaryCol),
+      ];
+      orderedCols.forEach((col, cIdx) => {
+        const suffix =
+          cIdx === 0 ? '' : `-${slugifyId(col.id || col.name, `col-${cIdx + 1}`)}`;
+        const tableId = makeUniqueId(`tbl-handoff-${slug}${suffix}`, usedTableIds);
+        const analysisId = makeUniqueId(`an-handoff-${slug}${suffix}`, usedAnalysisIds);
+        const plotId = makeUniqueId(`plot-handoff-${slug}${suffix}`, usedPlotIds);
+        const table = buildCrossedPairedColumnTable(
+          srcTbl,
+          tableId,
+          col,
+          lookup,
+          conditions,
+          donors,
+          payload.design,
+        );
+        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+        const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
+        bundles.push({
+          sourceTableId: srcTbl.id,
+          sourceColumnId: col.id,
+          table,
+          analysis,
+          plot,
+        });
+      });
+      continue;
+    }
 
     if (biologicalMode === 'condition_grouped') {
       // Preserve ALL population columns (primary first, followed by secondary columns)
@@ -1167,8 +1613,9 @@ function buildIncomingBundles(
           lookup,
           conditions,
         );
+        if (payload.design) table.design = payload.design;
         const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
-        const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+        const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
         bundles.push({
           sourceTableId: srcTbl.id,
           sourceColumnId: col.id,
@@ -1207,9 +1654,10 @@ function buildIncomingBundles(
           conditions,
         );
       }
+      if (payload.design) table.design = payload.design;
 
       const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
-      const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+      const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
       bundles.push({
         sourceTableId: srcTbl.id,
         sourceColumnId: primaryColId,
@@ -1239,8 +1687,9 @@ function buildIncomingBundles(
             lookup,
             conditions,
           );
+          if (payload.design) secTable.design = payload.design;
           const secAnalysis = buildDefaultAnalysisForTable(secTable, secAnId, biologicalMode);
-          const secPlot = buildDefaultPlotForTable(secTable, secPlotId, secAnId, biologicalMode);
+          const secPlot = buildDefaultPlotForTable(secTable, secPlotId, secAnId, biologicalMode, paletteOverride);
           bundles.push({
             sourceTableId: srcTbl.id,
             sourceColumnId: secCol.id,
@@ -1253,9 +1702,9 @@ function buildIncomingBundles(
       continue;
     }
 
-    table = buildDirectColumnTable(srcTbl, tableId);
+    table = buildDirectColumnTable(srcTbl, tableId, payload.design);
     const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
-    const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode);
+    const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
     bundles.push({
       sourceTableId: srcTbl.id,
       table,
@@ -1394,7 +1843,7 @@ function buildHandoffMetadata(
   syncedAt: string,
 ): Record<string, string> {
   return {
-    suiteHandoffProtocol: SUITE_HANDOFF_PROTOCOL,
+    suiteHandoffProtocol: payload.protocol,
     suiteHandoffId: payload.handoffId,
     suiteHandoffSourceApp: payload.sourceApp,
     ...(payload.sourceVersion ? { suiteHandoffSourceVersion: payload.sourceVersion } : {}),
@@ -1402,6 +1851,12 @@ function buildHandoffMetadata(
     suiteHandoffStudyTitle: payload.studyTitle,
     suiteHandoffMode: biologicalMode,
     ...(payload.metricChannel ? { suiteHandoffMetricChannel: payload.metricChannel } : {}),
+    ...(payload.provenance?.recipeSha256
+      ? { suiteHandoffRecipeSha256: payload.provenance.recipeSha256 }
+      : {}),
+    ...(payload.provenance?.sourceUri
+      ? { suiteHandoffSourceUri: payload.provenance.sourceUri }
+      : {}),
   };
 }
 
@@ -1410,12 +1865,16 @@ function buildHandoffNote(
   biologicalMode: HandoffBiologicalMode,
   syncedAt: string,
 ): WorkspaceNote {
+  const assetSummary =
+    payload.visualAssets && payload.visualAssets.length > 0
+      ? ` Attached visual assets: ${payload.visualAssets.map((a) => `${a.label} (${a.payloadContract})`).join(', ')}.`
+      : '';
   return {
     id: HANDOFF_NOTE_ID,
     title: `Live Handoff: ${payload.sourceApp}`,
-    body: `Linked to ${payload.sourceApp}${payload.sourceVersion ? ` v${payload.sourceVersion}` : ''} study "${payload.studyTitle}" (mode: ${biologicalMode}). Last synced at ${syncedAt}.`,
+    body: `Linked to ${payload.sourceApp}${payload.sourceVersion ? ` v${payload.sourceVersion}` : ''} study "${payload.studyTitle}" (protocol: ${payload.protocol}, mode: ${biologicalMode}). Last synced at ${syncedAt}.${assetSummary}`,
     constants: {
-      protocol: SUITE_HANDOFF_PROTOCOL,
+      protocol: payload.protocol,
       handoffId: payload.handoffId,
       sourceApp: payload.sourceApp,
       ...(payload.sourceVersion ? { sourceVersion: payload.sourceVersion } : {}),
@@ -1423,6 +1882,8 @@ function buildHandoffNote(
       studyTitle: payload.studyTitle,
       mode: biologicalMode,
       ...(payload.metricChannel ? { metricChannel: payload.metricChannel } : {}),
+      ...(payload.provenance?.recipeSha256 ? { recipeSha256: payload.provenance.recipeSha256 } : {}),
+      ...(payload.provenance?.sourceUri ? { sourceUri: payload.provenance.sourceUri } : {}),
     },
   };
 }
@@ -1553,7 +2014,7 @@ export function importSuiteHandoffToWorkspace(
     existingMeta !== null &&
     existingMeta.handoffId === validated.handoffId;
 
-  const lookup = buildAssignmentLookup(validated.conditionAssignments);
+  const lookup = buildAssignmentLookup(validated);
   const { mode: biologicalMode, conditions, donors } = detectBiologicalMode(validated, lookup);
   const bundles = buildIncomingBundles(
     validated,
@@ -1696,9 +2157,11 @@ export function importSuiteHandoffToWorkspace(
   const modeLabel =
     biologicalMode === 'superplot'
       ? 'SuperPlot + Nested REML'
-      : biologicalMode === 'condition_grouped'
-        ? 'Condition-Grouped'
-        : 'Direct Populations';
+      : biologicalMode === 'paired_crossed'
+        ? 'Paired Crossed Donors'
+        : biologicalMode === 'condition_grouped'
+          ? 'Condition-Grouped'
+          : 'Direct Populations';
 
   ws.provenance.push({
     id: 'prov-handoff-import',
@@ -1707,10 +2170,11 @@ export function importSuiteHandoffToWorkspace(
     action: 'suite_handoff_import',
     summary: `Imported ${ws.tables.length} table${ws.tables.length === 1 ? '' : 's'} from ${validated.sourceApp} (${modeLabel})`,
     details: {
-      protocol: SUITE_HANDOFF_PROTOCOL,
+      protocol: validated.protocol,
       handoffId: validated.handoffId,
       sourceApp: validated.sourceApp,
       biologicalMode,
+      ...(validated.provenance ? { provenance: validated.provenance } : {}),
     },
   });
 
@@ -1724,4 +2188,18 @@ export function importSuiteHandoffToWorkspace(
     tablesCount: ws.tables.length,
     plotsCount: ws.plots.length,
   };
+}
+
+/**
+ * Build a strictly validated `osi-handoff-v2` Vault envelope (`<Vault>/Handoff/<uuid>/envelope.json`)
+ * with zero absolute paths, open app slugs, closed payload contracts, and SHA-256 provenance.
+ */
+export function buildOsiHandoffV2Envelope(
+  input: Omit<OsiHandoffV2Envelope, 'schemaVersion' | 'createdAtIso'> & { createdAtIso?: string },
+): OsiHandoffV2Envelope {
+  return OsiHandoffV2EnvelopeSchema.parse({
+    ...input,
+    schemaVersion: OSI_HANDOFF_V2_PROTOCOL,
+    createdAtIso: input.createdAtIso ?? new Date().toISOString(),
+  });
 }

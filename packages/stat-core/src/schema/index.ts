@@ -24,7 +24,18 @@ import {
   type SignificanceStars,
   type SubcolumnFormat,
 } from './types.js';
-import { SigCurveWorkspaceSchema } from './zod.js';
+import { PaletteIdSchema, SigCurveWorkspaceSchema } from './zod.js';
+
+/**
+ * Normalize OSI v2 hyphenated palette slugs (e.g. `okabe-ito`, `nature-npg`, `tol-bright`)
+ * into canonical SigCurve `PaletteId` values (`okabe_ito`, `nature_npg`, `tol_bright`).
+ */
+export function normalizePaletteId(raw: string | undefined): PaletteId | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase().replace(/-/g, '_');
+  const parsed = PaletteIdSchema.safeParse(normalized);
+  return parsed.success ? parsed.data : undefined;
+}
 
 export interface CreateEmptyWorkspaceOptions {
   id?: string;

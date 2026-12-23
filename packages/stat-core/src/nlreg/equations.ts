@@ -2644,3 +2644,252 @@ export function compileCustomEquation(
   }
   return createCustomEquation(exprOrSpec);
 }
+
+// ---------- Log10 Concentration Validation & Vehicle Control Isolation (P0-SC-7) ----------
+
+const LOG_CONCENTRATION_EQUATION_IDS = new Set<string>([
+  'log_inhibitor_4pl',
+  'log_agonist_4pl',
+  'log_inhibitor_3pl',
+  'log_agonist_3pl',
+  'log_inhibitor_4pl_norm',
+  'log_agonist_4pl_norm',
+  'asymmetric_5pl',
+  'bell_shaped',
+  'biphasic',
+  'ec_anything',
+  'dose_response_4pl_log_inhibitor',
+  'dose_response_4pl_log_agonist',
+  'dose_response_3pl_log_inhibitor',
+  'dose_response_3pl_log_agonist',
+  'dose_response_4pl_norm_log_inhibitor',
+  'dose_response_4pl_norm_log_agonist',
+  'dose_response_5pl_asymmetric',
+  'dose_response_bell_shaped',
+  'dose_response_biphasic',
+  'dose_response_ec_anything',
+]);
+
+const STANDARD_CONCENTRATION_UNITS = new Set([
+  'm',
+  'mm',
+  'um',
+  'µm',
+  'μm',
+  'nm',
+  'pm',
+  'fm',
+  'mg/ml',
+  'ug/ml',
+  'µg/ml',
+  'μg/ml',
+  'ng/ml',
+  'pg/ml',
+  'log10(m)',
+  'log(m)',
+  'log10(um)',
+  'log10(µm)',
+  'log10(nm)',
+]);
+
+/** Returns true when `equationId` expects `X = log10(concentration)`. */
+export function isLogConcentrationEquationId(equationId: string): boolean {
+  if (LOG_CONCENTRATION_EQUATION_IDS.has(equationId)) return true;
+  const resolved = getEquation(equationId);
+  return resolved ? LOG_CONCENTRATION_EQUATION_IDS.has(resolved.id) : false;
+}
+
+export interface LogConcentrationValidationInput {
+  equationId: string;
+  xValues: readonly (number | null)[];
+  xScale?: 'linear' | 'log10';
+  xUnits?: string;
+  xTitle?: string;
+  xLog10Applied?: boolean;
+}
+
+export interface LogConcentrationValidationResult {
+  ok: boolean;
+  isLogEquation: boolean;
+  xScale: 'linear' | 'log10' | 'unspecified';
+  xUnits?: string;
+  suspectedLinearX: boolean;
+  zeroVehicleIndices: number[];
+  error?: string;
+  warnings: string[];
+}
+
+/**
+ * Validate concentration scale, units, and 0-concentration vehicle controls before
+ * fitting a `log10(concentration)` equation such as `log_inhibitor_4pl`.
+ */
+export function validateLogConcentrationX(
+  input: LogConcentrationValidationInput,
+): LogConcentrationValidationResult {
+  const isLogEq = isLogConcentrationEquationId(input.equationId);
+  const effectiveScale: 'linear' | 'log10' | 'unspecified' =
+    input.xScale ?? (input.xLog10Applied ? 'log10' : 'unspecified');
+  const trimmedUnits = input.xUnits?.trim() || undefined;
+  const warnings: string[] = [];
+
+  const finiteX: Array<{ idx: number; val: number }> = [];
+  for (let i = 0; i < input.xValues.length; i++) {
+    const v = input.xValues[i];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      finiteX.push({ idx: i, val: v });
+    }
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minPositiveX = Infinity;
+  let hasNegativeX = false;
+  const zeroIndices: number[] = [];
+  for (const { idx, val } of finiteX) {
+    if (val < minX) minX = val;
+    if (val > maxX) maxX = val;
+    if (val < 0) hasNegativeX = true;
+    else if (val === 0) zeroIndices.push(idx);
+    else if (val < minPositiveX) minPositiveX = val;
+  }
+
+  // Linear concentration hallmark: all X >= 0, wide positive range (>100x or max > 20)
+  // without an explicit log10 scale declaration.
+  const positiveRatio =
+    Number.isFinite(minPositiveX) && minPositiveX > 0 && maxX > 0 ? maxX / minPositiveX : 0;
+  const suspectedLinearX =
+    isLogEq &&
+    effectiveScale !== 'log10' &&
+    finiteX.length >= 3 &&
+    !hasNegativeX &&
+    (effectiveScale === 'linear' || (maxX > 20 && positiveRatio >= 100));
+
+  const zeroVehicleIndices =
+    effectiveScale === 'linear' || suspectedLinearX ? zeroIndices : [];
+
+  if (!isLogEq) {
+    return {
+      ok: true,
+      isLogEquation: false,
+      xScale: effectiveScale,
+      ...(trimmedUnits ? { xUnits: trimmedUnits } : {}),
+      suspectedLinearX: false,
+      zeroVehicleIndices: [],
+      warnings,
+    };
+  }
+
+  // Hard refusal when table explicitly declares linear X scale for a log10(concentration) model
+  if (effectiveScale === 'linear') {
+    const unitHint = trimmedUnits ? ` (xUnits="${trimmedUnits}")` : '';
+    const zeroHint =
+      zeroIndices.length > 0
+        ? ` Found ${zeroIndices.length} zero-concentration vehicle control row(s) that must be isolated before log10 transform.`
+        : '';
+    return {
+      ok: false,
+      isLogEquation: true,
+      xScale: 'linear',
+      ...(trimmedUnits ? { xUnits: trimmedUnits } : {}),
+      suspectedLinearX: true,
+      zeroVehicleIndices: zeroIndices,
+      error: `Cannot fit log10 concentration equation "${input.equationId}" directly on linear X values (xScale="linear"${unitHint}). Apply a log10(X) transform first to convert concentrations and isolate 0-concentration vehicle controls, or use a linear concentration model.${zeroHint}`,
+      warnings,
+    };
+  }
+
+  if (suspectedLinearX) {
+    warnings.push(
+      `X values for "${input.equationId}" span ${minX}..${maxX} with no negative values (ratio ~${Math.round(positiveRatio)}x), suggesting untransformed linear concentrations rather than log10(concentration). Set xScale="linear" and apply a log10(X) transform first, or set xScale="log10" if values are already log10-transformed.${zeroVehicleIndices.length > 0 ? ` Detected ${zeroVehicleIndices.length} zero-concentration vehicle control row(s).` : ''}`,
+    );
+  }
+
+  if (!trimmedUnits && !/\b(m|mm|um|µm|μm|nm|pm|log10|log)\b/i.test(input.xTitle ?? '')) {
+    warnings.push(
+      `Concentration units (xUnits, e.g. M, mM, uM, nM) are unspecified for "${input.equationId}"; derived EC50/IC50 values (10^LogEC50) inherit the unverified input concentration unit.`,
+    );
+  } else if (trimmedUnits && !STANDARD_CONCENTRATION_UNITS.has(trimmedUnits.toLowerCase())) {
+    warnings.push(
+      `Non-standard concentration unit "${trimmedUnits}" recorded on "${input.equationId}"; verify EC50/IC50 scaling consistency.`,
+    );
+  }
+
+  return {
+    ok: true,
+    isLogEquation: true,
+    xScale: effectiveScale,
+    ...(trimmedUnits ? { xUnits: trimmedUnits } : {}),
+    suspectedLinearX,
+    zeroVehicleIndices,
+    warnings,
+  };
+}
+
+export interface PreparedLogConcentrationSeries {
+  logX: number[];
+  y: number[];
+  rowIndices: number[];
+  vehicleControls: Array<{ rowIndex: number; y: number }>;
+  xScale: 'log10';
+  originalUnits?: string;
+}
+
+/**
+ * Safely convert a linear concentration series into `log10(X)` for 4PL/3PL fitting:
+ * - Refuses double-log10 transformation when `xScale === 'log10'`
+ * - Isolates `x === 0` vehicle controls cleanly into `vehicleControls[]` instead of producing `-Infinity`
+ * - Rejects negative linear concentrations (`x < 0`)
+ */
+export function prepareLogConcentrationSeries(
+  xValues: readonly (number | null)[],
+  yValues: readonly (number | null)[],
+  options: { xScale: 'linear' | 'log10'; xUnits?: string; autoLogTransform?: boolean },
+): PreparedLogConcentrationSeries {
+  const autoLog = options.autoLogTransform ?? true;
+  if (options.xScale === 'log10' && autoLog) {
+    throw new Error(
+      'Double-log10 transform refused: series is already marked xScale="log10". Pass autoLogTransform: false to use log10 X values directly.',
+    );
+  }
+
+  const logX: number[] = [];
+  const y: number[] = [];
+  const rowIndices: number[] = [];
+  const vehicleControls: Array<{ rowIndex: number; y: number }> = [];
+  const n = Math.min(xValues.length, yValues.length);
+
+  for (let i = 0; i < n; i++) {
+    const xv = xValues[i];
+    const yv = yValues[i];
+    if (typeof xv !== 'number' || !Number.isFinite(xv)) continue;
+    if (typeof yv !== 'number' || !Number.isFinite(yv)) continue;
+
+    if (options.xScale === 'linear') {
+      if (xv < 0) {
+        throw new Error(
+          `Invalid negative linear concentration (${xv}) at row ${i}; linear concentrations must be >= 0.`,
+        );
+      }
+      if (xv === 0) {
+        vehicleControls.push({ rowIndex: i, y: yv });
+        continue;
+      }
+      logX.push(Math.log10(xv));
+      y.push(yv);
+      rowIndices.push(i);
+    } else {
+      logX.push(xv);
+      y.push(yv);
+      rowIndices.push(i);
+    }
+  }
+
+  return {
+    logX,
+    y,
+    rowIndices,
+    vehicleControls,
+    xScale: 'log10',
+    ...(options.xUnits ? { originalUnits: options.xUnits } : {}),
+  };
+}

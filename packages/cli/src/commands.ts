@@ -2355,6 +2355,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const csvText = fs.readFileSync(inPath, 'utf8');
       const detected = autoDetectTidyMapping(csvText);
       const baseName = path.basename(inPath, path.extname(inPath));
+      const explicitBatchCol =
+        flagStr(parsed.flags, 'batch-col') ??
+        flagStr(parsed.flags, 'bio-rep-col') ??
+        flagStr(parsed.flags, 'unit-col');
       const mapping: Partial<TidyColumnMapping> = {
         ...detected.mapping,
         ...(rawTarget ? { targetKind: rawTarget as TidyTargetKind } : {}),
@@ -2367,13 +2371,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flagStr(parsed.flags, 'x-col')
           ? { xOrRowColumn: flagStr(parsed.flags, 'x-col') }
           : {}),
-        ...(flagStr(parsed.flags, 'batch-col')
-          ? { batchOrReplicateColumn: flagStr(parsed.flags, 'batch-col') }
-          : {}),
+        ...(explicitBatchCol ? { batchOrReplicateColumn: explicitBatchCol } : {}),
         tableName: flagStr(parsed.flags, 'title') ?? baseName,
       };
 
-      const table = pivotTidyCsvToPrismTable(csvText, mapping);
+      let table: ReturnType<typeof pivotTidyCsvToPrismTable>;
+      try {
+        table = pivotTidyCsvToPrismTable(csvText, mapping);
+      } catch (err) {
+        throw new CliError(err instanceof Error ? err.message : String(err), EXIT_USAGE);
+      }
       const ws = createEmptyWorkspace({
         id: `ws-pivot-${crypto.randomBytes(3).toString('hex')}`,
         name: table.name,

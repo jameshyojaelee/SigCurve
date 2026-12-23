@@ -8,6 +8,13 @@ export {
 } from './diagnostics.js';
 
 export {
+  isInferentialAnalysisSpec,
+  validateStudyDesignForInference,
+  type DesignValidationCode,
+  type StudyDesignValidationResult,
+} from './design.js';
+
+export {
   generateMethodsParagraph,
   generateWorkspaceMethodsSection,
   type MethodsProseOptions,

@@ -65,6 +65,42 @@ export type SubcolumnFormat =
 
 export type XColumnFormat = 'numbers' | 'mean_sd' | 'mean_sem' | 'mean_ci';
 
+/** Concentration / X-axis scale contract for dose-response validation (`P0-SC-7`). */
+export type XScaleMode = 'linear' | 'log10';
+
+export type StudyDesignSampleRole =
+  | 'test'
+  | 'control_baseline'
+  | 'control_treatment'
+  | 'fmo'
+  | 'unstained'
+  | 'qc_anchor'
+  | 'excluded';
+
+export interface StudyDesignSample {
+  sampleId: string;
+  unitId: string;
+  condition: string;
+  batch?: string;
+  cage?: string;
+  timepoint?: string;
+  technicalRepOf?: string;
+  role?: StudyDesignSampleRole;
+  exclusionReason?: string;
+}
+
+/**
+ * OSI v2 `design.v1` experimental design contract preventing filename-only inference
+ * and pseudoreplication collapse across nested vs. crossed biological units.
+ */
+export interface StudyDesign {
+  schemaVersion?: 'design.v1';
+  experimentalUnit: string;
+  unitVsCondition: 'nested' | 'crossed';
+  source: 'user_confirmed' | 'inferred_from_filename';
+  samples: StudyDesignSample[];
+}
+
 export interface BaseDataTable {
   id: string;
   name: string;
@@ -73,6 +109,7 @@ export interface BaseDataTable {
   sourceFile?: string;
   rowTitles?: string[];
   exclusions: CellExclusion[];
+  design?: StudyDesign;
   metadata?: MetadataMap;
 }
 
@@ -89,6 +126,8 @@ export interface XYTable extends BaseDataTable {
   kind: 'xy';
   xTitle?: string;
   xUnits?: string;
+  /** Optional explicit X scale (`linear` vs `log10`) to prevent double-log or linear-on-log4PL fits. */
+  xScale?: XScaleMode;
   xFormat: XColumnFormat;
   xValues: CellValue[];
   /** Optional X error values (SD / SEM / lower CI error) for Deming or X error bars. */
@@ -1633,7 +1672,8 @@ export type GuardrailCode =
   | 'exclusions_active'
   | 'sem_vs_sd_caution'
   | 'low_sample_size'
-  | 'ambiguous_fit';
+  | 'ambiguous_fit'
+  | 'concentration_scale_warning';
 
 export type GuardrailQuickFixAction =
   | 'set_plot_style'

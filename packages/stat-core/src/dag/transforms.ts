@@ -264,15 +264,38 @@ function applyLogTransform(
   switch (out.kind) {
     case 'xy': {
       if (step.target === 'x' || step.target === 'both') {
+        if (
+          step.kind === 'log10' &&
+          (out.xScale === 'log10' || out.metadata?.xLog10Applied === true)
+        ) {
+          throw new Error(
+            `Double-log10 transform refused on XY table "${out.name}": X values are already on a log10 scale.`,
+          );
+        }
         const origX = out.xValues.map((v, r) =>
           isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ? null : v,
         );
+        let zeroVehicleControlsIsolated = 0;
         out.xValues = out.xValues.map((v, r) => {
           if (v === null || isCellExcluded(out, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r })) {
             return v;
           }
+          if (v === 0 && offset === 0) {
+            zeroVehicleControlsIsolated += 1;
+          }
           return fn(v);
         });
+        if (step.kind === 'log10') {
+          const prevScale = out.xScale ?? 'linear';
+          out.xScale = 'log10';
+          out.metadata = {
+            ...(out.metadata ?? {}),
+            xLog10Applied: true,
+            originalXScale: prevScale,
+            originalXUnits: out.xUnits ?? null,
+            zeroVehicleControlsIsolated,
+          };
+        }
         if (out.xFormat !== 'numbers' && out.xError) {
           out.xError = out.xError.map((v, r) => {
             if (

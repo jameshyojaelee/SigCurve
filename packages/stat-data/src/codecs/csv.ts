@@ -629,9 +629,9 @@ const ROW_FACTOR_NAME_RE =
   /(timepoint|time_point|day|week|visit|stage|phase|row_factor|marker|gene|target|cytokine|tissue|cell_type|population|assay|stimulus|genotype|sex|age_group|factor_?b|row)/i;
 
 const BATCH_EXACT_RE =
-  /^(donor|donor_id|batch|batch_id|bio_rep|bio_replicate|biorep|experiment|exp|exp_id|plate|mouse|animal|subject|subject_id|patient|patient_id|litter|slide|rep|replicate|run|block)$/i;
+  /^(donor|donor_id|batch|batch_id|bio_rep|bio_rep_id|bio_replicate|bio_replicate_id|biorep|biological_replicate|biological_replicate_id|biologicalreplicateid|unit|unit_id|unitid|experimental_unit|experimental_unit_id|experiment|exp|exp_id|plate|plate_id|mouse|mouse_id|animal|animal_id|subject|subject_id|patient|patient_id|specimen|specimen_id|litter|litter_id|cage|cage_id|slide|slide_id|rep|replicate|run|block)$/i;
 const BATCH_STRONG_NESTED_RE =
-  /(donor|batch|bio_?rep|experiment|exp_?id|litter|animal|mouse|patient|subject|plate|slide)/i;
+  /(donor|batch|bio(?:logical)?_?rep(?:licate)?(?:_?id)?|unit_?id|experimental_?unit|experiment|exp_?id|litter|animal|mouse|patient|subject|specimen|plate|slide|cage)/i;
 
 const GROUP_NAME_RE =
   /(group|treatment|treat|condition|cond|drug|compound|series|arm|strain|cell_line|line|category|class|cohort|agent|inhibitor|agonist|sample_group|col_factor|genotype|therapy)/i;
@@ -1127,15 +1127,25 @@ export function pivotTidyCsvToPrismTable(
   }
 
   if (resolved.targetKind === 'nested') {
+    if (batchIdx === -1) {
+      throw new Error(
+        `Tidy CSV pivot to nested requires an explicit biological replicate / unit column (e.g. biological_replicate_id, unit_id, donor, mouse, batch, or pass --batch-col). Refusing to collapse observations into 1 replicate (headers: [${dedupHeaders.join(', ')}]).`,
+      );
+    }
     const groupOrder: string[] = [];
     const groupBatches = new Map<string, Map<string, CellValue[]>>();
     let usedRows = 0;
+    let missingReplicateRows = 0;
 
     for (const row of grid.rows) {
       const yNum = parseLocaleNumber(row[valIdx], grid.decimalSeparator);
       if (yNum === null) continue;
       const gName = (grpIdx !== -1 ? row[grpIdx]?.trim() : '') || 'Group 1';
-      const bName = (batchIdx !== -1 ? row[batchIdx]?.trim() : '') || 'Replicate 1';
+      const bName = row[batchIdx]?.trim() ?? '';
+      if (!bName) {
+        missingReplicateRows += 1;
+        continue;
+      }
       let bMap = groupBatches.get(gName);
       if (!bMap) {
         bMap = new Map<string, CellValue[]>();
@@ -1149,6 +1159,12 @@ export function pivotTidyCsvToPrismTable(
       }
       vals.push(yNum);
       usedRows += 1;
+    }
+
+    if (usedRows === 0) {
+      throw new Error(
+        `Tidy CSV pivot to nested found 0 rows with valid numeric "${resolved.valueColumn}" and non-empty biological replicate ID in "${grid.headers[batchIdx]}"${missingReplicateRows > 0 ? ` (${missingReplicateRows} row(s) missing replicate ID)` : ''}.`,
+      );
     }
 
     const groupIds = makeUniqueIds(groupOrder, 'grp');

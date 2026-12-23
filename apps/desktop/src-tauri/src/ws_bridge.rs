@@ -605,6 +605,47 @@ fn forbidden_response(reason: &str) -> ErrorResponse {
         .unwrap()
 }
 
+fn unauthorized_response(reason: &str) -> ErrorResponse {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .body(Some(reason.to_string()))
+        .unwrap()
+}
+
+/// Validates per-launch Bearer token on WebSocket upgrade via either:
+/// - `Authorization: Bearer <token>` header (CLI, MCP server, BioSuite apps)
+/// - `?token=<token>` query parameter (trusted Tauri WebView browser WebSocket API)
+fn is_authorized_ws_upgrade(req: &Request, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
+    let mut auth_iter = req.headers().get_all("authorization").iter();
+    if let Some(first_auth) = auth_iter.next() {
+        if auth_iter.next().is_some() {
+            return false;
+        }
+        if let Ok(raw) = first_auth.to_str() {
+            let trimmed = raw.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                let candidate = trimmed[7..].trim();
+                if constant_time_eq(candidate.as_bytes(), expected_token.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(query) = req.uri().query() {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "token" && constant_time_eq(v.as_bytes(), expected_token.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn service_unavailable_response(reason: &str) -> ErrorResponse {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -634,6 +675,7 @@ async fn handle_connection(
         Arc::new(std::sync::Mutex::new(None));
     let permit_slot = Arc::clone(&acquired_client_permit);
     let client_sem_cb = Arc::clone(&client_semaphore);
+    let upgrade_token = Arc::clone(&handoff_token);
 
     let handshake_fut = accept_hdr_async_with_config(
         stream,
@@ -674,7 +716,15 @@ async fn handle_connection(
                 return Err(forbidden_response("Forbidden Origin"));
             }
 
-            // 3. Acquire a post-handshake active client slot only after Upgrade headers validate,
+            // 3. P0-SC-3: Require per-launch Bearer / query token on WS upgrade so unauthenticated
+            // local clients can never eavesdrop on workspace broadcasts or inject messages.
+            if !is_authorized_ws_upgrade(req, &upgrade_token) {
+                return Err(unauthorized_response(
+                    "Unauthorized: missing or invalid WS bridge token",
+                ));
+            }
+
+            // 4. Acquire a post-handshake active client slot only after Upgrade headers validate,
             // so stalled raw TCP connections cannot exhaust active client permits.
             match Arc::clone(&client_sem_cb).try_acquire_owned() {
                 Ok(p) => {
@@ -863,12 +913,26 @@ async fn handle_connection(
                                         continue;
                                     }
 
-                                    let msg_id = parsed.get("id").and_then(|v| v.as_str());
+                                    let msg_id = parsed.get("id").and_then(|v| v.as_str()).map(str::to_string);
 
                                     if event_type != "ping" {
+                                        // Strip any embedded token field before forwarding to peers
+                                        let sanitized = if parsed
+                                            .as_object()
+                                            .map(|m| m.contains_key("token"))
+                                            .unwrap_or(false)
+                                        {
+                                            let mut copy = parsed.clone();
+                                            if let Some(obj) = copy.as_object_mut() {
+                                                obj.remove("token");
+                                            }
+                                            copy.to_string()
+                                        } else {
+                                            raw
+                                        };
                                         let _ = broadcast_tx.send(BroadcastEnvelope {
                                             sender_id: Some(client_id),
-                                            payload: raw,
+                                            payload: sanitized,
                                         });
                                     }
 
@@ -878,7 +942,7 @@ async fn handle_connection(
                                         "status": "ok"
                                     });
                                     if let Some(id_val) = msg_id {
-                                        ack["id"] = serde_json::Value::String(id_val.to_string());
+                                        ack["id"] = serde_json::Value::String(id_val);
                                     }
                                     let send_res = tokio::time::timeout(
                                         timeouts.write,
@@ -1136,8 +1200,31 @@ mod tests {
             "DNS-rebinding Host header must be rejected"
         );
 
-        // 6. Windows Tauri v2 http://tauri.localhost origin must be accepted.
-        let mut win_tauri_req = url.as_str().into_client_request().unwrap();
+        // 5b. Missing or invalid Bearer/query token MUST be rejected with 401 Unauthorized.
+        let unauth_req = url.as_str().into_client_request().unwrap();
+        assert!(
+            connect_async(unauth_req).await.is_err(),
+            "unauthenticated WS upgrade MUST fail with 401"
+        );
+        let unauth_raw = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let unauth_resp = send_raw_upgrade(addr, &unauth_raw).await;
+        assert!(
+            unauth_resp.contains("401 Unauthorized"),
+            "missing token must return 401 Unauthorized, got: {unauth_resp}"
+        );
+
+        let token = bridge.handoff_token().to_string();
+        let auth_hdr = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+
+        // 6. Windows Tauri v2 http://tauri.localhost origin with valid query token must be accepted.
+        let mut win_tauri_req = format!("{url}/?token={token}").into_client_request().unwrap();
         win_tauri_req.headers_mut().insert(
             "Origin",
             HeaderValue::from_static("http://tauri.localhost"),
@@ -1145,23 +1232,27 @@ mod tests {
         let (mut win_ws, _) = connect_async(win_tauri_req).await.unwrap();
         let _ = win_ws.close(None).await;
 
-        // 7. Wildcard localhost browser origin is rejected by default; Tauri origin and CLI (no Origin) connect and exchange events.
+        // 7. Wildcard localhost browser origin is rejected by default; Tauri origin and CLI (no Origin) connect with valid token and exchange events.
         let mut wildcard_req = url.as_str().into_client_request().unwrap();
         wildcard_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
+        wildcard_req
+            .headers_mut()
+            .insert("Authorization", auth_hdr.clone());
         assert!(
             connect_async(wildcard_req).await.is_err(),
             "wildcard http://localhost:5173 origin must be rejected by default"
         );
 
-        let mut browser_req = url.as_str().into_client_request().unwrap();
+        let mut browser_req = format!("{url}/?token={token}").into_client_request().unwrap();
         browser_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("tauri://localhost"));
         let (mut browser_ws, _) = connect_async(browser_req).await.unwrap();
 
-        let cli_req = url.as_str().into_client_request().unwrap();
+        let mut cli_req = url.as_str().into_client_request().unwrap();
+        cli_req.headers_mut().insert("Authorization", auth_hdr);
         let (mut cli_ws, _) = connect_async(cli_req).await.unwrap();
 
         let payload = r#"{"type":"curve:fit","analysisId":"ic50_4pl","id":"req-1"}"#;
@@ -1227,14 +1318,20 @@ mod tests {
         .unwrap();
         let addr = bridge.addr();
         let url = bridge.status().url;
+        let auth_hdr = HeaderValue::from_str(&format!("Bearer {}", bridge.handoff_token())).unwrap();
+        let make_authed = || {
+            let mut r = url.as_str().into_client_request().unwrap();
+            r.headers_mut().insert("Authorization", auth_hdr.clone());
+            r
+        };
 
-        // Open max_clients (2) valid WebSocket connections.
-        let (mut c1, _) = connect_async(url.as_str()).await.unwrap();
-        let (mut c2, _) = connect_async(url.as_str()).await.unwrap();
+        // Open max_clients (2) valid authenticated WebSocket connections.
+        let (mut c1, _) = connect_async(make_authed()).await.unwrap();
+        let (mut c2, _) = connect_async(make_authed()).await.unwrap();
 
         // 3rd connection must be rejected due to cap.
         assert!(
-            connect_async(url.as_str()).await.is_err(),
+            connect_async(make_authed()).await.is_err(),
             "connection exceeding max_clients cap must be rejected"
         );
 
@@ -1249,7 +1346,7 @@ mod tests {
         let _stalled2 = TcpStream::connect(addr).await.unwrap();
 
         // A valid client can immediately connect without being starved by stalled TCP sockets.
-        let (mut c3, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut c3, _) = connect_async(make_authed()).await.unwrap();
         assert_eq!(bridge.status().connected_clients, 2);
 
         bridge.shutdown();
@@ -1299,15 +1396,18 @@ mod tests {
         assert_eq!(rt_parsed.ws_url, bridge.status().url);
         assert_eq!(rt_parsed.handoff_token, token);
 
-        // 2. Connect webview client + external FlowCyto sender client.
+        // 2. Connect authenticated webview client + authenticated external FlowCyto sender client.
         let url = bridge.status().url;
-        let mut webview_req = url.as_str().into_client_request().unwrap();
+        let auth_hdr = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        let mut webview_req = format!("{url}/?token={token}").into_client_request().unwrap();
         webview_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("tauri://localhost"));
         let (mut webview_ws, _) = connect_async(webview_req).await.unwrap();
 
-        let (mut sender_ws, _) = connect_async(url.as_str()).await.unwrap();
+        let mut sender_req = url.as_str().into_client_request().unwrap();
+        sender_req.headers_mut().insert("Authorization", auth_hdr);
+        let (mut sender_ws, _) = connect_async(sender_req).await.unwrap();
 
         // 3. Invalid token MUST return unauthorized ACK and MUST NOT broadcast or invoke focus.
         let bad_msg = serde_json::json!({
@@ -1431,12 +1531,17 @@ mod tests {
         .unwrap();
 
         let url = bridge.status().url;
-        let mut webview_req = url.as_str().into_client_request().unwrap();
+        let auth_hdr = HeaderValue::from_str(&format!("Bearer {}", bridge.handoff_token())).unwrap();
+        let mut webview_req = format!("{url}/?token={}", bridge.handoff_token())
+            .into_client_request()
+            .unwrap();
         webview_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("tauri://localhost"));
         let (mut webview_ws, _) = connect_async(webview_req).await.unwrap();
-        let (mut attacker_ws, _) = connect_async(url.as_str()).await.unwrap();
+        let mut attacker_req = url.as_str().into_client_request().unwrap();
+        attacker_req.headers_mut().insert("Authorization", auth_hdr);
+        let (mut attacker_ws, _) = connect_async(attacker_req).await.unwrap();
 
         // Non-string `"type"` exploits (including array type confusion `["suite_handoff"]`)
         // MUST be rejected with a structured error and NEVER broadcast.
