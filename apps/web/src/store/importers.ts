@@ -32,6 +32,7 @@ import {
 import {
   buildFigureProvenanceMetadata as buildSharedFigureProvenanceMetadata,
   computeLivakDdCt,
+  detectCsvHeaderRow,
   detectInstrumentFormat,
   exportSceneToEps,
   exportSceneToPdf,
@@ -180,17 +181,20 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     };
   }
 
-  // Detect header row if first row contains mostly non-numeric text
-  const firstRowNums = rows[0].filter((c) => parseLocaleNumber(c, parsed.decimalSeparator) !== null).length;
-  const hasHeader = firstRowNums < Math.ceil(rows[0].length / 2);
-  const headers = hasHeader
-    ? rows[0].map((h, i) => h.trim() || `Col ${i + 1}`)
-    : rows[0].map((_, i) => `Col ${i + 1}`);
-  const dataRows = hasHeader ? rows.slice(1) : rows;
-  let numCols = 0;
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i].length > numCols) numCols = rows[i].length;
-  }
+  // parseCsvGrid has already taken the first line as the header where there is one. A title, a blank
+  // line or Excel's `sep=;` can sit above the real headings, so step down one row when that row is
+  // labels and either the line above names at most one column or the labels sit on numbers. Under a
+  // full set of names, a row that holds a number is data ("ctl,x,1" above "101,y,2").
+  const numCols = parsed.headers.length;
+  const filled = rows[0].filter((c) => c !== '');
+  const labels = filled.filter((c) => parseLocaleNumber(c, parsed.decimalSeparator) === null).length;
+  const named = parsed.headers.filter((h, i) => h !== `Column ${i + 1}`).length;
+  const headerIsNext =
+    labels > rows[0].length / 2 &&
+    ((numCols > 1 && named < 2) ||
+      ((named < numCols || labels === filled.length) && detectCsvHeaderRow(rows) === true));
+  const headers = headerIsNext ? parsed.headers.map((_, i) => rows[0][i] || `Column ${i + 1}`) : parsed.headers;
+  const dataRows = headerIsNext ? rows.slice(1) : rows;
 
   // Heuristic: if col 0 header looks like X / Dose / Conc / Time, create XYTable
   const firstHeader = (headers[0] ?? '').toLowerCase();

@@ -315,6 +315,45 @@ export function parseRfc4180(text: string, delimiter: CsvDelimiter): string[][] 
   return rows;
 }
 
+const MISSING_VALUE =
+  /^(n\/?[ad]|nan|null|none|missing|bdl|undetermined|ovrflw|#n\/a|#\S+[!?]|[<>]\s*\S+|[-.*?]+)$/i;
+
+/**
+ * Decide from the cells themselves whether the first row is a header.
+ * Counting numbers per row is not enough, because blank cells lower the count.
+ * Returns undefined when the cells do not settle it.
+ */
+export function detectCsvHeaderRow(rows: readonly string[][]): boolean | undefined {
+  const isNumber = (c: string) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null;
+  const first = rows[0].map((c) => c.trim());
+  const isLabel = (c: string) => c !== '' && !isNumber(c) && !MISSING_VALUE.test(c);
+  const labels = first.filter(isLabel).length;
+  // A label above a column that otherwise holds only numbers is a heading, unless it is a lone
+  // note such as "failed" in a row of readings.
+  if (isLabel(first[0]) || labels > first.filter(isNumber).length) {
+    const labelled = first.some((c, i) => {
+      if (!isLabel(c)) return false;
+      let seen = false;
+      for (let r = 1; r < rows.length; r++) {
+        const v = (rows[r][i] ?? '').trim();
+        if (v === '' || MISSING_VALUE.test(v)) continue;
+        if (!isNumber(v)) return false;
+        seen = true;
+      }
+      return seen;
+    });
+    if (labelled) return true;
+  }
+  // A row that starts with a number and has no labels is data, however sparse. Three layouts stay
+  // open: a blank corner, merged headings ("0,,10,,") and a header one cell short (R's write.table).
+  const filled = first.flatMap((c, i) => (c === '' ? [] : [i]));
+  const gap = first.length / filled.length;
+  const merged = filled.length > 1 && gap > 1 && filled.every((at, k) => at === k * gap);
+  const short = rows.length > 1 && first.length < rows[1].length;
+  if (isNumber(first[0]) && labels === 0 && !merged && !short) return false;
+  return undefined;
+}
+
 /** Parse a CSV/TSV string with automatic delimiter & locale detection. */
 export function parseCsvGrid(text: string, options: CsvParseOptions = {}): ParsedCsvGrid {
   const delimiter = options.delimiter ?? detectCsvDelimiter(text);
@@ -345,7 +384,7 @@ export function parseCsvGrid(text: string, options: CsvParseOptions = {}): Parse
     } else {
       const firstRowNums = normalized[0].filter((c) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null).length;
       const secondRowNums = normalized[1].filter((c) => parseLocaleNumber(c, '.') !== null || parseLocaleNumber(c, ',') !== null).length;
-      hasHeader = firstRowNums < secondRowNums || firstRowNums === 0;
+      hasHeader = detectCsvHeaderRow(normalized) ?? (firstRowNums < secondRowNums || firstRowNums === 0);
     }
   }
 
