@@ -1,4 +1,5 @@
 import {
+  describeTwoSampleDirection,
   evaluateWorkspace,
   getEquation,
   resolveTwoSampleGroupIndices,
@@ -145,4 +146,12 @@ export function scriptColumnPair(table: ColumnTable, spec: TwoSampleTestSpec) {
   const pair = resolveTwoSampleGroupIndices(table.columns, spec);
   if ('error' in pair) return pair;
   return { a: pair.a + 1, b: pair.b + 1 };
+}
+
+/** One line for the script to print: which group is subtracted from which, and what a one-sided test looks for. */
+export function scriptComparison(table: ColumnTable, spec: TwoSampleTestSpec, pair: { a: number; b: number }): string {
+  const labels = scriptColumnLabels(table);
+  const [a, b] = [labels[pair.a - 1], labels[pair.b - 1]];
+  const { difference, alternative } = describeTwoSampleDirection(spec.method, spec.tail, a!, b!);
+  return `Comparison: ${difference}${alternative ? `, one-sided test for ${alternative}` : ''}`;
 }

@@ -139,6 +139,16 @@ describe('two-sample group picker', () => {
     expect(listTwoSampleGroups(variables).map((g) => g.id)).toEqual(['age', 'mass']);
   });
 
+  it('says which way a one-sided test points, and follows a swap', () => {
+    const spec: TwoSampleTestSpec = { ...MANN_WHITNEY, tail: 'less', groupAId: 'col-a', groupBId: 'col-c' };
+    const card = (s: TwoSampleTestSpec) => render(s).match(/>([^<>]*?)(?: · )?(?:U|t) = /)![1];
+    expect(card(spec)).toBe('A &lt; C');
+    expect(card({ ...spec, groupAId: 'col-c', groupBId: 'col-a' })).toBe('C &lt; A');
+    // Paired tests subtract A from B, so the same word points the other way.
+    expect(card({ ...spec, method: 'paired_t' })).toBe('C &lt; A');
+    expect(card({ ...spec, tail: 'two_sided' })).toBe('');
+  });
+
   it('stays out of one-sample tests and ANOVA', () => {
     expect(render({ kind: 'one_sample_test', method: 'one_sample_t', hypotheticalMean: 0 })).not.toContain(
       'two-sample-group',

@@ -4,6 +4,7 @@ import {
   compileCustomEquation,
   fitGlobalNonlinear,
   fitNonlinear,
+  describeTwoSampleDirection,
   generateMethodsParagraph,
   getEffectiveCellValue,
   getEquation,
@@ -51,7 +52,9 @@ import { useStudio } from '../store/workspaceStore';
 import {
   describeTwoSampleGroupProblem,
   listTwoSampleGroups,
+  shownTwoSampleGroupIds,
   TwoSampleGroupPicker,
+  type TwoSampleGroupOption,
 } from './TwoSampleGroupPicker';
 import { copyToClipboard, fmtNum, fmtP, Icon } from './UI';
 import {
@@ -800,6 +803,7 @@ function buildHeroKpis(
     }
 
     case 'two_sample_test': {
+      const { alternative } = describeTwoSampleDirection(result.method, result.tail, result.groupAName, result.groupBName);
       const effectVal =
         result.effectSize.hedgesG !== undefined
           ? `g = ${fmtNum(result.effectSize.hedgesG, 3)}`
@@ -820,7 +824,7 @@ function buildHeroKpis(
           label: `p-value (${result.tail.replace('_', '-')})`,
           value: fmtP(result.pValue),
           badge: { text: result.stars, tone: result.significant ? 'success' : 'neutral' },
-          sub: `${result.statisticName} = ${fmtNum(result.statistic, 3)}${result.df !== undefined ? ` · df = ${fmtDf(result.df)}` : ''}`,
+          sub: `${alternative ? `${alternative} · ` : ''}${result.statisticName} = ${fmtNum(result.statistic, 3)}${result.df !== undefined ? ` · df = ${fmtDf(result.df)}` : ''}`,
           tone: result.significant ? 'success' : 'neutral',
         },
         {
@@ -2216,7 +2220,9 @@ export function AnalysisView({ analysis }: { analysis: AnalysisNode }) {
                 />
               )}
 
-              {activeTab === 'settings' && <SettingsTabPanel analysis={analysis} groupedEquations={groupedEquations} />}
+              {activeTab === 'settings' && (
+                <SettingsTabPanel analysis={analysis} groupedEquations={groupedEquations} twoSampleGroups={twoSampleGroups} />
+              )}
             </div>
           </>
         )}
@@ -4348,12 +4354,23 @@ function NonlinearDiagnosticsCard({
 function SettingsTabPanel({
   analysis,
   groupedEquations,
+  twoSampleGroups,
 }: {
   analysis: AnalysisNode;
   groupedEquations: Array<{ category: EquationCategory; label: string; items: EquationDefinition[] }>;
+  twoSampleGroups: readonly TwoSampleGroupOption[];
 }) {
   const s = useStudio();
   const spec = analysis.spec;
+
+  // "Greater" and "Less" in words the reader can check. Which side is which depends on the method.
+  const tailMeaning = (tail: 'greater' | 'less') => {
+    if (spec.kind === 'one_sample_test') return ` than ${spec.hypotheticalMean}`;
+    if (spec.kind !== 'two_sample_test' || describeTwoSampleGroupProblem(twoSampleGroups, spec)) return '';
+    const shown = shownTwoSampleGroupIds(twoSampleGroups, spec);
+    const [a, b] = [shown.A, shown.B].map((id) => twoSampleGroups.find((g) => g.id === id)?.label ?? id);
+    return `: ${describeTwoSampleDirection(spec.method, tail, a!, b!).alternative}`;
+  };
 
   if (spec.kind === 'nonlinear_regression') {
     const eqDef = getEquation(spec.equationId);
@@ -4823,8 +4840,8 @@ function SettingsTabPanel({
               }
             >
               <option value="two_sided">Two-sided</option>
-              <option value="greater">One-sided (Greater)</option>
-              <option value="less">One-sided (Less)</option>
+              <option value="greater">One-sided (Greater{tailMeaning('greater')})</option>
+              <option value="less">One-sided (Less{tailMeaning('less')})</option>
             </select>
           </label>
         )}

@@ -30,6 +30,27 @@ function fixture(method: TwoSampleTestSpec['method'], ids: Selection, count = 3)
   return { w, node, table };
 }
 
+describe('the comparison printed by the scripts', () => {
+  it.each([
+    ['welch_t', { groupAId: 'a', groupBId: 'c' }, 'Comparison: First - Third, one-sided test for First > Third'],
+    ['welch_t', { groupAId: 'c', groupBId: 'a' }, 'Comparison: Third - First, one-sided test for Third > First'],
+    ['paired_t', { groupAId: 'a', groupBId: 'c' }, 'Comparison: Third - First, one-sided test for Third > First'],
+    ['ratio_paired_t', { groupAId: 'c', groupBId: 'a' }, 'Comparison: First / Third, one-sided test for First > Third'],
+  ] as const)('%s %j', (method, ids, line) => {
+    const { w, node } = fixture(method, ids);
+    node.spec.tail = 'greater';
+    expect(ejectToPythonScript(w)).toContain(`print("${line}")`);
+    expect(ejectToRScript(w)).toContain(`cat("${line}", "\\n", sep = "")`);
+  });
+});
+
+it('sets the script output to survive group names the console cannot encode', () => {
+  const { w } = fixture('welch_t', { groupAId: 'a', groupBId: 'c' });
+  const script = ejectToPythonScript(w);
+  expect(script.indexOf('reconfigure(errors="backslashreplace")')).toBeGreaterThan(0);
+  expect(script.indexOf('reconfigure(')).toBeLessThan(script.indexOf('print("Comparison'));
+});
+
 describe.each(['paired_t', 'welch_t'] as const)('%s group selection', (method) => {
   it('allows comparisons when only unrelated columns have duplicate IDs', () => {
     const { table, node } = fixture(method, { groupAId: 'a', groupBId: 'b' });

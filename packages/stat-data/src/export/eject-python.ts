@@ -34,6 +34,7 @@ import {
   resolveScriptSource,
   scriptColumnLabels,
   scriptColumnPair,
+  scriptComparison,
   toSchemaEquationId,
 } from './script-source.js';
 
@@ -3501,6 +3502,7 @@ function buildAnalysisAndPlotPython(
                   `    ci_lo, ci_hi = ${estExpr} - t_crit * ${seExpr}, ${estExpr} + t_crit * ${seExpr}`,
                 ];
 
+        if (!('error' in pair)) lines.push(`print(${pyStr(scriptComparison(colTable, spec, pair))})`);
         if ('error' in pair) {
           const reason = `Two-sample comparison not exported: ${pair.error}`;
           lines.push(`print(${pyStr(reason)}, file=sys.stderr)`);
@@ -3534,7 +3536,7 @@ function buildAnalysisAndPlotPython(
             '    mean_diff = float(np.mean(diffs))',
             '    se_d = float(np.std(diffs, ddof=1) / np.sqrt(len(diffs)))',
             ...ciLines('mean_diff', 'se_d'),
-            '    print(f"Paired t-test (B - A): diff = {mean_diff:.4f}, t = {t_stat:.4f}, df = {df_val:.0f}, p = {p_val:.6g}")',
+            '    print(f"Paired t-test: diff = {mean_diff:.4f}, t = {t_stat:.4f}, df = {df_val:.0f}, p = {p_val:.6g}")',
             '    parity_summary = {"analysisKind": "two_sample_test", "method": "paired_t", "t": t_stat, "df": df_val, "pValue": p_val, "meanDiff": mean_diff, "ciLower": ci_lo, "ciUpper": ci_hi}',
           );
         } else if (spec.method === 'wilcoxon_signed_rank') {
@@ -4116,6 +4118,10 @@ export function ejectToPythonScript(
     'import matplotlib',
     'matplotlib.use("Agg")',
     'import matplotlib.pyplot as plt',
+    '',
+    '# Group names may hold characters the output encoding lacks (e.g. Greek on Windows)',
+    'if hasattr(sys.stdout, "reconfigure"):',
+    '    sys.stdout.reconfigure(errors="backslashreplace")',
     '',
   ];
 

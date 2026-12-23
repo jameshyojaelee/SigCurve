@@ -37,6 +37,7 @@ import {
   resolveScriptSource,
   scriptColumnLabels,
   scriptColumnPair,
+  scriptComparison,
   toSchemaEquationId,
 } from './script-source.js';
 
@@ -2199,6 +2200,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       const alpha = spec.alpha ?? 0.05;
       const cc = spec.continuityCorrection !== false;
 
+      if (!('error' in pair)) lines.push(`cat(${rStr(scriptComparison(colTable, spec, pair))}, "\\n", sep = "")`);
       if ('error' in pair) {
         const reason = `Two-sample comparison not exported: ${pair.error}`;
         lines.push(`message(${rStr(reason)})`);
