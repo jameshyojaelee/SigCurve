@@ -609,7 +609,7 @@ export const GUIDE_CHAPTERS: ReadonlyArray<GuideChapter> = [
                 '3. In-App Local CLI (Claude / Codex / Gemini CLI)',
                 'Desktop',
                 'Prompting right inside SigCurve using your existing CLI login',
-                'Built-in Model (Fable, Opus, Sonnet, GPT-5.4, Gemini 4, custom) & Effort (Low–Max) selectors',
+                'Built-in Model (pinned Claude 5.5 / 5 / Fable / 5.6 / 4 series, GPT-6 / GPT-5, Gemini 4 / 3, or custom ID) & Effort (Low–Max) selectors',
               ],
               [
                 '4. Local Ollama (127.0.0.1:11434)',
@@ -701,7 +701,7 @@ export const GUIDE_CHAPTERS: ReadonlyArray<GuideChapter> = [
               },
               {
                 lead: 'Model & Effort controls (v0.3.0+):',
-                text: 'In Local CLI, pick Claude (Fable, Opus, Sonnet, Haiku, or custom ID) + Effort (Low → Max), Codex (GPT-5.4 / Codex + Minimal → Max), or Gemini CLI (model picker). In Cloud BYOK, pick provider presets or a custom model ID plus adaptive thinking / reasoning effort.',
+                text: 'In Local CLI, pick Claude (pinned 5.5 / 5.2 / 5.6 / 4.6 series, rolling aliases, or custom ID) + Effort (Low → Max), Codex (GPT-6 / GPT-5 + Minimal → Max), or Gemini CLI (Gemini 4 / 3 / 2.5 model picker). In Cloud BYOK, pick provider presets or a custom model ID plus adaptive thinking / reasoning effort.',
               },
               {
                 lead: '100% offline with Local Ollama:',

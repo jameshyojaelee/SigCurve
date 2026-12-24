@@ -4,18 +4,55 @@ import {
   buildLocalCliOptions,
   BYOK_EFFORT_OPTIONS,
   BYOK_MODEL_PRESETS,
+  defaultStoredAiPrefs,
   extractLlmReplyText,
+  getClaudeModelGuidance,
+  groupModelPresets,
   LOCAL_CLI_EFFORT_OPTIONS,
   LOCAL_CLI_MODEL_PRESETS,
+  OLLAMA_MODEL_PRESETS,
 } from '../src/store/aiModelConfig';
 
 describe('AI model & effort configuration', () => {
-  it('exposes Claude fable/opus/sonnet/haiku presets and provider effort tiers', () => {
+  it('exposes pinned Claude 5.5, 5.2, 5.6, and 4.6 series presets across Local CLI and Cloud BYOK ahead of 5.6 and rolling aliases', () => {
     const claudeCliValues = LOCAL_CLI_MODEL_PRESETS.claude.map((p) => p.value);
-    expect(claudeCliValues).toContain('fable');
-    expect(claudeCliValues).toContain('opus');
-    expect(claudeCliValues).toContain('sonnet');
-    expect(claudeCliValues).toContain('haiku');
+    // Pinned 5.5 & 5.2 series (recommended for science) + 5.6 + 4.6 + floating aliases
+    for (const id of [
+      'claude-sonnet-5-5',
+      'claude-opus-5-5',
+      'claude-haiku-5-5',
+      'claude-fable-5-2',
+      'claude-mythos-5-2[1m]',
+      'claude-fable-5-1',
+      'claude-opus-5',
+      'claude-sonnet-5',
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
+      'claude-opus-4-8',
+      'claude-opus-4-6',
+      'claude-sonnet-4-6',
+      '',
+      'sonnet',
+      'opus',
+      'haiku',
+      'fable',
+    ]) {
+      expect(claudeCliValues, `Claude CLI preset missing ${id}`).toContain(id);
+    }
+
+    // 5.5 and 5.2 series appear ahead of 5.6 and rolling aliases
+    expect(claudeCliValues.indexOf('claude-sonnet-5-5')).toBe(0);
+    expect(claudeCliValues.indexOf('claude-mythos-5-2[1m]')).toBeLessThan(
+      claudeCliValues.indexOf('claude-opus-5-6'),
+    );
+    expect(claudeCliValues.indexOf('claude-opus-5-6')).toBeLessThan(
+      claudeCliValues.indexOf('sonnet'),
+    );
+
+    // Default fresh prefs pin Claude Sonnet 5.5 on both Local CLI and BYOK
+    const defaults = defaultStoredAiPrefs();
+    expect(defaults.cliModels.claude).toBe('claude-sonnet-5-5');
+    expect(defaults.byokModels.anthropic).toBe('claude-sonnet-5-5');
 
     expect(LOCAL_CLI_EFFORT_OPTIONS.claude.map((e) => e.value)).toEqual([
       'default',
@@ -28,24 +65,137 @@ describe('AI model & effort configuration', () => {
     expect(LOCAL_CLI_EFFORT_OPTIONS.codex.map((e) => e.value)).toContain('minimal');
     expect(LOCAL_CLI_EFFORT_OPTIONS.gemini).toEqual([]);
 
-    expect(BYOK_MODEL_PRESETS.anthropic.map((p) => p.value)).toContain('claude-fable-5-2');
-    expect(BYOK_MODEL_PRESETS.anthropic.map((p) => p.value)).toContain('claude-opus-5-5');
-    expect(BYOK_MODEL_PRESETS.anthropic.map((p) => p.value)).toContain('claude-sonnet-5-5');
+    const anthropicByokValues = BYOK_MODEL_PRESETS.anthropic.map((p) => p.value);
+    for (const id of [
+      'claude-sonnet-5-5',
+      'claude-opus-5-5',
+      'claude-haiku-5-5',
+      'claude-fable-5-2',
+      'claude-mythos-5-2[1m]',
+      'claude-fable-5-1',
+      'claude-opus-5',
+      'claude-sonnet-5',
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
+      'claude-opus-4-8',
+      'claude-opus-4-6',
+      'claude-sonnet-4-6',
+      'claude-sonnet-4-20250514',
+    ]) {
+      expect(anthropicByokValues, `Anthropic BYOK preset missing ${id}`).toContain(id);
+    }
+    expect(anthropicByokValues.indexOf('claude-sonnet-5-5')).toBe(0);
+    expect(anthropicByokValues.indexOf('claude-mythos-5-2[1m]')).toBeLessThan(
+      anthropicByokValues.indexOf('claude-opus-5-6'),
+    );
+
+    // Codex/OpenAI GPT-6 + GPT-5, Gemini 4 + 3 + 2.5, and Ollama presets
+    const codexRequired = [
+      'gpt-6.3-astra',
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-terra',
+      'gpt-6.1-sol',
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
+      'gpt-5.4',
+      'gpt-5.4-mini',
+      'gpt-5.3-codex',
+      'gpt-5.2-codex',
+    ];
+    expect(LOCAL_CLI_MODEL_PRESETS.codex.map((p) => p.value)).toEqual(
+      expect.arrayContaining(codexRequired),
+    );
+    expect(BYOK_MODEL_PRESETS.openai.map((p) => p.value)).toEqual(
+      expect.arrayContaining([...codexRequired, 'gpt-4.1']),
+    );
+
+    const geminiRequired = [
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-3.8-flash',
+      'gemini-3.1-pro-preview',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+    ];
+    expect(LOCAL_CLI_MODEL_PRESETS.gemini.map((p) => p.value)).toEqual(
+      expect.arrayContaining(geminiRequired),
+    );
+    expect(BYOK_MODEL_PRESETS.gemini.map((p) => p.value)).toEqual(
+      expect.arrayContaining(geminiRequired),
+    );
+    expect(OLLAMA_MODEL_PRESETS.map((p) => p.value)).toContain('llama3.2');
+
     expect(BYOK_EFFORT_OPTIONS.anthropic.map((e) => e.value)).toContain('xhigh');
     expect(BYOK_EFFORT_OPTIONS.openai.map((e) => e.value)).toContain('minimal');
     expect(BYOK_EFFORT_OPTIONS.gemini.map((e) => e.value)).toContain('high');
   });
 
+  it('groups model presets cleanly by series and warns when Claude 5.6 or floating latest aliases are selected', () => {
+    const claudeGroups = groupModelPresets(LOCAL_CLI_MODEL_PRESETS.claude);
+    expect(claudeGroups.map((g) => g.label)).toEqual([
+      'Claude 5.5 & 5 Series (Recommended for Science)',
+      'Claude 5.6 Series (Latest)',
+      'Claude 4 Series',
+      'CLI Aliases (Floating Latest)',
+    ]);
+
+    // 5.5, 5.2 & 5 series should show zero warning
+    expect(getClaudeModelGuidance('claude-opus-5-5', 'cli')).toBeNull();
+    expect(getClaudeModelGuidance('claude-sonnet-5-5', 'byok')).toBeNull();
+    expect(getClaudeModelGuidance('claude-opus-5', 'cli')).toBeNull();
+    expect(getClaudeModelGuidance('claude-sonnet-5', 'byok')).toBeNull();
+    expect(getClaudeModelGuidance('claude-fable-5-2', 'cli')).toBeNull();
+    expect(getClaudeModelGuidance('claude-mythos-5-2[1m]', 'cli')).toBeNull();
+    expect(getClaudeModelGuidance('claude-opus-4-6', 'byok')).toBeNull();
+
+    // 5.6 & floating opus/sonnet aliases warn and recommend pinned 5.5 equivalent
+    expect(getClaudeModelGuidance('claude-opus-5-6', 'cli')).toMatchObject({
+      tone: 'warn',
+      recommendedModel: 'claude-opus-5-5',
+    });
+    expect(getClaudeModelGuidance('claude-opus-5-6[1m]', 'cli')).toMatchObject({
+      tone: 'warn',
+      recommendedModel: 'claude-opus-5-5',
+    });
+    expect(getClaudeModelGuidance('opus', 'cli')).toMatchObject({
+      tone: 'warn',
+      recommendedModel: 'claude-opus-5-5',
+    });
+    expect(getClaudeModelGuidance('claude-sonnet-5-6', 'byok')).toMatchObject({
+      tone: 'warn',
+      recommendedModel: 'claude-sonnet-5-5',
+    });
+    expect(getClaudeModelGuidance('sonnet', 'cli')).toMatchObject({
+      tone: 'warn',
+      recommendedModel: 'claude-sonnet-5-5',
+    });
+    expect(getClaudeModelGuidance('', 'cli')).toMatchObject({
+      tone: 'info',
+      recommendedModel: 'claude-sonnet-5-5',
+    });
+  });
+
   it('builds sanitized Local CLI options and omits unsupported effort levels', () => {
     expect(buildLocalCliOptions('claude', '', 'default')).toEqual({});
+    expect(buildLocalCliOptions('claude', ' claude-opus-5-5 ', 'xhigh')).toEqual({
+      model: 'claude-opus-5-5',
+      effort: 'xhigh',
+    });
+    expect(buildLocalCliOptions('claude', 'claude-mythos-5-2[1m]', 'high')).toEqual({
+      model: 'claude-mythos-5-2[1m]',
+      effort: 'high',
+    });
     expect(buildLocalCliOptions('claude', ' fable ', 'xhigh')).toEqual({
       model: 'fable',
       effort: 'xhigh',
     });
     // minimal is not valid for Claude CLI, so it safely falls back to omitted/default
     expect(buildLocalCliOptions('claude', 'opus', 'minimal')).toEqual({ model: 'opus' });
-    expect(buildLocalCliOptions('codex', 'gpt-5.4', 'minimal')).toEqual({
-      model: 'gpt-5.4',
+    expect(buildLocalCliOptions('codex', 'gpt-6.3-astra', 'minimal')).toEqual({
+      model: 'gpt-6.3-astra',
       effort: 'minimal',
     });
     // Gemini CLI does not expose a CLI effort flag
@@ -54,7 +204,7 @@ describe('AI model & effort configuration', () => {
     });
   });
 
-  it('builds Anthropic BYOK requests with adaptive thinking + output_config.effort only when effort is non-default', () => {
+  it('builds Anthropic BYOK requests with adaptive thinking on 4.6+/5.x and budget_tokens on legacy 4.0/Haiku 4.5', () => {
     const defaultReq = buildByokRequest(
       'anthropic',
       'claude-sonnet-5-5',
@@ -70,16 +220,27 @@ describe('AI model & effort configuration', () => {
 
     const effortReq = buildByokRequest(
       'anthropic',
-      'claude-fable-5-2',
+      'claude-opus-5-5',
       'xhigh',
       'sk-ant-test',
       'hello',
     );
     const effortBody = JSON.parse(effortReq.body) as Record<string, unknown>;
-    expect(effortBody.model).toBe('claude-fable-5-2');
+    expect(effortBody.model).toBe('claude-opus-5-5');
     expect(effortBody.max_tokens).toBe(16000);
     expect(effortBody.thinking).toEqual({ type: 'adaptive' });
     expect(effortBody.output_config).toEqual({ effort: 'xhigh' });
+
+    const legacyReq = buildByokRequest(
+      'anthropic',
+      'claude-sonnet-4-20250514',
+      'high',
+      'sk-ant-test',
+      'hello',
+    );
+    const legacyBody = JSON.parse(legacyReq.body) as Record<string, unknown>;
+    expect(legacyBody.thinking).toEqual({ type: 'enabled', budget_tokens: 8192 });
+    expect(legacyBody.output_config).toBeUndefined();
   });
 
   it('builds OpenAI BYOK requests with reasoning_effort only when non-default', () => {
@@ -87,9 +248,9 @@ describe('AI model & effort configuration', () => {
     const defaultBody = JSON.parse(defaultReq.body) as Record<string, unknown>;
     expect(defaultBody.reasoning_effort).toBeUndefined();
 
-    const effortReq = buildByokRequest('openai', 'gpt-5.4', 'high', 'sk-test', 'hello');
+    const effortReq = buildByokRequest('openai', 'gpt-6.3-astra', 'high', 'sk-test', 'hello');
     const effortBody = JSON.parse(effortReq.body) as Record<string, unknown>;
-    expect(effortBody.model).toBe('gpt-5.4');
+    expect(effortBody.model).toBe('gpt-6.3-astra');
     expect(effortBody.reasoning_effort).toBe('high');
   });
 

@@ -2032,10 +2032,26 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
     const ollamaPanel = drawer.getByTestId('assistant-ollama-panel');
     await expect(ollamaPanel).toBeVisible();
     await expect(ollamaPanel).toContainText(/Local-only|127\.0\.0\.1:11434/);
+    await expect(drawer.getByTestId('assistant-ollama-model-select')).toBeVisible();
+    await drawer.getByTestId('assistant-ollama-model-select').selectOption('qwen2.5-coder:7b');
 
     await drawer.getByTestId('assistant-llm-mode-cli').click();
     await expect(drawer.getByTestId('assistant-cli-model-select')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-cli-model-select')).toHaveValue('claude-sonnet-5-5');
+    await expect(drawer.getByTestId('assistant-cli-claude-guidance')).toBeHidden();
     await expect(drawer.getByTestId('assistant-cli-effort-select')).toBeEnabled();
+    // Selecting Claude 5.6 shows the science guidance banner with 1-click switch buttons to 5.5
+    await drawer.getByTestId('assistant-cli-model-select').selectOption('claude-opus-5-6');
+    await expect(drawer.getByTestId('assistant-cli-claude-guidance')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-cli-switch-sonnet-55-btn')).toBeVisible();
+    await drawer.getByTestId('assistant-cli-switch-opus-55-btn').click();
+    await expect(drawer.getByTestId('assistant-cli-model-select')).toHaveValue('claude-opus-5-5');
+    await expect(drawer.getByTestId('assistant-cli-claude-guidance')).toBeHidden();
+    // Pinned Claude 5.2 (1M) & 5 series & Fable alias work cleanly too
+    await drawer.getByTestId('assistant-cli-model-select').selectOption('claude-mythos-5-2[1m]');
+    await expect(drawer.getByTestId('assistant-cli-claude-guidance')).toBeHidden();
+    await drawer.getByTestId('assistant-cli-model-select').selectOption('claude-opus-5');
+    await expect(drawer.getByTestId('assistant-cli-claude-guidance')).toBeHidden();
     await drawer.getByTestId('assistant-cli-model-select').selectOption('fable');
     await drawer.getByTestId('assistant-cli-effort-select').selectOption('xhigh');
     await drawer.getByTestId('assistant-cli-chip-gemini').click();
@@ -2044,7 +2060,14 @@ test.describe('Live 4-Tab Code Studio (.zip) & Subscription-First AI Ergonomics'
     await drawer.getByTestId('assistant-llm-mode-byok').click();
     await expect(ollamaPanel).toContainText(/Offline|API Key|Anthropic|OpenAI/i);
     await expect(drawer.getByTestId('assistant-byok-model-select')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-byok-model-select')).toHaveValue('claude-sonnet-5-5');
     await expect(drawer.getByTestId('assistant-byok-effort-select')).toBeVisible();
+    await drawer.getByTestId('assistant-byok-model-select').selectOption('claude-sonnet-5-6');
+    await expect(drawer.getByTestId('assistant-byok-claude-guidance')).toBeVisible();
+    await expect(drawer.getByTestId('assistant-byok-switch-opus-55-btn')).toBeVisible();
+    await drawer.getByTestId('assistant-byok-switch-sonnet-55-btn').click();
+    await expect(drawer.getByTestId('assistant-byok-model-select')).toHaveValue('claude-sonnet-5-5');
+    await expect(drawer.getByTestId('assistant-byok-claude-guidance')).toBeHidden();
     await drawer.getByTestId('assistant-byok-model-select').selectOption('claude-fable-5-2');
     await drawer.getByTestId('assistant-byok-effort-select').selectOption('high');
     await drawer.getByTestId('assistant-byok-model-select').selectOption('__custom__');

@@ -25,10 +25,13 @@ import {
   BYOK_MODEL_PRESETS,
   CUSTOM_MODEL_SENTINEL,
   extractLlmReplyText,
+  getClaudeModelGuidance,
+  groupModelPresets,
   isPresetModel,
   loadStoredAiPrefs,
   LOCAL_CLI_EFFORT_OPTIONS,
   LOCAL_CLI_MODEL_PRESETS,
+  OLLAMA_MODEL_PRESETS,
   saveStoredAiPrefs,
   type AiEffortLevel,
   type ByokProvider,
@@ -282,6 +285,10 @@ export function AssistantDrawer({
       gemini: !isPresetModel(BYOK_MODEL_PRESETS.gemini, init.byokModels.gemini),
     };
   });
+  const [ollamaCustomMode, setOllamaCustomMode] = useState<boolean>(() => {
+    const init = loadStoredAiPrefs();
+    return !isPresetModel(OLLAMA_MODEL_PRESETS, init.ollamaModel);
+  });
   const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
   const [selectedCli, setSelectedCli] = useState<LocalAiCliId>('claude');
   // One key per provider, so a key typed for one is never sent to another.
@@ -301,6 +308,10 @@ export function AssistantDrawer({
   const byokApiKey = byokApiKeys[byokProvider];
   const cliModel = aiPrefs.cliModels[selectedCli];
   const cliEffort = aiPrefs.cliEfforts[selectedCli];
+  const cliClaudeGuidance =
+    selectedCli === 'claude' ? getClaudeModelGuidance(cliModel, 'cli') : null;
+  const byokClaudeGuidance =
+    byokProvider === 'anthropic' ? getClaudeModelGuidance(byokModel, 'byok') : null;
 
   useEffect(() => {
     saveStoredAiPrefs(aiPrefs);
@@ -2363,11 +2374,23 @@ export function AssistantDrawer({
                                 }
                               }}
                             >
-                              {LOCAL_CLI_MODEL_PRESETS[selectedCli].map((opt) => (
-                                <option key={opt.value || 'default'} value={opt.value}>
-                                  {opt.label}
-                                </option>
-                              ))}
+                              {groupModelPresets(LOCAL_CLI_MODEL_PRESETS[selectedCli]).map((grp, gIdx) =>
+                                grp.label ? (
+                                  <optgroup key={grp.label} label={grp.label}>
+                                    {grp.options.map((opt) => (
+                                      <option key={opt.value || 'default'} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                ) : (
+                                  grp.options.map((opt) => (
+                                    <option key={`${gIdx}-${opt.value || 'default'}`} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))
+                                ),
+                              )}
                               <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
                             </select>
                           </label>
@@ -2419,10 +2442,10 @@ export function AssistantDrawer({
                             aria-label="Custom local CLI model ID"
                             placeholder={
                               selectedCli === 'claude'
-                                ? 'Model alias or ID (e.g. fable, opus, claude-opus-5-5)'
+                                ? 'Model ID (e.g. claude-sonnet-5-5, claude-opus-5-5, claude-mythos-5-2[1m])'
                                 : selectedCli === 'codex'
-                                  ? 'Model ID (e.g. gpt-5.4, gpt-5.3-codex)'
-                                  : 'Model ID (e.g. gemini-4-neon, gemini-3.8-flash)'
+                                  ? 'Model ID (e.g. gpt-6.3-astra, gpt-6.2-sol, gpt-5.4)'
+                                  : 'Model ID (e.g. gemini-4-neon, gemini-4-carbon, gemini-3.8-flash)'
                             }
                             value={cliModel}
                             onChange={(e) =>
@@ -2432,6 +2455,60 @@ export function AssistantDrawer({
                               }))
                             }
                           />
+                        )}
+                        {cliClaudeGuidance && (
+                          <div
+                            data-testid="assistant-cli-claude-guidance"
+                            style={{
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background: 'var(--subtle-bg)',
+                              border: '1px solid var(--line)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <span style={{ fontSize: 10.5, lineHeight: '14px', color: 'var(--mute)' }}>
+                              {cliClaudeGuidance.message}
+                            </span>
+                            <div className="sc-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sc-btn sc-btn-sm"
+                                data-testid="assistant-cli-switch-sonnet-55-btn"
+                                onClick={() => {
+                                  setCliCustomMode((prev) => ({ ...prev, claude: false }));
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    cliModels: {
+                                      ...prev.cliModels,
+                                      claude: 'claude-sonnet-5-5',
+                                    },
+                                  }));
+                                }}
+                              >
+                                Use Sonnet 5.5
+                              </button>
+                              <button
+                                type="button"
+                                className="sc-btn sc-btn-sm"
+                                data-testid="assistant-cli-switch-opus-55-btn"
+                                onClick={() => {
+                                  setCliCustomMode((prev) => ({ ...prev, claude: false }));
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    cliModels: {
+                                      ...prev.cliModels,
+                                      claude: 'claude-opus-5-5',
+                                    },
+                                  }));
+                                }}
+                              >
+                                Use Opus 5.5
+                              </button>
+                            </div>
+                          </div>
                         )}
                         <input
                           type="text"
@@ -2479,16 +2556,50 @@ export function AssistantDrawer({
                             127.0.0.1:11434
                           </code>
                         </div>
-                        <input
-                          type="text"
-                          className="sc-input sc-mono"
-                          aria-label="Local Ollama model name"
-                          placeholder="Model (e.g. llama3.2, qwen2.5-coder:7b)"
-                          value={ollamaModel}
-                          onChange={(e) =>
-                            setAiPrefs((prev) => ({ ...prev, ollamaModel: e.target.value }))
-                          }
-                        />
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                          <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--mute)' }}>
+                            Model
+                          </span>
+                          <select
+                            className="sc-select"
+                            data-testid="assistant-ollama-model-select"
+                            aria-label="Local Ollama model preset"
+                            value={
+                              ollamaCustomMode || !isPresetModel(OLLAMA_MODEL_PRESETS, ollamaModel)
+                                ? CUSTOM_MODEL_SENTINEL
+                                : ollamaModel
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === CUSTOM_MODEL_SENTINEL) {
+                                setOllamaCustomMode(true);
+                              } else {
+                                setOllamaCustomMode(false);
+                                setAiPrefs((prev) => ({ ...prev, ollamaModel: val }));
+                              }
+                            }}
+                          >
+                            {OLLAMA_MODEL_PRESETS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                            <option value={CUSTOM_MODEL_SENTINEL}>Custom Ollama model…</option>
+                          </select>
+                        </label>
+                        {(ollamaCustomMode || !isPresetModel(OLLAMA_MODEL_PRESETS, ollamaModel)) && (
+                          <input
+                            type="text"
+                            className="sc-input sc-mono"
+                            data-testid="assistant-ollama-model-custom"
+                            aria-label="Local Ollama model name"
+                            placeholder="Model (e.g. llama3.2, qwen2.5-coder:7b)"
+                            value={ollamaModel}
+                            onChange={(e) =>
+                              setAiPrefs((prev) => ({ ...prev, ollamaModel: e.target.value }))
+                            }
+                          />
+                        )}
                         <div className="sc-row" style={{ gap: 6 }}>
                           <button
                             type="button"
@@ -2641,11 +2752,23 @@ export function AssistantDrawer({
                               }
                             }}
                           >
-                            {BYOK_MODEL_PRESETS[byokProvider].map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </option>
-                            ))}
+                            {groupModelPresets(BYOK_MODEL_PRESETS[byokProvider]).map((grp, gIdx) =>
+                              grp.label ? (
+                                <optgroup key={grp.label} label={grp.label}>
+                                  {grp.options.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ) : (
+                                grp.options.map((opt) => (
+                                  <option key={`${gIdx}-${opt.value}`} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))
+                              ),
+                            )}
                             <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
                           </select>
                         </label>
@@ -2665,6 +2788,60 @@ export function AssistantDrawer({
                               }))
                             }
                           />
+                        )}
+                        {byokClaudeGuidance && (
+                          <div
+                            data-testid="assistant-byok-claude-guidance"
+                            style={{
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background: 'var(--subtle-bg)',
+                              border: '1px solid var(--line)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <span style={{ fontSize: 10.5, lineHeight: '14px', color: 'var(--mute)' }}>
+                              {byokClaudeGuidance.message}
+                            </span>
+                            <div className="sc-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sc-btn sc-btn-sm"
+                                data-testid="assistant-byok-switch-sonnet-55-btn"
+                                onClick={() => {
+                                  setByokCustomMode((prev) => ({ ...prev, anthropic: false }));
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    byokModels: {
+                                      ...prev.byokModels,
+                                      anthropic: 'claude-sonnet-5-5',
+                                    },
+                                  }));
+                                }}
+                              >
+                                Use Sonnet 5.5
+                              </button>
+                              <button
+                                type="button"
+                                className="sc-btn sc-btn-sm"
+                                data-testid="assistant-byok-switch-opus-55-btn"
+                                onClick={() => {
+                                  setByokCustomMode((prev) => ({ ...prev, anthropic: false }));
+                                  setAiPrefs((prev) => ({
+                                    ...prev,
+                                    byokModels: {
+                                      ...prev.byokModels,
+                                      anthropic: 'claude-opus-5-5',
+                                    },
+                                  }));
+                                }}
+                              >
+                                Use Opus 5.5
+                              </button>
+                            </div>
+                          </div>
                         )}
                         <input
                           type="password"

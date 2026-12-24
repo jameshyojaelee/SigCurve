@@ -1643,12 +1643,15 @@ fn validate_local_cli_model(model: Option<&str>) -> Result<Option<String>, Strin
     if trimmed.starts_with('-') {
         return Err("Model identifier cannot start with '-'.".to_string());
     }
+    if !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return Err("Model identifier must start with an ASCII letter or digit.".to_string());
+    }
     if !trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '[' | ']'))
     {
         return Err(
-            "Model identifier contains unsupported characters. Use letters, digits, or . _ - : / @."
+            "Model identifier contains unsupported characters. Use letters, digits, or . _ - : / @ [ ]."
                 .to_string(),
         );
     }
@@ -3008,6 +3011,48 @@ mod tests {
             vec!["-p", "--output-format", "text", "--model", "fable", "--effort", "xhigh"]
         );
 
+        let (_, claude_mythos_args) = validate_local_cli_request(
+            &state,
+            "claude",
+            "hello",
+            Some("claude-mythos-5-2[1m]"),
+            Some("high"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_mythos_args,
+            vec![
+                "-p",
+                "--output-format",
+                "text",
+                "--model",
+                "claude-mythos-5-2[1m]",
+                "--effort",
+                "high"
+            ]
+        );
+
+        let (_, claude_pinned_args) = validate_local_cli_request(
+            &state,
+            "claude",
+            "hello",
+            Some("claude-opus-5-5[1m]"),
+            Some("high"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_pinned_args,
+            vec![
+                "-p",
+                "--output-format",
+                "text",
+                "--model",
+                "claude-opus-5-5[1m]",
+                "--effort",
+                "high"
+            ]
+        );
+
         let (codex_bin, codex_default_args) =
             validate_local_cli_request(&state, "codex", "hello", None, None).unwrap();
         assert_eq!(codex_bin, "codex");
@@ -3052,7 +3097,9 @@ mod tests {
         assert!(validate_local_cli_request(&state, "sh", "whoami", None, None).is_err());
         assert!(validate_local_cli_request(&state, "claude", "   ", None, None).is_err());
         assert!(validate_local_cli_request(&state, "claude", "hello", Some("--dangerously-skip-permissions"), None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some("[1m]"), None).is_err());
         assert!(validate_local_cli_request(&state, "claude", "hello", Some("opus; rm -rf /"), None).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "hello", Some("claude-sonnet-5-5$(whoami)"), None).is_err());
         assert!(validate_local_cli_request(&state, "claude", "hello", Some(&"a".repeat(MAX_LOCAL_CLI_MODEL_BYTES + 1)), None).is_err());
         assert!(validate_local_cli_request(&state, "claude", "hello", Some("opus"), Some("minimal")).is_err());
         assert!(validate_local_cli_request(&state, "codex", "hello", Some("gpt-5.4"), Some("turbo")).is_err());
