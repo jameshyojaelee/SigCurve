@@ -3,7 +3,7 @@ import webPackage from '../../package.json';
 export const SIGCURVE_APP_VERSION: string =
   typeof webPackage?.version === 'string' && webPackage.version.trim().length > 0
     ? webPackage.version.trim()
-    : '0.3.2';
+    : '0.3.3';
 
 export const SIGCURVE_REPO = 'jameshyojaelee/SigCurve';
 export const OPENSCIENCEINFRA_UPDATES_API_URL =
@@ -20,6 +20,8 @@ export const UPDATE_CHECK_TIMEOUT_MS = 5000;
 
 export const STORAGE_CHECK_UPDATES_ON_STARTUP_KEY = 'sigcurve:check-updates-on-startup:v1';
 export const STORAGE_DISMISSED_UPDATE_VERSION_KEY = 'sigcurve:dismissed-update-version:v1';
+export const STORAGE_LAST_UPDATE_CHECK_AT_KEY = 'sigcurve:last-update-check-at:v1';
+export const UPDATE_CHECK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export interface ParsedSemver {
   major: number;
@@ -241,15 +243,51 @@ function defaultStorage(): StorageLike | null {
 }
 
 /**
- * Reads the opt-in "Check for updates on startup" toggle.
- * Strictly defaults to `false` (zero background network calls by default).
+ * Reads the "Check for updates on startup" preference.
+ * Defaults to `false` on Web Studio (`defaultWhenUnset = false`) and `true` on standalone desktop
+ * when callers pass `defaultWhenUnset = true`, while always honoring explicit user opt-out.
  */
-export function readCheckUpdatesOnStartup(storage: StorageLike | null = defaultStorage()): boolean {
-  if (!storage) return false;
+export function readCheckUpdatesOnStartup(
+  storage: StorageLike | null = defaultStorage(),
+  defaultWhenUnset = false,
+): boolean {
+  if (!storage) return defaultWhenUnset;
   try {
-    return storage.getItem(STORAGE_CHECK_UPDATES_ON_STARTUP_KEY) === 'true';
+    const raw = storage.getItem(STORAGE_CHECK_UPDATES_ON_STARTUP_KEY);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return defaultWhenUnset;
   } catch {
-    return false;
+    return defaultWhenUnset;
+  }
+}
+
+export function shouldRunScheduledUpdateCheck(
+  nowMs: number = Date.now(),
+  storage: StorageLike | null = defaultStorage(),
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS,
+): boolean {
+  if (!storage) return true;
+  try {
+    const raw = storage.getItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY);
+    if (!raw) return true;
+    const lastMs = Number(raw);
+    if (!Number.isFinite(lastMs) || lastMs <= 0) return true;
+    return nowMs - lastMs >= cooldownMs;
+  } catch {
+    return true;
+  }
+}
+
+export function recordUpdateCheckTimestamp(
+  nowMs: number = Date.now(),
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY, String(nowMs));
+  } catch {
+    // Ignore storage quota or private-mode restrictions
   }
 }
 

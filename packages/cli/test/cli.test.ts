@@ -799,7 +799,7 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
     expect(fs.existsSync(certPath)).toBe(true);
     const certDoc = JSON.parse(fs.readFileSync(certPath, 'utf8'));
     expect(certDoc.schema).toBe('sigcurve-validation-certificate-v1');
-    expect(certDoc.engineVersion).toBe('0.3.2');
+    expect(certDoc.engineVersion).toBe('0.3.3');
     expect(typeof certDoc.generatedAt).toBe('string');
     expect(certDoc.summary.passed).toBe(certDoc.summary.total);
     expect(certDoc.summary.passRate).toBe(1);

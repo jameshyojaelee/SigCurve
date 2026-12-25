@@ -95,6 +95,8 @@ import {
   isUpdateDismissed,
   readCheckUpdatesOnStartup,
   readDismissedUpdateVersion,
+  recordUpdateCheckTimestamp,
+  shouldRunScheduledUpdateCheck,
   SIGCURVE_APP_VERSION,
   writeCheckUpdatesOnStartup,
   writeDismissedUpdateVersion,
@@ -2064,7 +2066,7 @@ export function StudioProvider({
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateLastCheckedAt, setUpdateLastCheckedAt] = useState<string | null>(null);
   const [checkUpdatesOnStartup, setCheckUpdatesOnStartupState] = useState<boolean>(() =>
-    readCheckUpdatesOnStartup(),
+    readCheckUpdatesOnStartup(undefined, isStandaloneDesktop),
   );
   const [dismissedUpdateVersion, setDismissedUpdateVersionState] = useState<string | null>(() =>
     readDismissedUpdateVersion(),
@@ -4456,6 +4458,9 @@ export function StudioProvider({
 
     setUpdateStatus(res.status);
     setUpdateLastCheckedAt(res.checkedAt ?? null);
+    if (res.status === 'up-to-date' || res.status === 'update-available') {
+      recordUpdateCheckTimestamp();
+    }
     if (res.release) {
       setAvailableRelease(res.release);
     }
@@ -4483,7 +4488,7 @@ export function StudioProvider({
     [isDesktop, notify],
   );
 
-  // Opt-in startup update check ONLY (strictly zero background requests by default; disabled on OSI iOS)
+  // Quiet daily startup update check (enabled by default on Desktop, opt-in on Web; strictly blocked in Strict Offline Mode or OSI iOS)
   useEffect(() => {
     if (
       isOsiMobile ||
@@ -4495,8 +4500,15 @@ export function StudioProvider({
     ) {
       return;
     }
+    if (!shouldRunScheduledUpdateCheck()) {
+      startupUpdateCheckedRef.current = true;
+      return;
+    }
     startupUpdateCheckedRef.current = true;
-    void checkForUpdatesNow();
+    const timer = window.setTimeout(() => {
+      void checkForUpdatesNow();
+    }, 3500);
+    return () => window.clearTimeout(timer);
   }, [isOsiMobile, desktopOfflineHydrated, checkUpdatesOnStartup, strictOffline, checkForUpdatesNow]);
 
   const hasVisibleUpdateBanner =

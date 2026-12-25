@@ -679,7 +679,7 @@ function HelpGuideModal({ close }: { close: () => void }) {
             title={
               s.strictOffline
                 ? 'Blocked while Strict Offline Mode is active'
-                : 'Opt-in: check GitHub Releases once on launch (off by default)'
+                : 'Check GitHub Releases at most once every 24 hours on launch'
             }
           >
             <input

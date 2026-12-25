@@ -12,10 +12,14 @@ import {
   parseSemver,
   readCheckUpdatesOnStartup,
   readDismissedUpdateVersion,
+  recordUpdateCheckTimestamp,
   sanitizeReleaseUrl,
+  shouldRunScheduledUpdateCheck,
   SIGCURVE_APP_VERSION,
   SIGCURVE_DOWNLOAD_PAGE_URL,
   SIGCURVE_RELEASES_PAGE_URL,
+  STORAGE_LAST_UPDATE_CHECK_AT_KEY,
+  UPDATE_CHECK_COOLDOWN_MS,
   writeCheckUpdatesOnStartup,
   writeDismissedUpdateVersion,
   type StorageLike,
@@ -36,7 +40,7 @@ function createMemoryStorage(): StorageLike {
 
 describe('SigCurve Update Checker — SemVer, Offline Guard & Privacy', () => {
   it('compares semantic versions accurately including v-prefixes, pre-releases, and build metadata', () => {
-    expect(SIGCURVE_APP_VERSION).toBe('0.3.2');
+    expect(SIGCURVE_APP_VERSION).toBe('0.3.3');
 
     expect(compareSemver('v0.2.0', '0.2.0')).toBe(0);
     expect(compareSemver('V0.2.0+build.42', '0.2.0+other')).toBe(0);
@@ -228,15 +232,25 @@ describe('SigCurve Update Checker — SemVer, Offline Guard & Privacy', () => {
     expect(rateLimited.error).toMatch(/rate limit/i);
   });
 
-  it('defaults startup check strictly to false and persists per-version dismissal cleanly', () => {
+  it('defaults startup check to false on web, true on desktop, respects opt-out, enforces 24h cooldown, and persists dismissal', () => {
     const storage = createMemoryStorage();
 
-    // Opt-in toggle MUST default to false
+    // Web default MUST stay false; desktop default is true unless explicitly opted out
     expect(readCheckUpdatesOnStartup(storage)).toBe(false);
+    expect(readCheckUpdatesOnStartup(storage, true)).toBe(true);
+    writeCheckUpdatesOnStartup(false, storage);
+    expect(readCheckUpdatesOnStartup(storage, true)).toBe(false);
     writeCheckUpdatesOnStartup(true, storage);
     expect(readCheckUpdatesOnStartup(storage)).toBe(true);
     writeCheckUpdatesOnStartup(false, storage);
     expect(readCheckUpdatesOnStartup(storage)).toBe(false);
+
+    // 24-hour cooldown for scheduled startup checks
+    expect(shouldRunScheduledUpdateCheck(5_000, storage)).toBe(true);
+    recordUpdateCheckTimestamp(5_000, storage);
+    expect(storage.getItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY)).toBe('5000');
+    expect(shouldRunScheduledUpdateCheck(5_000 + UPDATE_CHECK_COOLDOWN_MS - 1, storage)).toBe(false);
+    expect(shouldRunScheduledUpdateCheck(5_000 + UPDATE_CHECK_COOLDOWN_MS, storage)).toBe(true);
 
     // Dismissal is version-scoped so a future release surfaces again
     expect(readDismissedUpdateVersion(storage)).toBeNull();
