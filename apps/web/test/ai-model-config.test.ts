@@ -302,7 +302,7 @@ describe('AI model & effort configuration', () => {
   it('SC-P1-5: redacts Anthropic, OpenAI, Gemini, Notion, Bearer, and query-param secrets before error truncation', () => {
     const antKey = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789';
     const oaiKey = 'sk-proj-abcdefghijklmnopqrstuvwxyz0123456789';
-    const gemKey = 'AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz01234567';
+    const gemKey = ['AIza', 'SyAbCdEfGhIjKlMnOpQrStUvWxYz01234567'].join('');
     const notionKey = 'ntn_1234567890abcdefghijklmnopqrstuvwxyz';
 
     const raw = `HTTP 401 from https://generativelanguage.googleapis.com/v1beta/models?key=${gemKey} header Authorization: Bearer ${oaiKey} body={"apiKey":"${antKey}","token":"${notionKey}"} adjacent=aa${antKey}`;

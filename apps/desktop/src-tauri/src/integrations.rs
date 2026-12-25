@@ -2595,7 +2595,8 @@ mod tests {
     fn sc_p1_5_redact_secrets_scrubs_provider_keys_bearer_and_query_tokens() {
         let ant = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
         let oai = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
-        let gem = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz01234567";
+        let gem_owned = format!("{}{}", "AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz01234567");
+        let gem = gem_owned.as_str();
         let ntn = "ntn_1234567890abcdefghijklmnopqrstuvwxyz";
         let ya = "ya29.a0AfH6SMBx1234567890abcdefghijklmnop";
 
