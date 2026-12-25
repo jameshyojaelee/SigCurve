@@ -250,6 +250,64 @@ describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication H
     expect(parsedPix!.sourceApp).toBe('pixelogy');
     const importedPix = importSuiteHandoffToWorkspace(parsedPix!);
     expect(importedPix.biologicalMode).toBe('paired_crossed');
+
+    // 4. CamelCase osi.table/1 (sampleId/unitId/technicalRepOf/qcPassed + numeric string IDs)
+    // MUST preserve donor pairing, propagate metadata fields, and NEVER import IDs as numeric measurement columns!
+    const camelCaseOsiTable = {
+      schemaVersion: OSI_TABLE_V1_CONTRACT,
+      sourceApp: 'flowcyto',
+      studyTitle: 'CamelCase Paired Study',
+      rows: [
+        { sampleId: 'S1', unitId: 'D1', condition: 'Ctrl', batch: 'B1', timepoint: 'T0', signal: 10 },
+        { sampleId: 'S2', unitId: 'D2', condition: 'Ctrl', batch: 'B1', timepoint: 'T0', signal: 12 },
+        { sampleId: 'S3', unitId: 'D1', condition: 'Treated', batch: 'B1', timepoint: 'T1', signal: 20 },
+        { sampleId: 'S4', unitId: 'D2', condition: 'Treated', batch: 'B1', timepoint: 'T1', signal: 24 },
+      ],
+    };
+    const parsedCamel = parseOsiTableV1ToSuiteHandoff(camelCaseOsiTable)!;
+    expect(parsedCamel.tables[0]!.rowTitles).toEqual(['S1', 'S2', 'S3', 'S4']);
+    expect(parsedCamel.tables[0]!.columns.map((c) => c.name)).toEqual(['signal']);
+    expect(parsedCamel.sampleMetadata).toHaveLength(4);
+    expect(parsedCamel.sampleMetadata![0]).toMatchObject({
+      sampleId: 'S1',
+      unitId: 'D1',
+      condition: 'Ctrl',
+      batch: 'B1',
+      timepoint: 'T0',
+    });
+    const importedCamel = importSuiteHandoffToWorkspace(parsedCamel);
+    expect(importedCamel.biologicalMode).toBe('paired_crossed');
+    expect(importedCamel.workspace.tables[0]!.kind).toBe('column');
+    if (importedCamel.workspace.tables[0]!.kind === 'column') {
+      expect(importedCamel.workspace.tables[0]!.matchedRows).toBe(true);
+      expect(importedCamel.workspace.tables[0]!.rowTitles).toEqual(['D1', 'D2']);
+    }
+    expect(importedCamel.workspace.analyses[0]!.spec).toMatchObject({
+      kind: 'two_sample_test',
+      method: 'paired_t',
+    });
+
+    // Numeric string sampleId/unitId must NEVER be misclassified as numeric measurement columns
+    const numericIdsCamel = {
+      schemaVersion: OSI_TABLE_V1_CONTRACT,
+      sourceApp: 'flowcyto',
+      studyTitle: 'Numeric IDs CamelCase',
+      rows: [
+        { sampleId: '1', unitId: '101', condition: 'Ctrl', technicalRepOf: '1', qcPassed: true, signal: 10 },
+        { sampleId: '2', unitId: '102', condition: 'Ctrl', qcPassed: true, signal: 12 },
+        { sampleId: '3', unitId: '101', condition: 'Treated', qcPassed: true, signal: 20 },
+        { sampleId: '4', unitId: '102', condition: 'Treated', qcPassed: true, signal: 24 },
+      ],
+    };
+    const parsedNumIds = parseOsiTableV1ToSuiteHandoff(numericIdsCamel)!;
+    expect(parsedNumIds.tables[0]!.columns.map((c) => c.name)).toEqual(['signal']);
+    expect(parsedNumIds.sampleMetadata![0]).toMatchObject({
+      sampleId: '1',
+      unitId: '101',
+      technicalRepOf: '1',
+      qcPassed: true,
+    });
+    expect(importSuiteHandoffToWorkspace(parsedNumIds).biologicalMode).toBe('paired_crossed');
   });
 
   it('#90 P1-2 & P2-SC-11-8: pStash plasmid descriptors default to descriptive stats and live re-sync preserves osi-handoff-v2 protocol', () => {

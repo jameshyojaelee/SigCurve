@@ -2604,9 +2604,18 @@ function asFiniteNumberOrNull(v: unknown): number | null {
 }
 
 function asNonEmptyString(v: unknown): string | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
   if (typeof v !== 'string') return undefined;
   const t = v.trim();
   return t.length > 0 ? t : undefined;
+}
+
+function normalizeOsiTableColKey(name: string): string {
+  return name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[\s-]+/g, '_')
+    .toLowerCase();
 }
 
 const OSI_TABLE_META_COL_NAMES = new Set([
@@ -2616,11 +2625,17 @@ const OSI_TABLE_META_COL_NAMES = new Set([
   'sample',
   'unit_id',
   'biological_replicate_id',
+  'bio_rep',
   'donor',
+  'donor_id',
   'subject',
+  'subject_id',
   'patient',
+  'patient_id',
   'mouse',
+  'mouse_id',
   'animal',
+  'animal_id',
   'condition',
   'group',
   'treatment',
@@ -2634,9 +2649,11 @@ const OSI_TABLE_META_COL_NAMES = new Set([
   'well',
   'technical_rep_of',
   'technical_replicate_id',
+  'tech_rep',
   'qc_passed',
   'gate_id',
   'population',
+  'gate_name',
   'gatename',
   'parent_id',
   'estimable',
@@ -2653,6 +2670,7 @@ const OSI_TABLE_META_COL_NAMES = new Set([
   'band_id',
   'file',
   'filename',
+  'file_name',
 ]);
 
 /**
@@ -2835,12 +2853,13 @@ export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload
         pctBySampleGate.set(`${sName}\u0000${gId}`, pct);
       }
 
+      const cappedSamples = sampleOrder.slice(0, MAX_HANDOFF_ROWS);
       const usedColIds = new Set<string>();
       const pctCols: SuiteHandoffColumn[] = gateOrder
         .map((g, gi) => ({
           id: makeUniqueId(slugifyId(g.id, `pop-${gi + 1}`), usedColIds),
           name: g.name,
-          values: sampleOrder.map((s) => pctBySampleGate.get(`${s}\u0000${g.id}`) ?? null),
+          values: cappedSamples.map((s) => pctBySampleGate.get(`${s}\u0000${g.id}`) ?? null),
         }))
         .filter((c) => c.values.some((v) => v !== null));
 
@@ -2851,26 +2870,28 @@ export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload
           yTitle: '% of Parent',
           yUnits: '%',
           kind: 'column',
-          rowTitles: sampleOrder.slice(0, MAX_HANDOFF_ROWS),
+          rowTitles: cappedSamples,
           columns: pctCols.slice(0, MAX_HANDOFF_COLS),
         });
       }
     } else {
       // Generic `osi.table/1` tabular document: infer row labels and numeric measurement columns
+      // supporting both camelCase (`sampleId`, `unitId`, `technicalRepOf`, `qcPassed`) and snake_case.
       const allKeys: Array<{ name: string; type?: string; unit?: string | null }> =
         colSpecs.length > 0
           ? colSpecs
           : Object.keys(objectRows[0]!).map((k) => ({ name: k }));
 
-      const labelCol = allKeys.find((c) =>
-        /^(sample_name|sample_id|sample|donor|subject|patient|mouse|animal|label|name|roi|roi_id|lane|band|id|row)$/i.test(
-          c.name,
-        ),
-      );
+      const findMetaCol = (pattern: RegExp) =>
+        allKeys.find((c) => pattern.test(normalizeOsiTableColKey(c.name)));
+
+      const labelCol =
+        findMetaCol(/^(sample_name|sample_id|sample)$/) ??
+        findMetaCol(/^(donor|donor_id|subject|subject_id|patient|patient_id|mouse|mouse_id|animal|animal_id|label|name|roi|roi_id|lane|lane_id|band|band_id|id|row)$/);
 
       const numericCols = allKeys.filter((c) => {
-        const lower = c.name.trim().toLowerCase();
-        if (OSI_TABLE_META_COL_NAMES.has(lower)) return false;
+        const normKey = normalizeOsiTableColKey(c.name);
+        if (OSI_TABLE_META_COL_NAMES.has(normKey)) return false;
         if (c.type === 'number' || c.type === 'integer') return true;
         if (c.type === 'string' || c.type === 'boolean') return false;
         let hasNumeric = false;
@@ -2885,22 +2906,21 @@ export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload
 
       if (numericCols.length > 0) {
         const cappedRows = objectRows.slice(0, MAX_HANDOFF_ROWS);
-        const condCol = allKeys.find((c) =>
-          /^(condition|group|treatment|arm|cohort)$/i.test(c.name),
+        const condCol = findMetaCol(/^(condition|group|treatment|arm|cohort)$/);
+        const unitCol = findMetaCol(
+          /^(unit_id|biological_replicate_id|bio_rep|donor|donor_id|subject|subject_id|patient|patient_id|mouse|mouse_id|animal|animal_id)$/,
         );
-        const unitCol = allKeys.find((c) =>
-          /^(unit_id|biological_replicate_id|donor|subject|patient|mouse|animal|bio_rep)$/i.test(
-            c.name,
-          ),
-        );
+        const techRepOfCol = findMetaCol(/^(technical_rep_of)$/);
+        const techRepIdCol = findMetaCol(/^(technical_replicate_id|tech_rep)$/);
+        const batchCol = findMetaCol(/^(batch)$/);
+        const cageCol = findMetaCol(/^(cage)$/);
+        const timepointCol = findMetaCol(/^(timepoint|time_point)$/);
+        const qcCol = findMetaCol(/^(qc_passed)$/);
+        const roleCol = findMetaCol(/^(role)$/);
+
         const rawLabels = cappedRows.map((r, idx) => {
           const rawLabel = labelCol ? r[labelCol.name] : undefined;
-          const str =
-            typeof rawLabel === 'string'
-              ? rawLabel.trim()
-              : typeof rawLabel === 'number' && Number.isFinite(rawLabel)
-                ? String(rawLabel)
-                : '';
+          const str = asNonEmptyString(rawLabel) ?? '';
           return str || `Row ${idx + 1}`;
         });
         const hasDuplicateLabels = new Set(rawLabels.map((l) => l.toLowerCase())).size < rawLabels.length;
@@ -2919,16 +2939,42 @@ export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload
           return candidate;
         });
 
-        // Ensure sampleMetadata is keyed by unique rowTitles when condition exists
+        // Rebuild sampleMetadata strictly keyed by exact `rowTitles` (no mismatched orphan entries)
+        sampleMetaByKey.clear();
         if (condCol) {
           cappedRows.forEach((r, idx) => {
             const cond = asNonEmptyString(r[condCol.name]);
             if (!cond) return;
             const unit = unitCol ? asNonEmptyString(r[unitCol.name]) : undefined;
+            const technicalRepOf = techRepOfCol ? asNonEmptyString(r[techRepOfCol.name]) : undefined;
+            const technicalReplicateId = techRepIdCol ? asNonEmptyString(r[techRepIdCol.name]) : undefined;
+            const batch = batchCol ? asNonEmptyString(r[batchCol.name]) : undefined;
+            const cage = cageCol ? asNonEmptyString(r[cageCol.name]) : undefined;
+            const timepoint = timepointCol ? asNonEmptyString(r[timepointCol.name]) : undefined;
+            const rawQc = qcCol ? r[qcCol.name] : undefined;
+            const qcPassed = typeof rawQc === 'boolean' ? rawQc : undefined;
+            const rawRole = roleCol ? asNonEmptyString(r[roleCol.name]) : undefined;
+            const validRole =
+              rawRole === 'test' ||
+              rawRole === 'control_baseline' ||
+              rawRole === 'control_treatment' ||
+              rawRole === 'fmo' ||
+              rawRole === 'unstained' ||
+              rawRole === 'qc_anchor' ||
+              rawRole === 'excluded'
+                ? rawRole
+                : undefined;
             registerMeta({
               sampleId: rowTitles[idx]!,
               condition: cond,
               ...(unit ? { unitId: unit } : {}),
+              ...(technicalRepOf ? { technicalRepOf } : {}),
+              ...(technicalReplicateId ? { technicalReplicateId } : {}),
+              ...(batch ? { batch } : {}),
+              ...(cage ? { cage } : {}),
+              ...(timepoint ? { timepoint } : {}),
+              ...(qcPassed !== undefined ? { qcPassed } : {}),
+              ...(validRole ? { role: validRole } : {}),
             });
           });
         }
