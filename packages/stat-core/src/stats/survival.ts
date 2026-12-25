@@ -64,23 +64,39 @@ function cleanSurvivalPairs(
   times: ArrayLike<number | null | undefined>,
   status: ArrayLike<number | null | undefined>,
 ): { t: Float64Array; e: Uint8Array } {
-  const len = Math.min(times.length, status.length);
+  if (times.length !== status.length) {
+    throw new RangeError(
+      `Survival times and status arrays must have equal length (got ${times.length} vs ${status.length})`,
+    );
+  }
+  const len = times.length;
   const tBuf = new Float64Array(len);
   const eBuf = new Uint8Array(len);
   let k = 0;
   for (let i = 0; i < len; i++) {
     const ti = times[i];
     const ei = status[i];
-    if (
-      typeof ti === 'number' &&
-      Number.isFinite(ti) &&
-      ti >= 0 &&
-      (ei === 0 || ei === 1)
-    ) {
-      tBuf[k] = ti;
-      eBuf[k] = ei;
-      k++;
+    const tMissing = ti === null || ti === undefined || (typeof ti === 'number' && Number.isNaN(ti));
+    const eMissing = ei === null || ei === undefined || (typeof ei === 'number' && Number.isNaN(ei));
+    if (tMissing && eMissing) {
+      continue;
     }
+    if (!tMissing && (typeof ti !== 'number' || !Number.isFinite(ti) || ti < 0)) {
+      throw new RangeError(
+        `Survival time at index ${i} must be a finite non-negative number (got ${String(ti)})`,
+      );
+    }
+    if (!eMissing && ei !== 0 && ei !== 1) {
+      throw new RangeError(
+        `Survival status at index ${i} must be 0 (censored) or 1 (event) (got ${String(ei)})`,
+      );
+    }
+    if (tMissing || eMissing) {
+      continue;
+    }
+    tBuf[k] = ti;
+    eBuf[k] = ei;
+    k++;
   }
   return {
     t: k === len ? tBuf : tBuf.subarray(0, k),
@@ -213,8 +229,10 @@ export function kaplanMeier(
           break;
         }
       }
+      // If S(t) hits 0.5 and never strictly drops below 0.5 (remaining subjects right-censored),
+      // the median is not reached (matches R survival::survfit returning NA).
       medianSurvival =
-        nextDropTime !== null ? 0.5 * (pt.time + nextDropTime) : pt.time;
+        nextDropTime !== null ? 0.5 * (pt.time + nextDropTime) : null;
       break;
     }
     if (pt.survival < 0.5) {
@@ -434,17 +452,28 @@ export function compareSurvivalCurves(
       if (sa > maxS) maxS = sa;
     }
 
-    if (maxS - minS <= 0) {
+    if (maxS <= minS) {
       chi2 = 0;
     } else {
-      // Mean-center scores (anchored at scores[0] first for high-offset stability)
-      // so log-rank trend is strictly shift-invariant under scores -> scores + c.
-      const s0 = scores[0]!;
+      // Shift- and scale-invariant score normalization: anchor at scores[0] and divide by
+      // span = maxS - minS (prescaling by 0.5 if maxS - minS overflows float64) so molar
+      // doses (1e-12..1e-9) and huge scores (1e160..1e308) match exact chi-squared.
+      const rawSpan = maxS - minS;
+      const prescale = Number.isFinite(rawSpan) ? 1 : 0.5;
+      const span = prescale === 1 ? rawSpan : maxS * 0.5 - minS * 0.5;
+      const s0 = scores[0]! * prescale;
+      const scaled = new Float64Array(K);
       let deltaSum = 0;
-      for (let a = 0; a < K; a++) deltaSum += scores[a]! - s0;
+      for (let a = 0; a < K; a++) {
+        const d = (scores[a]! * prescale - s0) / span;
+        scaled[a] = d;
+        deltaSum += d;
+      }
       const meanDelta = deltaSum / K;
       const centered = new Float64Array(K);
-      for (let a = 0; a < K; a++) centered[a] = (scores[a]! - s0) - meanDelta;
+      for (let a = 0; a < K; a++) {
+        centered[a] = scaled[a]! - meanDelta;
+      }
 
       const num = vecDot(centered, U);
       let den = 0;
@@ -456,8 +485,8 @@ export function compareSurvivalCurves(
           den += ca * V[a]![b]! * centered[b]!;
         }
       }
-      const eps = Math.max(1e-15, 1e-12 * traceScale);
-      chi2 = den > eps ? (num * num) / den : 0;
+      const eps = 1e-12 * traceScale;
+      chi2 = traceScale > 0 && den > eps ? (num * num) / den : 0;
     }
   } else {
     let activeArms = 0;

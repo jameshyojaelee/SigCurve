@@ -55,6 +55,12 @@ export interface DeLongComparisonResult {
   paired: boolean;
 }
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
 /**
  * Exact Wilson score confidence interval for a binomial proportion k / n.
  */
@@ -63,7 +69,14 @@ export function wilsonCI(
   total: number,
   alpha = 0.05,
 ): WilsonCiResult {
-  if (total <= 0) {
+  assertValidAlpha(alpha);
+  if (
+    !Number.isFinite(successes) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    successes < 0 ||
+    successes > total
+  ) {
     return { proportion: NaN, ciLower: NaN, ciUpper: NaN };
   }
   const p = successes / total;
@@ -154,7 +167,17 @@ export function computeDeLongComponents(
  * directional invariance SE(1 - AUC) === SE(AUC)).
  */
 export function hanleyMcNeilSE(auc: number, nControl: number, nCase: number): number {
-  if (nControl <= 0 || nCase <= 0 || Number.isNaN(auc)) return NaN;
+  if (
+    !Number.isFinite(nControl) ||
+    !Number.isFinite(nCase) ||
+    !Number.isFinite(auc) ||
+    nControl <= 0 ||
+    nCase <= 0 ||
+    auc < 0 ||
+    auc > 1
+  ) {
+    return NaN;
+  }
   const a = auc < 0.5 ? 1 - auc : auc;
   const q1 = a / (2 - a);
   const q2 = (2 * a * a) / (1 + a);
@@ -179,6 +202,7 @@ export function computeRocCurve(
   const name = options.name ?? id;
   const seMethod = options.seMethod ?? 'delong';
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const direction = options.direction ?? 'higher_is_positive';
 
   const negRaw = cleanFinite(controls);
@@ -244,10 +268,16 @@ export function computeRocCurve(
   for (let j = 0; j < nControl; j++) uniqSet.add(sortedNeg[j]!);
   const uniqAsc = Array.from(uniqSet).sort((a, b) => a - b);
 
-  // Midpoint thresholds matching Prism / pROC convention: +Inf, midpoints, -Inf
+  // Midpoint thresholds matching Prism / pROC convention: +Inf, overflow-safe midpoints, -Inf
   const thresholds: number[] = [Infinity];
   for (let i = uniqAsc.length - 1; i > 0; i--) {
-    thresholds.push(0.5 * (uniqAsc[i]! + uniqAsc[i - 1]!));
+    const hi = uniqAsc[i]!;
+    const lo = uniqAsc[i - 1]!;
+    const mid =
+      Math.abs(hi) < 1e300 && Math.abs(lo) < 1e300
+        ? 0.5 * (hi + lo)
+        : 0.5 * hi + 0.5 * lo;
+    thresholds.push(mid);
   }
   thresholds.push(-Infinity);
 
@@ -338,6 +368,7 @@ export function compareRocCurvesDeLongPaired(
   scoresB: ArrayLike<number>,
   alpha = 0.05,
 ): DeLongComparisonResult {
+  assertValidAlpha(alpha);
   const posA: number[] = [];
   const negA: number[] = [];
   const posB: number[] = [];
@@ -397,8 +428,20 @@ export function compareRocCurvesDeLongPaired(
       paired: true,
     };
   }
-  const z = seDiff > 0 ? aucDiff / seDiff : aucDiff === 0 ? 0 : Math.sign(aucDiff) * Infinity;
-  const pValue = Number.isFinite(z) ? Math.min(1, 2 * normalSf(Math.abs(z))) : z === 0 ? 1 : 0;
+  let z: number;
+  let pValue: number;
+  if (seDiff > 0) {
+    z = aucDiff / seDiff;
+    pValue = Math.min(1, 2 * normalSf(Math.abs(z)));
+  } else if (aucDiff === 0) {
+    z = 0;
+    pValue = 1;
+  } else {
+    // Degenerate zero-variance structural difference (e.g. m=2, n=2 complete separation vs constant):
+    // refuse to fabricate z = +-Infinity, p = 0.
+    z = NaN;
+    pValue = NaN;
+  }
 
   return {
     aucA: dlA.auc,
@@ -425,6 +468,7 @@ export function compareRocCurvesDeLongUnpaired(
   casesB: ArrayLike<number>,
   alpha = 0.05,
 ): DeLongComparisonResult {
+  assertValidAlpha(alpha);
   const dlA = computeDeLongComponents(controlsA, casesA);
   const dlB = computeDeLongComponents(controlsB, casesB);
   const seDiff = Math.sqrt(Math.max(0, dlA.variance + dlB.variance));
@@ -444,8 +488,18 @@ export function compareRocCurvesDeLongUnpaired(
       paired: false,
     };
   }
-  const z = seDiff > 0 ? aucDiff / seDiff : aucDiff === 0 ? 0 : Math.sign(aucDiff) * Infinity;
-  const pValue = Number.isFinite(z) ? Math.min(1, 2 * normalSf(Math.abs(z))) : z === 0 ? 1 : 0;
+  let z: number;
+  let pValue: number;
+  if (seDiff > 0) {
+    z = aucDiff / seDiff;
+    pValue = Math.min(1, 2 * normalSf(Math.abs(z)));
+  } else if (aucDiff === 0) {
+    z = 0;
+    pValue = 1;
+  } else {
+    z = NaN;
+    pValue = NaN;
+  }
 
   return {
     aucA: dlA.auc,
@@ -518,8 +572,19 @@ export function runRocAnalysis(
   } = {},
 ): RocAnalysisResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const seMethod = options.seMethod ?? 'delong';
   const direction = options.direction ?? 'higher_is_positive';
+
+  if (options.pairedComparison === true && curvesInput.length >= 2) {
+    const a = curvesInput[0]!;
+    const b = curvesInput[1]!;
+    if (a.controls.length !== b.controls.length || a.cases.length !== b.cases.length) {
+      throw new RangeError(
+        `Paired ROC comparison requires equal-length control (${a.controls.length} vs ${b.controls.length}) and case (${a.cases.length} vs ${b.cases.length}) arrays`,
+      );
+    }
+  }
 
   const curves = curvesInput.map((c) =>
     computeRocCurve(c.controls, c.cases, {
@@ -535,18 +600,16 @@ export function runRocAnalysis(
   if (curvesInput.length >= 2) {
     const a = curvesInput[0]!;
     const b = curvesInput[1]!;
-    const flipA = resolveCurveFlip(a.controls, a.cases, direction);
-    const flipB = resolveCurveFlip(b.controls, b.cases, direction);
-
-    const isPaired =
-      options.pairedComparison === true &&
-      a.controls.length === b.controls.length &&
-      a.cases.length === b.cases.length;
+    const isPaired = options.pairedComparison === true;
 
     let cmp: DeLongComparisonResult;
     if (isPaired) {
+      // Perform paired listwise deletion BEFORE resolving direction='auto' orientation
+      // so missing-partner rows cannot flip one curve's sign relative to the other.
       const ctrlPairs = extractFinitePairs(a.controls, b.controls);
       const casePairs = extractFinitePairs(a.cases, b.cases);
+      const flipA = resolveCurveFlip(ctrlPairs.a, casePairs.a, direction);
+      const flipB = resolveCurveFlip(ctrlPairs.b, casePairs.b, direction);
       const aCtrl = applySign(ctrlPairs.a, flipA);
       const bCtrl = applySign(ctrlPairs.b, flipB);
       const aCase = applySign(casePairs.a, flipA);
@@ -564,6 +627,8 @@ export function runRocAnalysis(
       sB.set(bCase, nCtrl);
       cmp = compareRocCurvesDeLongPaired(labels, sA, sB, alpha);
     } else {
+      const flipA = resolveCurveFlip(a.controls, a.cases, direction);
+      const flipB = resolveCurveFlip(b.controls, b.cases, direction);
       const aCtrl = applySign(cleanFinite(a.controls), flipA);
       const aCase = applySign(cleanFinite(a.cases), flipA);
       const bCtrl = applySign(cleanFinite(b.controls), flipB);
@@ -580,6 +645,7 @@ export function runRocAnalysis(
       pValue: cmp.pValue,
       significant: cmp.significant,
       stars: cmp.stars,
+      paired: cmp.paired,
     };
   }
 

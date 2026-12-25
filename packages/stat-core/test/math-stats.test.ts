@@ -368,7 +368,10 @@ describe('stats/assumptions', () => {
     // Scale invariance at 1e-10 and 1e8
     const scaled = shapiroWilk([1.2e-10, 2.3e-10, 2.1e-10, 3.5e-10, 4.0e-10, 2.8e-10, 3.1e-10, 2.9e-10, 3.3e-10, 2.7e-10]);
     expect(scaled.w).toBeCloseTo(sw1.w, 12);
-    expect(shapiroWilk([5, 5, 5, 5]).pValue).toBe(1);
+    const constSw = shapiroWilk([5, 5, 5, 5]);
+    expect(Number.isNaN(constSw.w)).toBe(true);
+    expect(Number.isNaN(constSw.pValue)).toBe(true);
+    expect(constSw.passed).toBe(false);
   });
 
   it('matches SciPy DAgostino-Pearson K2, Anderson-Darling A2, and Lognormal AICc', () => {

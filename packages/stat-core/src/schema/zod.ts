@@ -1327,6 +1327,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         pValue: z.number(),
         significant: z.boolean(),
         stars: SignificanceStarsSchema,
+        paired: z.boolean().optional(),
       })
       .optional(),
     methodSignature: MethodSignatureSchema.optional(),

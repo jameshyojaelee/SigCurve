@@ -1029,19 +1029,19 @@ describe('Deep-Scan Wave 1 — Core Codec Hardening (Probe 5 C1–C6, H1–H5, M
       ws1.plots[0].palette = 'nature_npg';
       ws1.plots[0].title = 'Custom Panel A';
 
-      // Sync 2: conditions renamed Control -> Vehicle AND donors D1/D2 added -> switches to superplot!
+      // Sync 2: conditions renamed Control -> Vehicle AND nested biological replicates M1..M4 added -> switches to superplot!
       const sync2Payload: SuiteHandoffPayload = {
         ...sync1Payload,
         sentAt: '2026-12-20T01:00:00.000Z',
         conditionAssignments: [
-          { sampleName: 'S1', condition: 'Vehicle', donor: 'D1' },
-          { sampleName: 'S2', condition: 'Vehicle', donor: 'D1' },
-          { sampleName: 'S3', condition: 'Vehicle', donor: 'D2' },
-          { sampleName: 'S4', condition: 'Vehicle', donor: 'D2' },
-          { sampleName: 'S5', condition: 'Treated', donor: 'D1' },
-          { sampleName: 'S6', condition: 'Treated', donor: 'D1' },
-          { sampleName: 'S7', condition: 'Treated', donor: 'D2' },
-          { sampleName: 'S8', condition: 'Treated', donor: 'D2' },
+          { sampleName: 'S1', condition: 'Vehicle', donor: 'M1' },
+          { sampleName: 'S2', condition: 'Vehicle', donor: 'M1' },
+          { sampleName: 'S3', condition: 'Vehicle', donor: 'M2' },
+          { sampleName: 'S4', condition: 'Vehicle', donor: 'M2' },
+          { sampleName: 'S5', condition: 'Treated', donor: 'M3' },
+          { sampleName: 'S6', condition: 'Treated', donor: 'M3' },
+          { sampleName: 'S7', condition: 'Treated', donor: 'M4' },
+          { sampleName: 'S8', condition: 'Treated', donor: 'M4' },
         ],
       };
 
@@ -1058,17 +1058,18 @@ describe('Deep-Scan Wave 1 — Core Codec Hardening (Probe 5 C1–C6, H1–H5, M
       expect(ws2.plots[0].title).toBe('Custom Panel A');
       expect(ws2.analyses[0].spec.kind).toBe('nested_model');
 
-      // Secondary CD8+ table updated to Vehicle/Treated and two_sample_test rebound to valid column IDs
-      expect(ws2.tables[1].kind).toBe('column');
-      if (ws2.tables[1].kind === 'column') {
-        expect(ws2.tables[1].columns.map((c) => c.name)).toEqual(['Vehicle', 'Treated']);
+      // Secondary CD8+ table ALSO upgraded to NestedTable + nested_model (zero pseudoreplication!)
+      expect(ws2.tables[1].kind).toBe('nested');
+      if (ws2.tables[1].kind === 'nested') {
+        expect(ws2.tables[1].groups.map((g) => g.name)).toEqual(['Vehicle', 'Treated']);
       }
+      expect(ws2.analyses[1].spec.kind).toBe('nested_model');
 
       // Entire workspace evaluates with ZERO errors and non-empty finite results for BOTH analyses!
       const evaluated = evaluateWorkspace(ws2);
       expect(evaluated.errors).toEqual({});
       expect(evaluated.snapshot.results[ws2.analyses[0].id]?.kind).toBe('nested_model');
-      expect(evaluated.snapshot.results[ws2.analyses[1].id]?.kind).toBe('two_sample_test');
+      expect(evaluated.snapshot.results[ws2.analyses[1].id]?.kind).toBe('nested_model');
     });
   });
 

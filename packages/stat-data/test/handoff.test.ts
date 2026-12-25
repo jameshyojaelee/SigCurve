@@ -86,18 +86,18 @@ function makeFlowCytoSuperPlotPayload(
       },
     ],
     conditionAssignments: [
-      { sampleName: 'D1_Ctrl_1.fcs', condition: 'Control', donor: 'Donor 1' },
-      { sampleName: 'D1_Ctrl_2.fcs', condition: 'Control', donor: 'Donor 1' },
-      { sampleName: 'D2_Ctrl_1.fcs', condition: 'Control', donor: 'Donor 2' },
-      { sampleName: 'D2_Ctrl_2.fcs', condition: 'Control', donor: 'Donor 2' },
-      { sampleName: 'D3_Ctrl_1.fcs', condition: 'Control', donor: 'Donor 3' },
-      { sampleName: 'D3_Ctrl_2.fcs', condition: 'Control', donor: 'Donor 3' },
-      { sampleName: 'D1_Stim_1.fcs', condition: 'Stimulated', donor: 'Donor 1' },
-      { sampleName: 'D1_Stim_2.fcs', condition: 'Stimulated', donor: 'Donor 1' },
-      { sampleName: 'D2_Stim_1.fcs', condition: 'Stimulated', donor: 'Donor 2' },
-      { sampleName: 'D2_Stim_2.fcs', condition: 'Stimulated', donor: 'Donor 2' },
-      { sampleName: 'D3_Stim_1.fcs', condition: 'Stimulated', donor: 'Donor 3' },
-      { sampleName: 'D3_Stim_2.fcs', condition: 'Stimulated', donor: 'Donor 3' },
+      { sampleName: 'D1_Ctrl_1.fcs', condition: 'Control', donor: 'Mouse 1' },
+      { sampleName: 'D1_Ctrl_2.fcs', condition: 'Control', donor: 'Mouse 1' },
+      { sampleName: 'D2_Ctrl_1.fcs', condition: 'Control', donor: 'Mouse 2' },
+      { sampleName: 'D2_Ctrl_2.fcs', condition: 'Control', donor: 'Mouse 2' },
+      { sampleName: 'D3_Ctrl_1.fcs', condition: 'Control', donor: 'Mouse 3' },
+      { sampleName: 'D3_Ctrl_2.fcs', condition: 'Control', donor: 'Mouse 3' },
+      { sampleName: 'D1_Stim_1.fcs', condition: 'Stimulated', donor: 'Mouse 4' },
+      { sampleName: 'D1_Stim_2.fcs', condition: 'Stimulated', donor: 'Mouse 4' },
+      { sampleName: 'D2_Stim_1.fcs', condition: 'Stimulated', donor: 'Mouse 5' },
+      { sampleName: 'D2_Stim_2.fcs', condition: 'Stimulated', donor: 'Mouse 5' },
+      { sampleName: 'D3_Stim_1.fcs', condition: 'Stimulated', donor: 'Mouse 6' },
+      { sampleName: 'D3_Stim_2.fcs', condition: 'Stimulated', donor: 'Mouse 6' },
     ],
     ...overrides,
   };
@@ -212,7 +212,7 @@ describe('sigcurve-handoff-v1 codec & schema', () => {
 });
 
 describe('importSuiteHandoffToWorkspace — Smart Biological Modes', () => {
-  it('builds NestedTable + SuperPlot + Nested REML for condition+donor primary metric and ColumnTable for MFI with 2-panel Nature 2-col layout', () => {
+  it('builds NestedTable + SuperPlot + Nested REML for ALL population columns and secondary MFI tables without pseudoreplication', () => {
     const payload = makeFlowCytoSuperPlotPayload();
     const res = importSuiteHandoffToWorkspace(payload);
 
@@ -221,48 +221,51 @@ describe('importSuiteHandoffToWorkspace — Smart Biological Modes', () => {
     expect(res.handoffId).toBe('fc-study-tcell-01');
     expect(res.sourceApp).toBe('FlowCyto');
 
-    // Strictly schema-valid workspace
+    // Strictly schema-valid workspace preserving ALL 3 population columns (CD4+ %, CD8+ %, CD4+ MFI)
     const parsedWs = parseWorkspace(res.workspace);
-    expect(parsedWs.tables).toHaveLength(2);
-    expect(parsedWs.plots).toHaveLength(2);
-    expect(parsedWs.analyses).toHaveLength(2);
+    expect(parsedWs.tables).toHaveLength(3);
+    expect(parsedWs.plots).toHaveLength(3);
+    expect(parsedWs.analyses).toHaveLength(3);
 
-    // Primary table (% Parent) -> NestedTable + SuperPlot + nested_model
+    // Primary table (% Parent — CD4+) -> NestedTable + SuperPlot + nested_model
     const primaryTable = parsedWs.tables[0]!;
     expect(primaryTable.kind).toBe('nested');
     if (primaryTable.kind === 'nested') {
       expect(primaryTable.groups).toHaveLength(2);
       expect(primaryTable.groups[0]!.name).toBe('Control');
       expect(primaryTable.groups[0]!.replicates).toHaveLength(3);
-      expect(primaryTable.groups[0]!.replicates[0]!.batchId).toBe('Donor 1');
+      expect(primaryTable.groups[0]!.replicates[0]!.batchId).toBe('Mouse 1');
       expect(primaryTable.groups[0]!.replicates[0]!.values).toEqual([12.1, 13.4]);
     }
     expect(parsedWs.plots[0]!.kind).toBe('superplot');
     expect(parsedWs.plots[0]!.representation).toBe('superplot');
     expect(parsedWs.analyses[0]!.spec.kind).toBe('nested_model');
 
-    // Secondary table (MFI) -> ColumnTable + points_mean_sd + Welch's t-test (2 conditions)
-    const mfiTable = parsedWs.tables[1]!;
-    expect(mfiTable.kind).toBe('column');
-    if (mfiTable.kind === 'column') {
-      expect(mfiTable.columns.map((c) => c.name)).toEqual(['Control', 'Stimulated']);
-      expect(mfiTable.columns[0]!.values).toHaveLength(6);
-      expect(mfiTable.columns[1]!.values).toHaveLength(6);
-    }
-    expect(parsedWs.plots[1]!.kind).toBe('column');
-    expect(parsedWs.plots[1]!.representation).toBe('points_mean_sd');
-    expect(parsedWs.analyses[1]!.spec.kind).toBe('two_sample_test');
-    if (parsedWs.analyses[1]!.spec.kind === 'two_sample_test') {
-      expect(parsedWs.analyses[1]!.spec.method).toBe('welch_t');
-    }
+    // Secondary population column (% Parent — CD8+) preserved as NestedTable + nested_model
+    expect(parsedWs.tables[1]!.kind).toBe('nested');
+    expect(parsedWs.tables[1]!.name).toContain('CD8+');
+    expect(parsedWs.analyses[1]!.spec.kind).toBe('nested_model');
 
-    // 2-panel Nature 2-col (183 mm) layout
+    // Secondary table (MFI) -> NestedTable + SuperPlot + nested_model (NEVER pseudoreplicated Welch's t-test!)
+    const mfiTable = parsedWs.tables[2]!;
+    expect(mfiTable.kind).toBe('nested');
+    if (mfiTable.kind === 'nested') {
+      expect(mfiTable.groups.map((g) => g.name)).toEqual(['Control', 'Stimulated']);
+      expect(mfiTable.groups[0]!.replicates).toHaveLength(3);
+      expect(mfiTable.groups[1]!.replicates).toHaveLength(3);
+    }
+    expect(parsedWs.plots[2]!.kind).toBe('superplot');
+    expect(parsedWs.plots[2]!.representation).toBe('superplot');
+    expect(parsedWs.analyses[2]!.spec.kind).toBe('nested_model');
+
+    // Multi-panel Nature 2-col (183 mm) layout includes all 3 plots
     expect(parsedWs.layouts).toHaveLength(1);
     expect(parsedWs.layouts[0]!.journalPreset).toBe('nature-2col');
     expect(parsedWs.layouts[0]!.widthMm).toBe(183);
-    expect(parsedWs.layouts[0]!.panels).toHaveLength(2);
+    expect(parsedWs.layouts[0]!.panels).toHaveLength(3);
     expect(parsedWs.layouts[0]!.panels[0]!.plotId).toBe(parsedWs.plots[0]!.id);
     expect(parsedWs.layouts[0]!.panels[1]!.plotId).toBe(parsedWs.plots[1]!.id);
+    expect(parsedWs.layouts[0]!.panels[2]!.plotId).toBe(parsedWs.plots[2]!.id);
 
     // Evaluates cleanly through @sigcurve/stat-core DAG
     const evaluated = evaluateWorkspace(parsedWs);
@@ -273,11 +276,11 @@ describe('importSuiteHandoffToWorkspace — Smart Biological Modes', () => {
       expect(Number.isFinite(nestedResult.fixedEffect.pValue)).toBe(true);
       expect(nestedResult.fixedEffect.pValue).toBeLessThan(0.01);
     }
-    const mfiResult = evaluated.snapshot.results[parsedWs.analyses[1]!.id];
-    expect(mfiResult?.kind).toBe('two_sample_test');
-    if (mfiResult?.kind === 'two_sample_test') {
-      expect(Number.isFinite(mfiResult.pValue)).toBe(true);
-      expect(mfiResult.pValue).toBeLessThan(0.001);
+    const mfiResult = evaluated.snapshot.results[parsedWs.analyses[2]!.id];
+    expect(mfiResult?.kind).toBe('nested_model');
+    if (mfiResult?.kind === 'nested_model') {
+      expect(Number.isFinite(mfiResult.fixedEffect.pValue)).toBe(true);
+      expect(mfiResult.fixedEffect.pValue).toBeLessThan(0.01);
     }
 
     // Handoff metadata extraction works both via metadata and note fallback
@@ -491,9 +494,9 @@ describe('importSuiteHandoffToWorkspace — Smart Biological Modes', () => {
       expect(nextWs.tables[0]!.groups[0]!.replicates[0]!.values).toEqual([14.0, 15.0]);
       expect(nextWs.tables[0]!.groups[1]!.replicates[0]!.values).toEqual([68.0, 71.0]);
     }
-    expect(nextWs.tables[1]!.kind).toBe('column');
-    if (nextWs.tables[1]!.kind === 'column') {
-      expect(nextWs.tables[1]!.columns[1]!.values[0]).toBe(6200);
+    expect(nextWs.tables[2]!.kind).toBe('nested');
+    if (nextWs.tables[2]!.kind === 'nested') {
+      expect(nextWs.tables[2]!.groups[1]!.replicates[0]!.values[0]).toBe(6200);
     }
 
     // 2. 100% of plot styles, palettes, axis ranges, manual brackets, annotations & layouts preserved!

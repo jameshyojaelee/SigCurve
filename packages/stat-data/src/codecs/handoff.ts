@@ -1175,13 +1175,15 @@ function detectBiologicalMode(
     if (conds.size >= 2) crossedDonorCount += 1;
   }
 
-  // P0-SC-1: Crossed paired donors MUST preserve donor pairing (matchedRows + paired_t / rm_one_way)
-  // rather than dropping pairing into unpaired Welch's t-test.
+  // P0-SC-11-3: Preserve cross-condition donor pairing whenever the same donors appear
+  // in >= 2 conditions (even with technical replicates per donor×condition), unless the
+  // study design explicitly declares unitVsCondition === 'nested'.
+  const explicitNested = payload.design?.unitVsCondition === 'nested';
   if (
     effectiveConditions.length >= 2 &&
     effectiveDonors.length >= 2 &&
     (payload.design?.unitVsCondition === 'crossed' ||
-      (crossedDonorCount >= 2 && maxObsPerDonorCond === 1))
+      (!explicitNested && crossedDonorCount >= 2))
   ) {
     return {
       mode: 'paired_crossed',
@@ -1390,6 +1392,50 @@ function buildConditionPivotedColumnTable(
   };
 }
 
+function buildAggregatedCrossedDesign(
+  design: StudyDesign,
+  activeDonors: readonly string[],
+  conditionOrder: readonly string[],
+  donorMap: Map<string, Map<string, number[]>>,
+): StudyDesign {
+  const sampleMetaByUnitCond = new Map<string, StudyDesign['samples'][number]>();
+  for (const s of design.samples) {
+    if (s.role === 'excluded') continue;
+    const key = `${s.unitId}\u0000${s.condition}`;
+    if (!sampleMetaByUnitCond.has(key)) {
+      sampleMetaByUnitCond.set(key, s);
+    }
+  }
+
+  const collapsedSamples: StudyDesign['samples'] = [];
+  for (const donor of activeDonors) {
+    const cm = donorMap.get(donor);
+    if (!cm) continue;
+    for (const condName of conditionOrder) {
+      const vals = cm.get(condName);
+      if (!vals || vals.length === 0) continue;
+      const meta = sampleMetaByUnitCond.get(`${donor}\u0000${condName}`);
+      collapsedSamples.push({
+        sampleId: `${donor}__${condName}`,
+        unitId: donor,
+        condition: condName,
+        ...(meta?.role ? { role: meta.role } : {}),
+        ...(meta?.batch ? { batch: meta.batch } : {}),
+        ...(meta?.cage ? { cage: meta.cage } : {}),
+        ...(meta?.timepoint ? { timepoint: meta.timepoint } : {}),
+      });
+    }
+  }
+
+  return {
+    schemaVersion: design.schemaVersion,
+    experimentalUnit: design.experimentalUnit,
+    unitVsCondition: 'crossed',
+    source: design.source,
+    samples: collapsedSamples,
+  };
+}
+
 function buildCrossedPairedColumnTable(
   tbl: SuiteHandoffTable,
   tableId: string,
@@ -1432,6 +1478,32 @@ function buildCrossedPairedColumnTable(
     return cm && cm.size > 0;
   });
 
+  let maxCellCount = 0;
+  for (const d of activeDonors) {
+    const cm = donorMap.get(d);
+    if (!cm) continue;
+    for (const condName of conditionOrder) {
+      const len = cm.get(condName)?.length ?? 0;
+      if (len > maxCellCount) maxCellCount = len;
+    }
+  }
+
+  const designHadTechReps = Boolean(
+    design?.samples.some((s) => Boolean(s.technicalRepOf)) ||
+      (() => {
+        if (!design) return false;
+        const seen = new Set<string>();
+        for (const s of design.samples) {
+          if (s.role === 'excluded') continue;
+          const k = `${s.unitId}\u0000${s.condition}`;
+          if (seen.has(k)) return true;
+          seen.add(k);
+        }
+        return false;
+      })(),
+  );
+  const aggregatedTechReps = maxCellCount > 1 || designHadTechReps;
+
   const usedColIds = new Set<string>();
   const columns: NumericDataColumn[] = conditionOrder.map((condName) => {
     const colId = makeUniqueId(`col-${slugifyId(condName, 'cond')}`, usedColIds);
@@ -1448,6 +1520,11 @@ function buildCrossedPairedColumnTable(
     };
   });
 
+  const effectiveDesign =
+    design && aggregatedTechReps
+      ? buildAggregatedCrossedDesign(design, activeDonors, conditionOrder, donorMap)
+      : design;
+
   return {
     id: tableId,
     name: buildTableDisplayName(tbl, primaryCol),
@@ -1458,12 +1535,20 @@ function buildCrossedPairedColumnTable(
     rowTitles: activeDonors,
     columns,
     exclusions: [],
-    ...(design ? { design } : {}),
+    ...(effectiveDesign ? { design: effectiveDesign } : {}),
     metadata: {
       handoffSourceTableId: tbl.id,
       handoffColumnId: primaryCol.id,
       handoffColumnName: primaryCol.name,
       handoffMode: 'paired_crossed',
+      ...(aggregatedTechReps
+        ? {
+            technicalReplicatesAggregated: 'true',
+            maxTechnicalReplicatesPerCell: String(Math.max(2, maxCellCount)),
+            aggregationMethod: 'biological_unit_mean',
+            aggregationWarning: `Aggregated up to ${Math.max(2, maxCellCount)} technical replicates per (${design?.experimentalUnit ?? 'donor'} x condition) cell to biological-unit means to preserve cross-condition donor pairing without pseudoreplication.`,
+          }
+        : {}),
     },
   };
 }
@@ -1543,10 +1628,22 @@ function buildDirectColumnTable(
   };
 }
 
+function isHeterogeneousDescriptorTable(table: ColumnTable, sourceApp?: string): boolean {
+  if (sourceApp && sourceApp.trim().toLowerCase() === 'pstash') {
+    return true;
+  }
+  const names = table.columns.map((c) => c.name.trim().toLowerCase());
+  if (names.length < 2) return false;
+  const hasCoord = names.some((n) => /\b(start|end|position|coord)\b/.test(n));
+  const hasStrandOrLength = names.some((n) => /\b(strand|length|bp|gc|tm|mw)\b/.test(n));
+  return hasCoord && hasStrandOrLength;
+}
+
 function buildDefaultAnalysisForTable(
   table: DataTable,
   analysisId: string,
   biologicalMode: HandoffBiologicalMode,
+  sourceApp?: string,
 ): AnalysisNode {
   if (table.kind === 'nested') {
     const groupCount = table.groups.length;
@@ -1636,8 +1733,9 @@ function buildDefaultAnalysisForTable(
           enabled: true,
         };
       }
-    } else {
+    } else if (!isHeterogeneousDescriptorTable(table, sourceApp)) {
       // Direct mode: 1-way ANOVA + Tukey when >= 3 columns, Welch's t-test when 2 columns, descriptive when 1 column
+      // (Heterogeneous descriptor tables like plasmid Start/End/Length/Strand default to descriptive.)
       if (colCount >= 3) {
         return {
           id: analysisId,
@@ -1799,9 +1897,7 @@ function buildIncomingBundles(
   biologicalMode: HandoffBiologicalMode,
   conditions: readonly string[],
   donors: readonly string[],
-  existingWorkspace?: SigCurveWorkspace,
 ): GeneratedTableBundle[] {
-  const primaryIdx = selectPrimaryTableIndex(payload.tables);
   const usedTableIds = new Set<string>();
   const usedAnalysisIds = new Set<string>();
   const usedPlotIds = new Set<string>();
@@ -1817,7 +1913,7 @@ function buildIncomingBundles(
       const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
       const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
       const table = buildDirectXYTable(srcTbl, tableId, payload.design);
-      const analysis = buildDefaultAnalysisForTable(table, analysisId, 'direct');
+      const analysis = buildDefaultAnalysisForTable(table, analysisId, 'direct', payload.sourceApp);
       const plot = buildDefaultPlotForTable(table, plotId, analysisId, 'direct', paletteOverride);
       bundles.push({ sourceTableId: srcTbl.id, table, analysis, plot });
       continue;
@@ -1844,7 +1940,7 @@ function buildIncomingBundles(
           donors,
           payload.design,
         );
-        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode, payload.sourceApp);
         const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
         bundles.push({
           sourceTableId: srcTbl.id,
@@ -1878,7 +1974,7 @@ function buildIncomingBundles(
           conditions,
         );
         if (payload.design) table.design = payload.design;
-        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+        const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode, payload.sourceApp);
         const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
         bundles.push({
           sourceTableId: srcTbl.id,
@@ -1891,83 +1987,59 @@ function buildIncomingBundles(
       continue;
     }
 
-    const tableId = makeUniqueId(`tbl-handoff-${slug}`, usedTableIds);
-    const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
-    const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
-
-    let table: DataTable;
-    let primaryColId: string | undefined;
     if (biologicalMode === 'superplot') {
+      // P0-SC-11-3: Preserve ALL population columns across ALL tables (both primary % Parent
+      // and secondary metric tables like MFI) as NestedTables + SuperPlots + Nested REML
+      // so secondary columns are never dropped and secondary tables never pseudoreplicate.
       const primaryCol = pickPrimaryPopulationColumn(srcTbl);
-      primaryColId = primaryCol.id;
-      if (idx === primaryIdx) {
-        table = buildNestedTableForHandoff(
+      const orderedCols: SuiteHandoffColumn[] = [
+        primaryCol,
+        ...srcTbl.columns.filter((c) => c !== primaryCol),
+      ];
+      orderedCols.forEach((col, cIdx) => {
+        const suffix =
+          cIdx === 0 ? '' : `-${slugifyId(col.id || col.name, `col-${cIdx + 1}`)}`;
+        const colTableId = makeUniqueId(`tbl-handoff-${slug}${suffix}`, usedTableIds);
+        const colAnId = makeUniqueId(`an-handoff-${slug}${suffix}`, usedAnalysisIds);
+        const colPlotId = makeUniqueId(`plot-handoff-${slug}${suffix}`, usedPlotIds);
+        const nestedTable = buildNestedTableForHandoff(
           srcTbl,
-          tableId,
-          primaryCol,
+          colTableId,
+          col,
           lookup,
           conditions,
           donors,
         );
-      } else {
-        table = buildConditionPivotedColumnTable(
-          srcTbl,
-          tableId,
-          primaryCol,
-          lookup,
-          conditions,
+        if (payload.design) nestedTable.design = payload.design;
+        const nestedAnalysis = buildDefaultAnalysisForTable(
+          nestedTable,
+          colAnId,
+          biologicalMode,
+          payload.sourceApp,
         );
-      }
-      if (payload.design) table.design = payload.design;
-
-      const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
-      const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
-      bundles.push({
-        sourceTableId: srcTbl.id,
-        sourceColumnId: primaryColId,
-        table,
-        analysis,
-        plot,
+        const nestedPlot = buildDefaultPlotForTable(
+          nestedTable,
+          colPlotId,
+          colAnId,
+          biologicalMode,
+          paletteOverride,
+        );
+        bundles.push({
+          sourceTableId: srcTbl.id,
+          sourceColumnId: col.id,
+          table: nestedTable,
+          analysis: nestedAnalysis,
+          plot: nestedPlot,
+        });
       });
-
-      // On re-sync, also keep any pre-existing secondary population tables updated in place
-      if (existingWorkspace) {
-        for (const secCol of srcTbl.columns) {
-          if (secCol === primaryCol) continue;
-          const alreadyTracked = existingWorkspace.tables.some(
-            (t) =>
-              t.metadata?.handoffSourceTableId === srcTbl.id &&
-              t.metadata?.handoffColumnId === secCol.id,
-          );
-          if (!alreadyTracked) continue;
-          const colSlug = slugifyId(secCol.id || secCol.name, 'col');
-          const secTableId = makeUniqueId(`tbl-handoff-${slug}-${colSlug}`, usedTableIds);
-          const secAnId = makeUniqueId(`an-handoff-${slug}-${colSlug}`, usedAnalysisIds);
-          const secPlotId = makeUniqueId(`plot-handoff-${slug}-${colSlug}`, usedPlotIds);
-          const secTable = buildConditionPivotedColumnTable(
-            srcTbl,
-            secTableId,
-            secCol,
-            lookup,
-            conditions,
-          );
-          if (payload.design) secTable.design = payload.design;
-          const secAnalysis = buildDefaultAnalysisForTable(secTable, secAnId, biologicalMode);
-          const secPlot = buildDefaultPlotForTable(secTable, secPlotId, secAnId, biologicalMode, paletteOverride);
-          bundles.push({
-            sourceTableId: srcTbl.id,
-            sourceColumnId: secCol.id,
-            table: secTable,
-            analysis: secAnalysis,
-            plot: secPlot,
-          });
-        }
-      }
       continue;
     }
 
-    table = buildDirectColumnTable(srcTbl, tableId, payload.design);
-    const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode);
+    const tableId = makeUniqueId(`tbl-handoff-${slug}`, usedTableIds);
+    const analysisId = makeUniqueId(`an-handoff-${slug}`, usedAnalysisIds);
+    const plotId = makeUniqueId(`plot-handoff-${slug}`, usedPlotIds);
+    const table = buildDirectColumnTable(srcTbl, tableId, payload.design);
+    const analysis = buildDefaultAnalysisForTable(table, analysisId, biologicalMode, payload.sourceApp);
     const plot = buildDefaultPlotForTable(table, plotId, analysisId, biologicalMode, paletteOverride);
     bundles.push({
       sourceTableId: srcTbl.id,
@@ -2034,14 +2106,19 @@ function rebindWorkspaceNodesForMergedTable(
       } else if (an.spec.kind === 'two_sample_test') {
         const aValid = Boolean(an.spec.groupAId && validColIds.has(an.spec.groupAId));
         const bValid = Boolean(an.spec.groupBId && validColIds.has(an.spec.groupBId));
+        const wantsPaired = biologicalMode === 'paired_crossed' || mergedTable.matchedRows === true;
         if (nCols === 2) {
-          if (!aValid || !bValid || an.spec.groupAId === an.spec.groupBId) {
+          const nextMethod = wantsPaired && an.spec.method === 'welch_t' ? 'paired_t' : an.spec.method;
+          if (!aValid || !bValid || an.spec.groupAId === an.spec.groupBId || nextMethod !== an.spec.method) {
             ws.analyses[i] = {
               ...an,
               spec: {
                 ...an.spec,
-                groupAId: mergedTable.columns[0]!.id,
-                groupBId: mergedTable.columns[1]!.id,
+                method: nextMethod,
+                groupAId: aValid ? an.spec.groupAId : mergedTable.columns[0]!.id,
+                groupBId: bValid && an.spec.groupBId !== (aValid ? an.spec.groupAId : mergedTable.columns[0]!.id)
+                  ? an.spec.groupBId
+                  : mergedTable.columns[1]!.id,
               },
             };
           }
@@ -2184,6 +2261,8 @@ function mergeTableInPlace(existing: DataTable, incoming: DataTable): DataTable 
 
     return {
       ...existing,
+      ...(incoming.matchedRows !== undefined ? { matchedRows: incoming.matchedRows } : {}),
+      ...(incoming.design ? { design: incoming.design } : {}),
       yTitle: incoming.yTitle ?? existing.yTitle,
       ...(incoming.yUnits !== undefined ? { yUnits: incoming.yUnits } : {}),
       rowTitles: incoming.rowTitles ? [...incoming.rowTitles] : existing.rowTitles,
@@ -2286,7 +2365,6 @@ export function importSuiteHandoffToWorkspace(
     biologicalMode,
     conditions,
     donors,
-    shouldUpdateInPlace ? existingWorkspace : undefined,
   );
 
   if (shouldUpdateInPlace) {
@@ -2375,7 +2453,7 @@ export function importSuiteHandoffToWorkspace(
       action: 'suite_handoff_sync',
       summary: `Synced live update from ${validated.sourceApp} (${updatedTablesCount} updated${addedTablesCount > 0 ? `, ${addedTablesCount} added` : ''}; plot styles preserved)`,
       details: {
-        protocol: SUITE_HANDOFF_PROTOCOL,
+        protocol: validated.protocol,
         handoffId: validated.handoffId,
         sourceApp: validated.sourceApp,
         biologicalMode,
@@ -2470,5 +2548,437 @@ export function buildOsiHandoffV2Envelope(
     artifactId: input.artifactId ?? generateOsiUuidV7(),
     schemaVersion: OSI_HANDOFF_V2_PROTOCOL,
     createdAtIso: input.createdAtIso ?? new Date().toISOString(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Native `osi.table/1` (OsiTableV1Document) Adapter -> SuiteHandoffPayload
+// ---------------------------------------------------------------------------
+
+export const OSI_TABLE_V1_CONTRACT = 'osi.table/1' as const;
+
+const OsiTableV1ColumnSpecSchema = z.union([
+  z.string().min(1).max(200),
+  z
+    .object({
+      name: z.string().min(1).max(200),
+      type: z.string().max(32).optional(),
+      unit: z.string().max(64).nullable().optional(),
+      nullable: z.boolean().optional(),
+    })
+    .passthrough(),
+]);
+
+export const OsiTableV1DocumentSchema = z
+  .object({
+    schemaVersion: z.enum([OSI_TABLE_V1_CONTRACT, 'osi.table.measurements/1']),
+    sourceApp: z.string().min(1).max(64).optional(),
+    sourceVersion: z.string().max(64).optional(),
+    handoffId: z.string().min(1).max(128).optional(),
+    sentAt: z.string().max(64).optional(),
+    createdAtIso: z.string().max(64).optional(),
+    studyTitle: z.string().min(1).max(200).optional(),
+    title: z.string().min(1).max(200).optional(),
+    label: z.string().min(1).max(200).optional(),
+    metricChannel: z.string().max(128).optional(),
+    design: z.unknown().optional(),
+    styleContract: SuiteHandoffStyleContractSchema.optional(),
+    provenance: OsiHandoffV2ProvenanceSchema.optional(),
+    columns: z.array(OsiTableV1ColumnSpecSchema).max(MAX_HANDOFF_COLS).optional(),
+    rows: z.array(z.union([z.record(z.unknown()), z.array(z.unknown())])).max(MAX_HANDOFF_ROWS * 16).optional(),
+    sigcurveTables: z.array(SuiteHandoffTableSchema).max(MAX_HANDOFF_TABLES).optional(),
+  })
+  .passthrough();
+
+export type OsiTableV1Document = z.infer<typeof OsiTableV1DocumentSchema>;
+
+function asFiniteNumberOrNull(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function asNonEmptyString(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const t = v.trim();
+  return t.length > 0 ? t : undefined;
+}
+
+const OSI_TABLE_META_COL_NAMES = new Set([
+  'sample_id',
+  'raw_sample_id',
+  'sample_name',
+  'sample',
+  'unit_id',
+  'biological_replicate_id',
+  'donor',
+  'subject',
+  'patient',
+  'mouse',
+  'animal',
+  'condition',
+  'group',
+  'treatment',
+  'arm',
+  'cohort',
+  'role',
+  'batch',
+  'cage',
+  'timepoint',
+  'time_point',
+  'well',
+  'technical_rep_of',
+  'technical_replicate_id',
+  'qc_passed',
+  'gate_id',
+  'population',
+  'gatename',
+  'parent_id',
+  'estimable',
+  'mask_digest',
+  'id',
+  'row',
+  'label',
+  'name',
+  'roi',
+  'roi_id',
+  'lane',
+  'lane_id',
+  'band',
+  'band_id',
+  'file',
+  'filename',
+]);
+
+/**
+ * Inspect a parsed JSON value and convert a canonical `osi.table/1` document
+ * (or a flat `osi-handoff-v2` CLI wrapper containing `{ table: { schemaVersion: 'osi.table/1' } }`)
+ * into a strictly validated `SuiteHandoffPayload` ready for `importSuiteHandoffToWorkspace`.
+ *
+ * Returns `null` if `raw` is not an `osi.table/1` document.
+ * Throws a descriptive Error if `raw` declares `osi.table/1` but contains invalid or empty table data.
+ */
+export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  let tableObj: Record<string, unknown> = obj;
+  let wrapperEnvelope: Record<string, unknown> | undefined;
+
+  if (
+    obj.format === OSI_HANDOFF_V2_PROTOCOL &&
+    obj.table &&
+    typeof obj.table === 'object' &&
+    !Array.isArray(obj.table)
+  ) {
+    tableObj = obj.table as Record<string, unknown>;
+    if (obj.envelope && typeof obj.envelope === 'object' && !Array.isArray(obj.envelope)) {
+      wrapperEnvelope = obj.envelope as Record<string, unknown>;
+    }
+  }
+
+  const sv = tableObj.schemaVersion;
+  if (sv !== OSI_TABLE_V1_CONTRACT && sv !== 'osi.table.measurements/1') {
+    return null;
+  }
+
+  const parsedDoc = OsiTableV1DocumentSchema.parse(tableObj);
+  const sourceApp =
+    parsedDoc.sourceApp ??
+    asNonEmptyString(wrapperEnvelope?.fromApp) ??
+    'osi-studio';
+  const studyTitle =
+    parsedDoc.studyTitle ??
+    parsedDoc.title ??
+    parsedDoc.label ??
+    asNonEmptyString(wrapperEnvelope?.label) ??
+    `${sourceApp} OSI Table`;
+  const handoffId =
+    parsedDoc.handoffId ??
+    asNonEmptyString(wrapperEnvelope?.handoffId) ??
+    `osi-table-${slugifyId(studyTitle, 'study')}`;
+  const sentAt =
+    parsedDoc.sentAt ??
+    parsedDoc.createdAtIso ??
+    asNonEmptyString(wrapperEnvelope?.createdAtIso) ??
+    new Date().toISOString();
+
+  const parsedDesign =
+    parsedDoc.design !== undefined ? StudyDesignSchema.safeParse(parsedDoc.design) : undefined;
+  const design = parsedDesign?.success ? parsedDesign.data : undefined;
+
+  const sampleMetaByKey = new Map<string, OsiHandoffV2SampleMetadata>();
+  const registerMeta = (entry: OsiHandoffV2SampleMetadata) => {
+    const key = entry.sampleId.trim().toLowerCase();
+    if (!key || sampleMetaByKey.has(key)) return;
+    sampleMetaByKey.set(key, entry);
+  };
+
+  // Extract normalized object rows
+  const colSpecs = (parsedDoc.columns ?? []).map((c) =>
+    typeof c === 'string' ? { name: c, type: undefined, unit: undefined } : c,
+  );
+  const objectRows: Array<Record<string, unknown>> = (parsedDoc.rows ?? []).map((row) => {
+    if (Array.isArray(row)) {
+      const rec: Record<string, unknown> = {};
+      colSpecs.forEach((col, i) => {
+        rec[col.name] = row[i];
+      });
+      return rec;
+    }
+    return row;
+  });
+
+  // Collect sampleMetadata from rows (handles both camelCase FlowCyto OsiTableV1 rows and snake_case generic rows)
+  for (const r of objectRows) {
+    const sampleName =
+      asNonEmptyString(r.sampleName) ??
+      asNonEmptyString(r.sample_name) ??
+      asNonEmptyString(r.sampleId) ??
+      asNonEmptyString(r.sample_id);
+    const condition =
+      asNonEmptyString(r.condition) ??
+      asNonEmptyString(r.group) ??
+      asNonEmptyString(r.treatment);
+    if (sampleName && condition) {
+      const unitId =
+        asNonEmptyString(r.unitId) ??
+        asNonEmptyString(r.unit_id) ??
+        asNonEmptyString(r.biologicalReplicateId) ??
+        asNonEmptyString(r.biological_replicate_id) ??
+        asNonEmptyString(r.donor) ??
+        asNonEmptyString(r.subject);
+      const batch = asNonEmptyString(r.batch);
+      const cage = asNonEmptyString(r.cage);
+      const timepoint = asNonEmptyString(r.timepoint) ?? asNonEmptyString(r.time_point);
+      const technicalRepOf =
+        asNonEmptyString(r.technicalRepOf) ?? asNonEmptyString(r.technical_rep_of);
+      const qcPassed =
+        typeof r.qcPassed === 'boolean'
+          ? r.qcPassed
+          : typeof r.qc_passed === 'boolean'
+            ? r.qc_passed
+            : undefined;
+      const rawRole = asNonEmptyString(r.role);
+      const validRole =
+        rawRole === 'test' ||
+        rawRole === 'control_baseline' ||
+        rawRole === 'control_treatment' ||
+        rawRole === 'fmo' ||
+        rawRole === 'unstained' ||
+        rawRole === 'qc_anchor' ||
+        rawRole === 'excluded'
+          ? rawRole
+          : undefined;
+      registerMeta({
+        sampleId: sampleName,
+        condition,
+        ...(unitId ? { unitId } : {}),
+        ...(batch ? { batch } : {}),
+        ...(cage ? { cage } : {}),
+        ...(timepoint ? { timepoint } : {}),
+        ...(technicalRepOf ? { technicalRepOf } : {}),
+        ...(qcPassed !== undefined ? { qcPassed } : {}),
+        ...(validRole ? { role: validRole } : {}),
+      });
+    }
+  }
+
+  let tables: SuiteHandoffTable[] = [];
+
+  if (parsedDoc.sigcurveTables && parsedDoc.sigcurveTables.length > 0) {
+    tables = parsedDoc.sigcurveTables;
+  } else if (objectRows.length > 0) {
+    // Check if rows are FlowCyto-style tidy population rows (gateId/gateName/population + pctParent/pct_parent)
+    const isFlowTidyRows = objectRows.some(
+      (r) =>
+        (r.gateId !== undefined || r.gate_id !== undefined || r.population !== undefined) &&
+        (r.pctParent !== undefined || r.pct_parent !== undefined),
+    );
+
+    if (isFlowTidyRows) {
+      const sampleOrder: string[] = [];
+      const sampleSeen = new Set<string>();
+      const gateOrder: Array<{ id: string; name: string }> = [];
+      const gateSeen = new Set<string>();
+      const pctBySampleGate = new Map<string, number | null>();
+
+      for (const r of objectRows) {
+        const sName =
+          asNonEmptyString(r.sampleName) ??
+          asNonEmptyString(r.sample_name) ??
+          asNonEmptyString(r.sampleId) ??
+          asNonEmptyString(r.sample_id) ??
+          `Sample ${sampleOrder.length + 1}`;
+        if (!sampleSeen.has(sName)) {
+          sampleSeen.add(sName);
+          sampleOrder.push(sName);
+        }
+        const gId =
+          asNonEmptyString(r.gateId) ??
+          asNonEmptyString(r.gate_id) ??
+          asNonEmptyString(r.population) ??
+          asNonEmptyString(r.gateName) ??
+          'pop-1';
+        const gName =
+          asNonEmptyString(r.gateName) ?? asNonEmptyString(r.population) ?? gId;
+        if (!gateSeen.has(gId)) {
+          gateSeen.add(gId);
+          gateOrder.push({ id: gId, name: gName });
+        }
+        const pct = asFiniteNumberOrNull(r.pctParent ?? r.pct_parent);
+        pctBySampleGate.set(`${sName}\u0000${gId}`, pct);
+      }
+
+      const usedColIds = new Set<string>();
+      const pctCols: SuiteHandoffColumn[] = gateOrder
+        .map((g, gi) => ({
+          id: makeUniqueId(slugifyId(g.id, `pop-${gi + 1}`), usedColIds),
+          name: g.name,
+          values: sampleOrder.map((s) => pctBySampleGate.get(`${s}\u0000${g.id}`) ?? null),
+        }))
+        .filter((c) => c.values.some((v) => v !== null));
+
+      if (pctCols.length > 0) {
+        tables.push({
+          id: 'osi-pct-parent',
+          title: `${studyTitle} — % Parent`,
+          yTitle: '% of Parent',
+          yUnits: '%',
+          kind: 'column',
+          rowTitles: sampleOrder.slice(0, MAX_HANDOFF_ROWS),
+          columns: pctCols.slice(0, MAX_HANDOFF_COLS),
+        });
+      }
+    } else {
+      // Generic `osi.table/1` tabular document: infer row labels and numeric measurement columns
+      const allKeys: Array<{ name: string; type?: string; unit?: string | null }> =
+        colSpecs.length > 0
+          ? colSpecs
+          : Object.keys(objectRows[0]!).map((k) => ({ name: k }));
+
+      const labelCol = allKeys.find((c) =>
+        /^(sample_name|sample_id|sample|donor|subject|patient|mouse|animal|label|name|roi|roi_id|lane|band|id|row)$/i.test(
+          c.name,
+        ),
+      );
+
+      const numericCols = allKeys.filter((c) => {
+        const lower = c.name.trim().toLowerCase();
+        if (OSI_TABLE_META_COL_NAMES.has(lower)) return false;
+        if (c.type === 'number' || c.type === 'integer') return true;
+        if (c.type === 'string' || c.type === 'boolean') return false;
+        let hasNumeric = false;
+        for (const r of objectRows) {
+          const val = r[c.name];
+          if (val === null || val === undefined || val === '') continue;
+          if (asFiniteNumberOrNull(val) === null) return false;
+          hasNumeric = true;
+        }
+        return hasNumeric;
+      });
+
+      if (numericCols.length > 0) {
+        const cappedRows = objectRows.slice(0, MAX_HANDOFF_ROWS);
+        const condCol = allKeys.find((c) =>
+          /^(condition|group|treatment|arm|cohort)$/i.test(c.name),
+        );
+        const unitCol = allKeys.find((c) =>
+          /^(unit_id|biological_replicate_id|donor|subject|patient|mouse|animal|bio_rep)$/i.test(
+            c.name,
+          ),
+        );
+        const rawLabels = cappedRows.map((r, idx) => {
+          const rawLabel = labelCol ? r[labelCol.name] : undefined;
+          const str =
+            typeof rawLabel === 'string'
+              ? rawLabel.trim()
+              : typeof rawLabel === 'number' && Number.isFinite(rawLabel)
+                ? String(rawLabel)
+                : '';
+          return str || `Row ${idx + 1}`;
+        });
+        const hasDuplicateLabels = new Set(rawLabels.map((l) => l.toLowerCase())).size < rawLabels.length;
+        const usedRowLabels = new Set<string>();
+        const rowTitles = rawLabels.map((base, idx) => {
+          const cond = condCol ? asNonEmptyString(cappedRows[idx]![condCol.name]) : undefined;
+          let candidate = hasDuplicateLabels && cond ? `${base} (${cond})` : base;
+          let key = candidate.toLowerCase();
+          if (usedRowLabels.has(key)) {
+            let n = 2;
+            while (usedRowLabels.has(`${candidate} #${n}`.toLowerCase())) n += 1;
+            candidate = `${candidate} #${n}`;
+            key = candidate.toLowerCase();
+          }
+          usedRowLabels.add(key);
+          return candidate;
+        });
+
+        // Ensure sampleMetadata is keyed by unique rowTitles when condition exists
+        if (condCol) {
+          cappedRows.forEach((r, idx) => {
+            const cond = asNonEmptyString(r[condCol.name]);
+            if (!cond) return;
+            const unit = unitCol ? asNonEmptyString(r[unitCol.name]) : undefined;
+            registerMeta({
+              sampleId: rowTitles[idx]!,
+              condition: cond,
+              ...(unit ? { unitId: unit } : {}),
+            });
+          });
+        }
+
+        const usedColIds = new Set<string>();
+        const handoffCols: SuiteHandoffColumn[] = numericCols
+          .slice(0, MAX_HANDOFF_COLS)
+          .map((c, idx) => ({
+            id: makeUniqueId(slugifyId(c.name, `col-${idx + 1}`), usedColIds),
+            name: c.name,
+            values: cappedRows.map((r) => asFiniteNumberOrNull(r[c.name])),
+          }));
+
+        const units = new Set(
+          numericCols.map((c) => c.unit?.trim()).filter((u): u is string => Boolean(u)),
+        );
+        const sharedUnit = units.size === 1 ? [...units][0] : undefined;
+
+        tables.push({
+          id: `osi-table-${slugifyId(studyTitle, 'data')}`,
+          title: studyTitle,
+          yTitle: handoffCols.length === 1 ? handoffCols[0]!.name : 'Value',
+          ...(sharedUnit ? { yUnits: sharedUnit } : {}),
+          kind: 'column',
+          rowTitles,
+          columns: handoffCols,
+        });
+      }
+    }
+  }
+
+  if (tables.length === 0) {
+    throw new Error('Invalid osi.table/1 document: contains no numeric measurement tables or columns');
+  }
+
+  const sampleMetadata = [...sampleMetaByKey.values()];
+
+  return SuiteHandoffPayloadSchema.parse({
+    protocol: OSI_HANDOFF_V2_PROTOCOL,
+    sourceApp,
+    ...(parsedDoc.sourceVersion ? { sourceVersion: parsedDoc.sourceVersion } : {}),
+    handoffId,
+    sentAt,
+    studyTitle,
+    ...(parsedDoc.metricChannel ? { metricChannel: parsedDoc.metricChannel } : {}),
+    payloadContract: OSI_TABLE_V1_CONTRACT,
+    ...(design ? { design } : {}),
+    ...(sampleMetadata.length > 0 ? { sampleMetadata } : {}),
+    ...(parsedDoc.styleContract ? { styleContract: parsedDoc.styleContract } : {}),
+    ...(parsedDoc.provenance ? { provenance: parsedDoc.provenance } : {}),
+    tables,
   });
 }

@@ -2572,12 +2572,21 @@ export function StudioProvider({
       try {
         const { payload, bytes } = await consumeOsiHandoff(handoffId);
         if (disposed) return;
-        const fileName =
-          payload.fileName ||
-          (payload.mimeType.includes('pzfx') ? 'flowcyto-handoff.pzfx' : 'pixelogy-handoff.csv');
+        const defaultFileName =
+          payload.payloadContract === 'osi.table/1' || payload.mimeType.includes('json')
+            ? 'osi-handoff.osi-table.json'
+            : payload.mimeType.includes('pzfx')
+              ? 'flowcyto-handoff.pzfx'
+              : 'pixelogy-handoff.csv';
+        const fileName = payload.fileName || defaultFileName;
+        const fromStudio = payload.fromApp || payload.fromStudio;
+        const metaLabel =
+          typeof payload.metadata?.studyTitle === 'string' && payload.metadata.studyTitle.trim()
+            ? payload.metadata.studyTitle.trim()
+            : undefined;
         importIncomingBytesIntoWorkspace(fileName, bytes, {
-          fromStudio: payload.fromStudio,
-          label: payload.label || fileName,
+          fromStudio,
+          label: payload.label || metaLabel || fileName,
           appendAsNewTable: true,
         });
         void triggerOsiHaptic('success');
@@ -4246,27 +4255,55 @@ export function StudioProvider({
 
     if (host) {
       try {
+        const cleanLabel = label
+          .normalize('NFC')
+          .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+          .replace(/(?:^|\s)(?:\/|~\/|[A-Za-z]:\/|file:|\\)/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 512) || 'SigCurve Figure';
+        const paletteId = (targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito').normalize('NFC');
+        const journalPreset = targetLayout?.journalPreset ?? targetPlot?.journalPreset;
+        let sourceSha256: string | undefined;
+        if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+          const digestBuf = await globalThis.crypto.subtle.digest(
+            'SHA-256',
+            bytes.slice().buffer as ArrayBuffer,
+          );
+          sourceSha256 = Array.from(new Uint8Array(digestBuf), (b) =>
+            b.toString(16).padStart(2, '0'),
+          ).join('');
+        }
         const handoff = await createOsiHandoff({
           fromStudio: 'sigcurve',
           toStudio: 'figsmith',
           mimeType: 'image/svg+xml',
-          label,
+          label: cleanLabel,
           fileName,
           bytes,
+          payloadContract: 'osi.panel.svg/1',
+          ...(sourceSha256 ? { sourceSha256 } : {}),
+          rawInputSha256s: [],
+          styleContract: {
+            paletteId,
+            fontFloorPt: 7,
+            ...(journalPreset ? { journalPreset } : {}),
+          },
+          calibration: {
+            status: 'refused',
+            umPerPx: null,
+          },
           metadata: {
-            protocol: 'osi-handoff-v2',
-            payloadContract: 'osi.panel.svg/1',
             workspaceName: ws.name,
             widthMm: scene.widthMm,
             heightMm: scene.heightMm,
-            paletteId: targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito',
             kind: targetLayout ? 'layout' : 'plot',
           },
         });
         if (host.platform === 'ios' || host.platform === 'ipados') {
           void triggerOsiHaptic('success');
         }
-        notify(`Sending "${label}" to FigSmith…`);
+        notify(`Sending "${cleanLabel}" to FigSmith…`);
         await host.openStudio('figsmith', { handoffId: handoff.handoffId });
         return true;
       } catch (err) {

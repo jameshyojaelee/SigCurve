@@ -162,6 +162,27 @@ describe('Loop 9 @sigcurve/stat-data CSV Formula Hardening & OSI Handoff v2 Pari
         },
       ],
       sampleMetadata: [
+        { sampleId: 'FOV1', condition: 'Vehicle', biologicalReplicateId: 'Mouse1', technicalReplicateId: 'Tech1' },
+        { sampleId: 'FOV2', condition: 'Vehicle', biologicalReplicateId: 'Mouse1', technicalReplicateId: 'Tech2' },
+        { sampleId: 'FOV3', condition: 'Vehicle', biologicalReplicateId: 'Mouse2', technicalReplicateId: 'Tech1' },
+        { sampleId: 'FOV4', condition: 'Vehicle', biologicalReplicateId: 'Mouse2', technicalReplicateId: 'Tech2' },
+        { sampleId: 'FOV5', condition: 'Stimulated', biologicalReplicateId: 'Mouse3', technicalReplicateId: 'Tech1' },
+        { sampleId: 'FOV6', condition: 'Stimulated', biologicalReplicateId: 'Mouse3', technicalReplicateId: 'Tech2' },
+        { sampleId: 'FOV7', condition: 'Stimulated', biologicalReplicateId: 'Mouse4', technicalReplicateId: 'Tech1' },
+        { sampleId: 'FOV8', condition: 'Stimulated', biologicalReplicateId: 'Mouse4', technicalReplicateId: 'Tech2' },
+      ],
+    };
+
+    const imported = importSuiteHandoffToWorkspace(pixelogyHandoff);
+    expect(imported.biologicalMode).toBe('superplot');
+    expect(imported.workspace.tables[0]!.kind).toBe('nested');
+
+    // When the same donors appear across both conditions (crossed design with technical replicates),
+    // donor pairing MUST be preserved (`paired_crossed`, aggregated to biological-unit means).
+    const crossedPixelogy = {
+      ...pixelogyHandoff,
+      handoffId: '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6e',
+      sampleMetadata: [
         { sampleId: 'FOV1', condition: 'Vehicle', biologicalReplicateId: 'Donor1', technicalReplicateId: 'Tech1' },
         { sampleId: 'FOV2', condition: 'Vehicle', biologicalReplicateId: 'Donor1', technicalReplicateId: 'Tech2' },
         { sampleId: 'FOV3', condition: 'Vehicle', biologicalReplicateId: 'Donor2', technicalReplicateId: 'Tech1' },
@@ -172,9 +193,11 @@ describe('Loop 9 @sigcurve/stat-data CSV Formula Hardening & OSI Handoff v2 Pari
         { sampleId: 'FOV8', condition: 'Stimulated', biologicalReplicateId: 'Donor2', technicalReplicateId: 'Tech2' },
       ],
     };
-
-    const imported = importSuiteHandoffToWorkspace(pixelogyHandoff);
-    expect(imported.biologicalMode).toBe('superplot');
-    expect(imported.workspace.tables[0]!.kind).toBe('nested');
+    const crossedImported = importSuiteHandoffToWorkspace(crossedPixelogy);
+    expect(crossedImported.biologicalMode).toBe('paired_crossed');
+    expect(crossedImported.workspace.tables[0]!.kind).toBe('column');
+    if (crossedImported.workspace.tables[0]!.kind === 'column') {
+      expect(crossedImported.workspace.tables[0]!.matchedRows).toBe(true);
+    }
   });
 });

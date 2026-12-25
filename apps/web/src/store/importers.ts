@@ -43,8 +43,11 @@ import {
   importPlateOrQpcr,
   importSuiteHandoffToWorkspace,
   importXlsxToWorkspace,
+  OSI_HANDOFF_V2_PROTOCOL,
+  OSI_TABLE_V1_CONTRACT,
   parseCsvGrid,
   parseLocaleNumber,
+  parseOsiTableV1ToSuiteHandoff,
   parseQuantStudioQpcr,
   readPrismArchive,
   readPzfx,
@@ -93,10 +96,23 @@ export interface DryRunImportPreview {
   rawText?: string;
 }
 
+function isSuiteHandoffProtocol(protocol: unknown): boolean {
+  return protocol === SUITE_HANDOFF_PROTOCOL || protocol === OSI_HANDOFF_V2_PROTOCOL;
+}
+
+function looksLikeHandoffOrOsiTableJson(trimmed: string): boolean {
+  return (
+    trimmed.startsWith('{') &&
+    (trimmed.includes(SUITE_HANDOFF_PROTOCOL) ||
+      trimmed.includes(OSI_HANDOFF_V2_PROTOCOL) ||
+      trimmed.includes(OSI_TABLE_V1_CONTRACT) ||
+      trimmed.includes('osi.table.measurements/1'))
+  );
+}
+
 /**
- * Inspect raw bytes or text and return a validated `sigcurve-handoff-v1` payload
- * if the document is a BioSuite live handoff JSON file (`.sigcurve-handoff.json`
- * or any JSON carrying `protocol === 'sigcurve-handoff-v1'`).
+ * Inspect raw bytes or text and return a validated `sigcurve-handoff-v1`, `osi-handoff-v2`,
+ * or `osi.table/1` (`OsiTableV1Document`) payload.
  */
 export function tryParseSuiteHandoffJson(payload: Uint8Array | string): SuiteHandoffPayload | null {
   const text =
@@ -104,16 +120,19 @@ export function tryParseSuiteHandoffJson(payload: Uint8Array | string): SuiteHan
       ? payload
       : new TextDecoder('utf-8', { fatal: false }).decode(payload);
   const trimmed = text.trimStart();
-  if (!trimmed.startsWith('{') || !trimmed.includes(SUITE_HANDOFF_PROTOCOL)) {
+  if (!looksLikeHandoffOrOsiTableJson(trimmed)) {
     return null;
   }
   try {
     const obj = JSON.parse(trimmed) as Record<string, unknown>;
-    if (!obj || typeof obj !== 'object' || obj.protocol !== SUITE_HANDOFF_PROTOCOL) {
+    if (!obj || typeof obj !== 'object') {
       return null;
     }
-    const checked = SuiteHandoffPayloadSchema.safeParse(obj);
-    return checked.success ? checked.data : null;
+    if (isSuiteHandoffProtocol(obj.protocol)) {
+      const checked = SuiteHandoffPayloadSchema.safeParse(obj);
+      return checked.success ? checked.data : null;
+    }
+    return parseOsiTableV1ToSuiteHandoff(obj);
   } catch {
     return null;
   }
@@ -228,6 +247,51 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     return xy;
   }
 
+  // P0-SC-11-2: Promote a non-numeric row-label / biological-unit column 0 (e.g. `donor,Control,Treated`)
+  // into `rowTitles` (and `matchedRows` for paired unit headers) instead of emitting a null-filled group column.
+  const firstHeaderClean = (headers[0] ?? '').trim().toLowerCase();
+  const looksLikeRowLabelHeader =
+    numCols >= 2 &&
+    /\b(donor|sample|subject|replicate|unit|id|row|label|name|patient|mouse|animal|pair|matched)\b/.test(
+      firstHeaderClean,
+    );
+  if (looksLikeRowLabelHeader) {
+    const col0Raw = dataRows.map((r) => (r[0] ?? '').trim());
+    const col0NonEmpty = col0Raw.filter((v) => v.length > 0);
+    const col0AllNonNumeric =
+      col0NonEmpty.length > 0 &&
+      col0NonEmpty.every((v) => parseLocaleNumber(v, parsed.decimalSeparator) === null);
+    const otherColsHaveNumeric = dataRows.some((r) => {
+      for (let c = 1; c < numCols; c++) {
+        if (parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator) !== null) return true;
+      }
+      return false;
+    });
+
+    if (col0AllNonNumeric && otherColsHaveNumeric) {
+      const uniqueNonEmpty = new Set(col0NonEmpty).size === col0NonEmpty.length;
+      const isPairedUnitHeader =
+        numCols >= 3 &&
+        uniqueNonEmpty &&
+        /\b(donor|subject|patient|mouse|animal|pair|matched|unit|replicate)\b/.test(firstHeaderClean);
+      const colTable: ColumnTable = {
+        id,
+        name: baseName,
+        kind: 'column',
+        ...(isPairedUnitHeader ? { matchedRows: true } : {}),
+        yTitle: 'Value',
+        rowTitles: col0Raw,
+        columns: Array.from({ length: numCols - 1 }, (_, i) => ({
+          id: `col-${i + 1}`,
+          name: headers[i + 1] ?? `Group ${i + 1}`,
+          values: dataRows.map((r) => parseLocaleNumber(r[i + 1] ?? '', parsed.decimalSeparator)),
+        })),
+        exclusions: [],
+      };
+      return colTable;
+    }
+  }
+
   const colTable: ColumnTable = {
     id,
     name: baseName,
@@ -258,47 +322,77 @@ export function previewImportFile(
 
   if (
     lower.endsWith('.sigcurve-handoff.json') ||
+    lower.endsWith('.osi-handoff.json') ||
+    lower.endsWith('.osi-table.json') ||
+    lower.endsWith('.table.json') ||
     lower.endsWith('.sigcurve.json') ||
     lower.endsWith('.sigcurve') ||
     lower.endsWith('.json')
   ) {
     const text = decodeText();
     const trimmed = text.trimStart();
-    const isHandoffName = lower.endsWith('.sigcurve-handoff.json');
-    if (isHandoffName || (trimmed.startsWith('{') && trimmed.includes(SUITE_HANDOFF_PROTOCOL))) {
+    const isHandoffName =
+      lower.endsWith('.sigcurve-handoff.json') ||
+      lower.endsWith('.osi-handoff.json') ||
+      lower.endsWith('.osi-table.json') ||
+      lower.endsWith('.table.json');
+    if (isHandoffName || looksLikeHandoffOrOsiTableJson(trimmed)) {
       let rawObj: unknown;
       try {
         rawObj = JSON.parse(trimmed);
       } catch (err) {
         if (isHandoffName) {
           throw new Error(
-            `Invalid .sigcurve-handoff.json file: ${err instanceof Error ? err.message : String(err)}`,
+            `Invalid OSI/SigCurve handoff file: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         rawObj = null;
       }
-      if (
-        isHandoffName ||
-        (rawObj &&
-          typeof rawObj === 'object' &&
-          (rawObj as Record<string, unknown>).protocol === SUITE_HANDOFF_PROTOCOL)
-      ) {
-        const checked = SuiteHandoffPayloadSchema.safeParse(rawObj);
-        if (checked.success) {
-          const imported = importSuiteHandoffToWorkspace(checked.data);
+      if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+        const rec = rawObj as Record<string, unknown>;
+        if (isSuiteHandoffProtocol(rec.protocol)) {
+          const checked = SuiteHandoffPayloadSchema.safeParse(rec);
+          if (checked.success) {
+            const imported = importSuiteHandoffToWorkspace(checked.data);
+            const extLabel =
+              checked.data.protocol === OSI_HANDOFF_V2_PROTOCOL
+                ? 'OSI Handoff v2'
+                : 'Live Handoff (.sigcurve-handoff.json)';
+            return {
+              fileName,
+              detectedFormat: 'suite_handoff',
+              formatLabel: `${checked.data.sourceApp} ${extLabel}`,
+              workspace: imported.workspace,
+              handoffPayload: checked.data,
+              tables: imported.workspace.tables,
+              warnings: [],
+              overflowWells: [],
+              rawText: text,
+            };
+          }
+          throw new Error(`Invalid handoff payload: ${checked.error.message}`);
+        }
+
+        const osiTablePayload = parseOsiTableV1ToSuiteHandoff(rec);
+        if (osiTablePayload) {
+          const imported = importSuiteHandoffToWorkspace(osiTablePayload);
           return {
             fileName,
             detectedFormat: 'suite_handoff',
-            formatLabel: `${checked.data.sourceApp} Live Handoff (.sigcurve-handoff.json)`,
+            formatLabel: `${osiTablePayload.sourceApp} OSI Table (${OSI_TABLE_V1_CONTRACT})`,
             workspace: imported.workspace,
-            handoffPayload: checked.data,
+            handoffPayload: osiTablePayload,
             tables: imported.workspace.tables,
             warnings: [],
             overflowWells: [],
             rawText: text,
           };
         }
-        throw new Error(`Invalid .sigcurve-handoff.json payload: ${checked.error.message}`);
+      }
+      if (isHandoffName) {
+        throw new Error(
+          `Invalid handoff file "${fileName}": expected protocol "${SUITE_HANDOFF_PROTOCOL}" / "${OSI_HANDOFF_V2_PROTOCOL}" or schemaVersion "${OSI_TABLE_V1_CONTRACT}".`,
+        );
       }
     }
     const parsed = safeDeserializeWorkspace(text);

@@ -98,10 +98,17 @@ const SW_C5 = [-1.5861, -0.31082, -0.083751, 0.0038915];
 const SW_C6 = [-0.4803, -0.082676, 0.0030302];
 const SW_G = [-2.273, 0.459];
 
+function assertValidAlpha(alpha: number): void {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError(`alpha must be a finite number in (0, 1) (got ${alpha})`);
+  }
+}
+
 export function shapiroWilk(
   values: ArrayLike<number>,
   alpha = 0.05,
 ): ShapiroWilkResult {
+  assertValidAlpha(alpha);
   const clean = cleanFinite(values);
   const n = clean.length;
   if (n < 3 || n > 5000) {
@@ -111,7 +118,7 @@ export function shapiroWilk(
   const x = sortedCopy(clean);
   const range = x[n - 1]! - x[0]!;
   if (range === 0) {
-    return { w: 1, pValue: 1, passed: true };
+    return { w: NaN, pValue: NaN, passed: false };
   }
 
   // Shift and scale to [0, 1] for exact scale/location invariance across 1e-12..1e9
@@ -242,6 +249,7 @@ export function dagostinoPearson(
   values: ArrayLike<number>,
   alpha = 0.05,
 ): DAgostinoPearsonResult {
+  assertValidAlpha(alpha);
   const x = cleanFinite(values);
   const n = x.length;
   if (n < 8) {
@@ -255,7 +263,7 @@ export function dagostinoPearson(
 
   const { mean: sMean, m2: ss } = welfordMeanM2(shifted);
   if (ss <= 0) {
-    return { k2: 0, zSkew: 0, zKurt: 0, pValue: 1, passed: true };
+    return { k2: NaN, zSkew: NaN, zKurt: NaN, pValue: NaN, passed: false };
   }
 
   const m2 = ss / n;
@@ -347,9 +355,11 @@ export function andersonDarling(
   values: ArrayLike<number>,
   alpha = 0.05,
 ): AndersonDarlingResult {
+  assertValidAlpha(alpha);
   const clean = cleanFinite(values);
   const n = clean.length;
-  if (n < 3) {
+  // Stephens (1986) modified A*^2 p-value approximation requires n >= 8 (matching R nortest::ad.test)
+  if (n < 8) {
     return { a2: NaN, a2Star: NaN, pValue: NaN, passed: false };
   }
 
@@ -361,7 +371,7 @@ export function andersonDarling(
   const { mean: sMean, m2 } = welfordMeanM2(shifted);
   const sd = Math.sqrt(m2 / (n - 1));
   if (sd <= 0) {
-    return { a2: 0, a2Star: 0, pValue: 1, passed: true };
+    return { a2: NaN, a2Star: NaN, pValue: NaN, passed: false };
   }
 
   let s = 0;
@@ -409,25 +419,38 @@ export function lognormalityComparison(
   const n = x.length;
   if (n < 4) return undefined;
 
-  let sumLog = 0;
-  const logs = new Float64Array(n);
+  let maxVal = 0;
   for (let i = 0; i < n; i++) {
     const xi = x[i]!;
     if (xi <= 0) return undefined;
-    const li = Math.log(xi);
-    logs[i] = li;
-    sumLog += li;
+    if (xi > maxVal) maxVal = xi;
+  }
+  if (!(maxVal > 0) || !Number.isFinite(maxVal)) return undefined;
+
+  // Rescale X by maxVal before Welford M2 to prevent (x - mean)^2 overflow/underflow
+  // across extreme finite scales (1e-300 .. 1e300), and cancel n * ln(maxVal) analytically in deltaAicc.
+  const logScale = Math.log(maxVal);
+  const scaledX = new Float64Array(n);
+  const logsScaled = new Float64Array(n);
+  let sumLogScaled = 0;
+  for (let i = 0; i < n; i++) {
+    const s = x[i]! / maxVal;
+    scaledX[i] = s;
+    const ls = Math.log(s);
+    logsScaled[i] = ls;
+    sumLogScaled += ls;
   }
 
-  const { m2: m2Norm } = welfordMeanM2(x);
-  const { m2: m2Log } = welfordMeanM2(logs);
-  if (m2Norm <= 0 || m2Log <= 0) return undefined;
+  const { m2: m2NormScaled } = welfordMeanM2(scaledX);
+  const { m2: m2Log } = welfordMeanM2(logsScaled);
+  if (!(m2NormScaled > 0) || !(m2Log > 0)) return undefined;
 
-  const sigma2Norm = m2Norm / n;
+  const sigma2NormScaled = m2NormScaled / n;
   const sigma2Log = m2Log / n;
+  const sumLog = sumLogScaled + n * logScale;
 
-  // Exact Gaussian MLE log-likelihood on X
-  const llNormal = -n * (LN_SQRT_2PI + 0.5 * Math.log(sigma2Norm) + 0.5);
+  // Exact Gaussian MLE log-likelihood on X: 0.5*ln(sigma2_norm) = 0.5*ln(sigma2_norm_scaled) + ln(maxVal)
+  const llNormal = -n * (LN_SQRT_2PI + 0.5 * Math.log(sigma2NormScaled) + logScale + 0.5);
   // Exact Lognormal MLE log-likelihood on X (includes Jacobian -sum(ln(x_i)))
   const llLognormal =
     -n * (LN_SQRT_2PI + 0.5 * Math.log(sigma2Log) + 0.5) - sumLog;
@@ -436,13 +459,23 @@ export function lognormalityComparison(
   const penalty = 4 + 12 / (n - 3);
   const aiccNormal = -2 * llNormal + penalty;
   const aiccLognormal = -2 * llLognormal + penalty;
-  const deltaAicc = aiccLognormal - aiccNormal; // negative favors lognormal
+  // Exact scale-invariant difference (cancels 2 * n * logScale analytically to prevent catastrophic cancellation)
+  const deltaAicc =
+    2 * (n * (0.5 * Math.log(sigma2Log) - 0.5 * Math.log(sigma2NormScaled)) + sumLogScaled);
+
+  if (
+    !Number.isFinite(aiccNormal) ||
+    !Number.isFinite(aiccLognormal) ||
+    !Number.isFinite(deltaAicc)
+  ) {
+    return undefined;
+  }
 
   let preferred: 'normal' | 'lognormal' | 'indeterminate';
   if (Math.abs(deltaAicc) < 2) {
     preferred = 'indeterminate';
   } else {
-    preferred = aiccLognormal < aiccNormal ? 'lognormal' : 'normal';
+    preferred = deltaAicc < 0 ? 'lognormal' : 'normal';
   }
 
   const relativeLikelihood = Math.exp(-0.5 * Math.abs(deltaAicc));
@@ -493,6 +526,7 @@ export function leveneTest(
   center: 'median' | 'mean' = 'median',
   alpha = 0.05,
 ): HomoscedasticityFResult {
+  assertValidAlpha(alpha);
   const cleaned = groups
     .map((g) => cleanFinite(g))
     .filter((g) => g.length > 0);
@@ -580,6 +614,7 @@ export function bartlettTest(
   groups: readonly ArrayLike<number>[],
   alpha = 0.05,
 ): BartlettResult {
+  assertValidAlpha(alpha);
   const cleaned = groups
     .map((g) => cleanFinite(g))
     .filter((g) => g.length >= 2);
@@ -650,6 +685,7 @@ export function runAssumptionsAnalysis(
   options: { alpha?: number; tests?: readonly AssumptionTestKind[] } = {},
 ): AssumptionsAnalysisResult {
   const alpha = options.alpha ?? 0.05;
+  assertValidAlpha(alpha);
   const requested = new Set<AssumptionTestKind>(
     options.tests ?? [
       'shapiro_wilk',
@@ -685,7 +721,7 @@ export function runAssumptionsAnalysis(
         passed: dp.passed,
       };
     }
-    if (requested.has('anderson_darling') && n >= 3) {
+    if (requested.has('anderson_darling') && n >= 8) {
       const ad = andersonDarling(data, alpha);
       res.andersonDarling = {
         a2: ad.a2,

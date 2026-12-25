@@ -1194,6 +1194,7 @@ export interface RocAnalysisResult {
     pValue: number;
     significant: boolean;
     stars: SignificanceStars;
+    paired?: boolean;
   };
   methodSignature?: MethodSignature;
 }

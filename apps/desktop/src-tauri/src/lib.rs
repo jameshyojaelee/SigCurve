@@ -872,12 +872,52 @@ pub fn write_osi_handoff_v2_to_dir(
         format_unix_secs_iso8601(secs)
     };
 
-    let palette_id = input
-        .palette_id
-        .as_deref()
-        .map(|p| p.trim().replace('_', "-"))
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "okabe-ito".to_string());
+    let palette_id = match input.palette_id.as_deref() {
+        None => "okabe-ito".to_string(),
+        Some(raw) => {
+            if !unicode_normalization::is_nfc(raw)
+                || raw.chars().any(char::is_control)
+                || raw.trim() != raw
+            {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(
+                    "Invalid paletteId (must be NFC-normalized with no C0/C1 control chars or leading/trailing whitespace)"
+                        .to_string(),
+                );
+            }
+            let normalized = raw.replace('_', "-");
+            if normalized.is_empty()
+                || normalized.len() > 64
+                || normalized.starts_with('-')
+                || !normalized
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(format!(
+                    "Invalid paletteId '{raw}' (must be 1..=64 ASCII alphanumeric/hyphen chars)"
+                ));
+            }
+            normalized
+        }
+    };
+
+    if let Some(w) = input.width_mm {
+        if !w.is_finite() || w <= 0.0 {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Invalid widthMm ({w}): must be a finite positive number"
+            ));
+        }
+    }
+    if let Some(h) = input.height_mm {
+        if !h.is_finite() || h <= 0.0 {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Invalid heightMm ({h}): must be a finite positive number"
+            ));
+        }
+    }
 
     let mut env_map = serde_json::Map::new();
     env_map.insert(
@@ -963,6 +1003,25 @@ pub fn write_osi_handoff_v2_to_dir(
     if let Err(e) = write_private_file_0600(&stage_env_file, canonical_env.as_bytes()) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("Failed to write handoff envelope.json: {e}"));
+    }
+
+    if input.width_mm.is_some() || input.height_mm.is_some() {
+        let mut bridge_meta = serde_json::Map::new();
+        if let Some(w) = input.width_mm {
+            bridge_meta.insert("widthMm".to_string(), serde_json::json!(w));
+        }
+        if let Some(h) = input.height_mm {
+            bridge_meta.insert("heightMm".to_string(), serde_json::json!(h));
+        }
+        let bridge_meta_val = serde_json::Value::Object(bridge_meta);
+        if let Ok(meta_json) = rfc8785_canonical_json(&bridge_meta_val) {
+            if let Err(e) =
+                write_private_file_0600(&stage_dir.join("bridge-meta.json"), meta_json.as_bytes())
+            {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(format!("Failed to write handoff bridge-meta.json: {e}"));
+            }
+        }
     }
 
     if let Err(e) = fs::rename(&stage_dir, &final_dir) {
@@ -1331,6 +1390,9 @@ pub fn is_supported_sigcurve_file(path: &Path) -> bool {
     };
     name.ends_with(".sigcurve.json")
         || name.ends_with(".sigcurve-handoff.json")
+        || name.ends_with(".osi-handoff.json")
+        || name.ends_with(".osi-table.json")
+        || name.ends_with(".table.json")
         || name.ends_with(".sigcurve")
         || name.ends_with(".pzfx")
         || name.ends_with(".prism")
@@ -3926,5 +3988,92 @@ mod tests {
         assert!(
             agent_installer::validate_installer_workspace_root(Some(Path::new("/etc"))).is_err()
         );
+    }
+
+    #[test]
+    fn loop11_osi_handoff_allowlist_and_palette_dimension_validation() {
+        // P0-SC-11-2: OS file-open allowlist accepts .osi-handoff.json, .osi-table.json, .table.json
+        assert!(is_supported_sigcurve_file(Path::new(
+            "/vault/flowcyto-v2.osi-handoff.json"
+        )));
+        assert!(is_supported_sigcurve_file(Path::new(
+            "/vault/gated-populations.osi-table.json"
+        )));
+        assert!(is_supported_sigcurve_file(Path::new(
+            "/vault/measurements.table.json"
+        )));
+        assert!(!is_supported_sigcurve_file(Path::new("/vault/random.json")));
+
+        // P2-SC-11-8: palette_id rejects C0/C1 control chars, NFD, >64 chars, and non-slug chars;
+        // width_mm/height_mm are validated and persisted in bridge-meta.json (without violating envelope.json)
+        let tmp = tempfile::tempdir().unwrap();
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 60\"><rect width=\"100\" height=\"60\" fill=\"#ffffff\"/></svg>";
+        let base_input = DesktopVaultHandoffInput {
+            to_app: "figsmith".to_string(),
+            payload_contract: "osi.panel.svg/1".to_string(),
+            mime_type: "image/svg+xml".to_string(),
+            label: "Loop 11 Panel".to_string(),
+            file_name: "panel.svg".to_string(),
+            bytes_base64: base64::engine::general_purpose::STANDARD.encode(svg_bytes),
+            palette_id: Some("okabe-ito".to_string()),
+            width_mm: Some(86.0),
+            height_mm: Some(65.0),
+        };
+
+        let out = write_osi_handoff_v2_to_dir(tmp.path(), &base_input)
+            .expect("valid Loop 11 handoff succeeds");
+        let handoff_dir = Path::new(&out.envelope_path).parent().unwrap();
+        let bridge_meta_path = handoff_dir.join("bridge-meta.json");
+        assert!(bridge_meta_path.is_file(), "bridge-meta.json persists widthMm/heightMm");
+        let bridge_meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&bridge_meta_path).unwrap()).unwrap();
+        assert_eq!(bridge_meta["widthMm"], 86.0);
+        assert_eq!(bridge_meta["heightMm"], 65.0);
+
+        let env_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out.envelope_path).unwrap()).unwrap();
+        assert!(env_json.get("widthMm").is_none());
+        assert!(env_json.get("heightMm").is_none());
+
+        for bad_palette in [
+            "okabe\nito".to_string(),
+            "okabe\u{0085}ito".to_string(),
+            "cafe\u{0301}".to_string(),
+            "a".repeat(65),
+            "bad/palette".to_string(),
+            "".to_string(),
+            " okabe-ito".to_string(),
+        ] {
+            assert!(
+                write_osi_handoff_v2_to_dir(
+                    tmp.path(),
+                    &DesktopVaultHandoffInput {
+                        palette_id: Some(bad_palette.clone()),
+                        ..base_input.clone()
+                    },
+                )
+                .is_err(),
+                "expected invalid palette_id to be rejected: {bad_palette:?}"
+            );
+        }
+
+        for bad_dim in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            assert!(write_osi_handoff_v2_to_dir(
+                tmp.path(),
+                &DesktopVaultHandoffInput {
+                    width_mm: Some(bad_dim),
+                    ..base_input.clone()
+                },
+            )
+            .is_err());
+            assert!(write_osi_handoff_v2_to_dir(
+                tmp.path(),
+                &DesktopVaultHandoffInput {
+                    height_mm: Some(bad_dim),
+                    ..base_input.clone()
+                },
+            )
+            .is_err());
+        }
     }
 }

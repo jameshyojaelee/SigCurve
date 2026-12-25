@@ -43,15 +43,53 @@ export interface OsiPickedFile {
   sizeBytes: number;
 }
 
+export interface OsiHandoffStyleContract {
+  paletteId: string;
+  fontFloorPt: number;
+  journalPreset?: string;
+}
+
+export interface OsiHandoffCalibration {
+  status: 'measured' | 'bound' | 'refused';
+  umPerPx: number | null;
+  renderedWidthPx?: number;
+  renderedHeightPx?: number;
+  umPerExportedPx?: number;
+}
+
+export interface OsiHandoffAttachedFile {
+  path: string;
+  name: string;
+  mimeType: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
 export interface OsiHandoffPayload {
+  schemaVersion?: string;
   handoffId: string;
   fromStudio: string;
   toStudio: string;
+  fromApp?: string;
+  toApp?: string;
+  payloadContract?: string;
+  artifactId?: string;
   mimeType: string;
   label: string;
   fileName: string;
   filePath: string;
   createdAtIso: string;
+  rawSha256?: string;
+  cleanSha256?: string;
+  styleContract?: OsiHandoffStyleContract;
+  calibration?: OsiHandoffCalibration;
+  provenance?: {
+    sourceSha256: string;
+    rawInputSha256s: string[];
+    reproScriptSha256?: string;
+    runId?: string;
+    designRef?: string;
+  };
   metadata?: Record<string, unknown>;
 }
 
@@ -339,15 +377,32 @@ export async function saveOrShareFileOsi(
   });
 }
 
-export async function createOsiHandoff(input: {
+export interface CreateOsiHandoffInput {
   fromStudio: string;
   toStudio: string;
   mimeType: string;
   label: string;
   fileName: string;
   bytes: Uint8Array;
+  payloadContract?: string;
+  cleanSha256?: string;
+  sourceSha256?: string;
+  sourceUri?: string;
+  sourceRev?: string;
+  appVersion?: string;
+  recipeSha256?: string;
+  rawInputSha256s?: string[];
+  runId?: string;
+  designRef?: string;
+  calibration?: OsiHandoffCalibration;
+  styleContract?: OsiHandoffStyleContract;
+  attachedFiles?: OsiHandoffAttachedFile[];
   metadata?: Record<string, unknown>;
-}): Promise<OsiHandoffPayload> {
+}
+
+export async function createOsiHandoff(
+  input: CreateOsiHandoffInput,
+): Promise<OsiHandoffPayload> {
   return invokeOsiPlatform<OsiHandoffPayload>('create_handoff', {
     input: {
       fromStudio: input.fromStudio,
@@ -356,7 +411,20 @@ export async function createOsiHandoff(input: {
       label: input.label,
       fileName: input.fileName,
       bytesBase64: uint8ToBase64(input.bytes),
-      metadata: input.metadata,
+      ...(input.payloadContract !== undefined ? { payloadContract: input.payloadContract } : {}),
+      ...(input.cleanSha256 !== undefined ? { cleanSha256: input.cleanSha256 } : {}),
+      ...(input.sourceSha256 !== undefined ? { sourceSha256: input.sourceSha256 } : {}),
+      ...(input.sourceUri !== undefined ? { sourceUri: input.sourceUri } : {}),
+      ...(input.sourceRev !== undefined ? { sourceRev: input.sourceRev } : {}),
+      ...(input.appVersion !== undefined ? { appVersion: input.appVersion } : {}),
+      ...(input.recipeSha256 !== undefined ? { recipeSha256: input.recipeSha256 } : {}),
+      ...(input.rawInputSha256s !== undefined ? { rawInputSha256s: input.rawInputSha256s } : {}),
+      ...(input.runId !== undefined ? { runId: input.runId } : {}),
+      ...(input.designRef !== undefined ? { designRef: input.designRef } : {}),
+      ...(input.calibration !== undefined ? { calibration: input.calibration } : {}),
+      ...(input.styleContract !== undefined ? { styleContract: input.styleContract } : {}),
+      ...(input.attachedFiles !== undefined ? { attachedFiles: input.attachedFiles } : {}),
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     },
   });
 }
