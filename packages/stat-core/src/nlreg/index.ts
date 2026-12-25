@@ -53,6 +53,7 @@ export {
   compareModelsAICc,
   compareModelsFTest,
   computeInformationCriteria,
+  computeObservationWeights,
   computeRSDR,
   detectCurveOutliersROUT,
   fitGlobalNonlinear,

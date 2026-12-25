@@ -39,21 +39,25 @@ export const CellValueSchema = z.number().finite().nullable();
 
 export const ExclusionSourceSchema = z.enum(['manual', 'rout', 'grubbs']);
 
-export const CellRefSchema = z.object({
-  columnId: z.string().min(1),
-  subcolumnIndex: z.number().int().min(0),
-  rowIndex: z.number().int().min(0),
-});
+export const CellRefSchema = z
+  .object({
+    columnId: z.string().min(1),
+    subcolumnIndex: z.number().int().min(0),
+    rowIndex: z.number().int().min(0),
+  })
+  .strict();
 
-export const CellExclusionSchema = z.object({
-  id: z.string().min(1),
-  cellRef: CellRefSchema,
-  active: z.boolean(),
-  source: ExclusionSourceSchema,
-  ruleDetail: z.string().optional(),
-  reason: z.string(),
-  timestamp: z.string().min(1),
-}) satisfies z.ZodType<CellExclusion>;
+export const CellExclusionSchema = z
+  .object({
+    id: z.string().min(1),
+    cellRef: CellRefSchema,
+    active: z.boolean(),
+    source: ExclusionSourceSchema,
+    ruleDetail: z.string().optional(),
+    reason: z.string(),
+    timestamp: z.string().min(1),
+  })
+  .strict() satisfies z.ZodType<CellExclusion>;
 
 // ============================================================================
 // 2. All 8 Data Table Archetypes
@@ -91,25 +95,29 @@ export const StudyDesignSampleRoleSchema = z.enum([
   'excluded',
 ]);
 
-export const StudyDesignSampleSchema = z.object({
-  sampleId: z.string().min(1).max(128),
-  unitId: z.string().min(1).max(128),
-  condition: z.string().min(1).max(128),
-  batch: z.string().max(128).optional(),
-  cage: z.string().max(128).optional(),
-  timepoint: z.string().max(128).optional(),
-  technicalRepOf: z.string().max(128).optional(),
-  role: StudyDesignSampleRoleSchema.optional(),
-  exclusionReason: z.string().max(256).optional(),
-});
+export const StudyDesignSampleSchema = z
+  .object({
+    sampleId: z.string().min(1).max(128),
+    unitId: z.string().min(1).max(128),
+    condition: z.string().min(1).max(128),
+    batch: z.string().max(128).optional(),
+    cage: z.string().max(128).optional(),
+    timepoint: z.string().max(128).optional(),
+    technicalRepOf: z.string().max(128).optional(),
+    role: StudyDesignSampleRoleSchema.optional(),
+    exclusionReason: z.string().max(256).optional(),
+  })
+  .strict();
 
-export const StudyDesignSchema = z.object({
-  schemaVersion: z.literal('design.v1').optional(),
-  experimentalUnit: z.string().min(1).max(128),
-  unitVsCondition: z.enum(['nested', 'crossed']),
-  source: z.enum(['user_confirmed', 'inferred_from_filename']),
-  samples: z.array(StudyDesignSampleSchema).min(1),
-}) satisfies z.ZodType<StudyDesign>;
+export const StudyDesignSchema = z
+  .object({
+    schemaVersion: z.literal('design.v1').optional(),
+    experimentalUnit: z.string().min(1).max(128),
+    unitVsCondition: z.enum(['nested', 'crossed']),
+    source: z.enum(['user_confirmed', 'inferred_from_filename']),
+    samples: z.array(StudyDesignSampleSchema).min(1),
+  })
+  .strict() satisfies z.ZodType<StudyDesign>;
 
 const BaseDataTableShape = {
   id: z.string().min(1),
@@ -296,93 +304,109 @@ export const DataTableSchema = z.discriminatedUnion('kind', [
 export const TransformTargetAxisSchema = z.enum(['x', 'y', 'both', 'columns']);
 
 export const TransformStepSchema = z.discriminatedUnion('kind', [
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('log10'),
-    target: TransformTargetAxisSchema,
-    columnIds: z.array(z.string()).optional(),
-    offset: z.number().finite().optional(),
-    multiplier: z.number().finite().optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('ln'),
-    target: TransformTargetAxisSchema,
-    columnIds: z.array(z.string()).optional(),
-    offset: z.number().finite().optional(),
-    multiplier: z.number().finite().optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('normalize_0_100'),
-    zeroDef: z.enum([
-      'smallest_in_series',
-      'smallest_overall',
-      'first_row',
-      'column_mean',
-      'constant',
-    ]),
-    zeroValue: z.number().finite().optional(),
-    zeroColumnId: z.string().optional(),
-    hundredDef: z.enum([
-      'largest_in_series',
-      'largest_overall',
-      'last_row',
-      'column_mean',
-      'constant',
-    ]),
-    hundredValue: z.number().finite().optional(),
-    hundredColumnId: z.string().optional(),
-    outputScale: z.enum(['percent', 'fraction']).optional(),
-    columnIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('baseline_subtract'),
-    mode: z.enum(['subtract', 'ratio', 'percent_change']),
-    baselineSource: z.enum(['first_row', 'row_index', 'column_mean', 'constant']),
-    baselineRowIndex: z.number().int().min(0).optional(),
-    baselineColumnId: z.string().optional(),
-    baselineValue: z.number().finite().optional(),
-    columnIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('fold_change'),
-    controlSource: z.enum(['first_column', 'column_id', 'first_row', 'constant']),
-    controlColumnId: z.string().optional(),
-    controlValue: z.number().finite().optional(),
-    log2Output: z.boolean().optional(),
-    columnIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('ddCt'),
-    referenceGeneColumnId: z.string().optional(),
-    referenceGeneRowLabel: z.string().optional(),
-    calibratorColumnId: z.string().optional(),
-    calibratorGroupName: z.string().optional(),
-    efficiency: z.number().positive().optional(),
-    outputMode: z.enum(['fold_change', 'log2_fold_change', 'delta_ct', 'delta_delta_ct']).optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('prune_rows'),
-    mode: z.enum(['every_kth', 'range', 'drop_missing', 'x_range']),
-    step: z.number().int().min(1).optional(),
-    startRow: z.number().int().min(0).optional(),
-    endRow: z.number().int().min(0).optional(),
-    minX: z.number().finite().optional(),
-    maxX: z.number().finite().optional(),
-  }),
-  z.object({
-    id: z.string().min(1),
-    kind: z.literal('formula_col'),
-    targetColumnId: z.string().optional(),
-    outputColumnName: z.string().min(1),
-    expression: z.string().min(1),
-    variables: z.record(z.string(), z.string()).optional(),
-  }),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('log10'),
+      target: TransformTargetAxisSchema,
+      columnIds: z.array(z.string()).optional(),
+      offset: z.number().finite().optional(),
+      multiplier: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('ln'),
+      target: TransformTargetAxisSchema,
+      columnIds: z.array(z.string()).optional(),
+      offset: z.number().finite().optional(),
+      multiplier: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('normalize_0_100'),
+      zeroDef: z.enum([
+        'smallest_in_series',
+        'smallest_overall',
+        'first_row',
+        'column_mean',
+        'constant',
+      ]),
+      zeroValue: z.number().finite().optional(),
+      zeroColumnId: z.string().optional(),
+      hundredDef: z.enum([
+        'largest_in_series',
+        'largest_overall',
+        'last_row',
+        'column_mean',
+        'constant',
+      ]),
+      hundredValue: z.number().finite().optional(),
+      hundredColumnId: z.string().optional(),
+      outputScale: z.enum(['percent', 'fraction']).optional(),
+      columnIds: z.array(z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('baseline_subtract'),
+      mode: z.enum(['subtract', 'ratio', 'percent_change']),
+      baselineSource: z.enum(['first_row', 'row_index', 'column_mean', 'constant']),
+      baselineRowIndex: z.number().int().min(0).optional(),
+      baselineColumnId: z.string().optional(),
+      baselineValue: z.number().finite().optional(),
+      columnIds: z.array(z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('fold_change'),
+      controlSource: z.enum(['first_column', 'column_id', 'first_row', 'constant']),
+      controlColumnId: z.string().optional(),
+      controlValue: z.number().finite().optional(),
+      log2Output: z.boolean().optional(),
+      columnIds: z.array(z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('ddCt'),
+      referenceGeneColumnId: z.string().optional(),
+      referenceGeneRowLabel: z.string().optional(),
+      calibratorColumnId: z.string().optional(),
+      calibratorGroupName: z.string().optional(),
+      efficiency: z.number().positive().optional(),
+      outputMode: z.enum(['fold_change', 'log2_fold_change', 'delta_ct', 'delta_delta_ct']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('prune_rows'),
+      mode: z.enum(['every_kth', 'range', 'drop_missing', 'x_range']),
+      step: z.number().int().min(1).optional(),
+      startRow: z.number().int().min(0).optional(),
+      endRow: z.number().int().min(0).optional(),
+      minX: z.number().finite().optional(),
+      maxX: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('formula_col'),
+      targetColumnId: z.string().optional(),
+      outputColumnName: z.string().min(1),
+      expression: z.string().min(1),
+      variables: z.record(z.string(), z.string()).optional(),
+    })
+    .strict(),
 ]) satisfies z.ZodType<TransformStep>;
 
 export const TransformNodeSchema = z.object({
@@ -420,14 +444,16 @@ export const PostHocFamilySchema = z.enum([
   'within_columns',
 ]);
 
-export const PostHocSpecSchema = z.object({
-  method: PostHocMethodSchema,
-  family: PostHocFamilySchema.optional(),
-  controlGroupId: z.string().optional(),
-  selectedPairs: z.array(z.tuple([z.string(), z.string()])).optional(),
-  alpha: z.number().gt(0).lt(1).optional(),
-  fdrQ: z.number().gt(0).lt(1).optional(),
-}) satisfies z.ZodType<PostHocSpec>;
+export const PostHocSpecSchema = z
+  .object({
+    method: PostHocMethodSchema,
+    family: PostHocFamilySchema.optional(),
+    controlGroupId: z.string().optional(),
+    selectedPairs: z.array(z.tuple([z.string(), z.string()])).optional(),
+    alpha: z.number().gt(0).lt(1).optional(),
+    fdrQ: z.number().gt(0).lt(1).optional(),
+  })
+  .strict() satisfies z.ZodType<PostHocSpec>;
 
 export const PostHocComparisonSchema = z.object({
   id: z.string().min(1),
@@ -516,13 +542,41 @@ export const EquationIdSchema = z.enum([
 
 export const ParameterConstraintModeSchema = z.enum(['free', 'fixed', 'shared', 'bounded']);
 
-export const ParameterConstraintSchema = z.object({
-  mode: ParameterConstraintModeSchema,
-  value: z.number().finite().optional(),
-  min: z.number().finite().optional(),
-  max: z.number().finite().optional(),
-  initialGuess: z.number().finite().optional(),
-});
+export const ParameterConstraintSchema = z
+  .object({
+    mode: ParameterConstraintModeSchema,
+    value: z.number().finite().optional(),
+    min: z.number().finite().optional(),
+    max: z.number().finite().optional(),
+    initialGuess: z.number().finite().optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.mode === 'fixed' && (typeof val.value !== 'number' || !Number.isFinite(val.value))) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['value'],
+        message: 'ParameterConstraint with mode="fixed" requires a finite numeric "value".',
+      });
+    }
+    if (val.mode === 'bounded') {
+      if (val.min === undefined && val.max === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['min'],
+          message:
+            'ParameterConstraint with mode="bounded" requires at least one of "min" or "max".',
+        });
+      }
+      if (val.min !== undefined && val.max !== undefined && val.min > val.max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['min'],
+          message: `ParameterConstraint min (${val.min}) cannot exceed max (${val.max}).`,
+        });
+      }
+    }
+  });
 
 export const WeightingModeSchema = z.enum(['none', '1/Y', '1/Y2', '1/X', '1/X2', '1/SD2']);
 export const RobustLossModeSchema = z.enum(['none', 'lorentzian', 'huber', 'tukey']);
@@ -530,174 +584,228 @@ export const ConfidenceIntervalMethodSchema = z.enum(['profile_likelihood', 'asy
 export const TailDirectionSchema = z.enum(['two_sided', 'greater', 'less']);
 
 export const AnalysisSpecSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('descriptive'),
-    alpha: z.number().gt(0).lt(1).optional(),
-    ciLevel: z.number().gt(0).lt(1).optional(),
-    columnIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    kind: z.literal('assumptions'),
-    alpha: z.number().gt(0).lt(1).optional(),
-    columnIds: z.array(z.string()).optional(),
-    tests: z
-      .array(
-        z.enum([
-          'shapiro_wilk',
-          'dagostino_pearson',
-          'anderson_darling',
-          'lognormality',
-          'brown_forsythe',
-          'levene',
-          'bartlett',
-        ]),
-      )
-      .optional(),
-  }),
-  z.object({
-    kind: z.literal('outliers'),
-    method: z.enum(['rout', 'grubbs']),
-    qPercent: z.number().gt(0).lte(50).optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    columnIds: z.array(z.string()).optional(),
-    autoExclude: z.boolean().optional(),
-  }),
-  z.object({
-    kind: z.literal('one_sample_test'),
-    method: z.enum(['one_sample_t', 'wilcoxon_signed_rank']),
-    hypotheticalMean: z.number().finite(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    tail: TailDirectionSchema.optional(),
-    columnIds: z.array(z.string()).optional(),
-    continuityCorrection: z.boolean().optional(),
-    zeroHandling: z.enum(['wilcoxon', 'pratt']).optional(),
-  }),
-  z.object({
-    kind: z.literal('two_sample_test'),
-    method: z.enum([
-      'student_t',
-      'welch_t',
-      'paired_t',
-      'ratio_paired_t',
-      'mann_whitney',
-      'wilcoxon_signed_rank',
-    ]),
-    groupAId: z.string().optional(),
-    groupBId: z.string().optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    tail: TailDirectionSchema.optional(),
-    continuityCorrection: z.boolean().optional(),
-    zeroHandling: z.enum(['wilcoxon', 'pratt']).optional(),
-  }),
-  z.object({
-    kind: z.literal('one_way_anova'),
-    method: z.enum([
-      'ordinary',
-      'welch',
-      'brown_forsythe',
-      'rm_one_way',
-      'kruskal_wallis',
-      'friedman',
-    ]),
-    sphericityCorrection: SphericityCorrectionSchema.optional(),
-    postHoc: PostHocSpecSchema.optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    columnIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    kind: z.literal('two_way_anova'),
-    method: z.enum(['ordinary_type3', 'rm_row', 'rm_column', 'rm_both']),
-    sphericityCorrection: SphericityCorrectionSchema.optional(),
-    postHoc: PostHocSpecSchema.optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('reml_mixed'),
-    design: z.enum(['one_way_rm', 'two_way_rm_row', 'two_way_rm_column', 'two_way_rm_both']),
-    dfMethod: z.enum(['satterthwaite', 'geisser_greenhouse']).optional(),
-    postHoc: PostHocSpecSchema.optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('nested_model'),
-    method: z.enum(['nested_t', 'nested_one_way_anova']),
-    postHoc: PostHocSpecSchema.optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('contingency'),
-    method: z.enum(['fisher_exact', 'chi_square', 'chi_square_trend']),
-    yatesCorrection: z.boolean().optional(),
-    ciMethod: z.enum(['baptista_pike', 'woolf']).optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('survival'),
-    comparisonTest: z.enum(['log_rank', 'gehan_breslow_wilcoxon', 'log_rank_trend']).optional(),
-    ciType: z.enum(['log_log', 'asymptotic']).optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    riskTableTimes: z.array(z.number().finite()).optional(),
-    trendScores: z.array(z.number().finite()).optional(),
-  }),
-  z.object({
-    kind: z.literal('roc'),
-    controlColumnId: z.string().optional(),
-    caseColumnId: z.string().optional(),
-    curves: z
-      .array(
-        z.object({
-          id: z.string().min(1),
-          name: z.string(),
-          controlColumnId: z.string().min(1),
-          caseColumnId: z.string().min(1),
-        }),
-      )
-      .optional(),
-    seMethod: z.enum(['delong', 'hanley_mcneil']).optional(),
-    direction: z.enum(['higher_is_positive', 'lower_is_positive', 'auto']).optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('correlation'),
-    method: z.enum(['pearson', 'spearman', 'kendall']),
-    columnIds: z.array(z.string()).optional(),
-    fdrAdjust: z.boolean().optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-  }),
-  z.object({
-    kind: z.literal('pca'),
-    columnIds: z.array(z.string()).optional(),
-    standardize: z.boolean().optional(),
-    maxComponents: z.number().int().min(1).optional(),
-    groupColumnId: z.string().optional(),
-  }),
-  z.object({
-    kind: z.literal('nonlinear_regression'),
-    equationId: EquationIdSchema,
-    customExpression: z.string().optional(),
-    seriesIds: z.array(z.string()).optional(),
-    constraints: z.record(z.string(), ParameterConstraintSchema).optional(),
-    weighting: WeightingModeSchema.optional(),
-    robustLoss: RobustLossModeSchema.optional(),
-    routQPercent: z.number().gt(0).lte(50).optional(),
-    ciMethod: ConfidenceIntervalMethodSchema.optional(),
-    alpha: z.number().gt(0).lt(1).optional(),
-    compareWith: z
-      .object({
-        mode: z.enum(['null_equation', 'shared_parameters']),
-        nullEquationId: EquationIdSchema.optional(),
-        sharedParams: z.array(z.string()).optional(),
-        method: z.enum(['extra_ss_f', 'aicc']).optional(),
-      })
-      .optional(),
-    interpolateUnknowns: z
-      .object({
-        direction: z.enum(['x_from_y', 'y_from_x']),
-        values: z.array(z.number().finite()),
-      })
-      .optional(),
-    demingVarianceRatio: z.number().positive().optional(),
-  }),
+  z
+    .object({
+      kind: z.literal('descriptive'),
+      alpha: z.number().gt(0).lt(1).optional(),
+      ciLevel: z.number().gt(0).lt(1).optional(),
+      columnIds: z.array(z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('assumptions'),
+      alpha: z.number().gt(0).lt(1).optional(),
+      columnIds: z.array(z.string()).optional(),
+      tests: z
+        .array(
+          z.enum([
+            'shapiro_wilk',
+            'dagostino_pearson',
+            'anderson_darling',
+            'lognormality',
+            'brown_forsythe',
+            'levene',
+            'bartlett',
+          ]),
+        )
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('outliers'),
+      method: z.enum(['rout', 'grubbs']),
+      qPercent: z.number().gt(0).lte(50).optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      columnIds: z.array(z.string()).optional(),
+      autoExclude: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('one_sample_test'),
+      method: z.enum(['one_sample_t', 'wilcoxon_signed_rank']),
+      hypotheticalMean: z.number().finite(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      tail: TailDirectionSchema.optional(),
+      columnIds: z.array(z.string()).optional(),
+      continuityCorrection: z.boolean().optional(),
+      zeroHandling: z.enum(['wilcoxon', 'pratt']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('two_sample_test'),
+      method: z.enum([
+        'student_t',
+        'welch_t',
+        'paired_t',
+        'ratio_paired_t',
+        'mann_whitney',
+        'wilcoxon_signed_rank',
+      ]),
+      groupAId: z.string().optional(),
+      groupBId: z.string().optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      tail: TailDirectionSchema.optional(),
+      continuityCorrection: z.boolean().optional(),
+      zeroHandling: z.enum(['wilcoxon', 'pratt']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('one_way_anova'),
+      method: z.enum([
+        'ordinary',
+        'welch',
+        'brown_forsythe',
+        'rm_one_way',
+        'kruskal_wallis',
+        'friedman',
+      ]),
+      sphericityCorrection: SphericityCorrectionSchema.optional(),
+      postHoc: PostHocSpecSchema.optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      columnIds: z.array(z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('two_way_anova'),
+      method: z.enum(['ordinary_type3', 'rm_row', 'rm_column', 'rm_both']),
+      sphericityCorrection: SphericityCorrectionSchema.optional(),
+      postHoc: PostHocSpecSchema.optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('reml_mixed'),
+      design: z.enum(['one_way_rm', 'two_way_rm_row', 'two_way_rm_column', 'two_way_rm_both']),
+      dfMethod: z.enum(['satterthwaite', 'geisser_greenhouse']).optional(),
+      postHoc: PostHocSpecSchema.optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('nested_model'),
+      method: z.enum(['nested_t', 'nested_one_way_anova']),
+      postHoc: PostHocSpecSchema.optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('contingency'),
+      method: z.enum(['fisher_exact', 'chi_square', 'chi_square_trend']),
+      yatesCorrection: z.boolean().optional(),
+      ciMethod: z.enum(['baptista_pike', 'woolf']).optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('survival'),
+      comparisonTest: z.enum(['log_rank', 'gehan_breslow_wilcoxon', 'log_rank_trend']).optional(),
+      ciType: z.enum(['log_log', 'asymptotic']).optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      riskTableTimes: z.array(z.number().finite()).optional(),
+      trendScores: z.array(z.number().finite()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('roc'),
+      controlColumnId: z.string().optional(),
+      caseColumnId: z.string().optional(),
+      curves: z
+        .array(
+          z
+            .object({
+              id: z.string().min(1),
+              name: z.string(),
+              controlColumnId: z.string().min(1),
+              caseColumnId: z.string().min(1),
+            })
+            .strict(),
+        )
+        .optional(),
+      seMethod: z.enum(['delong', 'hanley_mcneil']).optional(),
+      direction: z.enum(['higher_is_positive', 'lower_is_positive', 'auto']).optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('correlation'),
+      method: z.enum(['pearson', 'spearman', 'kendall']),
+      columnIds: z.array(z.string()).optional(),
+      fdrAdjust: z.boolean().optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('pca'),
+      columnIds: z.array(z.string()).optional(),
+      standardize: z.boolean().optional(),
+      maxComponents: z.number().int().min(1).optional(),
+      groupColumnId: z.string().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('nonlinear_regression'),
+      equationId: EquationIdSchema,
+      customExpression: z.string().optional(),
+      seriesIds: z.array(z.string()).optional(),
+      constraints: z.record(z.string(), ParameterConstraintSchema).optional(),
+      weighting: WeightingModeSchema.optional(),
+      robustLoss: RobustLossModeSchema.optional(),
+      routQPercent: z.number().gt(0).lte(50).optional(),
+      ciMethod: ConfidenceIntervalMethodSchema.optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+      compareWith: z
+        .object({
+          mode: z.enum(['null_equation', 'shared_parameters']),
+          nullEquationId: EquationIdSchema.optional(),
+          sharedParams: z.array(z.string()).optional(),
+          method: z.enum(['extra_ss_f', 'aicc']).optional(),
+        })
+        .strict()
+        .superRefine((val, ctx) => {
+          if (val.mode === 'null_equation' && !val.nullEquationId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['nullEquationId'],
+              message: 'compareWith mode="null_equation" requires "nullEquationId".',
+            });
+          }
+          if (
+            val.mode === 'shared_parameters' &&
+            (!Array.isArray(val.sharedParams) || val.sharedParams.length === 0)
+          ) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['sharedParams'],
+              message:
+                'compareWith mode="shared_parameters" requires a non-empty "sharedParams" array.',
+            });
+          }
+        })
+        .optional(),
+      interpolateUnknowns: z
+        .object({
+          direction: z.enum(['x_from_y', 'y_from_x']),
+          values: z.array(z.number().finite()),
+        })
+        .strict()
+        .optional(),
+      demingVarianceRatio: z.number().positive().optional(),
+    })
+    .strict(),
 ]) satisfies z.ZodType<AnalysisSpec>;
 
 export const AnalysisNodeSchema = z.object({
@@ -1285,6 +1393,35 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
         converged: z.boolean(),
         ambiguous: z.boolean(),
         iterations: z.number().int().min(0),
+        stopReason: z.string().optional(),
+        conditionNumber: z.number().nullable().optional(),
+        illConditioned: z.boolean().optional(),
+        rank: z.number().int().min(0).optional(),
+        fitQualityFlags: z
+          .object({
+            nonConvergent: z.boolean(),
+            ambiguous: z.boolean(),
+            illConditioned: z.boolean(),
+            zeroDegreesOfFreedom: z.boolean(),
+            ec50OutsideDataRange: z.boolean(),
+            unboundedParameters: z.array(z.string()),
+            wideCIParameters: z.array(
+              z.object({
+                name: z.string(),
+                span: z.number(),
+                threshold: z.number(),
+                units: z.enum(['log10', 'linear']),
+              }),
+            ),
+            parametersAtBound: z.array(
+              z.object({
+                name: z.string(),
+                bound: z.enum(['min', 'max']),
+              }),
+            ),
+            warnings: z.array(z.string()),
+          })
+          .optional(),
         nPoints: z.number().int().min(0),
         nExcluded: z.number().int().min(0),
         df: z.number(),
@@ -1308,6 +1445,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
               'fixed',
             ]),
             constraint: ParameterConstraintModeSchema,
+            atBound: z.enum(['none', 'min', 'max']).optional(),
             derived: z.boolean().optional(),
           }),
         ),
@@ -1318,6 +1456,9 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
               value: z.number(),
               ciLower: z.number().nullable().optional(),
               ciUpper: z.number().nullable().optional(),
+              ciStatus: z
+                .enum(['bounded', 'lower_unbounded', 'upper_unbounded', 'unbounded', 'fixed'])
+                .optional(),
               units: z.string().optional(),
             }),
           )
@@ -1650,16 +1791,18 @@ export const PanelLabelStyleSchema = z.enum([
   'none',
 ]);
 
-export const LayoutPanelSchema = z.object({
-  id: z.string().min(1),
-  plotId: z.string().min(1),
-  label: z.string().optional(),
-  xMm: z.number().finite(),
-  yMm: z.number().finite(),
-  widthMm: z.number().positive(),
-  heightMm: z.number().positive(),
-  zIndex: z.number().int().optional(),
-});
+export const LayoutPanelSchema = z
+  .object({
+    id: z.string().min(1),
+    plotId: z.string().min(1),
+    label: z.string().optional(),
+    xMm: z.number().finite(),
+    yMm: z.number().finite(),
+    widthMm: z.number().positive(),
+    heightMm: z.number().positive(),
+    zIndex: z.number().int().optional(),
+  })
+  .strict();
 
 export const LayoutSpecSchema = z.object({
   id: z.string().min(1),

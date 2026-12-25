@@ -102,11 +102,17 @@ function assertWritableIfExists(filePath: string, st: fs.Stats | null): void {
 function atomicWrite(filePath: string, content: string, mode = 0o600): void {
   const existingStat = assertNotSymlink(filePath);
   assertWritableIfExists(filePath, existingStat);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const rand = crypto.randomBytes(6).toString('hex');
   const tmpPath = `${filePath}.${process.pid}.${rand}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode });
+    const fd = fs.openSync(tmpPath, 'wx', mode);
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     if (process.platform !== 'win32') {
       fs.chmodSync(tmpPath, mode);
     }
@@ -114,6 +120,9 @@ function atomicWrite(filePath: string, content: string, mode = 0o600): void {
     const latestStat = assertNotSymlink(filePath);
     assertWritableIfExists(filePath, latestStat);
     fs.renameSync(tmpPath, filePath);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(filePath, mode);
+    }
   } catch (err) {
     try {
       fs.rmSync(tmpPath, { force: true });
@@ -372,7 +381,191 @@ function mergeContinueMcpConfig(existingContent: string | null): string {
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-function mergeCodexTomlConfig(existingContent: string | null): string {
+function splitTomlPathKeys(headerInner: string): string[] {
+  const keys: string[] = [];
+  let i = 0;
+  const n = headerInner.length;
+  while (i < n) {
+    while (i < n && (headerInner[i] === ' ' || headerInner[i] === '\t')) i++;
+    if (i >= n) break;
+    const ch = headerInner[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      let val = '';
+      while (i < n && headerInner[i] !== quote) {
+        if (quote === '"' && headerInner[i] === '\\' && i + 1 < n) {
+          i++;
+          val += headerInner[i]!;
+        } else {
+          val += headerInner[i]!;
+        }
+        i++;
+      }
+      if (i < n && headerInner[i] === quote) i++;
+      keys.push(val);
+    } else {
+      const start = i;
+      while (i < n && headerInner[i] !== '.' && headerInner[i] !== ' ' && headerInner[i] !== '\t') {
+        i++;
+      }
+      keys.push(headerInner.slice(start, i));
+    }
+    while (i < n && (headerInner[i] === ' ' || headerInner[i] === '\t')) i++;
+    if (i < n && headerInner[i] === '.') i++;
+  }
+  return keys;
+}
+
+function parseTomlHeaderLine(trimmed: string): { isArrayTable: boolean; keys: string[] } | null {
+  if (!trimmed.startsWith('[')) return null;
+  const isArrayTable = trimmed.startsWith('[[');
+  const openLen = isArrayTable ? 2 : 1;
+  const closeToken = isArrayTable ? ']]' : ']';
+  let inDouble = false;
+  let inSingle = false;
+  let closeIdx = -1;
+  for (let i = openLen; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (trimmed.startsWith(closeToken, i)) {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 0) return null;
+  const trailing = trimmed.slice(closeIdx + closeToken.length).trim();
+  if (trailing.length > 0 && !trailing.startsWith('#')) return null;
+  const inner = trimmed.slice(openLen, closeIdx).trim();
+  if (!inner) return null;
+  return { isArrayTable, keys: splitTomlPathKeys(inner) };
+}
+
+function scanTomlLineState(
+  line: string,
+  state: { multilineQuote: '"""' | "'''" | null; bracketDepth: number },
+): { multilineQuote: '"""' | "'''" | null; bracketDepth: number } {
+  let multilineQuote = state.multilineQuote;
+  let bracketDepth = state.bracketDepth;
+  let i = 0;
+  let inDouble = false;
+  let inSingle = false;
+
+  while (i < line.length) {
+    if (multilineQuote) {
+      if (multilineQuote === '"""' && line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith(multilineQuote, i)) {
+        multilineQuote = null;
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    const ch = line[i]!;
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (ch === '#') break;
+    if (line.startsWith('"""', i)) {
+      multilineQuote = '"""';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      multilineQuote = "'''";
+      i += 3;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i++;
+      continue;
+    }
+    if (ch === '[' || ch === '{') bracketDepth++;
+    else if (ch === ']' || ch === '}') bracketDepth = Math.max(0, bracketDepth - 1);
+    i++;
+  }
+  return { multilineQuote, bracketDepth };
+}
+
+function extractAssignmentKeyPath(line: string): string[] | null {
+  let inDouble = false;
+  let inSingle = false;
+  let eqIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '#' || ch === '[' || ch === '{') break;
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '=') {
+      eqIdx = i;
+      break;
+    }
+  }
+  if (eqIdx <= 0) return null;
+  const lhs = line.slice(0, eqIdx).trim();
+  if (!lhs) return null;
+  return splitTomlPathKeys(lhs);
+}
+
+export function mergeCodexTomlConfig(existingContent: string | null): string {
   const block = [
     '[mcp_servers.sigcurve]',
     'command = "sigcurve-mcp"',
@@ -388,23 +581,68 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
     return `${block}\n`;
   }
 
-  // Strip any existing [mcp_servers.sigcurve] and [mcp_servers.sigcurve.*] sections cleanly
+  // Strip any existing bare/quoted [mcp_servers.sigcurve*], inline `sigcurve = { ... }` under [mcp_servers],
+  // or top-level dotted `mcp_servers.sigcurve.* = ...` entries without misparsing multi-line arrays/strings.
   const lines = existingContent.split(/\r?\n/);
   const kept: string[] = [];
-  let skipping = false;
+  let currentSection: string[] = [];
+  let skippingSection = false;
+  let skippingInlineValue = false;
+  let parseState: { multilineQuote: '"""' | "'''" | null; bracketDepth: number } = {
+    multilineQuote: null,
+    bracketDepth: 0,
+  };
+
   for (const line of lines) {
+    const atTopOfStatement = parseState.multilineQuote === null && parseState.bracketDepth === 0;
     const trimmed = line.trim();
-    if (/^\[/.test(trimmed)) {
-      if (/^\[mcp_servers\.sigcurve(?:\.|\])/.test(trimmed)) {
-        skipping = true;
+
+    if (atTopOfStatement) {
+      skippingInlineValue = false;
+      const header = parseTomlHeaderLine(trimmed);
+      if (header) {
+        currentSection = header.keys;
+        skippingSection =
+          header.keys.length >= 2 &&
+          header.keys[0] === 'mcp_servers' &&
+          header.keys[1] === 'sigcurve';
+        parseState = scanTomlLineState('', { multilineQuote: null, bracketDepth: 0 });
+        if (!skippingSection) {
+          kept.push(line);
+        }
         continue;
       }
-      skipping = false;
+
+      if (!skippingSection && trimmed.length > 0 && !trimmed.startsWith('#')) {
+        const keyPath = extractAssignmentKeyPath(trimmed);
+        if (keyPath) {
+          const isInlineUnderMcpServers =
+            currentSection.length === 1 &&
+            currentSection[0] === 'mcp_servers' &&
+            keyPath.length >= 1 &&
+            keyPath[0] === 'sigcurve';
+          const isTopLevelDottedSigcurve =
+            currentSection.length === 0 &&
+            keyPath.length >= 2 &&
+            keyPath[0] === 'mcp_servers' &&
+            keyPath[1] === 'sigcurve';
+          if (isInlineUnderMcpServers || isTopLevelDottedSigcurve) {
+            parseState = scanTomlLineState(line, parseState);
+            if (parseState.multilineQuote !== null || parseState.bracketDepth > 0) {
+              skippingInlineValue = true;
+            }
+            continue;
+          }
+        }
+      }
     }
-    if (!skipping) {
+
+    parseState = scanTomlLineState(line, parseState);
+    if (!skippingSection && !skippingInlineValue) {
       kept.push(line);
     }
   }
+
   const base = kept.join('\n').trimEnd();
   return base.length > 0 ? `${base}\n\n${block}\n` : `${block}\n`;
 }

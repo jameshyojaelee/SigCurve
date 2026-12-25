@@ -898,4 +898,96 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
       message: expect.stringMatching(/biological replicate/i),
     });
   });
+
+  it('SC-P1-4: installAgentConfigs deduplicates quoted, inline, dotted, and multi-line Codex TOML entries with 0600 permissions and non-clobbering backups', () => {
+    const dir = makeTempDir('sigcurve-codex-toml-');
+    const codexDir = path.join(dir, 'codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const configPath = path.join(codexDir, 'config.toml');
+
+    // Case 1: Double-quoted [mcp_servers."sigcurve"] with multi-line array + sibling server
+    fs.writeFileSync(
+      configPath,
+      [
+        'model = "gpt-5-codex"',
+        '',
+        '[mcp_servers."sigcurve"]',
+        'command = "old-node"',
+        'args = [',
+        '  "/stale/entry.js",',
+        '  "--flag [not-a-header]"',
+        ']',
+        '',
+        '[mcp_servers."other-tool"]',
+        'command = "npx"',
+        'args = ["other-mcp"]',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res1 = installAgentConfigs({
+      targets: ['codex'],
+      configDir: dir,
+    });
+    expect(res1[0]!.action).toBe('updated');
+    expect(res1[0]!.backupPath).toBeTruthy();
+
+    const toml1 = fs.readFileSync(configPath, 'utf8');
+    // Must contain only ONE sigcurve table header, and preserve [mcp_servers."other-tool"]
+    const sigcurveHeaders1 = toml1.match(/^\[mcp_servers\.(?:"sigcurve"|'sigcurve'|sigcurve)\]/gm) ?? [];
+    expect(sigcurveHeaders1).toHaveLength(1);
+    expect(toml1).not.toContain('old-node');
+    expect(toml1).not.toContain('/stale/entry.js');
+    expect(toml1).toContain('[mcp_servers."other-tool"]');
+    expect(toml1).toContain('command = "sigcurve-mcp"');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(res1[0]!.backupPath!).mode & 0o777).toBe(0o600);
+    }
+
+    // Case 2: Inline table under [mcp_servers] + single-quoted subtable -> repeat install creates distinct backup
+    fs.writeFileSync(
+      configPath,
+      [
+        '[mcp_servers]',
+        'sigcurve = { command = "inline-old", args = ["--old"] }',
+        'keep_me = { command = "keep", args = [] }',
+        '',
+        "[mcp_servers.'sigcurve'.env]",
+        'OLD_ENV = "1"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const res2 = installAgentConfigs({
+      targets: ['codex'],
+      configDir: dir,
+    });
+    expect(res2[0]!.backupPath).toBeTruthy();
+    expect(res2[0]!.backupPath).not.toBe(res1[0]!.backupPath);
+    expect(fs.existsSync(res1[0]!.backupPath!)).toBe(true);
+    expect(fs.existsSync(res2[0]!.backupPath!)).toBe(true);
+
+    const toml2 = fs.readFileSync(configPath, 'utf8');
+    const sigcurveHeaders2 = toml2.match(/^\[mcp_servers\.(?:"sigcurve"|'sigcurve'|sigcurve)\]/gm) ?? [];
+    expect(sigcurveHeaders2).toHaveLength(1);
+    expect(toml2).not.toContain('inline-old');
+    expect(toml2).not.toContain('OLD_ENV');
+    expect(toml2).toContain('keep_me = { command = "keep", args = [] }');
+    expect(toml2).toContain('command = "sigcurve-mcp"');
+
+    // Case 3: Symlink target MUST be refused
+    const victim = path.join(dir, 'victim.toml');
+    fs.writeFileSync(victim, 'secret = true\n', 'utf8');
+    fs.unlinkSync(configPath);
+    fs.symlinkSync(victim, configPath);
+    expect(() =>
+      installAgentConfigs({
+        targets: ['codex'],
+        configDir: dir,
+      }),
+    ).toThrow(/symbolic link|symlink/i);
+    expect(fs.readFileSync(victim, 'utf8')).toBe('secret = true\n');
+  });
 });

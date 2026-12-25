@@ -794,6 +794,7 @@ export function runLevenbergMarquardt(
   }
 
   let { ssW, ssU } = computeWeightedSSR(residuals, weights);
+  const ssInit = ssW;
   if (nFree === 0) {
     return {
       freeParams: params,
@@ -828,6 +829,8 @@ export function runLevenbergMarquardt(
   let converged = false;
   let stopReason = 'Maximum iterations reached';
   let iter = 0;
+  let lastMaxProjGrad = Infinity;
+  let lastRawProjGradInf = Infinity;
 
   for (iter = 0; iter < maxIterations; iter++) {
     if (needJacobian) {
@@ -841,6 +844,7 @@ export function runLevenbergMarquardt(
 
       // Compute More column scaling d_j = max(d_j, ||W^{1/2} J_{:,j}||_2) and gradient g = J^T W r
       let maxProjGrad = 0;
+      let rawProjGradInf = 0;
       for (let j = 0; j < nFree; j++) {
         const off = j * nObs;
         let maxAbs = 0;
@@ -876,10 +880,18 @@ export function runLevenbergMarquardt(
         const blocked = (atLo && g <= 0) || (atHi && g >= 0);
         activeMask[j] = blocked ? 0 : 1;
         if (!blocked) {
-          const scaledG = Math.abs(g) / (colScales[j]! * Math.max(Math.sqrt(ssW), 1e-15));
+          const absG = Math.abs(g);
+          if (absG > rawProjGradInf) rawProjGradInf = absG;
+          const curScale = norm > 1e-30 ? norm : colScales[j]!;
+          const scaledG =
+            norm > 1e-30 && ssW > 0
+              ? absG / (curScale * Math.max(Math.sqrt(ssW), 1e-30))
+              : 0;
           if (scaledG > maxProjGrad) maxProjGrad = scaledG;
         }
       }
+      lastMaxProjGrad = maxProjGrad;
+      lastRawProjGradInf = rawProjGradInf;
 
       if (maxProjGrad <= tolerance) {
         converged = true;
@@ -1018,9 +1030,20 @@ export function runLevenbergMarquardt(
       predictedDecrease += actualDu * (lambda * actualDu + scaledGrad);
     }
 
+    const isStationaryOrZeroResidual = (): boolean =>
+      ssW <= 1e-26 ||
+      ssW <= 1e-18 * Math.max(ssInit, 1) ||
+      lastMaxProjGrad <= Math.max(0.05, Math.sqrt(tolerance)) ||
+      lastRawProjGradInf <= 1e-6 * (1 + ssW);
+
     if (maxRelStep <= tolerance) {
-      converged = true;
-      stopReason = 'Relative parameter step converged';
+      if (lambda >= 1e8 && !isStationaryOrZeroResidual()) {
+        converged = false;
+        stopReason = 'Step collapsed under heavy damping without reaching stationary point';
+      } else {
+        converged = true;
+        stopReason = 'Relative parameter step converged';
+      }
       break;
     }
 
@@ -1063,9 +1086,13 @@ export function runLevenbergMarquardt(
       lambda *= nu;
       nu = Math.min(nu * 2, 1e8);
       if (lambda > 1e16) {
-        // Stationary point reached to numerical precision
-        converged = true;
-        stopReason = 'Step rejected at maximum damping (local stationary point)';
+        if (isStationaryOrZeroResidual()) {
+          converged = true;
+          stopReason = 'Step rejected at maximum damping (local stationary point)';
+        } else {
+          converged = false;
+          stopReason = 'Maximum damping exceeded (lambda > 1e16) without reaching stationary point';
+        }
         break;
       }
     }
@@ -1086,7 +1113,7 @@ export function runLevenbergMarquardt(
 // Weighting, Robust IRLS (Lorentzian/ROUT, Huber, Tukey), Runs Test
 // ============================================================================
 
-function computeObservationWeights(
+export function computeObservationWeights(
   x: ArrayLike<number>,
   y: ArrayLike<number>,
   mode: WeightingMode,
@@ -1131,6 +1158,39 @@ function computeObservationWeights(
       xFloor = minPosX;
     }
   }
+
+  let sdFloor = 1;
+  if (mode === '1/SD^2' || mode === '1/SD2') {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let maxAbsY = 0;
+    const posSdsList: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const yi = y[i]!;
+      if (Number.isFinite(yi)) {
+        if (yi < minY) minY = yi;
+        if (yi > maxY) maxY = yi;
+        const ay = Math.abs(yi);
+        if (ay > maxAbsY) maxAbsY = ay;
+      }
+      if (sd) {
+        const si = Math.abs(sd[i]!);
+        if (Number.isFinite(si) && si > 0) {
+          posSdsList.push(si);
+        }
+      }
+    }
+    if (posSdsList.length > 0) {
+      const sortedSds = Float64Array.from(posSdsList).sort();
+      const minPosSd = sortedSds[0]!;
+      const medianPosSd = quantileSorted(sortedSds, 0.5);
+      sdFloor = Math.max(1e-4 * medianPosSd, 0.1 * minPosSd, maxAbsY * 1e-12, 1e-150);
+    } else {
+      const ySpan = Number.isFinite(maxY - minY) && maxY > minY ? maxY - minY : maxAbsY;
+      sdFloor = ySpan > 0 ? Math.max(ySpan * 1e-4, 1e-150) : 1;
+    }
+  }
+
   for (let i = 0; i < n; i++) {
     switch (mode) {
       case 'none':
@@ -1156,11 +1216,27 @@ function computeObservationWeights(
       }
       case '1/SD^2':
       case '1/SD2': {
-        const s = sd ? Math.abs(sd[i]!) : 1;
+        const rawS = sd ? Math.abs(sd[i]!) : sdFloor;
         const nRep = nReplicates && nReplicates[i]! > 0 ? nReplicates[i]! : 1;
-        const safeS = Math.max(Number.isFinite(s) && s > 0 ? s : 1, 1e-30);
+        const safeS = Math.max(Number.isFinite(rawS) && rawS > 0 ? rawS : sdFloor, sdFloor, 1e-150);
         w[i] = nRep / (safeS * safeS);
         break;
+      }
+    }
+  }
+
+  if ((mode === '1/SD^2' || mode === '1/SD2') && n > 1) {
+    let minPosW = Infinity;
+    for (let i = 0; i < n; i++) {
+      const wi = w[i]!;
+      if (Number.isFinite(wi) && wi > 0 && wi < minPosW) minPosW = wi;
+    }
+    if (Number.isFinite(minPosW) && minPosW > 0) {
+      const maxAllowedW = minPosW * 1e8;
+      for (let i = 0; i < n; i++) {
+        if (!Number.isFinite(w[i]!) || w[i]! > maxAllowedW) {
+          w[i] = maxAllowedW;
+        }
       }
     }
   }

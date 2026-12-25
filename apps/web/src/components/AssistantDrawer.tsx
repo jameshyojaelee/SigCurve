@@ -192,14 +192,39 @@ function mapElnFormatToTab(fmt: string | undefined): ElnTabId {
   }
 }
 
-function formatLlmConnectionError(
+export function redactLlmSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]')
+    .replace(/sk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+    .replace(/sk-(?:proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED]')
+    .replace(/ntn_[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+    .replace(/secret_[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9._-]{8,}/g, '[REDACTED]')
+    .replace(/1\/\/[0-9A-Za-z_-]{16,}/g, '[REDACTED]')
+    .replace(/(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g, '[REDACTED]')
+    .replace(
+      /([?&](?:key|api_key|apikey|token|access_token|refresh_token|client_secret)=)[^&\s"'<>]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /("(?:access_token|refresh_token|client_secret|api_key|apiKey)"\s*:\s*")[^"]+(")/g,
+      '$1[REDACTED]$2',
+    )
+    .replace(/\b(client_secret=)[^&\s"'<>]+/gi, '$1[REDACTED]');
+}
+
+export function formatLlmConnectionError(
   rawMessage: string,
   status: number | undefined,
   mode: 'ollama' | 'byok',
   model: string,
   isDesktop: boolean,
 ): string {
-  const lower = rawMessage.toLowerCase();
+  const safeMessage = redactLlmSecrets(rawMessage);
+  const lower = safeMessage.toLowerCase();
   if (mode === 'ollama') {
     if (
       status === 404 ||
@@ -224,9 +249,9 @@ function formatLlmConnectionError(
       return `Ollama timed out waiting for "${model}". Cold-loading a large model can take a minute — retry once warm or try \`ollama pull llama3.2\`.`;
     }
     if (status !== undefined) {
-      return `Local Ollama returned HTTP ${status}: ${rawMessage.slice(0, 180)}`;
+      return `Local Ollama returned HTTP ${status}: ${safeMessage.slice(0, 180)}`;
     }
-    return `Local Ollama error: ${rawMessage}`;
+    return `Local Ollama error: ${safeMessage}`;
   }
 
   if (status === 401 || status === 403) {
@@ -239,9 +264,9 @@ function formatLlmConnectionError(
     return `Model "${model}" was not found (HTTP 404). Check the model ID and retry.`;
   }
   if (status !== undefined) {
-    return `Provider returned HTTP ${status}: ${rawMessage.slice(0, 180)}`;
+    return `Provider returned HTTP ${status}: ${safeMessage.slice(0, 180)}`;
   }
-  return rawMessage;
+  return safeMessage;
 }
 
 export function AssistantDrawer({

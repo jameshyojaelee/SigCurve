@@ -1,14 +1,12 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, OwnedSemaphorePermit, Semaphore};
@@ -60,36 +58,12 @@ impl Default for WsBridgeConfig {
     }
 }
 
-/// Generates a cryptographically random 32-byte (64 lowercase hex characters) handoff token.
+/// Generates a cryptographically random 32-byte (64 lowercase hex characters) handoff token
+/// using the operating system's CSPRNG across Unix and Windows (`getrandom`).
 pub fn generate_handoff_token() -> String {
     let mut bytes = [0u8; 32];
-    let mut filled = false;
-
-    #[cfg(unix)]
-    {
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_ok() {
-                filled = true;
-            }
-        }
-    }
-
-    if !filled {
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        for chunk_idx in 0..4 {
-            let state = RandomState::new();
-            let mut hasher = state.build_hasher();
-            hasher.write_u128(now_nanos);
-            hasher.write_u32(pid);
-            hasher.write_usize(chunk_idx);
-            let val = hasher.finish().to_le_bytes();
-            bytes[chunk_idx * 8..(chunk_idx + 1) * 8].copy_from_slice(&val);
-        }
-    }
+    getrandom::getrandom(&mut bytes)
+        .expect("OS CSPRNG unavailable while generating WebSocket handoff token");
 
     let mut hex = String::with_capacity(64);
     for b in bytes {
@@ -1610,5 +1584,16 @@ mod tests {
         );
 
         bridge.shutdown();
+    }
+
+    #[test]
+    fn sc_p1_5_generate_handoff_token_produces_unique_64_hex_csprng_tokens() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let tok = generate_handoff_token();
+            assert_eq!(tok.len(), 64);
+            assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(seen.insert(tok), "CSPRNG handoff token collided");
+        }
     }
 }

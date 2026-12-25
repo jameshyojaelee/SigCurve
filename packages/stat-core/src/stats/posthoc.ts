@@ -1146,14 +1146,9 @@ export function runPostHoc(
           selectedPairs: spec.selectedPairs,
         });
       }
-      // Fallback to Bonferroni if raw observations are unavailable
-      return bonferroniPostHoc(groups, {
-        alpha,
-        family,
-        controlGroupId: spec.controlGroupId,
-        selectedPairs: spec.selectedPairs,
-        context,
-      });
+      throw new Error(
+        "Dunn's nonparametric rank-sum post-hoc test requires raw observation arrays and is not defined for parametric 2-way RM ANOVA or REML summary contrasts; use 'sidak', 'bonferroni', 'holm_sidak', 'tukey', 'dunnett', 'bh_fdr', or 'bky_fdr' instead.",
+      );
     }
     case 'bonferroni':
       return bonferroniPostHoc(groups, {

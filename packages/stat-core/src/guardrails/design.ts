@@ -17,6 +17,17 @@ export type DesignValidationCode =
   | 'DESIGN_PSEUDOREPLICATION_REFUSED'
   | 'DESIGN_INSUFFICIENT_UNITS';
 
+export interface StudyDesignSummary {
+  readonly experimentalUnit: string;
+  readonly unitVsCondition: 'nested' | 'crossed';
+  readonly source: 'user_confirmed' | 'inferred_from_filename';
+  readonly distinctBiologicalUnits: number;
+  readonly biologicalUnitCountByCondition: Record<string, number>;
+  readonly technicalSampleCountByCondition: Record<string, number>;
+  readonly crossedUnitIds: string[];
+  readonly hasTechnicalReplicates: boolean;
+}
+
 export interface StudyDesignValidationResult {
   readonly ok: boolean;
   readonly status: 'confirmed' | 'refused';
@@ -27,6 +38,7 @@ export interface StudyDesignValidationResult {
   readonly technicalSampleCountByCondition: Record<string, number>;
   readonly crossedUnitIds: string[];
   readonly hasTechnicalReplicates: boolean;
+  readonly designSummary: StudyDesignSummary;
 }
 
 const INFERENTIAL_PVALUE_KINDS = new Set<AnalysisSpec['kind']>([
@@ -113,6 +125,16 @@ export function validateStudyDesignForInference(
     }
   }
   const hasTechnicalReplicates = hasExplicitTechRep || hasRepeatedWithinUnit;
+  const designSummary: StudyDesignSummary = {
+    experimentalUnit: design.experimentalUnit,
+    unitVsCondition: design.unitVsCondition,
+    source: design.source,
+    distinctBiologicalUnits: conditionsByUnit.size,
+    biologicalUnitCountByCondition,
+    technicalSampleCountByCondition,
+    crossedUnitIds,
+    hasTechnicalReplicates,
+  };
 
   const isInferential = isInferentialAnalysisSpec(spec);
 
@@ -129,6 +151,7 @@ export function validateStudyDesignForInference(
       technicalSampleCountByCondition,
       crossedUnitIds,
       hasTechnicalReplicates,
+      designSummary,
     };
   }
 
@@ -144,32 +167,84 @@ export function validateStudyDesignForInference(
       technicalSampleCountByCondition,
       crossedUnitIds,
       hasTechnicalReplicates,
+      designSummary,
     };
   }
 
-  // 3. Refuse pseudoreplication when technical replicates exist inside a nested design evaluated on a flat ColumnTable.
+  // 3. Refuse pseudoreplication whenever technical replicates exist and are analyzed without a hierarchical model
+  //    across Column, Grouped (2-way ANOVA), Survival, or Multiple-Variables tables.
+  const modelsHierarchicalReplicates =
+    spec.kind === 'nested_model' ||
+    (spec.kind === 'reml_mixed' && table.kind === 'nested');
+  const poolsTechnicalObservations =
+    table.kind === 'column' ||
+    table.kind === 'grouped' ||
+    table.kind === 'survival' ||
+    table.kind === 'multiple_variables';
+
   if (
     isInferential &&
-    design.unitVsCondition === 'nested' &&
     hasTechnicalReplicates &&
-    table.kind === 'column' &&
-    (spec.kind === 'two_sample_test' || spec.kind === 'one_way_anova')
+    poolsTechnicalObservations &&
+    !modelsHierarchicalReplicates &&
+    spec.kind !== 'contingency'
   ) {
     return {
       ok: false,
       status: 'refused',
       code: 'DESIGN_PSEUDOREPLICATION_REFUSED',
-      message:
-        'Refused flat Column analysis on nested design with technical replicates: pooling technical observations inflates biological n (pseudoreplication). Pivot to a NestedTable (by unitId) and run nested_model (Nested t-test / Nested 1-Way ANOVA) or aggregate to biological unit means.',
+      message: `Refused ${spec.kind} on ${table.kind} table with technical replicates: pooling technical observations within ${design.experimentalUnit} biological units inflates biological n (pseudoreplication). Pivot to a NestedTable (by unitId) and run nested_model / hierarchical REML, or aggregate technical replicates to biological unit means first.`,
       warnings,
       biologicalUnitCountByCondition,
       technicalSampleCountByCondition,
       crossedUnitIds,
       hasTechnicalReplicates,
+      designSummary,
     };
   }
 
-  // 4. Warn if a crossed (paired/RM) design is analyzed with an unpaired test that discards donor pairing.
+  // 4. Enforce minimum independent biological units (n_bio >= 2 per condition) on variance/rank inferential tests.
+  const requiresMinTwoBioUnits =
+    spec.kind === 'one_sample_test' ||
+    spec.kind === 'two_sample_test' ||
+    spec.kind === 'one_way_anova' ||
+    spec.kind === 'two_way_anova' ||
+    spec.kind === 'nested_model' ||
+    spec.kind === 'reml_mixed' ||
+    spec.kind === 'survival';
+
+  if (isInferential && requiresMinTwoBioUnits) {
+    const condEntries = Object.entries(biologicalUnitCountByCondition);
+    const underReplicated = condEntries.filter(([, nBio]) => nBio < 2);
+    if (condEntries.length === 0 || underReplicated.length > 0) {
+      const badSummary =
+        condEntries.length === 0
+          ? 'no non-excluded biological units'
+          : underReplicated.map(([c, n]) => `${c} (n_bio = ${n})`).join(', ');
+      return {
+        ok: false,
+        status: 'refused',
+        code: 'DESIGN_INSUFFICIENT_UNITS',
+        message: `Refused inferential test (${spec.kind}): at least 2 independent ${design.experimentalUnit} biological units per condition are required to estimate within-condition biological variance, but found ${badSummary}.`,
+        warnings,
+        biologicalUnitCountByCondition,
+        technicalSampleCountByCondition,
+        crossedUnitIds,
+        hasTechnicalReplicates,
+        designSummary,
+      };
+    }
+
+    for (const [cond, nBio] of condEntries) {
+      if (nBio === 2) {
+        warnings.push(
+          `Underpowered biological replication: condition "${cond}" has only n_bio = 2 independent ${design.experimentalUnit} units; variance estimates and inferential power are severely limited.`,
+        );
+      }
+    }
+  }
+
+  // 5. Warn if a crossed (paired/RM) design is analyzed with an unpaired test that discards donor pairing.
   if (isInferential && design.unitVsCondition === 'crossed' && crossedUnitIds.length >= 2) {
     if (spec.kind === 'two_sample_test' && !PAIRED_OR_RM_TWO_SAMPLE_METHODS.has(spec.method)) {
       warnings.push(
@@ -190,5 +265,6 @@ export function validateStudyDesignForInference(
     technicalSampleCountByCondition,
     crossedUnitIds,
     hasTechnicalReplicates,
+    designSummary,
   };
 }

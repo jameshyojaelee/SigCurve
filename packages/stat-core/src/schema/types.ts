@@ -1260,7 +1260,25 @@ export interface FittedParameterResult {
   ciUpper: number | null;
   ciStatus: ParameterCiStatus;
   constraint: ParameterConstraintMode;
+  atBound?: 'none' | 'min' | 'max';
   derived?: boolean;
+}
+
+export interface NonlinearFitQualityFlags {
+  nonConvergent: boolean;
+  ambiguous: boolean;
+  illConditioned: boolean;
+  zeroDegreesOfFreedom: boolean;
+  ec50OutsideDataRange: boolean;
+  unboundedParameters: string[];
+  wideCIParameters: Array<{
+    name: string;
+    span: number;
+    threshold: number;
+    units: 'log10' | 'linear';
+  }>;
+  parametersAtBound: Array<{ name: string; bound: 'min' | 'max' }>;
+  warnings: string[];
 }
 
 export interface NonlinearResidualPoint {
@@ -1280,6 +1298,11 @@ export interface NonlinearSeriesFitResult {
   converged: boolean;
   ambiguous: boolean;
   iterations: number;
+  stopReason?: string;
+  conditionNumber?: number | null;
+  illConditioned?: boolean;
+  rank?: number;
+  fitQualityFlags?: NonlinearFitQualityFlags;
   nPoints: number;
   nExcluded: number;
   df: number;
@@ -1291,7 +1314,13 @@ export interface NonlinearSeriesFitResult {
   parameters: FittedParameterResult[];
   derivedMetrics?: Record<
     string,
-    { value: number; ciLower?: number | null; ciUpper?: number | null; units?: string }
+    {
+      value: number;
+      ciLower?: number | null;
+      ciUpper?: number | null;
+      ciStatus?: ParameterCiStatus;
+      units?: string;
+    }
   >;
   covarianceMatrix?: number[][];
   correlationMatrix?: number[][];

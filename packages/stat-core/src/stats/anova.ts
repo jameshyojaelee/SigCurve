@@ -33,6 +33,7 @@ import type {
   AnovaTableRow,
   DescriptiveSummary,
   OneWayAnovaResult,
+  PostHocFamily,
   PostHocResult,
   PostHocSpec,
   SphericityCorrection,
@@ -1003,7 +1004,7 @@ export function rmOneWayAnova(
       id,
       name: condNames[j]!,
       n,
-      mean: condMeans[j]!,
+      mean: condMeans[j]! + anchor,
       variance: summaries[j]!.sd * summaries[j]!.sd,
     }));
     postHoc = runPostHoc(
@@ -1361,16 +1362,38 @@ export function twoWayAnovaType3(
           }
         }
         if (rowGroups.length < 2) continue;
+        const rowIds = new Set(rowGroups.map((g) => g.id));
+        const hasSelectedPairs =
+          options.postHoc.selectedPairs !== undefined && options.postHoc.selectedPairs.length > 0;
+        const sliceSelectedPairs = hasSelectedPairs
+          ? options.postHoc.selectedPairs!.filter(([gA, gB]) => rowIds.has(gA) && rowIds.has(gB))
+          : undefined;
+        if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
+          continue;
+        }
+        const useVsControl =
+          !hasSelectedPairs &&
+          (options.postHoc.method === 'dunnett' || Boolean(options.postHoc.controlGroupId));
         if (
-          options.postHoc.method === 'dunnett' &&
+          useVsControl &&
           options.postHoc.controlGroupId &&
-          !rowGroups.some((g) => g.id === options.postHoc!.controlGroupId)
+          !rowIds.has(options.postHoc.controlGroupId)
         ) {
           continue;
         }
+        const subFamily: PostHocFamily = hasSelectedPairs
+          ? 'selected_pairs'
+          : useVsControl
+            ? 'vs_control'
+            : 'all_pairs';
         const res = runPostHoc(
           rowGroups,
-          { ...options.postHoc, family: 'all_pairs', alpha: options.postHoc.alpha ?? alpha },
+          {
+            ...options.postHoc,
+            family: subFamily,
+            ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
+            alpha: options.postHoc.alpha ?? alpha,
+          },
           { msError: msRes, dfError: dfRes, sliceLabel: rowLevels[a]! },
         );
         allComps.push(...res.comparisons);
@@ -1396,16 +1419,40 @@ export function twoWayAnovaType3(
           }
         }
         if (colGroups.length < 2) continue;
+        const colIdsSet = new Set(colGroups.map((g) => g.id));
+        const hasSelectedPairs =
+          options.postHoc.selectedPairs !== undefined && options.postHoc.selectedPairs.length > 0;
+        const sliceSelectedPairs = hasSelectedPairs
+          ? options.postHoc.selectedPairs!.filter(
+              ([gA, gB]) => colIdsSet.has(gA) && colIdsSet.has(gB),
+            )
+          : undefined;
+        if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
+          continue;
+        }
+        const useVsControl =
+          !hasSelectedPairs &&
+          (options.postHoc.method === 'dunnett' || Boolean(options.postHoc.controlGroupId));
         if (
-          options.postHoc.method === 'dunnett' &&
+          useVsControl &&
           options.postHoc.controlGroupId &&
-          !colGroups.some((g) => g.id === options.postHoc!.controlGroupId)
+          !colIdsSet.has(options.postHoc.controlGroupId)
         ) {
           continue;
         }
+        const subFamily: PostHocFamily = hasSelectedPairs
+          ? 'selected_pairs'
+          : useVsControl
+            ? 'vs_control'
+            : 'all_pairs';
         const res = runPostHoc(
           colGroups,
-          { ...options.postHoc, family: 'all_pairs', alpha: options.postHoc.alpha ?? alpha },
+          {
+            ...options.postHoc,
+            family: subFamily,
+            ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
+            alpha: options.postHoc.alpha ?? alpha,
+          },
           { msError: msRes, dfError: dfRes, sliceLabel: colLevels[b]! },
         );
         allComps.push(...res.comparisons);

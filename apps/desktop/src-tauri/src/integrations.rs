@@ -155,15 +155,159 @@ impl Default for IntegrationState {
     }
 }
 
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let validated = resolve_public_dns_addrs(&host, 0)
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let iter: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+
+    fn is_token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=')
+    }
+
+    fn redact_prefixed_tokens(
+        text: &str,
+        prefix: &str,
+        min_tail_len: usize,
+        keep_prefix: bool,
+    ) -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let pbytes = prefix.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let matches_ci = if keep_prefix {
+                i + pbytes.len() <= bytes.len()
+                    && bytes[i..i + pbytes.len()].eq_ignore_ascii_case(pbytes)
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else if prefix == "sk-" {
+                i + pbytes.len() <= bytes.len()
+                    && &bytes[i..i + pbytes.len()] == pbytes
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else {
+                i + pbytes.len() <= bytes.len() && &bytes[i..i + pbytes.len()] == pbytes
+            };
+
+            if matches_ci {
+                let mut j = i + pbytes.len();
+                if keep_prefix {
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                }
+                let tok_start = j;
+                while j < bytes.len() && is_token_char(bytes[j] as char) {
+                    j += 1;
+                }
+                if j - tok_start >= min_tail_len {
+                    if keep_prefix {
+                        out.push_str(&text[i..i + pbytes.len()]);
+                        out.push_str(" [REDACTED]");
+                    } else {
+                        out.push_str("[REDACTED]");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn redact_kv_secrets(text: &str) -> String {
+        let mut out = text.to_string();
+        for key in [
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "token",
+            "key",
+        ] {
+            let mut rebuilt = String::with_capacity(out.len());
+            let lower = out.to_ascii_lowercase();
+            let needle = format!("{key}=");
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(&needle) {
+                let idx = pos + rel;
+                let valid_boundary = if key == "key" || key == "token" {
+                    idx > 0 && matches!(out.as_bytes()[idx - 1], b'?' | b'&')
+                } else {
+                    idx == 0 || !(out.as_bytes()[idx - 1] as char).is_ascii_alphanumeric()
+                };
+                if !valid_boundary {
+                    rebuilt.push_str(&out[pos..idx + needle.len()]);
+                    pos = idx + needle.len();
+                    continue;
+                }
+                rebuilt.push_str(&out[pos..idx + needle.len()]);
+                let val_start = idx + needle.len();
+                let mut val_end = val_start;
+                let ob = out.as_bytes();
+                while val_end < ob.len()
+                    && !matches!(
+                        ob[val_end],
+                        b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>'
+                    )
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    rebuilt.push_str("[REDACTED]");
+                    pos = val_end;
+                } else {
+                    pos = val_start;
+                }
+            }
+            rebuilt.push_str(&out[pos..]);
+            out = rebuilt;
+        }
+        out
+    }
+
+    let mut s = input.to_string();
+    s = redact_prefixed_tokens(&s, "Bearer", 6, true);
+    s = redact_prefixed_tokens(&s, "Basic", 6, true);
+    s = redact_prefixed_tokens(&s, "sk-ant-", 8, false);
+    s = redact_prefixed_tokens(&s, "sk-", 12, false);
+    s = redact_prefixed_tokens(&s, "AIza", 16, false);
+    s = redact_prefixed_tokens(&s, "ntn_", 8, false);
+    s = redact_prefixed_tokens(&s, "secret_", 8, false);
+    s = redact_prefixed_tokens(&s, "ya29.", 8, false);
+    s = redact_prefixed_tokens(&s, "1//", 16, false);
+    s = redact_kv_secrets(&s);
+    s
+}
+
 impl IntegrationState {
     /// Initializes desktop integration state with `strict_offline = true` (strict offline privacy
-    /// by default) and hardened `reqwest::Client` instances with automatic redirects disabled.
+    /// by default) and hardened `reqwest::Client` instances with automatic redirects disabled
+    /// and DNS resolution pinned through `PublicOnlyDnsResolver` (closing DNS-rebinding TOCTOU).
     /// Local Ollama uses a dedicated `.no_proxy()` client with a 180s timeout so cold-loading
     /// local 7B+ models does not abort prematurely and never leaks through system proxies.
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(PublicOnlyDnsResolver))
             .build()
             .expect("failed to build hardened reqwest client with redirects disabled");
         let ollama_client = reqwest::Client::builder()
@@ -607,25 +751,32 @@ pub fn strip_sensitive_headers_for_redirect(
     }
 }
 
-/// Verifies resolved DNS addresses for `host:port` do not include loopback, RFC1918 private,
-/// CGNAT, link-local / IMDS, or reserved IPs (mitigates DNS-rebinding / split-horizon SSRF).
-async fn verify_dns_not_private(host: &str, port: u16) -> Result<(), String> {
+/// Resolves DNS addresses for `host:port` and rejects the entire lookup if ANY resolved IP belongs
+/// to loopback, RFC1918 private, CGNAT, link-local / IMDS, or reserved ranges.
+async fn resolve_public_dns_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
     let addrs = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    let mut resolved_any = false;
+        .map_err(|e| format!("DNS resolution failed for '{host}': {}", redact_secrets(&e.to_string())))?;
+    let mut validated = Vec::new();
     for addr in addrs {
-        resolved_any = true;
         if is_disallowed_ip(addr.ip()) {
             return Err(format!(
                 "Blocked DNS resolution of '{host}' to private/loopback/reserved IP '{}'",
                 addr.ip()
             ));
         }
+        validated.push(addr);
     }
-    if !resolved_any {
+    if validated.is_empty() {
         return Err(format!("DNS resolution returned no addresses for '{host}'"));
     }
+    Ok(validated)
+}
+
+/// Verifies resolved DNS addresses for `host:port` do not include loopback, RFC1918 private,
+/// CGNAT, link-local / IMDS, or reserved IPs (paired with `PublicOnlyDnsResolver` on `reqwest::Client`).
+async fn verify_dns_not_private(host: &str, port: u16) -> Result<(), String> {
+    let _ = resolve_public_dns_addrs(host, port).await?;
     Ok(())
 }
 
@@ -842,10 +993,13 @@ pub async fn execute_eln_request(
             builder = builder.body(raw_bytes.clone());
         }
 
-        let candidate = builder
-            .send()
-            .await
-            .map_err(|e| format!("{} API request failed: {e}", req.provider.display_name()))?;
+        let candidate = builder.send().await.map_err(|e| {
+            format!(
+                "{} API request failed: {}",
+                req.provider.display_name(),
+                redact_secrets(&e.to_string())
+            )
+        })?;
 
         let status = candidate.status();
         if status.is_redirection() {
@@ -861,9 +1015,13 @@ pub async fn execute_eln_request(
             let loc_str = loc_header
                 .to_str()
                 .map_err(|_| "Redirect Location header is not valid ASCII".to_string())?;
-            let next_url = current_url
-                .join(loc_str)
-                .map_err(|e| format!("Invalid redirect Location '{loc_str}': {e}"))?;
+            let next_url = current_url.join(loc_str).map_err(|e| {
+                format!(
+                    "Invalid redirect Location '{}': {}",
+                    redact_secrets(loc_str),
+                    redact_secrets(&e.to_string())
+                )
+            })?;
 
             validate_eln_redirect(req.provider, &current_url, &next_url, approved_base.as_ref())?;
             strip_sensitive_headers_for_redirect(&current_url, &next_url, &mut current_headers);
@@ -907,11 +1065,13 @@ pub async fn execute_eln_request(
     }
 
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed reading {} response body: {e}", req.provider.display_name()))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        format!(
+            "Failed reading {} response body: {}",
+            req.provider.display_name(),
+            redact_secrets(&e.to_string())
+        )
+    })? {
         if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
             return Err(format!(
                 "Response stream exceeded {MAX_PROXY_RESPONSE_BYTES} byte proxy cap"
@@ -1392,10 +1552,13 @@ pub async fn execute_llm_request(
             builder = builder.body(raw_bytes.clone());
         }
 
-        let candidate = builder
-            .send()
-            .await
-            .map_err(|e| format!("{} API request failed: {e}", provider.display_name()))?;
+        let candidate = builder.send().await.map_err(|e| {
+            format!(
+                "{} API request failed: {}",
+                provider.display_name(),
+                redact_secrets(&e.to_string())
+            )
+        })?;
 
         let status = candidate.status();
         if status.is_redirection() {
@@ -1411,9 +1574,13 @@ pub async fn execute_llm_request(
             let loc_str = loc_header
                 .to_str()
                 .map_err(|_| "Redirect Location header is not valid ASCII".to_string())?;
-            let next_url = current_url
-                .join(loc_str)
-                .map_err(|e| format!("Invalid redirect Location '{loc_str}': {e}"))?;
+            let next_url = current_url.join(loc_str).map_err(|e| {
+                format!(
+                    "Invalid redirect Location '{}': {}",
+                    redact_secrets(loc_str),
+                    redact_secrets(&e.to_string())
+                )
+            })?;
 
             let mut next_method = current_method.clone();
             let mut next_body = current_body.clone();
@@ -2422,5 +2589,38 @@ mod tests {
             &pull_next
         )
         .is_ok());
+    }
+
+    #[test]
+    fn sc_p1_5_redact_secrets_scrubs_provider_keys_bearer_and_query_tokens() {
+        let ant = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let oai = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let gem = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz01234567";
+        let ntn = "ntn_1234567890abcdefghijklmnopqrstuvwxyz";
+        let ya = "ya29.a0AfH6SMBx1234567890abcdefghijklmnop";
+
+        let raw = format!(
+            "Upstream failure url=https://example.com/v1?key={gem}&api_key={oai} Authorization: Bearer {ntn} prefix{ant} oauth={ya}"
+        );
+        let redacted = redact_secrets(&raw);
+        for secret in [ant, oai, gem, ntn, ya, "sk-ant-", "AIzaSy", "ntn_1234", "ya29.a0"] {
+            assert!(
+                !redacted.contains(secret),
+                "redacted message leaked '{secret}': {redacted}"
+            );
+        }
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn sc_p1_5_public_only_dns_resolver_rejects_loopback_and_private_ips() {
+        use reqwest::dns::Resolve;
+        let resolver = PublicOnlyDnsResolver;
+        let loopback_name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let err = resolver.resolve(loopback_name).await;
+        assert!(
+            err.is_err(),
+            "PublicOnlyDnsResolver MUST reject localhost / loopback DNS resolution"
+        );
     }
 }

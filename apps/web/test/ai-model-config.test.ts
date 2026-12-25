@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { formatLlmConnectionError, redactLlmSecrets } from '../src/components/AssistantDrawer';
 import {
   buildByokRequest,
   buildLocalCliOptions,
@@ -296,5 +297,32 @@ describe('AI model & effort configuration', () => {
       ],
     });
     expect(extractLlmReplyText('byok', 'gemini', geminiRaw)).toBe('Final answer with patch');
+  });
+
+  it('SC-P1-5: redacts Anthropic, OpenAI, Gemini, Notion, Bearer, and query-param secrets before error truncation', () => {
+    const antKey = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789';
+    const oaiKey = 'sk-proj-abcdefghijklmnopqrstuvwxyz0123456789';
+    const gemKey = 'AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz01234567';
+    const notionKey = 'ntn_1234567890abcdefghijklmnopqrstuvwxyz';
+
+    const raw = `HTTP 401 from https://generativelanguage.googleapis.com/v1beta/models?key=${gemKey} header Authorization: Bearer ${oaiKey} body={"apiKey":"${antKey}","token":"${notionKey}"} adjacent=aa${antKey}`;
+    const scrubbed = redactLlmSecrets(raw);
+    expect(scrubbed).not.toContain(antKey);
+    expect(scrubbed).not.toContain(oaiKey);
+    expect(scrubbed).not.toContain(gemKey);
+    expect(scrubbed).not.toContain(notionKey);
+    expect(scrubbed).toContain('[REDACTED]');
+
+    // Secret spanning the 180-char slice boundary in formatLlmConnectionError must be redacted BEFORE slicing
+    const pad = 'x'.repeat(168);
+    const boundaryFormatted = formatLlmConnectionError(
+      `${pad}${antKey}`,
+      500,
+      'byok',
+      'claude-sonnet-5-5',
+      false,
+    );
+    expect(boundaryFormatted).not.toContain('sk-ant-');
+    expect(boundaryFormatted).not.toContain('abcdef');
   });
 });

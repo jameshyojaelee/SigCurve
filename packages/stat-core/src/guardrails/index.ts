@@ -11,6 +11,7 @@ export {
   isInferentialAnalysisSpec,
   validateStudyDesignForInference,
   type DesignValidationCode,
+  type StudyDesignSummary,
   type StudyDesignValidationResult,
 } from './design.js';
 

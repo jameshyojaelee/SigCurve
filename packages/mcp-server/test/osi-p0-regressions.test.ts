@@ -640,4 +640,231 @@ describe('OSI Phase 0 P0 Regressions — SigCurve MCP, Security, Privacy & Desig
 
     child.stdin.end();
   });
+
+  it('SC-P0-1: deeply rejects nested unknown keys with UNKNOWN_ARGUMENT + did_you_mean and enforces constraint/compareWith superRefines', async () => {
+    // 1. Nested object schemas in tools/list advertise additionalProperties: false
+    const fitDef = SIGCURVE_TOOL_DEFINITIONS.find((d) => d.name === 'fit_curve')!;
+    const fitProps = fitDef.inputSchema.properties as Record<string, Record<string, unknown>>;
+    expect(fitProps.compareWith?.additionalProperties).toBe(false);
+    expect(fitProps.interpolateUnknowns?.additionalProperties).toBe(false);
+    expect(
+      (fitProps.constraints?.additionalProperties as Record<string, unknown>)?.additionalProperties,
+    ).toBe(false);
+
+    const anovaDef = SIGCURVE_TOOL_DEFINITIONS.find((d) => d.name === 'run_anova_reml')!;
+    const anovaProps = anovaDef.inputSchema.properties as Record<string, Record<string, unknown>>;
+    expect(anovaProps.postHoc?.additionalProperties).toBe(false);
+
+    const root = makeTempDir('sigcurve-sc-p0-1-');
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+
+    const createdXy = await engine.executeTool('create_table', {
+      id: 't-xy',
+      name: 'Dose Curve',
+      kind: 'xy',
+      xValues: [-9, -8, -7, -6, -5, -4],
+      series: [
+        {
+          id: 's1',
+          name: 'DrugA',
+          subcolumns: [[100, 95, 75, 35, 10, 5]],
+        },
+      ],
+    });
+    expect(createdXy.isError).toBeUndefined();
+
+    // Nested typo in constraints.Top: `fixed: 50` instead of `value: 50`
+    const badConstraintKey = await engine.executeTool('fit_curve', {
+      sourceId: 't-xy',
+      equationId: 'log_inhibitor_4pl',
+      constraints: { Top: { mode: 'fixed', fixed: 50 } },
+    });
+    expect(badConstraintKey.isError).toBe(true);
+    const badConstraintJson = parseToolJson(badConstraintKey);
+    expect(badConstraintJson.code).toBe('UNKNOWN_ARGUMENT');
+    expect(badConstraintJson.executed).toBe(false);
+    expect(badConstraintJson.unknownArguments).toContain('constraints.Top.fixed');
+
+    // Missing `value` when mode === 'fixed' MUST fail closed instead of silently fitting free Top
+    const missingFixedVal = await engine.executeTool('fit_curve', {
+      sourceId: 't-xy',
+      equationId: 'log_inhibitor_4pl',
+      constraints: { Top: { mode: 'fixed' } },
+    });
+    expect(missingFixedVal.isError).toBe(true);
+    expect(parseToolJson(missingFixedVal).error).toMatch(/requires a finite numeric "value"/i);
+
+    // Nested typo in compareWith: `nullEquation` instead of `nullEquationId`
+    const badCompareKey = await engine.executeTool('fit_curve', {
+      sourceId: 't-xy',
+      equationId: 'log_inhibitor_4pl',
+      compareWith: { mode: 'null_equation', nullEquation: 'log_inhibitor_3pl' },
+    });
+    expect(badCompareKey.isError).toBe(true);
+    const badCompareJson = parseToolJson(badCompareKey);
+    expect(badCompareJson.code).toBe('UNKNOWN_ARGUMENT');
+    expect(badCompareJson.unknownArguments).toContain('compareWith.nullEquation');
+    expect(badCompareJson.did_you_mean).toContain('nullEquationId');
+
+    // Nested typo in postHoc: `controlGroup` instead of `controlGroupId`
+    await engine.executeTool('create_table', {
+      id: 't-3grp',
+      name: 'Three Groups',
+      kind: 'column',
+      columns: [
+        { id: 'g1', name: 'Ctrl', values: [10, 11, 12] },
+        { id: 'g2', name: 'Low', values: [14, 15, 16] },
+        { id: 'g3', name: 'High', values: [22, 23, 24] },
+      ],
+    });
+    const badPostHoc = await engine.executeTool('run_anova_reml', {
+      sourceId: 't-3grp',
+      kind: 'one_way_anova',
+      method: 'ordinary',
+      postHoc: { method: 'dunnett', controlGroup: 'g2' },
+    });
+    expect(badPostHoc.isError).toBe(true);
+    const badPostHocJson = parseToolJson(badPostHoc);
+    expect(badPostHocJson.code).toBe('UNKNOWN_ARGUMENT');
+    expect(badPostHocJson.unknownArguments).toContain('postHoc.controlGroup');
+    expect(badPostHocJson.did_you_mean).toContain('controlGroupId');
+
+    // Nested typo in design.samples[0] and update_cells.updates[0]
+    const badDesignSample = await engine.executeTool('run_hypothesis_test', {
+      sourceId: 't-3grp',
+      kind: 'two_sample_test',
+      method: 'welch_t',
+      design: {
+        schemaVersion: 'design.v1',
+        source: 'user_confirmed',
+        experimentalUnit: 'mouse',
+        unitVsCondition: 'nested',
+        samples: [{ sampleId: 's1', unit: 'M1', condition: 'Ctrl' }],
+      },
+    });
+    expect(badDesignSample.isError).toBe(true);
+    expect(parseToolJson(badDesignSample).code).toBe('UNKNOWN_ARGUMENT');
+
+    const badUpdateCell = await engine.executeTool('update_cells', {
+      tableId: 't-3grp',
+      updates: [{ colId: 'g1', rowIndex: 0, value: 99 }],
+    });
+    expect(badUpdateCell.isError).toBe(true);
+    const badUpdateJson = parseToolJson(badUpdateCell);
+    expect(badUpdateJson.code).toBe('UNKNOWN_ARGUMENT');
+    expect(badUpdateJson.did_you_mean).toContain('columnId');
+  });
+
+  it('SC-P0-2 & SC-P1-1: auto_analyze_study enforces StudyDesign guardrails and fit_curve / auto_analyze_study surface curve-fit metrology diagnostics', async () => {
+    const root = makeTempDir('sigcurve-sc-p0-2-p1-1-');
+    const engine = new SigCurveMcpEngine({ workspaceRoot: root });
+
+    // 1. Pseudoreplicated column table MUST be refused by auto_analyze_study without mutating workspace
+    await engine.executeTool('create_table', {
+      id: 't-pseudo-auto',
+      name: 'Pseudoreplicated Wells',
+      kind: 'column',
+      design: {
+        schemaVersion: 'design.v1',
+        source: 'user_confirmed',
+        experimentalUnit: 'donor',
+        unitVsCondition: 'nested',
+        samples: [
+          { sampleId: 's1', unitId: 'D1', condition: 'Ctrl' },
+          { sampleId: 's2', unitId: 'D1', condition: 'Ctrl', technicalRepOf: 's1' },
+          { sampleId: 's3', unitId: 'D2', condition: 'Ctrl' },
+          { sampleId: 's4', unitId: 'D2', condition: 'Ctrl', technicalRepOf: 's3' },
+          { sampleId: 's5', unitId: 'D3', condition: 'Drug' },
+          { sampleId: 's6', unitId: 'D3', condition: 'Drug', technicalRepOf: 's5' },
+          { sampleId: 's7', unitId: 'D4', condition: 'Drug' },
+          { sampleId: 's8', unitId: 'D4', condition: 'Drug', technicalRepOf: 's7' },
+        ],
+      },
+      columns: [
+        { id: 'c1', name: 'Ctrl', values: [10, 10.2, 11, 11.1] },
+        { id: 'c2', name: 'Drug', values: [22, 22.3, 24, 24.1] },
+      ],
+    });
+    const autoRefused = await engine.executeTool('auto_analyze_study', {
+      tableId: 't-pseudo-auto',
+      apply: true,
+    });
+    expect(autoRefused.isError).toBe(true);
+    const autoRefusedJson = parseToolJson(autoRefused);
+    expect(autoRefusedJson.code).toBe('DESIGN_PSEUDOREPLICATION_REFUSED');
+    expect(autoRefusedJson.executed).toBe(false);
+    expect(engine.getWorkspace().analyses).toHaveLength(0);
+
+    // 2. Valid 2-unit paired design passes and surfaces designSummary + n_bio === 2 warning
+    await engine.executeTool('create_table', {
+      id: 't-2unit-ok',
+      name: 'Two Donors Paired',
+      kind: 'column',
+      design: {
+        schemaVersion: 'design.v1',
+        source: 'user_confirmed',
+        experimentalUnit: 'donor',
+        unitVsCondition: 'crossed',
+        samples: [
+          { sampleId: 's1', unitId: 'D1', condition: 'Pre' },
+          { sampleId: 's2', unitId: 'D2', condition: 'Pre' },
+          { sampleId: 's3', unitId: 'D1', condition: 'Post' },
+          { sampleId: 's4', unitId: 'D2', condition: 'Post' },
+        ],
+      },
+      columns: [
+        { id: 'c1', name: 'Pre', values: [10, 12] },
+        { id: 'c2', name: 'Post', values: [25, 29] },
+      ],
+    });
+    const twoUnitRes = await engine.executeTool('run_hypothesis_test', {
+      sourceId: 't-2unit-ok',
+      kind: 'two_sample_test',
+      method: 'paired_t',
+    });
+    expect(twoUnitRes.isError).toBeUndefined();
+    const twoUnitJson = parseToolJson(twoUnitRes);
+    expect(twoUnitJson.designSummary?.distinctBiologicalUnits).toBe(2);
+    expect(
+      (twoUnitJson.designWarnings as string[]).some((w) => w.includes('n_bio = 2')),
+    ).toBe(true);
+
+    // 3. Incomplete 4PL curve surfaces guardrailDiagnostics + fitBoundarySummary even when saveAnalysis: false
+    const createdInc = await engine.executeTool('create_table', {
+      id: 't-incomplete-4pl',
+      name: 'Incomplete 4PL',
+      kind: 'xy',
+      xValues: [-9, -8, -7, -6, -5],
+      series: [
+        {
+          id: 's1',
+          name: 'Weak Inhibitor',
+          subcolumns: [[100, 99, 98, 95, 88]],
+        },
+      ],
+    });
+    expect(createdInc.isError).toBeUndefined();
+    const adhocFit = await engine.executeTool('fit_curve', {
+      sourceId: 't-incomplete-4pl',
+      equationId: 'log_inhibitor_4pl',
+      saveAnalysis: false,
+    });
+    expect(adhocFit.isError).toBeUndefined();
+    const adhocJson = parseToolJson(adhocFit);
+    expect(Array.isArray(adhocJson.guardrailDiagnostics)).toBe(true);
+    expect(adhocJson.guardrailDiagnostics.length).toBeGreaterThan(0);
+    const diagCodes = new Set(
+      (adhocJson.guardrailDiagnostics as Array<{ code: string }>).map((d) => d.code),
+    );
+    expect(
+      diagCodes.has('unbounded_profile_ci') ||
+        diagCodes.has('collinear_parameters') ||
+        diagCodes.has('ambiguous_fit'),
+    ).toBe(true);
+    expect(adhocJson.fitBoundarySummary).toBeDefined();
+    expect(adhocJson.fitBoundarySummary.hasBoundaryOrQualityWarnings).toBe(true);
+    expect(adhocJson.fitBoundarySummary.anyEc50OutsideDataRange).toBe(true);
+    expect(adhocJson.fitBoundarySummary.perSeries[0].ec50OutsideDataRange).toBe(true);
+    expect(adhocJson.result.fits[0].fitQualityFlags.ec50OutsideDataRange).toBe(true);
+  });
 });

@@ -59,6 +59,7 @@ import {
   type FittedParameterResult,
   type GroupedTable,
   type NestedTable,
+  type NonlinearFitQualityFlags,
   type NonlinearRegressionResult,
   type NonlinearRegressionSpec,
   type NonlinearResidualPoint,
@@ -674,6 +675,164 @@ function buildCurveGrid(
   return pts;
 }
 
+function buildNonlinearFitQualityFlags(input: {
+  equationId: string;
+  converged: boolean;
+  ambiguous: boolean;
+  illConditioned: boolean;
+  df: number;
+  xMin: number;
+  xMax: number;
+  parameters: readonly FittedParameterResult[];
+  derivedMetrics: NonlinearSeriesFitResult['derivedMetrics'];
+}): NonlinearFitQualityFlags {
+  const {
+    equationId,
+    converged,
+    ambiguous,
+    illConditioned,
+    df,
+    xMin,
+    xMax,
+    parameters,
+    derivedMetrics,
+  } = input;
+  const nonConvergent = !converged;
+  const zeroDegreesOfFreedom = df <= 0;
+  const unboundedParameters: string[] = [];
+  const wideCIParameters: NonlinearFitQualityFlags['wideCIParameters'] = [];
+  const parametersAtBound: NonlinearFitQualityFlags['parametersAtBound'] = [];
+  const warnings: string[] = [];
+
+  const isLogDoseEq = equationId.startsWith('log_') || equationId === 'asymmetric_5pl' || equationId === 'biphasic_dose_response' || equationId === 'bell_shaped_dose_response';
+  let ec50OutsideDataRange = false;
+
+  for (const p of parameters) {
+    if (p.atBound === 'min' || p.atBound === 'max') {
+      parametersAtBound.push({ name: p.name, bound: p.atBound });
+    }
+    if (
+      p.ciStatus === 'unbounded' ||
+      p.ciStatus === 'lower_unbounded' ||
+      p.ciStatus === 'upper_unbounded'
+    ) {
+      unboundedParameters.push(p.name);
+    }
+
+    const isLogPotency = /^Log(?:EC50|IC50)(?:_\d+)?$/i.test(p.name);
+    const isLinearPotency = /^(?:EC50|IC50|Km|Kd|Ki)(?:_\d+)?$/i.test(p.name);
+
+    if (isLogPotency && Number.isFinite(xMin) && Number.isFinite(xMax)) {
+      if (p.value < xMin || p.value > xMax) {
+        ec50OutsideDataRange = true;
+      }
+      if (p.ciLower !== null && p.ciUpper !== null && Number.isFinite(p.ciLower) && Number.isFinite(p.ciUpper)) {
+        const span = p.ciUpper - p.ciLower;
+        if (span > 2.0) {
+          wideCIParameters.push({
+            name: p.name,
+            span,
+            threshold: 2.0,
+            units: 'log10',
+          });
+        }
+      }
+    } else if (!isLogDoseEq && isLinearPotency && Number.isFinite(xMin) && Number.isFinite(xMax)) {
+      if (p.value < xMin || p.value > xMax) {
+        ec50OutsideDataRange = true;
+      }
+      if (p.ciLower !== null && p.ciUpper !== null && Number.isFinite(p.ciLower) && Number.isFinite(p.ciUpper)) {
+        const span = p.ciUpper - p.ciLower;
+        const thresh = 10 * Math.max(Math.abs(p.value), 1e-12);
+        if (span > thresh || (p.ciLower > 0 && p.ciUpper / p.ciLower > 100)) {
+          wideCIParameters.push({
+            name: p.name,
+            span,
+            threshold: thresh,
+            units: 'linear',
+          });
+        }
+      }
+    } else if (
+      p.constraint !== 'fixed' &&
+      p.ciLower !== null &&
+      p.ciUpper !== null &&
+      Number.isFinite(p.ciLower) &&
+      Number.isFinite(p.ciUpper)
+    ) {
+      const span = p.ciUpper - p.ciLower;
+      const thresh = 10 * Math.max(Math.abs(p.value), 1);
+      if (span > thresh) {
+        wideCIParameters.push({
+          name: p.name,
+          span,
+          threshold: thresh,
+          units: 'linear',
+        });
+      }
+    }
+  }
+
+  // Also check derived EC50 / IC50 when CI overflowed to unbounded
+  if (derivedMetrics) {
+    for (const [mName, metric] of Object.entries(derivedMetrics)) {
+      if (
+        (mName === 'EC50' || mName === 'IC50') &&
+        metric.ciStatus &&
+        metric.ciStatus !== 'bounded' &&
+        metric.ciStatus !== 'fixed' &&
+        !unboundedParameters.includes(mName)
+      ) {
+        unboundedParameters.push(mName);
+      }
+    }
+  }
+
+  if (nonConvergent) {
+    warnings.push('Nonlinear optimizer did not converge to a stationary solution.');
+  }
+  if (zeroDegreesOfFreedom) {
+    warnings.push(
+      `Zero residual degrees of freedom (df = ${df}): model interpolates observations with undefined Sy.x, Adjusted R², and AICc.`,
+    );
+  }
+  if (illConditioned) {
+    warnings.push('Jacobian is ill-conditioned or rank-deficient (collinear parameters).');
+  }
+  if (ec50OutsideDataRange) {
+    warnings.push(
+      `Estimated potency parameter lies outside the observed X data range [${xMin}, ${xMax}] (extrapolated asymptote).`,
+    );
+  }
+  if (unboundedParameters.length > 0) {
+    warnings.push(
+      `Unbounded 95% confidence interval(s) on: ${unboundedParameters.join(', ')}.`,
+    );
+  }
+  if (wideCIParameters.length > 0) {
+    warnings.push(
+      `Wide 95% confidence interval(s) (>100-fold / >2 log10 units) on: ${wideCIParameters.map((w) => w.name).join(', ')}.`,
+    );
+  }
+  if (parametersAtBound.length > 0) {
+    warnings.push(
+      `Parameter(s) hit active box constraint bound: ${parametersAtBound.map((b) => `${b.name} (${b.bound})`).join(', ')}.`,
+    );
+  }
+
+  return {
+    nonConvergent,
+    ambiguous,
+    illConditioned,
+    zeroDegreesOfFreedom,
+    ec50OutsideDataRange,
+    unboundedParameters,
+    wideCIParameters,
+    parametersAtBound,
+    warnings,
+  };
+}
+
 function evaluateNonlinearRegressionSpec(
   table: DataTable,
   spec: NonlinearRegressionSpec,
@@ -910,6 +1069,7 @@ function evaluateNonlinearRegressionSpec(
           ciUpper: p.fixed ? p.estimate : finiteCI ? p.waldUpper : null,
           ciStatus: p.fixed ? 'fixed' : finiteCI ? 'bounded' : 'unbounded',
           constraint: mode,
+          atBound: p.atBound,
         };
       });
 
@@ -929,6 +1089,21 @@ function evaluateNonlinearRegressionSpec(
       }));
 
       const curvePoints = buildCurveGrid(ds.x, (xv) => eq.evaluate(xv, pVec), 120);
+      const xMin = Math.min(...ds.x);
+      const xMax = Math.max(...ds.x);
+      const safeCond = Number.isFinite(gFit.conditionNumber) ? gFit.conditionNumber : null;
+      const illCond = !Number.isFinite(gFit.conditionNumber) || gFit.conditionNumber > 1e6;
+      const fitQualityFlags = buildNonlinearFitQualityFlags({
+        equationId: spec.equationId,
+        converged: gFit.converged,
+        ambiguous: gFit.ambiguous,
+        illConditioned: illCond,
+        df: gFit.df,
+        xMin,
+        xMax,
+        parameters,
+        derivedMetrics,
+      });
 
       return {
         seriesId: ds.id,
@@ -936,6 +1111,11 @@ function evaluateNonlinearRegressionSpec(
         converged: gFit.converged,
         ambiguous: gFit.ambiguous,
         iterations: gFit.iterations,
+        stopReason: gFit.stopReason,
+        conditionNumber: safeCond,
+        illConditioned: illCond,
+        rank: gFit.rank,
+        fitQualityFlags,
         nPoints: ds.x.length,
         nExcluded: ds.nExcluded,
         df: gFit.df,
@@ -1061,14 +1241,26 @@ function evaluateNonlinearRegressionSpec(
       const mode = constraintModeMap[p.name] ?? (p.fixed ? 'fixed' : 'free');
       if (profileCIs && profileCIs.parameters[p.name]) {
         const pc = profileCIs.parameters[p.name]!;
+        const safeLower = pc.lower !== null && Number.isFinite(pc.lower) ? pc.lower : null;
+        const safeUpper = pc.upper !== null && Number.isFinite(pc.upper) ? pc.upper : null;
+        let status = pc.status;
+        if (status === 'bounded' && (safeLower === null || safeUpper === null)) {
+          status =
+            safeLower === null && safeUpper === null
+              ? 'unbounded'
+              : safeLower === null
+                ? 'lower_unbounded'
+                : 'upper_unbounded';
+        }
         return {
           name: p.name,
           value: p.estimate,
           se: Number.isFinite(p.se) ? p.se : null,
-          ciLower: pc.lower,
-          ciUpper: pc.upper,
-          ciStatus: pc.status,
+          ciLower: safeLower,
+          ciUpper: safeUpper,
+          ciStatus: status,
           constraint: mode,
+          atBound: p.atBound,
         };
       }
       const finiteCI = Number.isFinite(p.waldLower) && Number.isFinite(p.waldUpper);
@@ -1080,28 +1272,36 @@ function evaluateNonlinearRegressionSpec(
         ciUpper: p.fixed ? p.estimate : finiteCI ? p.waldUpper : null,
         ciStatus: p.fixed ? 'fixed' : finiteCI ? 'bounded' : 'unbounded',
         constraint: mode,
+        atBound: p.atBound,
       };
     });
 
-    // Derive EC50 / IC50 CIs monotonically from LogEC50 / LogIC50 profile CIs when available
+    // Derive EC50 / IC50 CIs monotonically from LogEC50 / LogIC50 profile CIs when available (overflow-guarded)
     const paramByName = new Map(parameters.map((p) => [p.name, p]));
     const derivedMetrics: NonNullable<NonlinearSeriesFitResult['derivedMetrics']> = {};
+    const derivePow10Metric = (lp: FittedParameterResult, val: number) => {
+      const rawLo = lp.ciLower !== null ? Math.pow(10, lp.ciLower) : null;
+      const rawHi = lp.ciUpper !== null ? Math.pow(10, lp.ciUpper) : null;
+      const ciLower = rawLo !== null && Number.isFinite(rawLo) ? rawLo : null;
+      const ciUpper = rawHi !== null && Number.isFinite(rawHi) ? rawHi : null;
+      const ciStatus =
+        lp.ciStatus === 'fixed'
+          ? ('fixed' as const)
+          : ciLower !== null && ciUpper !== null
+            ? ('bounded' as const)
+            : ciLower === null && ciUpper === null
+              ? ('unbounded' as const)
+              : ciLower === null
+                ? ('lower_unbounded' as const)
+                : ('upper_unbounded' as const);
+      return { value: val, ciLower, ciUpper, ciStatus };
+    };
     for (const [k, v] of Object.entries(fit.derivedParameters)) {
       if (!Number.isFinite(v)) continue;
       if (k === 'EC50' && paramByName.has('LogEC50')) {
-        const lp = paramByName.get('LogEC50')!;
-        derivedMetrics[k] = {
-          value: v,
-          ciLower: lp.ciLower !== null ? Math.pow(10, lp.ciLower) : null,
-          ciUpper: lp.ciUpper !== null ? Math.pow(10, lp.ciUpper) : null,
-        };
+        derivedMetrics[k] = derivePow10Metric(paramByName.get('LogEC50')!, v);
       } else if (k === 'IC50' && paramByName.has('LogIC50')) {
-        const lp = paramByName.get('LogIC50')!;
-        derivedMetrics[k] = {
-          value: v,
-          ciLower: lp.ciLower !== null ? Math.pow(10, lp.ciLower) : null,
-          ciUpper: lp.ciUpper !== null ? Math.pow(10, lp.ciUpper) : null,
-        };
+        derivedMetrics[k] = derivePow10Metric(paramByName.get('LogIC50')!, v);
       } else {
         derivedMetrics[k] = { value: v };
       }
@@ -1155,12 +1355,32 @@ function evaluateNonlinearRegressionSpec(
       }));
     }
 
+    const isAmbiguous = fit.ambiguous || fit.df <= 0 || (profileCIs?.hasUnbounded ?? false);
+    const safeConditionNumber = Number.isFinite(fit.conditionNumber) ? fit.conditionNumber : null;
+    const illConditioned = !Number.isFinite(fit.conditionNumber) || fit.conditionNumber > 1e6;
+    const fitQualityFlags = buildNonlinearFitQualityFlags({
+      equationId: spec.equationId,
+      converged: fit.converged,
+      ambiguous: isAmbiguous,
+      illConditioned,
+      df: fit.df,
+      xMin,
+      xMax,
+      parameters,
+      derivedMetrics,
+    });
+
     return {
       seriesId: ds.id,
       seriesName: ds.name,
       converged: fit.converged,
-      ambiguous: fit.ambiguous || (profileCIs?.hasUnbounded ?? false),
+      ambiguous: isAmbiguous,
       iterations: fit.iterations,
+      stopReason: fit.stopReason,
+      conditionNumber: safeConditionNumber,
+      illConditioned,
+      rank: fit.rank,
+      fitQualityFlags,
       nPoints: fit.n,
       nExcluded: ds.nExcluded,
       df: fit.df,
@@ -1627,18 +1847,31 @@ function computeTwoWayPostHocFromCellStats(
         if (st && st.n > 0) rowGroups.push(st);
       }
       if (rowGroups.length < 2) continue;
-      if (
-        spec.method === 'dunnett' &&
-        spec.controlGroupId &&
-        !rowGroups.some((g) => g.id === spec.controlGroupId)
-      ) {
+      const rowIds = new Set(rowGroups.map((g) => g.id));
+      const hasSelectedPairs =
+        spec.selectedPairs !== undefined && spec.selectedPairs.length > 0;
+      const sliceSelectedPairs = hasSelectedPairs
+        ? spec.selectedPairs!.filter(([gA, gB]) => rowIds.has(gA) && rowIds.has(gB))
+        : undefined;
+      if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
         continue;
       }
+      const useVsControl =
+        !hasSelectedPairs && (spec.method === 'dunnett' || Boolean(spec.controlGroupId));
+      if (useVsControl && spec.controlGroupId && !rowIds.has(spec.controlGroupId)) {
+        continue;
+      }
+      const subFamily = hasSelectedPairs
+        ? ('selected_pairs' as const)
+        : useVsControl
+          ? ('vs_control' as const)
+          : ('all_pairs' as const);
       const res = runPostHoc(
         rowGroups,
         {
           ...spec,
-          family: spec.method === 'dunnett' ? 'vs_control' : 'all_pairs',
+          family: subFamily,
+          ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
           alpha: effAlpha,
         },
         { msError, dfError, sliceLabel: rowLabels[a]! },
@@ -1670,19 +1903,32 @@ function computeTwoWayPostHocFromCellStats(
         }
       }
       if (colGroups.length < 2) continue;
-      if (
-        spec.method === 'dunnett' &&
-        spec.controlGroupId &&
-        !colGroups.some((g) => g.id === spec.controlGroupId)
-      ) {
+      const colIdsSet = new Set(colGroups.map((g) => g.id));
+      const hasSelectedPairs =
+        spec.selectedPairs !== undefined && spec.selectedPairs.length > 0;
+      const sliceSelectedPairs = hasSelectedPairs
+        ? spec.selectedPairs!.filter(([gA, gB]) => colIdsSet.has(gA) && colIdsSet.has(gB))
+        : undefined;
+      if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
+        continue;
+      }
+      const useVsControl =
+        !hasSelectedPairs && (spec.method === 'dunnett' || Boolean(spec.controlGroupId));
+      if (useVsControl && spec.controlGroupId && !colIdsSet.has(spec.controlGroupId)) {
         continue;
       }
       const colName = colIdToName.get(colIds[b]!) ?? colIds[b]!;
+      const subFamily = hasSelectedPairs
+        ? ('selected_pairs' as const)
+        : useVsControl
+          ? ('vs_control' as const)
+          : ('all_pairs' as const);
       const res = runPostHoc(
         colGroups,
         {
           ...spec,
-          family: spec.method === 'dunnett' ? 'vs_control' : 'all_pairs',
+          family: subFamily,
+          ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
           alpha: effAlpha,
         },
         { msError, dfError, sliceLabel: colName },

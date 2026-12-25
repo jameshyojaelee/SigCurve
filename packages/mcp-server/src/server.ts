@@ -40,6 +40,7 @@ import {
   normalizePaletteId,
   PaletteIdSchema,
   ParameterConstraintSchema,
+  PostHocSpecSchema,
   proposeFigureCritique,
   RobustLossModeSchema,
   runScientificSelfTest,
@@ -555,7 +556,41 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         sphericityCorrection: { type: 'string', enum: ['none', 'geisser_greenhouse', 'huynh_feldt'] },
         dfMethod: { type: 'string', enum: ['satterthwaite', 'geisser_greenhouse'] },
         columnIds: { type: 'array', items: { type: 'string' } },
-        postHoc: { type: 'object', description: 'Optional PostHocSpec (method, family, controlGroupId, alpha, fdrQ)' },
+        postHoc: {
+          type: 'object',
+          description: 'Optional PostHocSpec (method, family, controlGroupId, selectedPairs, alpha, fdrQ)',
+          properties: {
+            method: {
+              type: 'string',
+              enum: [
+                'tukey',
+                'dunnett',
+                'sidak',
+                'bonferroni',
+                'holm_sidak',
+                'fisher_lsd',
+                'games_howell',
+                'dunnett_t3',
+                'dunn',
+                'bh_fdr',
+                'bky_fdr',
+              ],
+            },
+            family: {
+              type: 'string',
+              enum: ['all_pairs', 'vs_control', 'selected_pairs', 'within_rows', 'within_columns', 'full_matrix'],
+            },
+            controlGroupId: { type: 'string' },
+            selectedPairs: {
+              type: 'array',
+              items: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 2 },
+            },
+            alpha: { type: 'number' },
+            fdrQ: { type: 'number' },
+          },
+          required: ['method'],
+          additionalProperties: false,
+        },
         alpha: { type: 'number' },
         confidenceLevel: { type: 'number' },
         studyDesign: { type: 'object', description: 'Optional OSI v2 design.v1 metadata (source="user_confirmed" required for p-values when supplied)' },
@@ -595,7 +630,20 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         sourceId: { type: 'string' },
         controlColumnId: { type: 'string' },
         caseColumnId: { type: 'string' },
-        curves: { type: 'array', items: { type: 'object' } },
+        curves: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              name: { type: 'string' },
+              controlColumnId: { type: 'string' },
+              caseColumnId: { type: 'string' },
+            },
+            required: ['id', 'name', 'controlColumnId', 'caseColumnId'],
+            additionalProperties: false,
+          },
+        },
         seMethod: { type: 'string', enum: ['delong', 'hanley_mcneil'] },
         direction: { type: 'string', enum: ['higher_is_positive', 'lower_is_positive', 'auto'] },
         alpha: { type: 'number' },
@@ -642,15 +690,48 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         equationId: { type: 'string', description: 'Equation ID (e.g., log_inhibitor_4pl, log_agonist_4pl, asymmetric_5pl, michaelis_menten, one_phase_decay, custom)' },
         customExpression: { type: 'string', description: 'Safe AST expression when equationId="custom"' },
         seriesIds: { type: 'array', items: { type: 'string' } },
-        constraints: { type: 'object', description: 'Map of parameter name -> ParameterConstraint' },
+        constraints: {
+          type: 'object',
+          description: 'Map of parameter name -> ParameterConstraint',
+          additionalProperties: {
+            type: 'object',
+            properties: {
+              mode: { type: 'string', enum: ['free', 'fixed', 'shared', 'bounded'] },
+              value: { type: 'number' },
+              min: { type: 'number' },
+              max: { type: 'number' },
+              initialGuess: { type: 'number' },
+            },
+            required: ['mode'],
+            additionalProperties: false,
+          },
+        },
         weighting: { type: 'string', enum: ['none', '1/Y', '1/Y2', '1/X', '1/X2', '1/SD2'] },
         robustLoss: { type: 'string', enum: ['none', 'lorentzian', 'huber', 'tukey'] },
         routQPercent: { type: 'number' },
         ciMethod: { type: 'string', enum: ['profile_likelihood', 'asymptotic'] },
         alpha: { type: 'number' },
         confidenceLevel: { type: 'number' },
-        compareWith: { type: 'object' },
-        interpolateUnknowns: { type: 'object' },
+        compareWith: {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', enum: ['null_equation', 'shared_parameters'] },
+            nullEquationId: { type: 'string' },
+            sharedParams: { type: 'array', items: { type: 'string' } },
+            method: { type: 'string', enum: ['extra_ss_f', 'aicc'] },
+          },
+          required: ['mode'],
+          additionalProperties: false,
+        },
+        interpolateUnknowns: {
+          type: 'object',
+          properties: {
+            direction: { type: 'string', enum: ['x_from_y', 'y_from_x'] },
+            values: { type: 'array', items: { type: 'number' } },
+          },
+          required: ['direction', 'values'],
+          additionalProperties: false,
+        },
         demingVarianceRatio: { type: 'number' },
         includeArrays: { type: 'boolean', description: 'Include full curvePoints and per-point residuals arrays in tool response (default false for compact summary)' },
         saveAnalysis: { type: 'boolean', description: 'Persist AnalysisNode in workspace (default true)' },
@@ -757,7 +838,24 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         widthMm: { type: 'number' },
         heightMm: { type: 'number' },
         plotIds: { type: 'array', items: { type: 'string' }, description: 'Convenience auto-grid panel placement for plot IDs' },
-        panels: { type: 'array', items: { type: 'object' }, description: 'Explicit LayoutPanel[] placements' },
+        panels: {
+          type: 'array',
+          description: 'Explicit LayoutPanel[] placements',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              plotId: { type: 'string' },
+              label: { type: 'string' },
+              xMm: { type: 'number' },
+              yMm: { type: 'number' },
+              widthMm: { type: 'number' },
+              heightMm: { type: 'number' },
+            },
+            required: ['id', 'plotId', 'label', 'xMm', 'yMm', 'widthMm', 'heightMm'],
+            additionalProperties: false,
+          },
+        },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1188,12 +1286,43 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
 ] as const;
 
-// Ensure every MCP tool advertises a strictly closed inputSchema (`additionalProperties: false`).
+function closeJsonSchemaObjects(node: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...node };
+  if (out.properties && typeof out.properties === 'object' && !Array.isArray(out.properties)) {
+    const nextProps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(out.properties as Record<string, unknown>)) {
+      nextProps[k] =
+        v && typeof v === 'object' && !Array.isArray(v)
+          ? closeJsonSchemaObjects(v as Record<string, unknown>)
+          : v;
+    }
+    out.properties = nextProps;
+    if (out.additionalProperties === undefined) {
+      out.additionalProperties = false;
+    }
+  }
+  if (out.items && typeof out.items === 'object' && !Array.isArray(out.items)) {
+    out.items = closeJsonSchemaObjects(out.items as Record<string, unknown>);
+  }
+  if (
+    out.additionalProperties &&
+    typeof out.additionalProperties === 'object' &&
+    !Array.isArray(out.additionalProperties)
+  ) {
+    out.additionalProperties = closeJsonSchemaObjects(
+      out.additionalProperties as Record<string, unknown>,
+    );
+  }
+  return out;
+}
+
+// Ensure every MCP tool advertises a strictly closed inputSchema (`additionalProperties: false`),
+// including nested object schemas that declare `properties`.
 export const SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] =
   RAW_SIGCURVE_TOOL_DEFINITIONS.map((def) => ({
     ...def,
     inputSchema: {
-      ...def.inputSchema,
+      ...closeJsonSchemaObjects(def.inputSchema),
       additionalProperties: false,
     },
   }));
@@ -1255,6 +1384,404 @@ export class PolicyRefusalError extends Error {
   }
 }
 
+function findBestKeyMatch(unk: string, allowedKeys: readonly string[]): string | undefined {
+  const unkLower = unk.toLowerCase();
+  let bestKey: string | undefined;
+  let bestDist = 4;
+  for (const candidate of allowedKeys) {
+    const dist = damerauLevenshtein(unkLower, candidate.toLowerCase());
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestKey = candidate;
+    }
+  }
+  if (bestKey) return bestKey;
+
+  if (unkLower.length >= 4) {
+    let prefixKey: string | undefined;
+    let prefixDiff = Number.POSITIVE_INFINITY;
+    for (const candidate of allowedKeys) {
+      const cl = candidate.toLowerCase();
+      if (cl.startsWith(unkLower) || (cl.length >= 4 && unkLower.startsWith(cl))) {
+        const diff = Math.abs(cl.length - unkLower.length);
+        if (diff < prefixDiff) {
+          prefixDiff = diff;
+          prefixKey = candidate;
+        }
+      }
+    }
+    if (prefixKey) return prefixKey;
+  }
+  return undefined;
+}
+
+interface NestedUnknownHit {
+  path: string;
+  suggestion?: string;
+}
+
+const NESTED_ALLOWED_KEYS = {
+  studyDesign: ['schemaVersion', 'experimentalUnit', 'unitVsCondition', 'source', 'samples'],
+  studyDesignSample: [
+    'sampleId',
+    'unitId',
+    'condition',
+    'batch',
+    'cage',
+    'timepoint',
+    'technicalRepOf',
+    'role',
+    'exclusionReason',
+  ],
+  postHoc: ['method', 'family', 'controlGroupId', 'selectedPairs', 'alpha', 'fdrQ'],
+  parameterConstraint: ['mode', 'value', 'min', 'max', 'initialGuess'],
+  compareWith: ['mode', 'nullEquationId', 'sharedParams', 'method'],
+  interpolateUnknowns: ['direction', 'values'],
+  rocCurve: ['id', 'name', 'controlColumnId', 'caseColumnId'],
+  updateCell: ['columnId', 'subcolumnIndex', 'rowIndex', 'value'],
+  layoutPanel: ['id', 'plotId', 'label', 'xMm', 'yMm', 'widthMm', 'heightMm', 'zIndex'],
+  xySeries: ['id', 'name', 'subcolumns', 'subcolumnLabels', 'color'],
+  groupedCol: ['id', 'name', 'subcolumns', 'subcolumnLabels', 'color'],
+  nestedGroup: ['id', 'name', 'color', 'replicates'],
+  nestedReplicate: ['id', 'name', 'batchId', 'values'],
+  columnItem: [
+    'id',
+    'name',
+    'values',
+    'counts',
+    'color',
+    'kind',
+    'units',
+    'levels',
+  ],
+  survivalArm: ['id', 'name', 'times', 'status', 'observations', 'color'],
+  survivalObservation: ['time', 'event', 'status'],
+  partsSlice: ['id', 'label', 'value', 'color'],
+  cellExclusion: ['id', 'cellRef', 'active', 'source', 'ruleDetail', 'reason', 'timestamp'],
+  cellRef: ['columnId', 'subcolumnIndex', 'rowIndex'],
+  repeatedMeasures: ['rowFactor', 'columnFactor', 'subjectIds'],
+} as const;
+
+const TRANSFORM_STEP_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
+  log10: ['id', 'kind', 'target', 'columnIds', 'offset', 'multiplier'],
+  ln: ['id', 'kind', 'target', 'columnIds', 'offset', 'multiplier'],
+  normalize_0_100: [
+    'id',
+    'kind',
+    'mode',
+    'zeroDef',
+    'zeroValue',
+    'zeroColumnId',
+    'hundredDef',
+    'hundredValue',
+    'hundredColumnId',
+    'outputScale',
+    'columnIds',
+  ],
+  baseline_subtract: [
+    'id',
+    'kind',
+    'mode',
+    'baselineSource',
+    'baselineRowIndex',
+    'baselineColumnId',
+    'baselineValue',
+    'columnIds',
+  ],
+  fold_change: [
+    'id',
+    'kind',
+    'controlSource',
+    'controlColumnId',
+    'controlValue',
+    'log2Output',
+    'columnIds',
+  ],
+  ddCt: [
+    'id',
+    'kind',
+    'referenceGeneColumnId',
+    'referenceGeneRowLabel',
+    'calibratorColumnId',
+    'calibratorGroupName',
+    'efficiency',
+    'outputMode',
+  ],
+  prune_rows: ['id', 'kind', 'mode', 'step', 'startRow', 'endRow', 'minX', 'maxX'],
+  formula_col: ['id', 'kind', 'targetColumnId', 'outputColumnName', 'expression', 'variables'],
+};
+
+const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
+  xy: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'xTitle',
+    'xUnits',
+    'xScale',
+    'xFormat',
+    'xValues',
+    'xError',
+    'xErrorUpper',
+    'yTitle',
+    'yUnits',
+    'subcolumnFormat',
+    'subcolumnCount',
+    'series',
+  ],
+  column: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'yTitle',
+    'yUnits',
+    'matchedRows',
+    'columns',
+  ],
+  grouped: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'rowFactorName',
+    'columnFactorName',
+    'yTitle',
+    'yUnits',
+    'rowLabels',
+    'subcolumnFormat',
+    'subcolumnCount',
+    'repeatedMeasures',
+    'groups',
+  ],
+  nested: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'yTitle',
+    'yUnits',
+    'groupFactorName',
+    'bioReplicateLabel',
+    'groups',
+  ],
+  contingency: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'rowFactorName',
+    'columnFactorName',
+    'rowLabels',
+    'columns',
+  ],
+  survival: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'timeTitle',
+    'timeUnits',
+    'arms',
+  ],
+  parts_of_whole: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'valueTitle',
+    'valueUnits',
+    'slices',
+  ],
+  multiple_variables: [
+    'id',
+    'name',
+    'notes',
+    'sourceFile',
+    'rowTitles',
+    'exclusions',
+    'design',
+    'metadata',
+    'kind',
+    'columns',
+  ],
+};
+
+function checkPlainObjectKeys(
+  obj: unknown,
+  allowedKeys: readonly string[],
+  pathPrefix: string,
+  hits: NestedUnknownHit[],
+): obj is Record<string, unknown> {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const allowedSet = new Set(allowedKeys);
+  for (const key of Object.keys(obj as Record<string, unknown>)) {
+    if (!allowedSet.has(key)) {
+      const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+      hits.push({
+        path: fullPath,
+        suggestion: findBestKeyMatch(key, allowedKeys),
+      });
+    }
+  }
+  return true;
+}
+
+function checkStudyDesignClosed(val: unknown, pathPrefix: string, hits: NestedUnknownHit[]): void {
+  if (!checkPlainObjectKeys(val, NESTED_ALLOWED_KEYS.studyDesign, pathPrefix, hits)) return;
+  if (Array.isArray(val.samples)) {
+    for (let i = 0; i < val.samples.length; i++) {
+      checkPlainObjectKeys(
+        val.samples[i],
+        NESTED_ALLOWED_KEYS.studyDesignSample,
+        `${pathPrefix}.samples[${i}]`,
+        hits,
+      );
+    }
+  }
+}
+
+function checkDataTableNestedClosed(
+  val: unknown,
+  pathPrefix: string,
+  hits: NestedUnknownHit[],
+  checkTopLevel = true,
+): void {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return;
+  const rec = val as Record<string, unknown>;
+  const kind = typeof rec.kind === 'string' ? rec.kind : undefined;
+  if (checkTopLevel && kind && DATA_TABLE_KEYS_BY_KIND[kind]) {
+    checkPlainObjectKeys(rec, DATA_TABLE_KEYS_BY_KIND[kind]!, pathPrefix, hits);
+  }
+  if (rec.design !== undefined) {
+    checkStudyDesignClosed(rec.design, pathPrefix ? `${pathPrefix}.design` : 'design', hits);
+  }
+  if (Array.isArray(rec.exclusions)) {
+    for (let i = 0; i < rec.exclusions.length; i++) {
+      const exPath = pathPrefix ? `${pathPrefix}.exclusions[${i}]` : `exclusions[${i}]`;
+      if (checkPlainObjectKeys(rec.exclusions[i], NESTED_ALLOWED_KEYS.cellExclusion, exPath, hits)) {
+        checkPlainObjectKeys(rec.exclusions[i].cellRef, NESTED_ALLOWED_KEYS.cellRef, `${exPath}.cellRef`, hits);
+      }
+    }
+  }
+  if (rec.repeatedMeasures !== undefined) {
+    checkPlainObjectKeys(
+      rec.repeatedMeasures,
+      NESTED_ALLOWED_KEYS.repeatedMeasures,
+      pathPrefix ? `${pathPrefix}.repeatedMeasures` : 'repeatedMeasures',
+      hits,
+    );
+  }
+  if (Array.isArray(rec.series)) {
+    for (let i = 0; i < rec.series.length; i++) {
+      checkPlainObjectKeys(
+        rec.series[i],
+        NESTED_ALLOWED_KEYS.xySeries,
+        pathPrefix ? `${pathPrefix}.series[${i}]` : `series[${i}]`,
+        hits,
+      );
+    }
+  }
+  if (Array.isArray(rec.columns)) {
+    for (let i = 0; i < rec.columns.length; i++) {
+      checkPlainObjectKeys(
+        rec.columns[i],
+        NESTED_ALLOWED_KEYS.columnItem,
+        pathPrefix ? `${pathPrefix}.columns[${i}]` : `columns[${i}]`,
+        hits,
+      );
+    }
+  }
+  if (Array.isArray(rec.groups)) {
+    for (let i = 0; i < rec.groups.length; i++) {
+      const g = rec.groups[i];
+      const gPath = pathPrefix ? `${pathPrefix}.groups[${i}]` : `groups[${i}]`;
+      const isNestedKind =
+        kind === 'nested' ||
+        (g !== null && typeof g === 'object' && !Array.isArray(g) && 'replicates' in g);
+      if (isNestedKind) {
+        if (checkPlainObjectKeys(g, NESTED_ALLOWED_KEYS.nestedGroup, gPath, hits) && Array.isArray(g.replicates)) {
+          for (let r = 0; r < g.replicates.length; r++) {
+            checkPlainObjectKeys(
+              g.replicates[r],
+              NESTED_ALLOWED_KEYS.nestedReplicate,
+              `${gPath}.replicates[${r}]`,
+              hits,
+            );
+          }
+        }
+      } else {
+        checkPlainObjectKeys(g, NESTED_ALLOWED_KEYS.groupedCol, gPath, hits);
+      }
+    }
+  }
+  if (Array.isArray(rec.arms)) {
+    for (let i = 0; i < rec.arms.length; i++) {
+      const armPath = pathPrefix ? `${pathPrefix}.arms[${i}]` : `arms[${i}]`;
+      const arm = rec.arms[i];
+      const armAllowed = checkTopLevel
+        ? (['id', 'name', 'times', 'status', 'color'] as const)
+        : NESTED_ALLOWED_KEYS.survivalArm;
+      if (checkPlainObjectKeys(arm, armAllowed, armPath, hits) && Array.isArray(arm.observations)) {
+        for (let j = 0; j < arm.observations.length; j++) {
+          checkPlainObjectKeys(
+            arm.observations[j],
+            NESTED_ALLOWED_KEYS.survivalObservation,
+            `${armPath}.observations[${j}]`,
+            hits,
+          );
+        }
+      }
+    }
+  }
+  if (Array.isArray(rec.slices)) {
+    for (let i = 0; i < rec.slices.length; i++) {
+      checkPlainObjectKeys(
+        rec.slices[i],
+        NESTED_ALLOWED_KEYS.partsSlice,
+        pathPrefix ? `${pathPrefix}.slices[${i}]` : `slices[${i}]`,
+        hits,
+      );
+    }
+  }
+}
+
 function validateToolArgsClosedSchema(
   toolName: string,
   args: Record<string, unknown>,
@@ -1272,24 +1799,114 @@ function validateToolArgsClosedSchema(
       ? (def.inputSchema.properties as Record<string, unknown>)
       : {};
   const allowedKeys = Object.keys(propsObj);
-  const allowedSet = new Set(allowedKeys);
-  const unknownKeys = Object.keys(args).filter((k) => !allowedSet.has(k));
-  if (unknownKeys.length === 0) return;
+  const hits: NestedUnknownHit[] = [];
 
-  const suggestions: string[] = [];
-  for (const unk of unknownKeys) {
-    const unkLower = unk.toLowerCase();
-    let bestKey: string | undefined;
-    let bestDist = 4;
-    for (const candidate of allowedKeys) {
-      const dist = damerauLevenshtein(unkLower, candidate.toLowerCase());
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestKey = candidate;
+  checkPlainObjectKeys(args, allowedKeys, '', hits);
+
+  // Recursive nested object validation for structured tool payloads
+  if (
+    (toolName === 'fit_curve' || toolName === 'compare_models') &&
+    args.constraints &&
+    typeof args.constraints === 'object' &&
+    !Array.isArray(args.constraints)
+  ) {
+    for (const [paramName, constraintObj] of Object.entries(
+      args.constraints as Record<string, unknown>,
+    )) {
+      checkPlainObjectKeys(
+        constraintObj,
+        NESTED_ALLOWED_KEYS.parameterConstraint,
+        `constraints.${paramName}`,
+        hits,
+      );
+    }
+  }
+  if (toolName === 'fit_curve') {
+    if (args.compareWith !== undefined) {
+      checkPlainObjectKeys(args.compareWith, NESTED_ALLOWED_KEYS.compareWith, 'compareWith', hits);
+    }
+    if (args.interpolateUnknowns !== undefined) {
+      checkPlainObjectKeys(
+        args.interpolateUnknowns,
+        NESTED_ALLOWED_KEYS.interpolateUnknowns,
+        'interpolateUnknowns',
+        hits,
+      );
+    }
+  }
+  if (toolName === 'run_anova_reml') {
+    if (args.postHoc !== undefined) {
+      checkPlainObjectKeys(args.postHoc, NESTED_ALLOWED_KEYS.postHoc, 'postHoc', hits);
+    }
+    if (args.studyDesign !== undefined) {
+      checkStudyDesignClosed(args.studyDesign, 'studyDesign', hits);
+    }
+  }
+  if (toolName === 'run_hypothesis_test' && args.design !== undefined) {
+    checkStudyDesignClosed(args.design, 'design', hits);
+  }
+  if (toolName === 'create_table') {
+    if (args.table !== undefined) {
+      checkDataTableNestedClosed(args.table, 'table', hits, true);
+    } else {
+      checkDataTableNestedClosed(args, '', hits, false);
+    }
+  }
+  if (toolName === 'update_cells' && Array.isArray(args.updates)) {
+    for (let i = 0; i < args.updates.length; i++) {
+      checkPlainObjectKeys(
+        args.updates[i],
+        NESTED_ALLOWED_KEYS.updateCell,
+        `updates[${i}]`,
+        hits,
+      );
+    }
+  }
+  if (toolName === 'apply_transform' && Array.isArray(args.steps)) {
+    const stepList = args.steps as unknown[];
+    for (let i = 0; i < stepList.length; i++) {
+      const step: unknown = stepList[i];
+      if (step && typeof step === 'object' && !Array.isArray(step)) {
+        const stepKind = (step as Record<string, unknown>).kind;
+        if (typeof stepKind === 'string' && TRANSFORM_STEP_KEYS_BY_KIND[stepKind]) {
+          checkPlainObjectKeys(
+            step,
+            TRANSFORM_STEP_KEYS_BY_KIND[stepKind]!,
+            `steps[${i}]`,
+            hits,
+          );
+        }
       }
     }
-    if (bestKey && !suggestions.includes(bestKey)) {
-      suggestions.push(bestKey);
+  }
+  if (toolName === 'run_roc' && Array.isArray(args.curves)) {
+    for (let i = 0; i < args.curves.length; i++) {
+      checkPlainObjectKeys(
+        args.curves[i],
+        NESTED_ALLOWED_KEYS.rocCurve,
+        `curves[${i}]`,
+        hits,
+      );
+    }
+  }
+  if (toolName === 'compose_layout' && Array.isArray(args.panels)) {
+    for (let i = 0; i < args.panels.length; i++) {
+      checkPlainObjectKeys(
+        args.panels[i],
+        NESTED_ALLOWED_KEYS.layoutPanel,
+        `panels[${i}]`,
+        hits,
+      );
+    }
+  }
+
+  if (hits.length === 0) return;
+
+  const unknownKeys = hits.map((h) => h.path);
+  const suggestions: string[] = [];
+  for (const h of hits) {
+    if (h.suggestion && !suggestions.includes(h.suggestion)) {
+      suggestions.push(h.suggestion);
     }
   }
 
@@ -3097,8 +3714,12 @@ export class SigCurveMcpEngine {
             throw new Error('Invalid constraints for compare_models: expected an object');
           }
           for (const [k, v] of Object.entries(args.constraints as Record<string, unknown>)) {
-            if (!ParameterConstraintSchema.safeParse(v).success) {
-              throw new Error(`Invalid constraint for parameter "${k}" in compare_models`);
+            const parsedConstraint = ParameterConstraintSchema.safeParse(v);
+            if (!parsedConstraint.success) {
+              const detail = parsedConstraint.error.issues.map((i) => i.message).join('; ');
+              throw new Error(
+                `Invalid constraint for parameter "${k}" in compare_models${detail ? `: ${detail}` : ''}`,
+              );
             }
           }
         }
@@ -3816,6 +4437,36 @@ export class SigCurveMcpEngine {
         };
 
         const analysis = autoAnalyzeTable(this.workspace, tableId, autoOpts);
+        const resolvedTable =
+          this.workspace.tables.find((t) => t.id === analysis.tableId) ??
+          this.resolveSourceTable(analysis.tableId);
+        let designWarnings: string[] | undefined;
+        let designSummary: ReturnType<typeof validateStudyDesignForInference>['designSummary'] | undefined;
+        if (resolvedTable?.design) {
+          const check = validateStudyDesignForInference(
+            resolvedTable.design,
+            resolvedTable,
+            analysis.chosenSpec,
+          );
+          if (!check.ok && isInferentialAnalysisSpec(analysis.chosenSpec)) {
+            throw new PolicyRefusalError(
+              check.code ?? 'DESIGN_UNCONFIRMED',
+              check.message ?? 'Experimental design failed validation for inferential analysis',
+              {
+                biologicalUnitCountByCondition: check.biologicalUnitCountByCondition,
+                technicalSampleCountByCondition: check.technicalSampleCountByCondition,
+                hasTechnicalReplicates: check.hasTechnicalReplicates,
+                crossedUnitIds: check.crossedUnitIds,
+                designSummary: check.designSummary,
+              },
+            );
+          }
+          designSummary = check.designSummary;
+          if (check.warnings.length > 0) {
+            designWarnings = check.warnings;
+          }
+        }
+
         if (apply) {
           this.workspace = analysis.applyToWorkspace(this.workspace);
           const summary = `Auto-analyzed "${tableId}" -> ${analysis.analysisName}: ${analysis.headlineSummary}`;
@@ -3842,12 +4493,42 @@ export class SigCurveMcpEngine {
         const enrichedAutoResult: AnalysisResult = analysis.evaluatedResult.methodSignature
           ? analysis.evaluatedResult
           : { ...analysis.evaluatedResult, methodSignature };
+
+        const effectiveWsForAuto = this.workspace.analyses.some(
+          (a) => a.id === analysis.analysisNode.id,
+        )
+          ? this.workspace
+          : { ...this.workspace, analyses: [...this.workspace.analyses, analysis.analysisNode] };
+        const guardrailDiagnostics = evaluateGuardrails({
+          workspace: effectiveWsForAuto,
+          resolvedTables: resolvedTable ? { [resolvedTable.id]: resolvedTable } : {},
+          results: { [analysis.analysisNode.id]: enrichedAutoResult },
+        }).filter(
+          (d) =>
+            d.targetId === analysis.tableId ||
+            d.targetId === analysis.analysisNode.id ||
+            d.targetId === analysis.optimalPlotSpec.id,
+        );
+        const pseudoreplicationDiagnostics = guardrailDiagnostics.filter(
+          (d) =>
+            d.code === 'suspected_pseudoreplication' || d.code === 'concentration_scale_warning',
+        );
+        const fitBoundarySummary =
+          enrichedAutoResult.kind === 'nonlinear_regression'
+            ? summarizeNonlinearFitBoundaries(enrichedAutoResult)
+            : undefined;
+
         return {
           ok: true,
           applied: apply,
           methodSignature,
           ...serializable,
           evaluatedResult: enrichedAutoResult,
+          guardrailDiagnostics,
+          pseudoreplicationDiagnostics,
+          ...(designSummary ? { designSummary } : {}),
+          ...(designWarnings ? { designWarnings } : {}),
+          ...(fitBoundarySummary ? { fitBoundarySummary } : {}),
         };
       }
 
@@ -4708,25 +5389,35 @@ export class SigCurveMcpEngine {
     attemptIndex: number;
     attemptCount: number;
     attemptEntryHash: string;
+    guardrailDiagnostics: ReturnType<typeof evaluateGuardrails>;
     pseudoreplicationDiagnostics: ReturnType<typeof evaluateGuardrails>;
+    designSummary?: ReturnType<typeof validateStudyDesignForInference>['designSummary'];
     designWarnings?: string[];
+    fitBoundarySummary?: ReturnType<typeof summarizeNonlinearFitBoundaries>;
   } {
     const table = this.resolveSourceTable(sourceId);
     const effectiveDesign = options.overrideDesign ?? table.design;
     let designWarnings: string[] | undefined;
+    let designSummary:
+      | ReturnType<typeof validateStudyDesignForInference>['designSummary']
+      | undefined;
 
-    if (effectiveDesign && isInferentialAnalysisSpec(spec)) {
+    if (effectiveDesign) {
       const check = validateStudyDesignForInference(effectiveDesign, table, spec);
-      if (!check.ok) {
+      if (!check.ok && isInferentialAnalysisSpec(spec)) {
         throw new PolicyRefusalError(
           check.code ?? 'DESIGN_UNCONFIRMED',
           check.message ?? 'Experimental design failed validation for inferential analysis',
           {
             biologicalUnitCountByCondition: check.biologicalUnitCountByCondition,
+            technicalSampleCountByCondition: check.technicalSampleCountByCondition,
+            hasTechnicalReplicates: check.hasTechnicalReplicates,
             crossedUnitIds: check.crossedUnitIds,
+            designSummary: check.designSummary,
           },
         );
       }
+      designSummary = check.designSummary;
       if (check.warnings.length > 0) {
         designWarnings = check.warnings;
       }
@@ -4762,19 +5453,19 @@ export class SigCurveMcpEngine {
       return compact;
     };
 
-    const collectPseudorepDiagnostics = (
+    const collectTargetDiagnostics = (
       evalResults: Readonly<Record<string, AnalysisResult>>,
       resolvedTablesMap: Readonly<Record<string, DataTable>>,
-    ) =>
-      evaluateGuardrails({
-        workspace: this.workspace,
+    ) => {
+      const effectiveWs = this.workspace.analyses.some((a) => a.id === id)
+        ? this.workspace
+        : { ...this.workspace, analyses: [...this.workspace.analyses, node] };
+      return evaluateGuardrails({
+        workspace: effectiveWs,
         resolvedTables: resolvedTablesMap,
         results: evalResults,
-      }).filter(
-        (d) =>
-          (d.code === 'suspected_pseudoreplication' || d.code === 'concentration_scale_warning') &&
-          (d.targetId === table.id || d.targetId === id),
-      );
+      }).filter((d) => d.targetId === table.id || d.targetId === id);
+    };
 
     if (save) {
       const idx = this.workspace.analyses.findIndex((a) => a.id === id);
@@ -4817,10 +5508,17 @@ export class SigCurveMcpEngine {
         workspace: this.workspace,
       });
       this.emitAgentActivity(actorTool, summary, { tableId: table.id });
-      const pseudoreplicationDiagnostics = collectPseudorepDiagnostics(
+      const guardrailDiagnostics = collectTargetDiagnostics(
         evalRes.snapshot.results,
         evalRes.resolvedTables,
       );
+      const pseudoreplicationDiagnostics = guardrailDiagnostics.filter(
+        (d) => d.code === 'suspected_pseudoreplication' || d.code === 'concentration_scale_warning',
+      );
+      const fitBoundarySummary =
+        enrichedResult.kind === 'nonlinear_regression'
+          ? summarizeNonlinearFitBoundaries(enrichedResult)
+          : undefined;
       return {
         analysisId: id,
         sourceId: table.id,
@@ -4829,8 +5527,11 @@ export class SigCurveMcpEngine {
         attemptIndex: ledgerEntry.seq,
         attemptCount: this.attemptLedger.length,
         attemptEntryHash: ledgerEntry.entryHash,
+        guardrailDiagnostics,
         pseudoreplicationDiagnostics,
+        ...(designSummary ? { designSummary } : {}),
         ...(designWarnings ? { designWarnings } : {}),
+        ...(fitBoundarySummary ? { fitBoundarySummary } : {}),
       };
     }
 
@@ -4858,10 +5559,17 @@ export class SigCurveMcpEngine {
         saved: false,
       },
     );
-    const pseudoreplicationDiagnostics = collectPseudorepDiagnostics(
+    const guardrailDiagnostics = collectTargetDiagnostics(
       { [id]: enrichedResult },
       { [table.id]: table },
     );
+    const pseudoreplicationDiagnostics = guardrailDiagnostics.filter(
+      (d) => d.code === 'suspected_pseudoreplication' || d.code === 'concentration_scale_warning',
+    );
+    const fitBoundarySummary =
+      enrichedResult.kind === 'nonlinear_regression'
+        ? summarizeNonlinearFitBoundaries(enrichedResult)
+        : undefined;
     return {
       sourceId: table.id,
       methodSignature,
@@ -4869,10 +5577,99 @@ export class SigCurveMcpEngine {
       attemptIndex: ledgerEntry.seq,
       attemptCount: this.attemptLedger.length,
       attemptEntryHash: ledgerEntry.entryHash,
+      guardrailDiagnostics,
       pseudoreplicationDiagnostics,
+      ...(designSummary ? { designSummary } : {}),
       ...(designWarnings ? { designWarnings } : {}),
+      ...(fitBoundarySummary ? { fitBoundarySummary } : {}),
     };
   }
+}
+
+function summarizeNonlinearFitBoundaries(res: NonlinearRegressionResult) {
+  let anyNonConvergent = false;
+  let anyAmbiguous = false;
+  let anyIllConditioned = false;
+  let anyWideCI = false;
+  let anyUnboundedCI = false;
+  let anyEc50OutsideDataRange = false;
+  let anyParameterAtBound = false;
+  let anyZeroDegreesOfFreedom = false;
+  const warnings: string[] = [];
+
+  const perSeries = res.fits.map((f) => {
+    const flags = f.fitQualityFlags;
+    const nonConvergent = flags?.nonConvergent ?? !f.converged;
+    const ambiguous = flags?.ambiguous ?? f.ambiguous;
+    const illConditioned = flags?.illConditioned ?? Boolean(f.illConditioned);
+    const wideCIParameters = flags?.wideCIParameters ?? [];
+    const unboundedParameters =
+      flags?.unboundedParameters ??
+      f.parameters
+        .filter(
+          (p) =>
+            p.ciStatus === 'unbounded' ||
+            p.ciStatus === 'lower_unbounded' ||
+            p.ciStatus === 'upper_unbounded',
+        )
+        .map((p) => p.name);
+    const parametersAtBound =
+      flags?.parametersAtBound ??
+      f.parameters
+        .filter((p): p is typeof p & { atBound: 'min' | 'max' } => p.atBound === 'min' || p.atBound === 'max')
+        .map((p) => ({ name: p.name, bound: p.atBound }));
+    const ec50OutsideDataRange = flags?.ec50OutsideDataRange ?? false;
+    const zeroDegreesOfFreedom = flags?.zeroDegreesOfFreedom ?? f.df <= 0;
+
+    if (nonConvergent) anyNonConvergent = true;
+    if (ambiguous) anyAmbiguous = true;
+    if (illConditioned) anyIllConditioned = true;
+    if (wideCIParameters.length > 0) anyWideCI = true;
+    if (unboundedParameters.length > 0) anyUnboundedCI = true;
+    if (ec50OutsideDataRange) anyEc50OutsideDataRange = true;
+    if (parametersAtBound.length > 0) anyParameterAtBound = true;
+    if (zeroDegreesOfFreedom) anyZeroDegreesOfFreedom = true;
+    for (const w of flags?.warnings ?? []) {
+      warnings.push(`${f.seriesName}: ${w}`);
+    }
+
+    return {
+      seriesId: f.seriesId,
+      seriesName: f.seriesName,
+      converged: f.converged,
+      stopReason: f.stopReason ?? null,
+      conditionNumber: f.conditionNumber ?? null,
+      illConditioned,
+      ambiguous,
+      zeroDegreesOfFreedom,
+      ec50OutsideDataRange,
+      unboundedParameters,
+      wideCIParameters,
+      parametersAtBound,
+    };
+  });
+
+  return {
+    hasBoundaryOrQualityWarnings:
+      anyNonConvergent ||
+      anyAmbiguous ||
+      anyIllConditioned ||
+      anyWideCI ||
+      anyUnboundedCI ||
+      anyEc50OutsideDataRange ||
+      anyParameterAtBound ||
+      anyZeroDegreesOfFreedom,
+    anyNonConvergent,
+    anyAmbiguous,
+    anyIllConditioned,
+    anyWideCI,
+    anyUnboundedCI,
+    anyEc50OutsideDataRange,
+    anyParameterAtBound,
+    anyZeroDegreesOfFreedom,
+    warnings,
+    perSeries,
+  };
 }
 
 function inferAnalysisToolName(kind: AnalysisSpec['kind']): SigCurveToolName {
@@ -5745,6 +6542,20 @@ function normalizeAndValidateTransformSteps(rawSteps: unknown): TransformStep[] 
       rec.id = `step-${idx + 1}`;
     }
     if (rec.kind === 'normalize_0_100') {
+      if (rec.mode !== undefined) {
+        if (rec.mode === 'min_max') {
+          if (rec.zeroDef === undefined) rec.zeroDef = 'smallest_in_series';
+          if (rec.hundredDef === undefined) rec.hundredDef = 'largest_in_series';
+        } else if (rec.mode === 'global_min_max') {
+          if (rec.zeroDef === undefined) rec.zeroDef = 'smallest_in_table';
+          if (rec.hundredDef === undefined) rec.hundredDef = 'largest_in_table';
+        } else {
+          throw new Error(
+            `Invalid normalize_0_100 mode "${String(rec.mode)}": expected "min_max" or "global_min_max"`,
+          );
+        }
+        delete rec.mode;
+      }
       if (rec.zeroDef === undefined) rec.zeroDef = 'smallest_in_series';
       if (rec.hundredDef === undefined) rec.hundredDef = 'largest_in_series';
     } else if ((rec.kind === 'log10' || rec.kind === 'ln') && rec.target === undefined) {
