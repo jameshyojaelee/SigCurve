@@ -2441,6 +2441,13 @@ export class SigCurveMcpEngine {
     }
   }
 
+  /** Formats an output file path cleanly relative to `workspaceRoot` unless `open_local_default` is active. */
+  private formatReturnedWorkspacePath(safePath: string): string {
+    return this.privacyTier === 'open_local_default'
+      ? safePath
+      : path.relative(this.workspaceRoot, safePath);
+  }
+
   /** Host/UI-only out-of-band grant authorizing inline image emission for `sha256` under `summary_only`. */
   grantHumanImageApproval(sha256: string): void {
     const clean = sha256.trim().toLowerCase();
@@ -3257,7 +3264,12 @@ export class SigCurveMcpEngine {
           tableId: args.tableId as string | undefined,
           stripComputedSnapshot: Boolean(args.stripComputedSnapshot),
         });
-        return { ok: true, path: safePath, format: saved.format, bytesWritten: saved.bytesWritten };
+        return {
+          ok: true,
+          path: this.formatReturnedWorkspacePath(safePath),
+          format: saved.format,
+          bytesWritten: saved.bytesWritten,
+        };
       }
 
       case 'toggle_exclusion': {
@@ -4434,7 +4446,7 @@ export class SigCurveMcpEngine {
           typeof payload === 'string' ? Buffer.byteLength(payload, 'utf8') : payload.byteLength;
         return {
           ok: true,
-          path: safePath,
+          path: this.formatReturnedWorkspacePath(safePath),
           format,
           targetType,
           targetId,
@@ -5187,7 +5199,7 @@ export class SigCurveMcpEngine {
               }
               const attPath = resolveSafeWorkspacePath(this.workspaceRoot, path.join(outDir, safeBase));
               writeFileAtomicSafe(attPath, attVal);
-              attachmentPaths.push(attPath);
+              attachmentPaths.push(this.formatReturnedWorkspacePath(attPath));
             }
           }
 
@@ -5196,7 +5208,7 @@ export class SigCurveMcpEngine {
             format: pkg.format,
             filename: pkg.filename,
             mimeType: pkg.mimeType,
-            path: safePath,
+            path: this.formatReturnedWorkspacePath(safePath),
             bytesWritten,
             attachmentPaths,
           };
@@ -5575,7 +5587,7 @@ export class SigCurveMcpEngine {
         let inferredName = 'Pivoted Tidy Table';
         if (typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
           const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
-          csvText = fs.readFileSync(safePath, 'utf8');
+          csvText = readBoundedRegularUtf8File(safePath, MAX_NOTION_IMPORT_BYTES, 'pivot_tidy_csv');
           inferredName = path.basename(safePath, path.extname(safePath));
         } else if (typeof args.csvText === 'string' && args.csvText.trim().length > 0) {
           csvText = args.csvText;
@@ -5698,7 +5710,7 @@ export class SigCurveMcpEngine {
             ok: true,
             filename: bundle.filename,
             mimeType: bundle.mimeType,
-            path: safePath,
+            path: this.formatReturnedWorkspacePath(safePath),
             bytesWritten: bundle.bytes.byteLength,
             files: bundle.files,
             summary: bundle.summary,

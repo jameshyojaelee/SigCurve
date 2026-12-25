@@ -174,8 +174,44 @@ describe('Loop 9 @sigcurve/mcp-server & @sigcurve/cli Hardening', () => {
       tableId: 'tbl-csv-formula',
     });
     expect(expCsv.isError).toBeUndefined();
+    const expCsvObj = JSON.parse(String(expCsv.content[0]!.text));
+    expect(expCsvObj.path).toBe('safe.csv');
+    expect(String(expCsv.content[0]!.text)).not.toContain(root);
     const exportedCsv = fs.readFileSync(path.join(root, 'safe.csv'), 'utf8');
     expect(exportedCsv).toContain("'  =CMD()");
+
+    // 7. Explicit outPath/filePath exports redact host workspaceRoot under summary_only across
+    //    export_figure, eln_export (including attachmentPaths), and export_repro_bundle
+    const expFig = await engine.executeTool('export_figure', {
+      format: 'svg',
+      filePath: 'sub/fig.svg',
+    });
+    expect(expFig.isError).toBeUndefined();
+    const expFigText = String(expFig.content[0]!.text);
+    expect(expFigText).not.toContain(root);
+    expect(JSON.parse(expFigText).path).toBe(path.join('sub', 'fig.svg'));
+
+    const expElnOut = await engine.executeTool('eln_export', {
+      format: 'obsidian',
+      outPath: 'sub/out.md',
+    });
+    expect(expElnOut.isError).toBeUndefined();
+    const expElnText = String(expElnOut.content[0]!.text);
+    expect(expElnText).not.toContain(root);
+    const expElnObj = JSON.parse(expElnText);
+    expect(expElnObj.path).toBe(path.join('sub', 'out.md'));
+    for (const att of expElnObj.attachmentPaths ?? []) {
+      expect(path.isAbsolute(att)).toBe(false);
+      expect(String(att)).not.toContain(root);
+    }
+
+    const expBundleOut = await engine.executeTool('export_repro_bundle', {
+      outPath: 'sub/bundle.zip',
+    });
+    expect(expBundleOut.isError).toBeUndefined();
+    const expBundleText = String(expBundleOut.content[0]!.text);
+    expect(expBundleText).not.toContain(root);
+    expect(JSON.parse(expBundleText).path).toBe(path.join('sub', 'bundle.zip'));
   });
 
   it('P0-SC2-2: apply_ai_patch enforces design.v1 pseudoreplication/n_bio>=2 guardrails and records Attempt Ledger across apply_ai_patch, detect_outliers, and compare_models', async () => {

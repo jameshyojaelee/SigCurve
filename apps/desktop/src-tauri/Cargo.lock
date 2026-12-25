@@ -2981,6 +2981,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3366,8 +3375,11 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "getrandom 0.2.17",
+ "png",
+ "regex",
  "reqwest",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "tauri",
@@ -3377,6 +3389,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml_edit 0.22.27",
+ "unicode-normalization",
  "url",
 ]
 
@@ -4270,6 +4283,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

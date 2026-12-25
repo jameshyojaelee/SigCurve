@@ -238,11 +238,34 @@ const OSI_APP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const OSI_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const OSI_UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const OSI_MIME_TYPE_RE =
-  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}(; *[A-Za-z0-9_.-]+=[ -~]+)*$/;
-const OSI_SAFE_FILENAME_RE = /^[^.\\/:\x00-\x1f\x7f][^\\/:\x00-\x1f\x7f]*$/;
+const OSI_MIME_BASE_RE =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
+// Printable ASCII [0x20..0x7E] excluding ';' (0x3B) — linear O(N) per ';'-split segment with zero backtracking.
+const OSI_MIME_PARAM_RE = /^ *[A-Za-z0-9_.-]+=[ !#-<>-~]+$/;
 const OSI_ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function isValidOsiMimeType(mime: string): boolean {
+  if (mime.length < 3 || mime.length > 256) return false;
+  const parts = mime.split(';');
+  if (!OSI_MIME_BASE_RE.test(parts[0]!)) return false;
+  for (let i = 1; i < parts.length; i++) {
+    if (!OSI_MIME_PARAM_RE.test(parts[i]!)) return false;
+  }
+  return true;
+}
+
+export function isValidOsiSafeFileName(name: string): boolean {
+  if (name.length < 1 || name.length > 255) return false;
+  if (name.startsWith('.') || name.endsWith('.')) return false;
+  if (name.trim() !== name) return false;
+  if (/[\\/:]/.test(name)) return false;
+  if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return false;
+  if (hasLoneUtf16Surrogate(name) || name !== name.normalize('NFC')) return false;
+  const lower = name.toLowerCase();
+  if (lower === 'envelope.json' || lower === 'handoff.json') return false;
+  return true;
+}
 
 /**
  * Checks whether any string inside a JSON value contains an absolute or home-relative
@@ -366,13 +389,22 @@ export const OsiHandoffV2EnvelopeSchema = z
     fromApp: z.string().regex(OSI_APP_SLUG_RE),
     toApp: z.string().regex(OSI_APP_SLUG_RE),
     payloadContract: z.enum(OSI_HANDOFF_V2_PAYLOAD_CONTRACTS),
-    mimeType: z.string().min(1).max(256).regex(OSI_MIME_TYPE_RE),
+    mimeType: z.string().min(1).max(256).refine(isValidOsiMimeType, {
+      message: 'mimeType must be a valid RFC 2045 media type without control characters',
+    }),
     label: z
       .string()
       .max(512)
-      .refine((s) => !/[\x00-\x1f\x7f]/.test(s) && s === s.normalize('NFC'), {
-        message: 'label must be NFC-normalized and contain no control characters',
-      }),
+      .refine(
+        (s) =>
+          !/[\x00-\x1f\x7f-\x9f]/.test(s) &&
+          !hasLoneUtf16Surrogate(s) &&
+          s === s.normalize('NFC'),
+        {
+          message:
+            'label must be NFC-normalized and contain no C0/C1 control characters or lone surrogates',
+        },
+      ),
     artifactId: z.string().regex(OSI_UUID_V7_RE, {
       message: 'artifactId must be a lowercase canonical UUIDv7',
     }),
@@ -380,16 +412,10 @@ export const OsiHandoffV2EnvelopeSchema = z
       .string()
       .min(1)
       .max(255)
-      .refine(
-        (n) =>
-          OSI_SAFE_FILENAME_RE.test(n) &&
-          n.toLowerCase() !== 'envelope.json' &&
-          n.toLowerCase() !== 'handoff.json',
-        {
-          message:
-            'fileName must be a safe relative filename (no leading dot, slash, backslash, colon, control chars, or envelope.json/handoff.json)',
-        },
-      ),
+      .refine(isValidOsiSafeFileName, {
+        message:
+          'fileName must be an NFC-normalized safe relative filename (no leading/trailing dot or space, slash, backslash, colon, C0/C1 control chars, or envelope.json/handoff.json)',
+      }),
     sizeBytes: z.number().int().min(0).max(512 * 1024 * 1024),
     rawSha256: z.string().regex(SHA256_RE),
     cleanSha256: z.string().regex(SHA256_RE).optional(),
@@ -403,19 +429,31 @@ export const OsiHandoffV2EnvelopeSchema = z
       })
       .strict()
       .superRefine((cal, ctx) => {
-        if (cal.status === 'measured' && (cal.umPerPx === null || !(cal.umPerPx > 0))) {
+        if (
+          (cal.status === 'measured' || cal.status === 'bound') &&
+          (cal.umPerPx === null || !Number.isFinite(cal.umPerPx) || !(cal.umPerPx > 0))
+        ) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
-            message: 'calibration.status="measured" requires positive umPerPx',
+            message: `calibration.status="${cal.status}" requires positive finite umPerPx`,
             path: ['umPerPx'],
           });
         }
-        if (cal.status === 'refused' && cal.umPerPx !== null) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            message: 'calibration.status="refused" requires umPerPx=null',
-            path: ['umPerPx'],
-          });
+        if (cal.status === 'refused') {
+          if (cal.umPerPx !== null) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'calibration.status="refused" requires umPerPx=null',
+              path: ['umPerPx'],
+            });
+          }
+          if (cal.umPerExportedPx !== undefined) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'calibration.status="refused" forbids umPerExportedPx',
+              path: ['umPerExportedPx'],
+            });
+          }
         }
       })
       .optional(),
@@ -2428,7 +2466,7 @@ export function buildOsiHandoffV2Envelope(
 ): OsiHandoffV2Envelope {
   return OsiHandoffV2EnvelopeSchema.parse({
     ...input,
-    label: (input.label ?? '').normalize('NFC'),
+    label: input.label ?? '',
     artifactId: input.artifactId ?? generateOsiUuidV7(),
     schemaVersion: OSI_HANDOFF_V2_PROTOCOL,
     createdAtIso: input.createdAtIso ?? new Date().toISOString(),

@@ -1,5 +1,6 @@
 pub mod agent_installer;
 pub mod integrations;
+pub mod svg_firewall;
 pub mod vault;
 pub mod ws_bridge;
 
@@ -587,81 +588,123 @@ pub fn rfc8785_canonical_json(value: &serde_json::Value) -> Result<String, Strin
     }
 }
 
-fn validate_and_compute_clean_svg_sha256(bytes: &[u8], contract: &str) -> Result<String, String> {
-    let svg_text = std::str::from_utf8(bytes)
-        .map_err(|_| "SVG handoff payload must be valid UTF-8".to_string())?;
-    if svg_text.contains('\0') {
-        return Err("SVG handoff payload must not contain NUL bytes".to_string());
+fn is_valid_osi_mime_type(mime: &str) -> bool {
+    if mime.len() < 3 || mime.len() > 256 {
+        return false;
     }
-    let trimmed = svg_text.trim_start_matches('\u{feff}').trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let Some(svg_idx) = lower.find("<svg") else {
-        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
+    let is_token_char = |b: u8| -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
     };
-    let after_svg = lower.as_bytes().get(svg_idx + 4).copied();
-    if !matches!(
-        after_svg,
-        Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/'
-    ) {
-        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
+    let mut parts = mime.split(';');
+    let Some(base) = parts.next() else {
+        return false;
+    };
+    let Some((ty, sub)) = base.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty()
+        || ty.len() > 127
+        || sub.is_empty()
+        || sub.len() > 127
+        || !ty.as_bytes()[0].is_ascii_alphanumeric()
+        || !sub.as_bytes()[0].is_ascii_alphanumeric()
+        || !ty.bytes().all(is_token_char)
+        || !sub.bytes().all(is_token_char)
+    {
+        return false;
     }
-    let from_svg = &lower[svg_idx..];
-    let has_closed_pair = from_svg.ends_with("</svg>");
-    let has_self_closing_root =
-        from_svg.ends_with("/>") && from_svg[..from_svg.len() - 2].find('>').is_none();
-    if !has_closed_pair && !has_self_closing_root {
-        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
-    }
-    for forbidden in [
-        "<script",
-        "<foreignobject",
-        "<iframe",
-        "<embed",
-        "<object",
-        "javascript:",
-        "data:text/html",
-        "<!entity",
-        "<!doctype",
-        "&#0;",
-        "&#x0;",
-    ] {
-        if lower.contains(forbidden) {
-            return Err(format!(
-                "SVG handoff payload rejected by SVG firewall (forbidden token '{forbidden}')"
-            ));
-        }
-    }
-    if contract == "osi.panel.svg/1" && lower.contains("<image") {
-        return Err(
-            "osi.panel.svg/1 forbids embedded raster <image> elements (use osi.panel.svg-raster/1)"
-                .to_string(),
-        );
-    }
-    let bytes_lower = lower.as_bytes();
-    let mut i = 0;
-    while i + 4 < bytes_lower.len() {
-        if bytes_lower[i].is_ascii_whitespace()
-            && bytes_lower[i + 1] == b'o'
-            && bytes_lower[i + 2] == b'n'
-            && bytes_lower[i + 3].is_ascii_alphabetic()
+    for param in parts {
+        let trimmed_lead = param.trim_start_matches(' ');
+        let Some((k, v)) = trimmed_lead.split_once('=') else {
+            return false;
+        };
+        if k.is_empty()
+            || v.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || !v.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b';')
         {
-            let mut j = i + 3;
-            while j < bytes_lower.len() && bytes_lower[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            while j < bytes_lower.len() && bytes_lower[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes_lower.len() && bytes_lower[j] == b'=' {
-                return Err(
-                    "SVG handoff payload rejected by SVG firewall (inline event handler attribute)"
-                        .to_string(),
-                );
-            }
+            return false;
         }
-        i += 1;
     }
-    Ok(sha256_hex(trimmed.as_bytes()))
+    true
+}
+
+fn is_valid_osi_handoff_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name.trim() == name
+        && unicode_normalization::is_nfc(name)
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && !name.eq_ignore_ascii_case("envelope.json")
+        && !name.eq_ignore_ascii_case("handoff.json")
+}
+
+fn has_osi_absolute_path_token(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.values().any(has_osi_absolute_path_token),
+        serde_json::Value::Array(items) => items.iter().any(has_osi_absolute_path_token),
+        serde_json::Value::String(s) => {
+            s.contains('\\')
+                || s.split_whitespace().any(|w| {
+                    w.starts_with('/')
+                        || w.starts_with("~/")
+                        || w.get(1..3) == Some(":/")
+                        || w.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn create_private_dir_0700(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(path)
+            .map_err(|e| format!("Failed to create directory {}: {e}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to enforce 0700 on {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+            .map_err(|e| format!("Failed to create directory {}: {e}", path.display()))
+    }
+}
+
+fn write_private_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed enforcing 0600 permissions on {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Atomically writes an `osi-handoff-v2` envelope & payload bytes into
@@ -717,18 +760,26 @@ pub fn write_osi_handoff_v2_to_dir(
         ));
     }
 
-    let clean_name = input.file_name.trim();
-    if clean_name.is_empty()
-        || clean_name.len() > 255
-        || clean_name.starts_with('.')
-        || clean_name.contains('/')
-        || clean_name.contains('\\')
-        || clean_name.contains(':')
-        || clean_name.bytes().any(|b| b <= 0x1f || b == 0x7f)
-        || clean_name.eq_ignore_ascii_case("envelope.json")
-        || clean_name.eq_ignore_ascii_case("handoff.json")
+    let clean_name = input.file_name.as_str();
+    if !is_valid_osi_handoff_filename(clean_name) {
+        return Err(format!(
+            "Invalid handoff fileName '{clean_name}' (must be NFC-normalized with no leading/trailing dot or space, control chars, or path separators)"
+        ));
+    }
+
+    if !is_valid_osi_mime_type(&input.mime_type) {
+        return Err(format!("Invalid handoff mimeType '{}'", input.mime_type));
+    }
+
+    if !unicode_normalization::is_nfc(&input.label)
+        || input.label.chars().any(char::is_control)
+        || input.label.encode_utf16().count() > 512
+        || input.label.trim() != input.label
     {
-        return Err(format!("Invalid handoff fileName '{clean_name}'"));
+        return Err(
+            "Invalid handoff label (must be NFC-normalized, <= 512 chars, with no C0/C1 control chars or leading/trailing whitespace)"
+                .to_string(),
+        );
     }
 
     let is_svg_contract = input.payload_contract.starts_with("osi.panel.svg");
@@ -737,7 +788,6 @@ pub fn write_osi_handoff_v2_to_dir(
         .split(';')
         .next()
         .unwrap_or("")
-        .trim()
         .to_ascii_lowercase();
     if is_svg_contract != (base_mime == "image/svg+xml")
         || is_svg_contract != clean_name.to_ascii_lowercase().ends_with(".svg")
@@ -767,10 +817,10 @@ pub fn write_osi_handoff_v2_to_dir(
     }
     let raw_sha256 = sha256_hex(&bytes);
     let clean_sha256 = if is_svg_contract {
-        Some(validate_and_compute_clean_svg_sha256(
-            &bytes,
-            &input.payload_contract,
-        )?)
+        Some(
+            svg_firewall::checked_svg_for_contract(&bytes, &input.payload_contract)?
+                .clean_sha256,
+        )
     } else {
         None
     };
@@ -792,21 +842,24 @@ pub fn write_osi_handoff_v2_to_dir(
                 handoff_root.display()
             ));
         }
+    } else {
+        create_private_dir_0700(&handoff_root)?;
     }
-    fs::create_dir_all(&handoff_root)
-        .map_err(|e| format!("Failed to create Handoff directory: {e}"))?;
 
     let stage_dir = handoff_root.join(format!(".partial-{handoff_id}"));
     let final_dir = handoff_root.join(&handoff_id);
     let stage_payload_dir = stage_dir.join("payload");
     let stage_receipts_dir = stage_dir.join("receipts");
-    fs::create_dir_all(&stage_payload_dir)
-        .map_err(|e| format!("Failed to create staging handoff directory: {e}"))?;
-    fs::create_dir_all(&stage_receipts_dir)
-        .map_err(|e| format!("Failed to create staging receipts directory: {e}"))?;
+    create_private_dir_0700(&stage_dir)?;
+    if let Err(e) = create_private_dir_0700(&stage_payload_dir)
+        .and_then(|_| create_private_dir_0700(&stage_receipts_dir))
+    {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(e);
+    }
 
     let stage_payload_file = stage_payload_dir.join(clean_name);
-    if let Err(e) = fs::write(&stage_payload_file, &bytes) {
+    if let Err(e) = write_private_file_0600(&stage_payload_file, &bytes) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("Failed to write handoff payload bytes: {e}"));
     }
@@ -825,25 +878,6 @@ pub fn write_osi_handoff_v2_to_dir(
         .map(|p| p.trim().replace('_', "-"))
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "okabe-ito".to_string());
-
-    let clean_label: String = input
-        .label
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect();
-    if clean_label.contains('\\')
-        || clean_label.split_whitespace().any(|w| {
-            w.starts_with('/')
-                || w.starts_with("~/")
-                || w.get(1..3) == Some(":/")
-                || w.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
-        })
-    {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err("Handoff label must not contain absolute or home-relative host paths".to_string());
-    }
 
     let mut env_map = serde_json::Map::new();
     env_map.insert(
@@ -865,9 +899,12 @@ pub fn write_osi_handoff_v2_to_dir(
     );
     env_map.insert(
         "mimeType".to_string(),
-        serde_json::Value::String(input.mime_type.trim().to_string()),
+        serde_json::Value::String(input.mime_type.clone()),
     );
-    env_map.insert("label".to_string(), serde_json::Value::String(clean_label));
+    env_map.insert(
+        "label".to_string(),
+        serde_json::Value::String(input.label.clone()),
+    );
     env_map.insert(
         "artifactId".to_string(),
         serde_json::Value::String(artifact_id),
@@ -909,15 +946,21 @@ pub fn write_osi_handoff_v2_to_dir(
         serde_json::Value::String(created_at_iso),
     );
 
+    let env_val = serde_json::Value::Object(env_map);
+    if has_osi_absolute_path_token(&env_val) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err("Handoff envelope must not contain absolute or home-relative host paths".to_string());
+    }
+
     let stage_env_file = stage_dir.join("envelope.json");
-    let canonical_env = match rfc8785_canonical_json(&serde_json::Value::Object(env_map)) {
+    let canonical_env = match rfc8785_canonical_json(&env_val) {
         Ok(s) => s,
         Err(e) => {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(format!("Failed to canonicalize handoff envelope: {e}"));
         }
     };
-    if let Err(e) = fs::write(&stage_env_file, canonical_env.as_bytes()) {
+    if let Err(e) = write_private_file_0600(&stage_env_file, canonical_env.as_bytes()) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("Failed to write handoff envelope.json: {e}"));
     }
@@ -3722,26 +3765,119 @@ mod tests {
             .join("receipts")
             .is_dir());
 
-        // Reject leading dot, colon, and XSS <script> SVG
-        for bad_name in [".hidden.svg", "bad:name.svg", "HANDOFF.JSON"] {
-            assert!(write_osi_handoff_v2_to_dir(
-                tmp.path(),
-                &DesktopVaultHandoffInput {
-                    file_name: bad_name.to_string(),
-                    ..input.clone()
-                },
-            )
-            .is_err());
+        // Reject leading/trailing dot, trailing space, colon, NFD, and active/unsupported SVG firewall vectors
+        for bad_name in [
+            ".hidden.svg",
+            "panel.",
+            "panel.svg.",
+            "panel.svg ",
+            " panel.svg",
+            "cafe\u{0301}.svg",
+            "bad:name.svg",
+            "HANDOFF.JSON",
+        ] {
+            assert!(
+                write_osi_handoff_v2_to_dir(
+                    tmp.path(),
+                    &DesktopVaultHandoffInput {
+                        file_name: bad_name.to_string(),
+                        ..input.clone()
+                    },
+                )
+                .is_err(),
+                "expected bad fileName '{bad_name}' to be rejected"
+            );
         }
-        let xss_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
-        assert!(write_osi_handoff_v2_to_dir(
+
+        // Reject NFD and C1 control in label
+        for bad_label in ["Cafe\u{0301} Panel", "Figure\u{0085}1"] {
+            assert!(
+                write_osi_handoff_v2_to_dir(
+                    tmp.path(),
+                    &DesktopVaultHandoffInput {
+                        label: bad_label.to_string(),
+                        ..input.clone()
+                    },
+                )
+                .is_err(),
+                "expected bad label to be rejected"
+            );
+        }
+
+        // Verify exact osi-core::svg_firewall::sanitize_svg cleanSha256 parity on real multi-element SVG
+        // with <title>, <style>, class, self-closing <rect .../>, whitespace/newlines, and missing xmlns:xlink
+        let real_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">
+  <title>Dose Response</title>
+  <style>.bg { fill: #ffffff; }</style>
+  <rect class="bg" x="0" y="0" width="100" height="50"/>
+</svg>"#;
+        let expected_canonical_clean = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 50\">",
+            "<rect x=\"0\" y=\"0\" width=\"100\" height=\"50\" style=\"fill: #ffffff\"></rect>",
+            "</svg>"
+        );
+        let real_out = write_osi_handoff_v2_to_dir(
             tmp.path(),
             &DesktopVaultHandoffInput {
-                bytes_base64: base64::engine::general_purpose::STANDARD.encode(xss_svg),
-                ..input
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(real_svg),
+                ..input.clone()
             },
         )
-        .is_err());
+        .expect("real multi-element SVG handoff succeeds");
+        let real_env: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&real_out.envelope_path).unwrap()).unwrap();
+        assert_eq!(
+            real_env["cleanSha256"].as_str().unwrap(),
+            sha256_hex(expected_canonical_clean.as_bytes()),
+            "cleanSha256 must match osi-core::svg_firewall::sanitize_svg byte-for-byte"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let env_mode =
+                fs::metadata(&real_out.envelope_path).unwrap().permissions().mode() & 0o777;
+            let pay_mode =
+                fs::metadata(&real_out.payload_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(Path::new(&real_out.envelope_path).parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(env_mode, 0o600, "envelope.json must be 0600");
+            assert_eq!(pay_mode, 0o600, "payload file must be 0600");
+            assert_eq!(dir_mode, 0o700, "handoff directory must be 0700");
+        }
+
+        // Reject all firewall bypass vectors (<script>, <filter>, <switch>, <mask>, <animate>,
+        // external <use href>, <?xml-stylesheet?>, &#x00;/&#00;, java&#x09;script:, <svg/onload=...>)
+        let bad_svgs: &[&[u8]] = &[
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\"/></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><switch><g/></switch></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><mask id=\"m\"/></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"><animate attributeName=\"x\" to=\"5\"/></rect></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"http://evil.example/x.svg#a\"/></svg>",
+            b"<?xml-stylesheet type=\"text/xsl\" href=\"evil.xsl\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>&#x00;</text></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>&#00;</text></svg>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"java&#x09;script:alert(1)\"><rect width=\"1\" height=\"1\"/></a></svg>",
+            b"<svg/onload=\"alert(1)\" xmlns=\"http://www.w3.org/2000/svg\"/>",
+        ];
+        for bad_svg in bad_svgs {
+            assert!(
+                write_osi_handoff_v2_to_dir(
+                    tmp.path(),
+                    &DesktopVaultHandoffInput {
+                        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bad_svg),
+                        ..input.clone()
+                    },
+                )
+                .is_err(),
+                "expected malicious/lossy SVG to be rejected: {}",
+                String::from_utf8_lossy(bad_svg)
+            );
+        }
     }
 
     #[test]

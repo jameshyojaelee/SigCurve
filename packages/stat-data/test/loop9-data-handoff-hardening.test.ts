@@ -108,6 +108,36 @@ describe('Loop 9 @sigcurve/stat-data CSV Formula Hardening & OSI Handoff v2 Pari
         }),
       ).toThrow(/path/i);
     }
+
+    // Linear O(N) MIME validation resists ReDoS on repeated ';a=1' parameters + trailing control byte
+    const t0 = performance.now();
+    expect(() =>
+      buildOsiHandoffV2Envelope({
+        ...env,
+        mimeType: 'text/plain' + ';a=1'.repeat(40) + '\u0001',
+      }),
+    ).toThrow(/mimeType/i);
+    expect(performance.now() - t0).toBeLessThan(20);
+
+    // Reject C1 control U+0085 & NFD in label, trailing dot/space & NFD in fileName,
+    // calibration status="bound" with umPerPx=null, and status="refused" with umPerExportedPx
+    expect(() => buildOsiHandoffV2Envelope({ ...env, label: 'Panel\u0085A' })).toThrow();
+    expect(() => buildOsiHandoffV2Envelope({ ...env, label: 'Cafe\u0301' })).toThrow();
+    for (const badFile of ['data.', 'panel.svg.', 'panel.svg ', ' panel.svg', 'cafe\u0301.svg']) {
+      expect(() => buildOsiHandoffV2Envelope({ ...env, fileName: badFile })).toThrow();
+    }
+    expect(() =>
+      buildOsiHandoffV2Envelope({
+        ...env,
+        calibration: { status: 'bound', umPerPx: null },
+      }),
+    ).toThrow(/umPerPx/i);
+    expect(() =>
+      buildOsiHandoffV2Envelope({
+        ...env,
+        calibration: { status: 'refused', umPerPx: null, umPerExportedPx: 0.5 },
+      }),
+    ).toThrow(/umPerExportedPx/i);
   });
 
   it('Cross-Studio Seam: importSuiteHandoffToWorkspace accepts Pixelogy/FlowCyto/pStash osi-handoff-v2 payloads with yUnits:null and technicalReplicateId', () => {
