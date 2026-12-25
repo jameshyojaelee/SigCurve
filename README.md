@@ -67,6 +67,14 @@ You can also export the slide with an editable project as a `.zip`. That project
 
 We test SigCurve against NIST reference datasets, R 4.4, and Python (`scipy`, `statsmodels`, `lifelines`). The [algorithm matrix](docs/ALGORITHM_PARITY_MATRIX.md) gives the formula and conventions for each of the 49 algorithms, and the [dataset list](docs/PUBLIC_DATASET_SOURCES.md) covers the public data we used. `sigcurve verify --parity` runs the built-in NIST self-test and compares results with your local R and Python installations.
 
+<p align="center">
+  <img src="assets/benchmark-coverage.png" alt="SigCurve validation across 319 public datasets and 49 statistical and curve-fitting algorithms" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/benchmark-hardening.png" alt="SigCurve edge-case stress testing, speedups, and parity checks across Prism files, 11 lab instruments, and R/Python scripts" width="100%" />
+</p>
+
 ## CLI and AI agents
 
 Run this from a clone of the repository:
