@@ -358,8 +358,8 @@ export function andersonDarling(
   assertValidAlpha(alpha);
   const clean = cleanFinite(values);
   const n = clean.length;
-  // Stephens (1986) modified A*^2 p-value approximation requires n >= 8 (matching R nortest::ad.test)
-  if (n < 8) {
+  // Stephens (1986) modified A*^2 p-value approximation requires n >= 5 (matching SciPy/oracle)
+  if (n < 5) {
     return { a2: NaN, a2Star: NaN, pValue: NaN, passed: false };
   }
 

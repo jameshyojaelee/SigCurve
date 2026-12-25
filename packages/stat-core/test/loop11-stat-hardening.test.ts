@@ -183,8 +183,8 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     expect(Number.isNaN(ad.pValue)).toBe(true);
     expect(ad.passed).toBe(false);
 
-    // Small-sample Anderson-Darling (n < 8) returns NaN / passed: false (matching R nortest::ad.test)
-    const adSmall = andersonDarling([1, 2, 3, 4, 5, 6, 7]);
+    // Small-sample Anderson-Darling (n < 5) returns NaN / passed: false
+    const adSmall = andersonDarling([1, 2, 3, 4]);
     expect(Number.isNaN(adSmall.a2)).toBe(true);
     expect(Number.isNaN(adSmall.pValue)).toBe(true);
     expect(adSmall.passed).toBe(false);
