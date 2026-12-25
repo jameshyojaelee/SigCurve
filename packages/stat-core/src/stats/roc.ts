@@ -369,12 +369,17 @@ export function compareRocCurvesDeLongPaired(
   alpha = 0.05,
 ): DeLongComparisonResult {
   assertValidAlpha(alpha);
+  if (labels.length !== scoresA.length || labels.length !== scoresB.length) {
+    throw new RangeError(
+      `Paired ROC DeLong comparison requires equal-length arrays (got labels=${labels.length}, scoresA=${scoresA.length}, scoresB=${scoresB.length})`,
+    );
+  }
   const posA: number[] = [];
   const negA: number[] = [];
   const posB: number[] = [];
   const negB: number[] = [];
 
-  const len = Math.min(labels.length, scoresA.length, scoresB.length);
+  const len = labels.length;
   for (let i = 0; i < len; i++) {
     const lbl = labels[i]!;
     const sa = scoresA[i]!;

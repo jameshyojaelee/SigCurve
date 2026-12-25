@@ -527,6 +527,7 @@ export const SuiteHandoffPayloadSchema = z
       .optional(),
     sampleMetadata: z.array(OsiHandoffV2SampleMetadataSchema).max(MAX_HANDOFF_ROWS).optional(),
     design: StudyDesignSchema.optional(),
+    designEligible: z.boolean().optional(),
     provenance: OsiHandoffV2ProvenanceSchema.optional(),
     visualAssets: z.array(OsiHandoffV2VisualAssetSchema).max(64).optional(),
     styleContract: SuiteHandoffStyleContractSchema.optional(),
@@ -1068,17 +1069,46 @@ function buildAssignmentLookup(
   payload: SuiteHandoffPayload,
 ): Map<string, NormalizedAssignment> {
   const map = new Map<string, NormalizedAssignment>();
+  const excludedKeys = new Set<string>();
+
+  const keyForms = (sampleName: string): string[] => {
+    const exact = sampleName.trim();
+    if (!exact) return [];
+    const lower = exact.toLowerCase();
+    const noExt = stripSampleExtension(exact).toLowerCase();
+    return noExt && noExt !== lower ? [exact, lower, noExt] : [exact, lower];
+  };
+
+  const markExcluded = (sampleName: string) => {
+    for (const k of keyForms(sampleName)) excludedKeys.add(k);
+  };
+
+  const isExcluded = (sampleName: string): boolean =>
+    keyForms(sampleName).some((k) => excludedKeys.has(k));
+
+  // Loop 13 P0-1: Collect ALL excluded / QC-failed sample keys across both `design.samples`
+  // and `sampleMetadata` BEFORE registering any assignment, so neither `design.samples` nor
+  // `conditionAssignments` can leak excluded or `qcPassed === false` samples into inference.
+  if (payload.design?.samples) {
+    for (const s of payload.design.samples) {
+      if (s.role === 'excluded') markExcluded(s.sampleId);
+    }
+  }
+  if (payload.sampleMetadata) {
+    for (const s of payload.sampleMetadata) {
+      if (s.role === 'excluded' || s.qcPassed === false) markExcluded(s.sampleId);
+    }
+  }
+
   const register = (sampleName: string, condition: string, donor?: string) => {
+    if (isExcluded(sampleName)) return;
     const cleanCond = condition.trim();
     if (!cleanCond) return;
     const cleanDonor = donor?.trim() || undefined;
     const norm: NormalizedAssignment = cleanDonor ? { condition: cleanCond, donor: cleanDonor } : { condition: cleanCond };
-    const exact = sampleName.trim();
-    if (exact && !map.has(exact)) map.set(exact, norm);
-    const lower = exact.toLowerCase();
-    if (lower && !map.has(lower)) map.set(lower, norm);
-    const noExt = stripSampleExtension(exact).toLowerCase();
-    if (noExt && !map.has(noExt)) map.set(noExt, norm);
+    for (const k of keyForms(sampleName)) {
+      if (!map.has(k)) map.set(k, norm);
+    }
   };
 
   if (payload.design?.samples) {
@@ -1103,6 +1133,20 @@ function buildAssignmentLookup(
   return map;
 }
 
+function isHeterogeneousRawHandoffTable(
+  tbl: Pick<SuiteHandoffTable, 'columns'>,
+  sourceApp?: string,
+): boolean {
+  if (sourceApp && sourceApp.trim().toLowerCase() === 'pstash') {
+    return true;
+  }
+  const names = tbl.columns.map((c) => c.name.trim().toLowerCase());
+  if (names.length < 2) return false;
+  const hasCoord = names.some((n) => /\b(start|end|position|coord)\b/.test(n));
+  const hasStrandOrLength = names.some((n) => /\b(strand|length|bp|gc|tm|mw)\b/.test(n));
+  return hasCoord && hasStrandOrLength;
+}
+
 function lookupSampleAssignment(
   sampleName: string | undefined,
   lookup: Map<string, NormalizedAssignment>,
@@ -1121,6 +1165,17 @@ function detectBiologicalMode(
   payload: SuiteHandoffPayload,
   lookup: Map<string, NormalizedAssignment>,
 ): { mode: HandoffBiologicalMode; conditions: string[]; donors: string[] } {
+  // Loop 13 P0-2: Never upgrade non-statistical descriptor tables (`pStash` plasmid coords/strand)
+  // or payloads explicitly marked `designEligible: false` into paired/SuperPlot Nested REML inference.
+  if (
+    payload.designEligible === false ||
+    payload.sourceApp.trim().toLowerCase() === 'pstash' ||
+    (payload.tables.length > 0 &&
+      payload.tables.every((t) => isHeterogeneousRawHandoffTable(t, payload.sourceApp)))
+  ) {
+    return { mode: 'direct', conditions: [], donors: [] };
+  }
+
   if (lookup.size === 0) {
     return { mode: 'direct', conditions: [], donors: [] };
   }
@@ -1192,7 +1247,11 @@ function detectBiologicalMode(
     };
   }
 
-  if (effectiveConditions.length >= 2 && effectiveDonors.length >= 2) {
+  if (
+    effectiveConditions.length >= 2 &&
+    effectiveDonors.length >= 2 &&
+    (Boolean(payload.design) || maxObsPerDonorCond >= 2)
+  ) {
     return {
       mode: 'superplot',
       conditions: effectiveConditions,
@@ -2178,11 +2237,46 @@ function rebindWorkspaceNodesForMergedTable(
   }
 }
 
+/**
+ * Extract deduplicated lowercase 64-hex upstream `rawInputSha256s` recorded in workspace
+ * handoff metadata so 3-studio hops (`FlowCyto`/`pStash` -> `SigCurve` -> `FigSmith`)
+ * preserve the end-to-end cryptographic provenance chain.
+ */
+export function extractWorkspaceRawInputSha256s(
+  metadata?: Readonly<Record<string, unknown>> | null,
+): string[] {
+  if (!metadata) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: unknown) => {
+    if (typeof raw !== 'string' || !raw) return;
+    for (const part of raw.split(',')) {
+      const clean = part.trim().toLowerCase();
+      if (SHA256_RE.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  };
+  add(metadata.suiteHandoffRawInputSha256s);
+  add(metadata.suiteHandoffSourceSha256);
+  return out;
+}
+
 function buildHandoffMetadata(
   payload: SuiteHandoffPayload,
   biologicalMode: HandoffBiologicalMode,
   syncedAt: string,
 ): Record<string, string> {
+  const rawInputSet = new Set<string>();
+  for (const h of payload.provenance?.rawInputSha256s ?? []) {
+    const clean = h.trim().toLowerCase();
+    if (SHA256_RE.test(clean)) rawInputSet.add(clean);
+  }
+  const sourceSha = (payload.provenance?.sourceSha256 ?? payload.provenance?.sha256)?.trim().toLowerCase();
+  const validSourceSha = sourceSha && SHA256_RE.test(sourceSha) ? sourceSha : undefined;
+  const rawInputList = [...rawInputSet];
+
   return {
     suiteHandoffProtocol: payload.protocol,
     suiteHandoffId: payload.handoffId,
@@ -2198,6 +2292,8 @@ function buildHandoffMetadata(
     ...(payload.provenance?.sourceUri
       ? { suiteHandoffSourceUri: payload.provenance.sourceUri }
       : {}),
+    ...(validSourceSha ? { suiteHandoffSourceSha256: validSourceSha } : {}),
+    ...(rawInputList.length > 0 ? { suiteHandoffRawInputSha256s: rawInputList.join(',') } : {}),
   };
 }
 

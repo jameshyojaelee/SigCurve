@@ -369,6 +369,8 @@ pub struct DesktopVaultHandoffInput {
     pub width_mm: Option<f64>,
     pub height_mm: Option<f64>,
     pub palette_id: Option<String>,
+    #[serde(default)]
+    pub raw_input_sha256s: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -974,11 +976,24 @@ pub fn write_osi_handoff_v2_to_dir(
             "fontFloorPt": 7
         }),
     );
+    let mut validated_raw_inputs: Vec<String> = Vec::new();
+    for raw_digest in &input.raw_input_sha256s {
+        let clean = raw_digest.trim().to_ascii_lowercase();
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Invalid rawInputSha256s entry '{raw_digest}' (expected 64-char hex SHA-256)"
+            ));
+        }
+        if !validated_raw_inputs.contains(&clean) {
+            validated_raw_inputs.push(clean);
+        }
+    }
     env_map.insert(
         "provenance".to_string(),
         serde_json::json!({
             "sourceSha256": raw_sha256,
-            "rawInputSha256s": []
+            "rawInputSha256s": validated_raw_inputs
         }),
     );
     env_map.insert(
@@ -1015,11 +1030,14 @@ pub fn write_osi_handoff_v2_to_dir(
         }
         let bridge_meta_val = serde_json::Value::Object(bridge_meta);
         if let Ok(meta_json) = rfc8785_canonical_json(&bridge_meta_val) {
-            if let Err(e) =
-                write_private_file_0600(&stage_dir.join("bridge-meta.json"), meta_json.as_bytes())
-            {
+            // Loop 14 P2-1: Store bridge-meta.json inside `receipts/` so the bundle root strictly
+            // contains ONLY the 3 OSI handoff v2 entries (`envelope.json`, `payload`, `receipts`).
+            if let Err(e) = write_private_file_0600(
+                &stage_dir.join("receipts").join("bridge-meta.json"),
+                meta_json.as_bytes(),
+            ) {
                 let _ = fs::remove_dir_all(&stage_dir);
-                return Err(format!("Failed to write handoff bridge-meta.json: {e}"));
+                return Err(format!("Failed to write handoff receipts/bridge-meta.json: {e}"));
             }
         }
     }
@@ -3746,6 +3764,7 @@ mod tests {
             palette_id: Some("okabe_ito".to_string()),
             width_mm: Some(89.0),
             height_mm: Some(65.0),
+            raw_input_sha256s: Vec::new(),
         };
 
         let out = write_osi_handoff_v2_to_dir(tmp.path(), &input).expect("valid handoff succeeds");
@@ -4018,13 +4037,28 @@ mod tests {
             palette_id: Some("okabe-ito".to_string()),
             width_mm: Some(86.0),
             height_mm: Some(65.0),
+            raw_input_sha256s: vec!["A".repeat(64), "a".repeat(64), "b".repeat(64)],
         };
 
         let out = write_osi_handoff_v2_to_dir(tmp.path(), &base_input)
             .expect("valid Loop 11 handoff succeeds");
         let handoff_dir = Path::new(&out.envelope_path).parent().unwrap();
-        let bridge_meta_path = handoff_dir.join("bridge-meta.json");
-        assert!(bridge_meta_path.is_file(), "bridge-meta.json persists widthMm/heightMm");
+        // Loop 13 (P2-SC-14-4): Top-level Handoff/<uuid>/ MUST contain strictly 3 entries
+        // (envelope.json, payload/, receipts/); bridge-meta.json lives under receipts/.
+        let mut top_entries: Vec<String> = fs::read_dir(handoff_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        top_entries.sort();
+        assert_eq!(top_entries, vec!["envelope.json", "payload", "receipts"]);
+        assert!(!handoff_dir.join("bridge-meta.json").exists());
+
+        let bridge_meta_path = handoff_dir.join("receipts").join("bridge-meta.json");
+        assert!(
+            bridge_meta_path.is_file(),
+            "receipts/bridge-meta.json persists widthMm/heightMm"
+        );
         let bridge_meta: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&bridge_meta_path).unwrap()).unwrap();
         assert_eq!(bridge_meta["widthMm"], 86.0);
@@ -4034,6 +4068,30 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&out.envelope_path).unwrap()).unwrap();
         assert!(env_json.get("widthMm").is_none());
         assert!(env_json.get("heightMm").is_none());
+        // Loop 13 (P1-SC-13-4): Upstream rawInputSha256s forwarded, lowercased, and deduplicated
+        assert_eq!(
+            env_json["provenance"]["rawInputSha256s"],
+            serde_json::json!(["a".repeat(64), "b".repeat(64)])
+        );
+
+        // Invalid raw_input_sha256s must be rejected
+        for bad_sha in [
+            "not-a-sha".to_string(),
+            "a".repeat(63),
+            "g".repeat(64),
+        ] {
+            assert!(
+                write_osi_handoff_v2_to_dir(
+                    tmp.path(),
+                    &DesktopVaultHandoffInput {
+                        raw_input_sha256s: vec![bad_sha.clone()],
+                        ..base_input.clone()
+                    },
+                )
+                .is_err(),
+                "expected invalid raw_input_sha256s to be rejected: {bad_sha:?}"
+            );
+        }
 
         for bad_palette in [
             "okabe\nito".to_string(),

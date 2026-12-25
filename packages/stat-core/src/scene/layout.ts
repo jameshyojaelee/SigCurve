@@ -1605,7 +1605,19 @@ export function renderSignificanceBracketsToScene(
   }
 
   const layer = getOrCreateLayer(doc, 'brackets');
+  const usedSvgBracketIds = new Set<string>(
+    layer.nodes.map((n) => n.id).filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
   for (const b of brackets) {
+    const baseSvgId = `bracket-${b.id}`;
+    let svgId = baseSvgId;
+    let dupIdx = 2;
+    while (usedSvgBracketIds.has(svgId)) {
+      svgId = `${baseSvgId}-${dupIdx}`;
+      dupIdx += 1;
+    }
+    usedSvgBracketIds.add(svgId);
+
     const isStarOnly = /^\*+$/.test(b.label);
     const fontSizePt = isStarOnly ? typo.annotationSizePt + 1.5 : typo.annotationSizePt;
     const yMm = b.yMm + extraTopMm;
@@ -1618,7 +1630,7 @@ export function renderSignificanceBracketsToScene(
 
     const group: SceneNode = {
       kind: 'group',
-      id: `bracket-${b.id}`,
+      id: svgId,
       className: 'sig-bracket',
       dataAttr: {
         role: 'significance-bracket',

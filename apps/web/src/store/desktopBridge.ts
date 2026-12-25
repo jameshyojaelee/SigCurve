@@ -543,6 +543,7 @@ export async function writeOsiHandoffToDesktopVault(input: {
   widthMm?: number;
   heightMm?: number;
   paletteId?: string;
+  rawInputSha256s?: string[];
 }): Promise<DesktopVaultHandoffResult> {
   return invokeDesktop<DesktopVaultHandoffResult>('write_osi_handoff_to_vault', {
     input: {
@@ -555,6 +556,7 @@ export async function writeOsiHandoffToDesktopVault(input: {
       widthMm: input.widthMm ?? null,
       heightMm: input.heightMm ?? null,
       paletteId: input.paletteId ?? 'okabe-ito',
+      rawInputSha256s: input.rawInputSha256s ?? [],
     },
   });
 }

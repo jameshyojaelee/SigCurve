@@ -247,20 +247,33 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     return xy;
   }
 
-  // P0-SC-11-2: Promote a non-numeric row-label / biological-unit column 0 (e.g. `donor,Control,Treated`)
-  // into `rowTitles` (and `matchedRows` for paired unit headers) instead of emitting a null-filled group column.
+  // Loop 14 P1-1: Tokenize col 0 header on non-alphanumerics (handles snake_case like `sample_id`,
+  // `donor_id`, `unit_id`, `sample_name` where regex `\b` fails because `_` is a word char).
+  const ROW_LABEL_HEADER_TOKENS = new Set([
+    'donor', 'sample', 'subject', 'replicate', 'unit', 'id', 'row',
+    'label', 'name', 'patient', 'mouse', 'animal', 'pair', 'matched',
+  ]);
+  const PAIRED_UNIT_HEADER_TOKENS = new Set([
+    'donor', 'subject', 'patient', 'mouse', 'animal', 'pair', 'matched', 'unit', 'replicate',
+  ]);
   const firstHeaderClean = (headers[0] ?? '').trim().toLowerCase();
+  const firstHeaderTokens = firstHeaderClean.split(/[^a-z0-9]+/).filter(Boolean);
   const looksLikeRowLabelHeader =
-    numCols >= 2 &&
-    /\b(donor|sample|subject|replicate|unit|id|row|label|name|patient|mouse|animal|pair|matched)\b/.test(
-      firstHeaderClean,
-    );
+    numCols >= 2 && firstHeaderTokens.some((tok) => ROW_LABEL_HEADER_TOKENS.has(tok));
   if (looksLikeRowLabelHeader) {
     const col0Raw = dataRows.map((r) => (r[0] ?? '').trim());
     const col0NonEmpty = col0Raw.filter((v) => v.length > 0);
     const col0AllNonNumeric =
       col0NonEmpty.length > 0 &&
       col0NonEmpty.every((v) => parseLocaleNumber(v, parsed.decimalSeparator) === null);
+    const uniqueNonEmpty = new Set(col0NonEmpty).size === col0NonEmpty.length;
+    const col0UniqueIntegers =
+      numCols >= 3 &&
+      col0NonEmpty.length > 0 &&
+      uniqueNonEmpty &&
+      col0NonEmpty.every((v) => /^\d+$/.test(v)) &&
+      (firstHeaderTokens.some((tok) => PAIRED_UNIT_HEADER_TOKENS.has(tok)) ||
+        firstHeaderTokens[firstHeaderTokens.length - 1] === 'id');
     const otherColsHaveNumeric = dataRows.some((r) => {
       for (let c = 1; c < numCols; c++) {
         if (parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator) !== null) return true;
@@ -268,12 +281,11 @@ function csvTextToTable(text: string, fileName: string): DataTable {
       return false;
     });
 
-    if (col0AllNonNumeric && otherColsHaveNumeric) {
-      const uniqueNonEmpty = new Set(col0NonEmpty).size === col0NonEmpty.length;
+    if ((col0AllNonNumeric || col0UniqueIntegers) && otherColsHaveNumeric) {
       const isPairedUnitHeader =
         numCols >= 3 &&
         uniqueNonEmpty &&
-        /\b(donor|subject|patient|mouse|animal|pair|matched|unit|replicate)\b/.test(firstHeaderClean);
+        firstHeaderTokens.some((tok) => PAIRED_UNIT_HEADER_TOKENS.has(tok));
       const colTable: ColumnTable = {
         id,
         name: baseName,

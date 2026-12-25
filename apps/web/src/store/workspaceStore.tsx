@@ -54,6 +54,7 @@ import {
   exportSceneToSvg,
   getWorkspaceHandoffMeta,
   importInstrumentToWorkspace,
+  extractWorkspaceRawInputSha256s,
   importSuiteHandoffToWorkspace,
   safeDeserializeWorkspace,
   safeParseAiPatchResponse,
@@ -4241,11 +4242,20 @@ export function StudioProvider({
     }
 
     const label = targetLayout?.name || targetPlot?.name || ws.name || 'SigCurve Figure';
-    const fileName = slugFilename(label, 'svg');
+    const cleanLabel =
+      label
+        .normalize('NFC')
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+        .replace(/(?:^|\s)(?:\/|~\/|[A-Za-z]:\/|file:|\\)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 512) || 'SigCurve Figure';
+    const upstreamRawInputSha256s = extractWorkspaceRawInputSha256s(ws.metadata);
+    const fileName = slugFilename(cleanLabel, 'svg');
     const provenanceMetadata = buildFigureProvenanceMetadata(
       ws,
       snapshotFreshRef.current ? snap : undefined,
-      label,
+      cleanLabel,
     );
     const svg = exportSceneToSvg(scene, {
       includeGeneratorComment: true,
@@ -4255,13 +4265,6 @@ export function StudioProvider({
 
     if (host) {
       try {
-        const cleanLabel = label
-          .normalize('NFC')
-          .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
-          .replace(/(?:^|\s)(?:\/|~\/|[A-Za-z]:\/|file:|\\)/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 512) || 'SigCurve Figure';
         const paletteId = (targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito').normalize('NFC');
         const journalPreset = targetLayout?.journalPreset ?? targetPlot?.journalPreset;
         let sourceSha256: string | undefined;
@@ -4283,7 +4286,7 @@ export function StudioProvider({
           bytes,
           payloadContract: 'osi.panel.svg/1',
           ...(sourceSha256 ? { sourceSha256 } : {}),
-          rawInputSha256s: [],
+          rawInputSha256s: upstreamRawInputSha256s,
           styleContract: {
             paletteId,
             fontFloorPt: 7,
@@ -4318,14 +4321,15 @@ export function StudioProvider({
           toApp: 'figsmith',
           payloadContract: 'osi.panel.svg/1',
           mimeType: 'image/svg+xml',
-          label,
+          label: cleanLabel,
           fileName,
           bytes,
           widthMm: scene.widthMm,
           heightMm: scene.heightMm,
           paletteId: targetPlot?.palette?.replace(/_/g, '-') ?? 'okabe-ito',
+          rawInputSha256s: upstreamRawInputSha256s,
         });
-        notify(`Sent "${label}" to OSI Vault for FigSmith (${saved.handoffId})`);
+        notify(`Sent "${cleanLabel}" to OSI Vault for FigSmith (${saved.handoffId})`);
         return true;
       } catch (err) {
         notify(`Failed to save FigSmith handoff: ${err instanceof Error ? err.message : String(err)}`);

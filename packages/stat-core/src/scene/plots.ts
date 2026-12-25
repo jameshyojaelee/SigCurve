@@ -1154,6 +1154,20 @@ function collectAutoBracketsFromAnalyses(
   );
 
   let postHocIdx = 0;
+  const usedBracketIds = new Set<string>();
+  const allocUniqueBracketId = (baseId: string): string => {
+    if (!usedBracketIds.has(baseId)) {
+      usedBracketIds.add(baseId);
+      return baseId;
+    }
+    let suffix = 2;
+    while (usedBracketIds.has(`${baseId}-${suffix}`)) {
+      suffix += 1;
+    }
+    const unique = `${baseId}-${suffix}`;
+    usedBracketIds.add(unique);
+    return unique;
+  };
   (analyses ?? []).forEach((res, resIdx) => {
     if (res.kind === 'two_sample_test') {
       // With auto-brackets off, saved two-sample brackets are added by the loop below
@@ -1162,7 +1176,7 @@ function collectAutoBracketsFromAnalyses(
       if (ov && !ov.visible) return;
       const mode = ov?.labelMode ?? defaultBracketLabelMode;
       out.push({
-        id: ov?.id ?? twoSampleComparisonId(res),
+        id: allocUniqueBracketId(ov?.id ?? twoSampleComparisonId(res)),
         groupAId: res.groupAId,
         groupBId: res.groupBId,
         sliceLabel: ov?.sliceLabel,
@@ -1183,7 +1197,7 @@ function collectAutoBracketsFromAnalyses(
       if (!autoBrackets && !(ov?.groupAId && ov.groupBId)) continue;
       const mode = ov?.labelMode ?? defaultBracketLabelMode;
       out.push({
-        id: ov?.id ?? cmp.id,
+        id: allocUniqueBracketId(ov?.id ?? cmp.id),
         groupAId: cmp.groupAId,
         groupBId: cmp.groupBId,
         sliceLabel: cmp.sliceLabel ?? ov?.sliceLabel,
