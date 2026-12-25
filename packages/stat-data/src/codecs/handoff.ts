@@ -104,9 +104,19 @@ export const SuiteHandoffTableSchema = z
     id: z.string().min(1).max(128),
     title: z.string().min(1).max(200),
     yTitle: z.string().max(200),
-    yUnits: z.string().max(64).optional(),
+    yUnits: z
+      .string()
+      .max(64)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null ? undefined : v)),
     xTitle: z.string().max(200).optional(),
-    xUnits: z.string().max(64).optional(),
+    xUnits: z
+      .string()
+      .max(64)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null ? undefined : v)),
     xScale: z.enum(['linear', 'log10']).optional(),
     xValues: z.array(FiniteNumberOrNullSchema).max(MAX_HANDOFF_ROWS).optional(),
     kind: z.enum(['column', 'xy']),
@@ -119,26 +129,49 @@ export const SuiteHandoffConditionAssignmentSchema = z
   .object({
     sampleName: z.string().min(1).max(200),
     condition: z.string().min(1).max(128),
-    donor: z.string().max(128).optional(),
-    biologicalReplicateId: z.string().max(128).optional(),
-    unitId: z.string().max(128).optional(),
-    batch: z.string().max(128).optional(),
-    timepoint: z.string().max(128).optional(),
+    donor: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    biologicalReplicateId: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    unitId: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    technicalReplicateId: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    batch: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    timepoint: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
   })
   .strict();
 
 export const OsiHandoffV2SampleMetadataSchema = z
   .object({
     sampleId: z.string().min(1).max(200),
-    unitId: z.string().min(1).max(128).optional(),
-    biologicalReplicateId: z.string().min(1).max(128).optional(),
-    biological_replicate_id: z.string().min(1).max(128).optional(),
-    donor: z.string().min(1).max(128).optional(),
+    unitId: z.string().max(128).nullable().optional().transform((v) => (v === null || v === '' ? undefined : v)),
+    biologicalReplicateId: z
+      .string()
+      .max(128)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null || v === '' ? undefined : v)),
+    biological_replicate_id: z
+      .string()
+      .max(128)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null || v === '' ? undefined : v)),
+    technicalReplicateId: z
+      .string()
+      .max(128)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null || v === '' ? undefined : v)),
+    technical_replicate_id: z
+      .string()
+      .max(128)
+      .nullable()
+      .optional()
+      .transform((v) => (v === null || v === '' ? undefined : v)),
+    donor: z.string().max(128).nullable().optional().transform((v) => (v === null || v === '' ? undefined : v)),
     condition: z.string().min(1).max(128),
-    batch: z.string().max(128).optional(),
-    cage: z.string().max(128).optional(),
-    timepoint: z.string().max(128).optional(),
-    technicalRepOf: z.string().max(128).optional(),
+    batch: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    cage: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    timepoint: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
+    technicalRepOf: z.string().max(128).nullable().optional().transform((v) => (v === null ? undefined : v)),
     qcPassed: z.boolean().optional(),
     role: z
       .enum([
@@ -185,7 +218,7 @@ export const OsiHandoffV2ProvenanceSchema = z
   })
   .strict();
 
-export const OsiHandoffV2StyleContractSchema = z
+export const SuiteHandoffStyleContractSchema = z
   .object({
     paletteId: z.string().min(1).max(64).default('okabe-ito'),
     fontFloorPt: z.number().min(5).max(36).optional(),
@@ -193,27 +226,171 @@ export const OsiHandoffV2StyleContractSchema = z
   })
   .strict();
 
+export const OsiHandoffV2StyleContractSchema = z
+  .object({
+    paletteId: z.string().min(1).max(64).default('okabe-ito'),
+    fontFloorPt: z.number().min(7).max(36).default(7),
+    journalPreset: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
 const OSI_APP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const OSI_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const OSI_UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const OSI_MIME_TYPE_RE =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}(; *[A-Za-z0-9_.-]+=[ -~]+)*$/;
+const OSI_SAFE_FILENAME_RE = /^[^.\\/:\x00-\x1f\x7f][^\\/:\x00-\x1f\x7f]*$/;
+const OSI_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Checks whether any string inside a JSON value contains an absolute or home-relative
+ * host path token (matching `osi-core/src/handoff.rs::has_absolute`).
+ */
+export function hasOsiAbsolutePathToken(value: unknown): boolean {
+  if (typeof value === 'string') {
+    if (value.includes('\\')) return true;
+    const words = value.trim().split(/\s+/);
+    for (const w of words) {
+      if (!w) continue;
+      if (
+        w.startsWith('/') ||
+        w.startsWith('~/') ||
+        (w.length >= 3 && w[1] === ':' && w[2] === '/') ||
+        w.slice(0, 5).toLowerCase() === 'file:'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some(hasOsiAbsolutePathToken);
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some(hasOsiAbsolutePathToken);
+  }
+  return false;
+}
+
+/**
+ * Pure-TS RFC 9562 UUIDv7 generator (48-bit Unix ms timestamp + CSPRNG/Math.random tail).
+ */
+export function generateOsiUuidV7(nowMs = Date.now()): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const ts = BigInt(Math.max(0, Math.trunc(nowMs)));
+  bytes[0] = Number((ts >> 40n) & 0xffn);
+  bytes[1] = Number((ts >> 32n) & 0xffn);
+  bytes[2] = Number((ts >> 24n) & 0xffn);
+  bytes[3] = Number((ts >> 16n) & 0xffn);
+  bytes[4] = Number((ts >> 8n) & 0xffn);
+  bytes[5] = Number(ts & 0xffn);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70; // version 7
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80; // RFC 4122 variant 10xx
+
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Pure-TS RFC 8785 JSON Canonicalization Scheme (JCS):
+ * - UTF-16 code-unit lexicographic key ordering
+ * - ES6 `Number.prototype.toString()` formatting (rejects `NaN`/`Infinity`, normalizes `-0` -> `0`)
+ * - Compact zero-whitespace JSON serialization
+ */
+function hasLoneUtf16Surrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      } else {
+        return true;
+      }
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function rfc8785CanonicalJson(value: unknown): string {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new TypeError(`RFC 8785 JCS forbids non-finite number: ${String(value)}`);
+    }
+    return Object.is(value, -0) ? '0' : Number(value).toString();
+  }
+  if (typeof value === 'string') {
+    if (hasLoneUtf16Surrogate(value)) {
+      throw new TypeError('RFC 8785 JCS forbids lone UTF-16 surrogates');
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => rfc8785CanonicalJson(item === undefined ? null : item));
+    return `[${items.join(',')}]`;
+  }
+  if (t === 'object') {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec)
+      .filter((k) => rec[k] !== undefined)
+      .sort();
+    const props = keys.map((k) => {
+      if (hasLoneUtf16Surrogate(k)) {
+        throw new TypeError('RFC 8785 JCS forbids lone UTF-16 surrogates in object keys');
+      }
+      return `${JSON.stringify(k)}:${rfc8785CanonicalJson(rec[k])}`;
+    });
+    return `{${props.join(',')}}`;
+  }
+  throw new TypeError(`Unsupported value type in RFC 8785 JCS: ${t}`);
+}
 
 export const OsiHandoffV2EnvelopeSchema = z
   .object({
     schemaVersion: z.literal(OSI_HANDOFF_V2_PROTOCOL),
-    handoffId: z.string().min(1).max(128),
+    handoffId: z.string().regex(OSI_UUID_RE, {
+      message: 'handoffId must be a lowercase canonical UUID',
+    }),
     fromApp: z.string().regex(OSI_APP_SLUG_RE),
     toApp: z.string().regex(OSI_APP_SLUG_RE),
     payloadContract: z.enum(OSI_HANDOFF_V2_PAYLOAD_CONTRACTS),
-    mimeType: z.string().min(1).max(128),
-    label: z.string().min(1).max(512),
-    artifactId: z.string().min(1).max(128),
+    mimeType: z.string().min(1).max(256).regex(OSI_MIME_TYPE_RE),
+    label: z
+      .string()
+      .max(512)
+      .refine((s) => !/[\x00-\x1f\x7f]/.test(s) && s === s.normalize('NFC'), {
+        message: 'label must be NFC-normalized and contain no control characters',
+      }),
+    artifactId: z.string().regex(OSI_UUID_V7_RE, {
+      message: 'artifactId must be a lowercase canonical UUIDv7',
+    }),
     fileName: z
       .string()
       .min(1)
       .max(255)
-      .refine((n) => !n.includes('/') && !n.includes('\\') && n !== 'envelope.json' && n !== 'handoff.json', {
-        message: 'fileName must be a plain relative filename',
-      }),
-    sizeBytes: z.number().int().min(0),
+      .refine(
+        (n) =>
+          OSI_SAFE_FILENAME_RE.test(n) &&
+          n.toLowerCase() !== 'envelope.json' &&
+          n.toLowerCase() !== 'handoff.json',
+        {
+          message:
+            'fileName must be a safe relative filename (no leading dot, slash, backslash, colon, control chars, or envelope.json/handoff.json)',
+        },
+      ),
+    sizeBytes: z.number().int().min(0).max(512 * 1024 * 1024),
     rawSha256: z.string().regex(SHA256_RE),
     cleanSha256: z.string().regex(SHA256_RE).optional(),
     calibration: z
@@ -225,26 +402,75 @@ export const OsiHandoffV2EnvelopeSchema = z
         umPerExportedPx: z.number().positive().optional(),
       })
       .strict()
+      .superRefine((cal, ctx) => {
+        if (cal.status === 'measured' && (cal.umPerPx === null || !(cal.umPerPx > 0))) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'calibration.status="measured" requires positive umPerPx',
+            path: ['umPerPx'],
+          });
+        }
+        if (cal.status === 'refused' && cal.umPerPx !== null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'calibration.status="refused" requires umPerPx=null',
+            path: ['umPerPx'],
+          });
+        }
+      })
       .optional(),
     styleContract: OsiHandoffV2StyleContractSchema.optional(),
     provenance: z
       .object({
         sourceSha256: z.string().regex(SHA256_RE),
         rawInputSha256s: z.array(z.string().regex(SHA256_RE)),
-        sourceUri: z.string().max(512).optional(),
-        sourceRev: z.string().max(128).optional(),
-        appVersion: z.string().max(64).optional(),
-        recipeSha256: z.string().regex(SHA256_RE).optional(),
         reproScriptSha256: z.string().regex(SHA256_RE).optional(),
-        attachedFiles: z.array(z.string().max(256)).optional(),
-        runId: z.string().max(128).optional(),
-        designRef: z.string().max(256).optional(),
+        runId: z.string().min(1).max(128).optional(),
+        designRef: z.string().min(1).max(256).optional(),
       })
       .strict(),
-    createdAtIso: z.string().min(1).max(64),
-    consumedAtIso: z.string().max(64).optional(),
+    createdAtIso: z.string().regex(OSI_ISO_DATETIME_RE),
+    consumedAtIso: z.string().regex(OSI_ISO_DATETIME_RE).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((env, ctx) => {
+    const isSvg = env.payloadContract.startsWith('osi.panel.svg');
+    const baseMime = env.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (isSvg !== (baseMime === 'image/svg+xml')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'SVG payloadContract and image/svg+xml mimeType must match',
+        path: ['mimeType'],
+      });
+    }
+    if (isSvg !== env.fileName.toLowerCase().endsWith('.svg')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'SVG payloadContract requires a .svg fileName and non-SVG contracts forbid .svg',
+        path: ['fileName'],
+      });
+    }
+    if (isSvg && !env.cleanSha256) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'cleanSha256 is required for osi.panel.svg/* contracts',
+        path: ['cleanSha256'],
+      });
+    }
+    if (!isSvg && env.cleanSha256 !== undefined && env.cleanSha256 !== env.rawSha256) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'cleanSha256 on non-SVG payloads must match rawSha256 when provided',
+        path: ['cleanSha256'],
+      });
+    }
+    if (hasOsiAbsolutePathToken(env)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'osi-handoff-v2 envelope must not contain absolute or home-relative host paths',
+      });
+    }
+  });
 
 export const SuiteHandoffPayloadSchema = z
   .object({
@@ -265,7 +491,7 @@ export const SuiteHandoffPayloadSchema = z
     design: StudyDesignSchema.optional(),
     provenance: OsiHandoffV2ProvenanceSchema.optional(),
     visualAssets: z.array(OsiHandoffV2VisualAssetSchema).max(64).optional(),
-    styleContract: OsiHandoffV2StyleContractSchema.optional(),
+    styleContract: SuiteHandoffStyleContractSchema.optional(),
     pzfxXml: z.string().max(MAX_HANDOFF_DECODED_BYTES).optional(),
   })
   .strict();
@@ -2195,10 +2421,15 @@ export function importSuiteHandoffToWorkspace(
  * with zero absolute paths, open app slugs, closed payload contracts, and SHA-256 provenance.
  */
 export function buildOsiHandoffV2Envelope(
-  input: Omit<OsiHandoffV2Envelope, 'schemaVersion' | 'createdAtIso'> & { createdAtIso?: string },
+  input: Omit<OsiHandoffV2Envelope, 'schemaVersion' | 'createdAtIso' | 'artifactId'> & {
+    artifactId?: string;
+    createdAtIso?: string;
+  },
 ): OsiHandoffV2Envelope {
   return OsiHandoffV2EnvelopeSchema.parse({
     ...input,
+    label: (input.label ?? '').normalize('NFC'),
+    artifactId: input.artifactId ?? generateOsiUuidV7(),
     schemaVersion: OSI_HANDOFF_V2_PROTOCOL,
     createdAtIso: input.createdAtIso ?? new Date().toISOString(),
   });

@@ -195,7 +195,7 @@ describe('OSI Phase 0 P0 Regressions — Codecs, Pivot, Prism 10, Handoff v2 & 4
       expect(nmrRes.workspace.tables[0]!.xUnits).toBe('ms');
     }
 
-    // Vault osi-handoff-v2 envelope builder accepts valid payload and rejects unknown payload contracts / absolute paths
+    // Vault osi-handoff-v2 envelope builder accepts valid payload (UUIDv7 artifactId, cleanSha256, closed provenance) and rejects unknown payload contracts / absolute paths
     const env = buildOsiHandoffV2Envelope({
       handoffId: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
       fromApp: 'sigcurve',
@@ -203,14 +203,14 @@ describe('OSI Phase 0 P0 Regressions — Codecs, Pivot, Prism 10, Handoff v2 & 4
       payloadContract: 'osi.panel.svg/1',
       mimeType: 'image/svg+xml',
       label: 'Figure 1 Panel A',
-      artifactId: 'plot-1',
+      artifactId: '0193f1a0-0000-7000-8000-000000000001',
       fileName: 'panel.svg',
       sizeBytes: 1234,
       rawSha256: 'c'.repeat(64),
+      cleanSha256: 'c'.repeat(64),
       provenance: {
         sourceSha256: 'c'.repeat(64),
         rawInputSha256s: ['a'.repeat(64)],
-        appVersion: '0.3.2',
       },
     });
     expect(env.schemaVersion).toBe('osi-handoff-v2');

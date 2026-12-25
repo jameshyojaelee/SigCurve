@@ -134,23 +134,8 @@ impl SigCurvePluginState {
         };
 
         let req_path = PathBuf::from(trimmed);
-        let candidate = if req_path.is_absolute() {
-            req_path
-        } else {
-            boundary.join(&req_path)
-        };
-
-        if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing symlinked vault directory '{}'",
-                    candidate.display()
-                ));
-            }
-        }
-
         // Reject any `..` traversal components before touching disk.
-        for comp in candidate.components() {
+        for comp in req_path.components() {
             if matches!(comp, std::path::Component::ParentDir) {
                 return Err(format!(
                     "Vault root '{}' must not contain parent traversal ('..')",
@@ -158,6 +143,111 @@ impl SigCurvePluginState {
                 ));
             }
         }
+
+        // Resolve relative subpaths beneath `boundary`, or validate that an absolute path's
+        // deepest existing ancestor canonicalizes inside `boundary` BEFORE creating directories.
+        let rel_subpath: PathBuf = if req_path.is_absolute() {
+            if let Ok(stripped) = req_path.strip_prefix(&boundary) {
+                stripped.to_path_buf()
+            } else {
+                let mut existing_prefix = req_path.clone();
+                let mut tail_segs = Vec::new();
+                while fs::symlink_metadata(&existing_prefix).is_err() {
+                    if let Some(name) = existing_prefix.file_name() {
+                        tail_segs.push(name.to_os_string());
+                    } else {
+                        return Err(format!(
+                            "Vault root '{}' must remain inside {}",
+                            req_path.display(),
+                            boundary.display()
+                        ));
+                    }
+                    if !existing_prefix.pop() {
+                        return Err(format!(
+                            "Vault root '{}' must remain inside {}",
+                            req_path.display(),
+                            boundary.display()
+                        ));
+                    }
+                }
+                let existing_meta = fs::symlink_metadata(&existing_prefix).map_err(|e| {
+                    format!(
+                        "Unable to inspect ancestor '{}': {e}",
+                        existing_prefix.display()
+                    )
+                })?;
+                if existing_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing symlinked vault ancestor '{}'",
+                        existing_prefix.display()
+                    ));
+                }
+                let canon_existing = fs::canonicalize(&existing_prefix).map_err(|_| {
+                    format!(
+                        "Vault root '{}' must remain inside {}",
+                        req_path.display(),
+                        boundary.display()
+                    )
+                })?;
+                if !canon_existing.starts_with(&boundary) {
+                    return Err(format!(
+                        "Vault root '{}' must remain inside {}",
+                        req_path.display(),
+                        boundary.display()
+                    ));
+                }
+                let mut rel = canon_existing
+                    .strip_prefix(&boundary)
+                    .map_err(|_| {
+                        format!(
+                            "Vault root '{}' must remain inside {}",
+                            req_path.display(),
+                            boundary.display()
+                        )
+                    })?
+                    .to_path_buf();
+                for seg in tail_segs.into_iter().rev() {
+                    rel.push(seg);
+                }
+                rel
+            }
+        } else {
+            req_path
+        };
+
+        // Walk every component from `boundary` down to `candidate` and reject any existing
+        // symlink or non-directory component BEFORE `create_dir_all` touches disk.
+        let mut cur = boundary.clone();
+        for comp in rel_subpath.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "Refusing symlinked vault directory '{}'",
+                                cur.display()
+                            ));
+                        }
+                        if !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "Refusing non-directory component '{}' along vault path",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Vault root '{}' must remain inside {}",
+                        requested,
+                        boundary.display()
+                    ));
+                }
+            }
+        }
+        let candidate = cur;
 
         fs::create_dir_all(&candidate)
             .map_err(|e| format!("Failed to create vault directory: {e}"))?;
@@ -317,18 +407,8 @@ impl SigCurvePluginState {
             ));
         }
 
-        let canon_meta = fs::metadata(&canon)
-            .map_err(|e| format!("Cannot read file metadata for '{trimmed}': {e}"))?;
-        if !canon_meta.is_file() {
-            return Err(format!("Target path is not a regular file: '{trimmed}'"));
-        }
-        if canon_meta.len() > MAX_OPENED_FILE_BYTES {
-            return Err(format!(
-                "File exceeds maximum allowed size of {MAX_OPENED_FILE_BYTES} bytes"
-            ));
-        }
-
-        fs::read(&canon).map_err(|e| format!("Failed reading '{trimmed}': {e}"))
+        vault::read_bounded_regular_file(&canon, MAX_OPENED_FILE_BYTES)
+            .map_err(|e| format!("Failed reading '{trimmed}': {e}"))
     }
 }
 
@@ -653,5 +733,43 @@ mod tests {
         assert!(!info.display_server.is_empty());
 
         let _plugin: TauriPlugin<tauri::test::MockRuntime> = init();
+    }
+
+    #[test]
+    fn loop9_set_vault_root_rejects_external_and_symlink_paths_before_mkdir_and_redacts_secrets() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let state = SigCurvePluginState::default();
+        let stats_root = state.initialize_osi_vault(base.path()).unwrap();
+
+        // External non-existent directory MUST NOT be created on disk when rejected
+        let outside_new = outside.path().join("must-not-be-created").join("sub");
+        assert!(state
+            .set_vault_root(&outside_new.display().to_string())
+            .is_err());
+        assert!(
+            !outside.path().join("must-not-be-created").exists(),
+            "set_vault_root must reject out-of-boundary paths BEFORE create_dir_all"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_sub = stats_root.join("sym-escape");
+            symlink(outside.path(), &sym_sub).unwrap();
+            let through_sym = sym_sub.join("nested-created");
+            assert!(state
+                .set_vault_root(&through_sym.display().to_string())
+                .is_err());
+            assert!(!outside.path().join("nested-created").exists());
+        }
+
+        let scrubbed = integrations::redact_secrets(
+            "Authorization: Bearer ntn_1234567890abcdef and sk-ant-secret123456789 ?key=AIzaSyA1234567890abcdef",
+        );
+        assert!(!scrubbed.contains("ntn_1234567890abcdef"));
+        assert!(!scrubbed.contains("sk-ant-secret123456789"));
+        assert!(!scrubbed.contains("AIzaSyA1234567890abcdef"));
+        assert!(scrubbed.contains("[REDACTED]"));
     }
 }

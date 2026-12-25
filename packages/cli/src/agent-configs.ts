@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const SIGCURVE_WS_PORT = '47841';
 export const SIGCURVE_WS_URL = 'ws://127.0.0.1:47841';
@@ -239,8 +240,14 @@ function resolveTargetRootAndPath(
       };
     case 'continue':
       return { rootDir: home, configPath: path.join(home, '.continue', 'config.json') };
-    case 'codex':
+    case 'codex': {
+      const codexHomeRaw = process.env.CODEX_HOME?.trim();
+      if (codexHomeRaw) {
+        const codexHome = path.resolve(codexHomeRaw);
+        return { rootDir: codexHome, configPath: path.join(codexHome, 'config.toml') };
+      }
       return { rootDir: home, configPath: path.join(home, '.codex', 'config.toml') };
+    }
     case 'antigravity':
       return {
         rootDir: home,
@@ -261,6 +268,202 @@ function resolveTargetRootAndPath(
   }
 }
 
+export interface ResolvedMcpLaunchSpec {
+  command: string;
+  args: string[];
+  workspaceRoot: string;
+}
+
+export function defaultAgentVaultRoot(): string {
+  const envVault = process.env.OSI_VAULT_ROOT?.trim();
+  if (envVault) return path.resolve(envVault);
+  return path.join(os.homedir(), 'OSI-Vault');
+}
+
+function canonicalizeExistingPrefix(targetPath: string): string {
+  let cur = path.resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const lstat = fs.lstatSync(cur);
+      if (lstat.isSymbolicLink() && tail.length === 0) {
+        throw new Error(`Refusing symbolic link workspace root: "${targetPath}"`);
+      }
+      const real = fs.realpathSync(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return path.resolve(targetPath);
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function validateAgentWorkspaceRoot(rawWorkspaceRoot?: string): string {
+  const candidateRaw =
+    rawWorkspaceRoot !== undefined ? rawWorkspaceRoot.trim() : defaultAgentVaultRoot();
+  if (!candidateRaw || candidateRaw.includes('\0')) {
+    throw new Error('workspaceRoot must be a non-empty path without NUL bytes');
+  }
+  const resolved = canonicalizeExistingPrefix(candidateRaw);
+  const normCmp =
+    process.platform === 'win32'
+      ? resolved.replace(/\\+$/, '').toLowerCase()
+      : resolved === '/'
+        ? '/'
+        : resolved.replace(/\/+$/, '');
+
+  const homeRaw = os.homedir();
+  const homeCanon = (() => {
+    try {
+      return fs.realpathSync(homeRaw);
+    } catch {
+      return path.resolve(homeRaw);
+    }
+  })();
+  const normPath = (p: string) =>
+    process.platform === 'win32'
+      ? p.replace(/\\+$/, '').toLowerCase()
+      : p === '/'
+        ? '/'
+        : p.replace(/\/+$/, '');
+
+  const forbiddenExact = new Set<string>([
+    '/',
+    normPath(homeRaw),
+    normPath(homeCanon),
+    normPath(os.tmpdir()),
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/etc',
+    '/private/etc',
+    '/System',
+    '/Users',
+    '/home',
+    '/root',
+    '/bin',
+    '/sbin',
+    '/usr',
+    '/opt',
+    'c:',
+    'c:\\windows',
+    'c:\\users',
+  ]);
+  try {
+    forbiddenExact.add(normPath(fs.realpathSync(os.tmpdir())));
+  } catch {
+    // ignore
+  }
+  if (forbiddenExact.has(normCmp) || /^[a-z]:$/i.test(normCmp)) {
+    throw new Error(
+      `Refusing overly broad or system directory as MCP --workspace-root: "${candidateRaw}" (choose a dedicated project vault such as ~/OSI-Vault)`,
+    );
+  }
+
+  const forbiddenSubtrees = [
+    path.join(homeCanon, '.ssh'),
+    path.join(homeCanon, '.aws'),
+    path.join(homeCanon, '.gnupg'),
+    path.join(homeCanon, '.kube'),
+    '/etc',
+    '/private/etc',
+    '/System',
+  ].map(normPath);
+  for (const sub of forbiddenSubtrees) {
+    if (normCmp === sub || normCmp.startsWith(`${sub}${path.sep}`)) {
+      throw new Error(`Refusing sensitive credential/system directory as MCP --workspace-root: "${candidateRaw}"`);
+    }
+  }
+
+  return resolved;
+}
+
+function findExecutableOnPath(binName: string): string | null {
+  const pathEnv = process.env.PATH ?? '';
+  const dirs = [
+    ...pathEnv.split(path.delimiter).filter(Boolean),
+    ...(process.platform !== 'win32' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []),
+  ];
+  const exts = process.platform === 'win32' ? ['.cmd', '.exe', '.bat', ''] : [''];
+  for (const d of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(d, `${binName}${ext}`);
+      try {
+        const st = fs.statSync(candidate);
+        if (!st.isFile()) continue;
+        if (process.platform !== 'win32') {
+          fs.accessSync(candidate, fs.constants.X_OK);
+        }
+        return candidate;
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveSigCurveMcpLaunchSpec(options?: {
+  workspaceRoot?: string;
+  mcpCommand?: string;
+  mcpScriptPath?: string;
+}): ResolvedMcpLaunchSpec {
+  const workspaceRoot = validateAgentWorkspaceRoot(options?.workspaceRoot);
+  if (options?.mcpCommand) {
+    const baseArgs = options.mcpScriptPath ? [options.mcpScriptPath] : [];
+    return {
+      command: options.mcpCommand,
+      args: [...baseArgs, '--workspace-root', workspaceRoot],
+      workspaceRoot,
+    };
+  }
+  if (options?.mcpScriptPath) {
+    return {
+      command: process.execPath,
+      args: [path.resolve(options.mcpScriptPath), '--workspace-root', workspaceRoot],
+      workspaceRoot,
+    };
+  }
+
+  try {
+    const hereDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(hereDir, '../../mcp-server/dist/index.js'),
+      path.resolve(hereDir, '../mcp/index.mjs'),
+    ];
+    for (const cand of candidates) {
+      try {
+        if (fs.statSync(cand).isFile()) {
+          return {
+            command: process.execPath,
+            args: [fs.realpathSync(cand), '--workspace-root', workspaceRoot],
+            workspaceRoot,
+          };
+        }
+      } catch {
+        // continue
+      }
+    }
+  } catch {
+    // fallback to PATH
+  }
+
+  const foundBin = findExecutableOnPath('sigcurve-mcp');
+  return {
+    command: foundBin ?? 'sigcurve-mcp',
+    args: ['--workspace-root', workspaceRoot],
+    workspaceRoot,
+  };
+}
+
 function sigcurveEnv(): Record<string, string> {
   return {
     SIGCURVE_WS_PORT,
@@ -269,18 +472,117 @@ function sigcurveEnv(): Record<string, string> {
   };
 }
 
+/**
+ * Strip UTF-8 BOM, `//` line comments, `/* ... *\/` block comments, and trailing commas
+ * outside double-quoted JSON strings so JSONC config files (VS Code, Cursor, Continue) merge cleanly.
+ */
+export function stripJsonCommentsAndTrailingCommas(input: string): string {
+  const src = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+  let noComments = '';
+  let inString = false;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (inString) {
+      noComments += ch;
+      if (ch === '\\' && i + 1 < src.length) {
+        noComments += src[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const close = src.indexOf('*/', i + 2);
+      if (close < 0) {
+        throw new SyntaxError('Unterminated /* block comment in JSON config');
+      }
+      for (let k = i + 2; k < close; k++) {
+        if (src[k] === '\n' || src[k] === '\r') noComments += src[k];
+      }
+      i = close + 2;
+      continue;
+    }
+    noComments += ch;
+    i++;
+  }
+
+  let out = '';
+  inString = false;
+  i = 0;
+  while (i < noComments.length) {
+    const ch = noComments[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < noComments.length) {
+        out += noComments[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (
+        j < noComments.length &&
+        (noComments[j] === ' ' ||
+          noComments[j] === '\t' ||
+          noComments[j] === '\n' ||
+          noComments[j] === '\r')
+      ) {
+        j++;
+      }
+      if (j < noComments.length && (noComments[j] === '}' || noComments[j] === ']')) {
+        i++;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function parseJsonObject(existingContent: string | null): Record<string, unknown> {
-  if (existingContent === null || existingContent.trim().length === 0) {
+  if (existingContent === null) {
     return {};
   }
-  const parsed: unknown = JSON.parse(existingContent);
+  const cleaned = stripJsonCommentsAndTrailingCommas(existingContent);
+  if (cleaned.trim().length === 0) {
+    return {};
+  }
+  const parsed: unknown = JSON.parse(cleaned);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Existing JSON config root must be a JSON object');
   }
   return parsed as Record<string, unknown>;
 }
 
-function mergeJsonMcpConfig(existingContent: string | null): string {
+function mergeJsonMcpConfig(
+  existingContent: string | null,
+  launch: ResolvedMcpLaunchSpec,
+): string {
   const obj = parseJsonObject(existingContent);
   if (
     obj.mcpServers !== undefined &&
@@ -292,15 +594,18 @@ function mergeJsonMcpConfig(existingContent: string | null): string {
   obj.mcpServers = {
     ...existingServers,
     sigcurve: {
-      command: 'sigcurve-mcp',
-      args: [],
+      command: launch.command,
+      args: [...launch.args],
       env: sigcurveEnv(),
     },
   };
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-function mergeVsCodeMcpConfig(existingContent: string | null): string {
+function mergeVsCodeMcpConfig(
+  existingContent: string | null,
+  launch: ResolvedMcpLaunchSpec,
+): string {
   const obj = parseJsonObject(existingContent);
   if (
     obj.servers !== undefined &&
@@ -313,15 +618,18 @@ function mergeVsCodeMcpConfig(existingContent: string | null): string {
     ...existingServers,
     sigcurve: {
       type: 'stdio',
-      command: 'sigcurve-mcp',
-      args: [],
+      command: launch.command,
+      args: [...launch.args],
       env: sigcurveEnv(),
     },
   };
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-function mergeClineMcpConfig(existingContent: string | null): string {
+function mergeClineMcpConfig(
+  existingContent: string | null,
+  launch: ResolvedMcpLaunchSpec,
+): string {
   const obj = parseJsonObject(existingContent);
   if (
     obj.mcpServers !== undefined &&
@@ -333,8 +641,8 @@ function mergeClineMcpConfig(existingContent: string | null): string {
   obj.mcpServers = {
     ...existingServers,
     sigcurve: {
-      command: 'sigcurve-mcp',
-      args: [],
+      command: launch.command,
+      args: [...launch.args],
       env: sigcurveEnv(),
       disabled: false,
       autoApprove: [],
@@ -343,12 +651,15 @@ function mergeClineMcpConfig(existingContent: string | null): string {
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-function mergeContinueMcpConfig(existingContent: string | null): string {
+function mergeContinueMcpConfig(
+  existingContent: string | null,
+  launch: ResolvedMcpLaunchSpec,
+): string {
   const obj = parseJsonObject(existingContent);
   const entry = {
     name: 'sigcurve',
-    command: 'sigcurve-mcp',
-    args: [],
+    command: launch.command,
+    args: [...launch.args],
     env: sigcurveEnv(),
   };
 
@@ -370,8 +681,8 @@ function mergeContinueMcpConfig(existingContent: string | null): string {
     obj.mcpServers = {
       ...(obj.mcpServers as Record<string, unknown>),
       sigcurve: {
-        command: 'sigcurve-mcp',
-        args: [],
+        command: launch.command,
+        args: [...launch.args],
         env: sigcurveEnv(),
       },
     };
@@ -477,8 +788,15 @@ function scanTomlLineState(
         continue;
       }
       if (line.startsWith(multilineQuote, i)) {
+        // Per TOML v1.0, 3 to 5 consecutive quotes at the end of a multiline string close it
+        // (up to 2 extra quotes belong to the string tail and must NOT reopen a single-line string).
+        const qChar = multilineQuote[0]!;
+        let run = 3;
+        while (run < 5 && i + run < line.length && line[i + run] === qChar) {
+          run++;
+        }
         multilineQuote = null;
-        i += 3;
+        i += run;
         continue;
       }
       i++;
@@ -565,11 +883,16 @@ function extractAssignmentKeyPath(line: string): string[] | null {
   return splitTomlPathKeys(lhs);
 }
 
-export function mergeCodexTomlConfig(existingContent: string | null): string {
+export function mergeCodexTomlConfig(
+  existingContent: string | null,
+  launchSpec?: ResolvedMcpLaunchSpec,
+): string {
+  const launch = launchSpec ?? resolveSigCurveMcpLaunchSpec();
+  const tomlArgs = `[${launch.args.map((a) => JSON.stringify(a)).join(', ')}]`;
   const block = [
     '[mcp_servers.sigcurve]',
-    'command = "sigcurve-mcp"',
-    'args = []',
+    `command = ${JSON.stringify(launch.command)}`,
+    `args = ${tomlArgs}`,
     '',
     '[mcp_servers.sigcurve.env]',
     `SIGCURVE_WS_PORT = "${SIGCURVE_WS_PORT}"`,
@@ -616,6 +939,11 @@ export function mergeCodexTomlConfig(existingContent: string | null): string {
       if (!skippingSection && trimmed.length > 0 && !trimmed.startsWith('#')) {
         const keyPath = extractAssignmentKeyPath(trimmed);
         if (keyPath) {
+          if (currentSection.length === 0 && keyPath.length === 1 && keyPath[0] === 'mcp_servers') {
+            throw new Error(
+              'Existing TOML config defines top-level "mcp_servers = ..."; convert [mcp_servers] to a standard TOML table section before merging to avoid duplicate TOML keys',
+            );
+          }
           const isInlineUnderMcpServers =
             currentSection.length === 1 &&
             currentSection[0] === 'mcp_servers' &&
@@ -685,11 +1013,19 @@ export function installAgentConfigs(options: {
   targets: readonly AgentTarget[];
   dryRun?: boolean;
   configDir?: string;
+  workspaceRoot?: string;
+  mcpCommand?: string;
+  mcpScriptPath?: string;
 }): InstallAgentFileResult[] {
   if (options.targets.length === 0) {
     throw new Error('At least one agent target must be specified');
   }
 
+  const launch = resolveSigCurveMcpLaunchSpec({
+    workspaceRoot: options.workspaceRoot,
+    mcpCommand: options.mcpCommand,
+    mcpScriptPath: options.mcpScriptPath,
+  });
   const dryRun = Boolean(options.dryRun);
   const results: InstallAgentFileResult[] = [];
 
@@ -703,22 +1039,22 @@ export function installAgentConfigs(options: {
     let merged: string;
     switch (target) {
       case 'vscode':
-        merged = mergeVsCodeMcpConfig(existingContent);
+        merged = mergeVsCodeMcpConfig(existingContent, launch);
         break;
       case 'cline':
-        merged = mergeClineMcpConfig(existingContent);
+        merged = mergeClineMcpConfig(existingContent, launch);
         break;
       case 'continue':
-        merged = mergeContinueMcpConfig(existingContent);
+        merged = mergeContinueMcpConfig(existingContent, launch);
         break;
       case 'codex':
-        merged = mergeCodexTomlConfig(existingContent);
+        merged = mergeCodexTomlConfig(existingContent, launch);
         break;
       case 'chatgpt':
         merged = mergeChatgptMarkdownConfig(existingContent);
         break;
       default:
-        merged = mergeJsonMcpConfig(existingContent);
+        merged = mergeJsonMcpConfig(existingContent, launch);
         break;
     }
 
@@ -733,7 +1069,7 @@ export function installAgentConfigs(options: {
     }
 
     ensureNoSymlinkSubdirs(rootDir, configPath);
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
     const backupPath = existingStat ? backupIfExists(configPath) : undefined;
     atomicWrite(configPath, merged);
 

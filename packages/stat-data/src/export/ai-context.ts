@@ -16,6 +16,8 @@ import {
   classifyProvenanceEntry,
   createDefaultPlotSpec,
   evaluateWorkspace,
+  isInferentialAnalysisSpec,
+  validateStudyDesignForInference,
   type AnalysisNode,
   type ColumnRepresentation,
   type ConfidenceIntervalMethod,
@@ -949,6 +951,33 @@ export function applyAiPatchToWorkspace(
           ...(action.intent !== undefined ? { intent: action.intent } : {}),
           ...(action.journalPreset !== undefined ? { journalPreset: action.journalPreset } : {}),
         });
+        const targetTable = next.tables.find((t) => t.id === autoRes.tableId);
+        if (targetTable?.design) {
+          const check = validateStudyDesignForInference(
+            targetTable.design,
+            targetTable,
+            autoRes.chosenSpec,
+          );
+          if (!check.ok && isInferentialAnalysisSpec(autoRes.chosenSpec)) {
+            const err = Object.assign(
+              new Error(
+                check.message ??
+                  `Experimental design failed validation (${check.code ?? 'DESIGN_UNCONFIRMED'}) for inferential auto_analyze`,
+              ),
+              {
+                code: check.code ?? 'DESIGN_UNCONFIRMED',
+                details: {
+                  biologicalUnitCountByCondition: check.biologicalUnitCountByCondition,
+                  technicalSampleCountByCondition: check.technicalSampleCountByCondition,
+                  hasTechnicalReplicates: check.hasTechnicalReplicates,
+                  crossedUnitIds: check.crossedUnitIds,
+                  designSummary: check.designSummary,
+                },
+              },
+            );
+            throw err;
+          }
+        }
         next = autoRes.applyToWorkspace(next);
         appliedActions.push(`Auto-analyzed "${targetTableId}" -> ${autoRes.analysisName}`);
         break;

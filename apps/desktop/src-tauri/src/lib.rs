@@ -4,8 +4,7 @@ pub mod vault;
 pub mod ws_bridge;
 
 use agent_installer::{
-    detect_targets, install_targets_with_resource_dir, AgentTarget, AgentTargetStatus,
-    InstallReport,
+    detect_targets, install_targets_with_options, AgentTarget, AgentTargetStatus, InstallReport,
 };
 use base64::Engine as _;
 use integrations::{
@@ -21,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use vault::{VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
     allowed_origin_patterns, default_desktop_runtime_path, generate_handoff_token,
-    HandoffFocusCallback, WsBridgeConfig, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST,
-    DEFAULT_WS_PORT, MAX_WS_CLIENTS,
+    try_default_desktop_runtime_path, HandoffFocusCallback, WsBridgeConfig, WsBridgeHandle,
+    WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT, MAX_WS_CLIENTS,
 };
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -380,17 +379,26 @@ pub struct DesktopVaultHandoffResult {
     pub raw_sha256: String,
 }
 
+/// Resolves the Desktop Project Vault root (`~/OSI-Vault`, overridable via `OSI_VAULT_ROOT`),
+/// failing closed instead of falling back to shared `/tmp` when `HOME`/`USERPROFILE` is unset.
+pub fn try_default_osi_vault_root() -> Result<PathBuf, String> {
+    if let Some(override_root) = std::env::var_os("OSI_VAULT_ROOT").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_root));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        Ok(PathBuf::from(home).join("OSI-Vault"))
+    } else {
+        Err("HOME, USERPROFILE, and OSI_VAULT_ROOT are unset; refusing to fall back to shared /tmp for OSI-Vault".to_string())
+    }
+}
+
 /// Default Desktop Project Vault root (`~/OSI-Vault`, overridable via `OSI_VAULT_ROOT`).
 /// Never defaults to `~/Documents` on desktop to avoid iCloud/OneDrive auto-sync of unpublished data.
 pub fn default_osi_vault_root() -> PathBuf {
-    if let Some(override_root) = std::env::var_os("OSI_VAULT_ROOT").filter(|v| !v.is_empty()) {
-        return PathBuf::from(override_root);
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        PathBuf::from(home).join("OSI-Vault")
-    } else {
-        std::env::temp_dir().join("OSI-Vault")
-    }
+    try_default_osi_vault_root().unwrap_or_default()
 }
 
 fn default_vault_root() -> PathBuf {
@@ -498,18 +506,193 @@ fn format_unix_secs_iso8601(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+const MAX_OSI_HANDOFF_V2_PAYLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB IPC payload cap
+
+fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).expect("OS CSPRNG unavailable while generating UUIDv4");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn generate_uuid_v7() -> String {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).expect("OS CSPRNG unavailable while generating UUIDv7");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    b[0] = ((now_ms >> 40) & 0xff) as u8;
+    b[1] = ((now_ms >> 32) & 0xff) as u8;
+    b[2] = ((now_ms >> 24) & 0xff) as u8;
+    b[3] = ((now_ms >> 16) & 0xff) as u8;
+    b[4] = ((now_ms >> 8) & 0xff) as u8;
+    b[5] = (now_ms & 0xff) as u8;
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Deterministic RFC 8785 JSON Canonicalization Scheme (JCS) serializer for `serde_json::Value`.
+pub fn rfc8785_canonical_json(value: &serde_json::Value) -> Result<String, String> {
+    match value {
+        serde_json::Value::Null => Ok("null".to_string()),
+        serde_json::Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err("RFC 8785 JCS forbids non-finite floating-point numbers".to_string());
+                }
+                if f == 0.0 {
+                    return Ok("0".to_string());
+                }
+                if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                    return Ok(format!("{:.0}", f));
+                }
+                serde_json::to_string(&f).map_err(|e| e.to_string())
+            } else {
+                Err("Unsupported JSON number representation".to_string())
+            }
+        }
+        serde_json::Value::String(s) => serde_json::to_string(s).map_err(|e| e.to_string()),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(rfc8785_canonical_json(item)?);
+            }
+            Ok(format!("[{}]", parts.join(",")))
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            let mut parts = Vec::with_capacity(keys.len());
+            for k in keys {
+                let k_json = serde_json::to_string(k).map_err(|e| e.to_string())?;
+                let v_json = rfc8785_canonical_json(&map[k])?;
+                parts.push(format!("{k_json}:{v_json}"));
+            }
+            Ok(format!("{{{}}}", parts.join(",")))
+        }
+    }
+}
+
+fn validate_and_compute_clean_svg_sha256(bytes: &[u8], contract: &str) -> Result<String, String> {
+    let svg_text = std::str::from_utf8(bytes)
+        .map_err(|_| "SVG handoff payload must be valid UTF-8".to_string())?;
+    if svg_text.contains('\0') {
+        return Err("SVG handoff payload must not contain NUL bytes".to_string());
+    }
+    let trimmed = svg_text.trim_start_matches('\u{feff}').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(svg_idx) = lower.find("<svg") else {
+        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
+    };
+    let after_svg = lower.as_bytes().get(svg_idx + 4).copied();
+    if !matches!(
+        after_svg,
+        Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/'
+    ) {
+        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
+    }
+    let from_svg = &lower[svg_idx..];
+    let has_closed_pair = from_svg.ends_with("</svg>");
+    let has_self_closing_root =
+        from_svg.ends_with("/>") && from_svg[..from_svg.len() - 2].find('>').is_none();
+    if !has_closed_pair && !has_self_closing_root {
+        return Err("SVG handoff payload must contain a valid <svg>...</svg> root".to_string());
+    }
+    for forbidden in [
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<embed",
+        "<object",
+        "javascript:",
+        "data:text/html",
+        "<!entity",
+        "<!doctype",
+        "&#0;",
+        "&#x0;",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(format!(
+                "SVG handoff payload rejected by SVG firewall (forbidden token '{forbidden}')"
+            ));
+        }
+    }
+    if contract == "osi.panel.svg/1" && lower.contains("<image") {
+        return Err(
+            "osi.panel.svg/1 forbids embedded raster <image> elements (use osi.panel.svg-raster/1)"
+                .to_string(),
+        );
+    }
+    let bytes_lower = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes_lower.len() {
+        if bytes_lower[i].is_ascii_whitespace()
+            && bytes_lower[i + 1] == b'o'
+            && bytes_lower[i + 2] == b'n'
+            && bytes_lower[i + 3].is_ascii_alphabetic()
+        {
+            let mut j = i + 3;
+            while j < bytes_lower.len() && bytes_lower[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes_lower.len() && bytes_lower[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes_lower.len() && bytes_lower[j] == b'=' {
+                return Err(
+                    "SVG handoff payload rejected by SVG firewall (inline event handler attribute)"
+                        .to_string(),
+                );
+            }
+        }
+        i += 1;
+    }
+    Ok(sha256_hex(trimmed.as_bytes()))
+}
+
 /// Atomically writes an `osi-handoff-v2` envelope & payload bytes into
-/// `<osi_vault_root>/Handoff/<handoff_id>/{envelope.json, payload/<fileName>}`.
+/// `<osi_vault_root>/Handoff/<handoff_id>/{envelope.json, payload/<fileName>, receipts/}`.
 /// Never embeds absolute filesystem paths inside `envelope.json`.
 pub fn write_osi_handoff_v2_to_dir(
     osi_vault_root: &Path,
     input: &DesktopVaultHandoffInput,
 ) -> Result<DesktopVaultHandoffResult, String> {
-    use base64::Engine as _;
+    if osi_vault_root.as_os_str().is_empty() {
+        return Err("OSI Vault root is empty".to_string());
+    }
+    if let Ok(root_meta) = fs::symlink_metadata(osi_vault_root) {
+        if root_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write handoff into symlinked OSI-Vault root '{}'",
+                osi_vault_root.display()
+            ));
+        }
+        if !root_meta.file_type().is_dir() {
+            return Err(format!(
+                "OSI-Vault root '{}' is not a directory",
+                osi_vault_root.display()
+            ));
+        }
+    }
 
     let to_app = input.to_app.trim().to_ascii_lowercase();
     if to_app.is_empty()
         || to_app.len() > 64
+        || to_app.starts_with('-')
         || !to_app
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -537,46 +720,96 @@ pub fn write_osi_handoff_v2_to_dir(
     let clean_name = input.file_name.trim();
     if clean_name.is_empty()
         || clean_name.len() > 255
+        || clean_name.starts_with('.')
         || clean_name.contains('/')
         || clean_name.contains('\\')
-        || clean_name.contains('\0')
-        || clean_name == "."
-        || clean_name == ".."
-        || clean_name == "envelope.json"
-        || clean_name == "handoff.json"
+        || clean_name.contains(':')
+        || clean_name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        || clean_name.eq_ignore_ascii_case("envelope.json")
+        || clean_name.eq_ignore_ascii_case("handoff.json")
     {
         return Err(format!("Invalid handoff fileName '{clean_name}'"));
     }
 
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(input.bytes_base64.trim())
-        .map_err(|e| format!("Invalid base64 payload: {e}"))?;
-    let raw_sha256 = sha256_hex(&bytes);
+    let is_svg_contract = input.payload_contract.starts_with("osi.panel.svg");
+    let base_mime = input
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if is_svg_contract != (base_mime == "image/svg+xml")
+        || is_svg_contract != clean_name.to_ascii_lowercase().ends_with(".svg")
+    {
+        return Err(
+            "SVG payloadContract, image/svg+xml mimeType, and .svg fileName must be consistent"
+                .to_string(),
+        );
+    }
 
-    let rand_hex = generate_handoff_token();
-    let handoff_id = format!(
-        "{}-{}-{}-{}-{}",
-        &rand_hex[0..8],
-        &rand_hex[8..12],
-        &rand_hex[12..16],
-        &rand_hex[16..20],
-        &rand_hex[20..32]
-    );
-    let artifact_id = format!("art-{}", &rand_hex[32..48]);
+    let trimmed_b64 = input.bytes_base64.trim();
+    let max_b64_len = MAX_OSI_HANDOFF_V2_PAYLOAD_BYTES.div_ceil(3) * 4;
+    if trimmed_b64.len() > max_b64_len {
+        return Err(format!(
+            "Handoff base64 payload exceeds {MAX_OSI_HANDOFF_V2_PAYLOAD_BYTES} byte decoded cap"
+        ));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed_b64)
+        .map_err(|e| format!("Invalid base64 payload: {e}"))?;
+    if bytes.len() > MAX_OSI_HANDOFF_V2_PAYLOAD_BYTES {
+        return Err(format!(
+            "Handoff payload ({} bytes) exceeds {MAX_OSI_HANDOFF_V2_PAYLOAD_BYTES} byte cap",
+            bytes.len()
+        ));
+    }
+    let raw_sha256 = sha256_hex(&bytes);
+    let clean_sha256 = if is_svg_contract {
+        Some(validate_and_compute_clean_svg_sha256(
+            &bytes,
+            &input.payload_contract,
+        )?)
+    } else {
+        None
+    };
+
+    let handoff_id = generate_uuid_v4();
+    let artifact_id = generate_uuid_v7();
 
     let handoff_root = osi_vault_root.join("Handoff");
+    if let Ok(hmeta) = fs::symlink_metadata(&handoff_root) {
+        if hmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write handoff into symlinked Handoff directory '{}'",
+                handoff_root.display()
+            ));
+        }
+        if !hmeta.file_type().is_dir() {
+            return Err(format!(
+                "Handoff path '{}' is not a directory",
+                handoff_root.display()
+            ));
+        }
+    }
     fs::create_dir_all(&handoff_root)
         .map_err(|e| format!("Failed to create Handoff directory: {e}"))?;
 
     let stage_dir = handoff_root.join(format!(".partial-{handoff_id}"));
     let final_dir = handoff_root.join(&handoff_id);
     let stage_payload_dir = stage_dir.join("payload");
+    let stage_receipts_dir = stage_dir.join("receipts");
     fs::create_dir_all(&stage_payload_dir)
         .map_err(|e| format!("Failed to create staging handoff directory: {e}"))?;
+    fs::create_dir_all(&stage_receipts_dir)
+        .map_err(|e| format!("Failed to create staging receipts directory: {e}"))?;
 
     let stage_payload_file = stage_payload_dir.join(clean_name);
-    fs::write(&stage_payload_file, &bytes)
-        .map_err(|e| format!("Failed to write handoff payload bytes: {e}"))?;
+    if let Err(e) = fs::write(&stage_payload_file, &bytes) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Failed to write handoff payload bytes: {e}"));
+    }
 
     let created_at_iso = {
         let secs = std::time::SystemTime::now()
@@ -589,38 +822,105 @@ pub fn write_osi_handoff_v2_to_dir(
     let palette_id = input
         .palette_id
         .as_deref()
-        .map(|p| p.replace('_', "-"))
+        .map(|p| p.trim().replace('_', "-"))
+        .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "okabe-ito".to_string());
 
-    let envelope = serde_json::json!({
-        "schemaVersion": "osi-handoff-v2",
-        "handoffId": handoff_id,
-        "fromApp": "sigcurve",
-        "toApp": to_app,
-        "payloadContract": input.payload_contract,
-        "mimeType": input.mime_type,
-        "label": input.label.trim().chars().take(512).collect::<String>(),
-        "artifactId": artifact_id,
-        "fileName": clean_name,
-        "sizeBytes": bytes.len(),
-        "rawSha256": raw_sha256,
-        "styleContract": {
+    let clean_label: String = input
+        .label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    if clean_label.contains('\\')
+        || clean_label.split_whitespace().any(|w| {
+            w.starts_with('/')
+                || w.starts_with("~/")
+                || w.get(1..3) == Some(":/")
+                || w.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+        })
+    {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err("Handoff label must not contain absolute or home-relative host paths".to_string());
+    }
+
+    let mut env_map = serde_json::Map::new();
+    env_map.insert(
+        "schemaVersion".to_string(),
+        serde_json::Value::String("osi-handoff-v2".to_string()),
+    );
+    env_map.insert(
+        "handoffId".to_string(),
+        serde_json::Value::String(handoff_id.clone()),
+    );
+    env_map.insert(
+        "fromApp".to_string(),
+        serde_json::Value::String("sigcurve".to_string()),
+    );
+    env_map.insert("toApp".to_string(), serde_json::Value::String(to_app));
+    env_map.insert(
+        "payloadContract".to_string(),
+        serde_json::Value::String(input.payload_contract.clone()),
+    );
+    env_map.insert(
+        "mimeType".to_string(),
+        serde_json::Value::String(input.mime_type.trim().to_string()),
+    );
+    env_map.insert("label".to_string(), serde_json::Value::String(clean_label));
+    env_map.insert(
+        "artifactId".to_string(),
+        serde_json::Value::String(artifact_id),
+    );
+    env_map.insert(
+        "fileName".to_string(),
+        serde_json::Value::String(clean_name.to_string()),
+    );
+    env_map.insert(
+        "sizeBytes".to_string(),
+        serde_json::Value::Number(serde_json::Number::from(bytes.len())),
+    );
+    env_map.insert(
+        "rawSha256".to_string(),
+        serde_json::Value::String(raw_sha256.clone()),
+    );
+    if let Some(clean_sha) = clean_sha256 {
+        env_map.insert(
+            "cleanSha256".to_string(),
+            serde_json::Value::String(clean_sha),
+        );
+    }
+    env_map.insert(
+        "styleContract".to_string(),
+        serde_json::json!({
             "paletteId": palette_id,
-            "fontFloorPt": 7.0
-        },
-        "provenance": {
+            "fontFloorPt": 7
+        }),
+    );
+    env_map.insert(
+        "provenance".to_string(),
+        serde_json::json!({
             "sourceSha256": raw_sha256,
-            "rawInputSha256s": [],
-            "appVersion": env!("CARGO_PKG_VERSION")
-        },
-        "createdAtIso": created_at_iso
-    });
+            "rawInputSha256s": []
+        }),
+    );
+    env_map.insert(
+        "createdAtIso".to_string(),
+        serde_json::Value::String(created_at_iso),
+    );
 
     let stage_env_file = stage_dir.join("envelope.json");
-    let env_bytes = serde_json::to_vec_pretty(&envelope)
-        .map_err(|e| format!("Failed to serialize handoff envelope: {e}"))?;
-    fs::write(&stage_env_file, env_bytes)
-        .map_err(|e| format!("Failed to write handoff envelope.json: {e}"))?;
+    let canonical_env = match rfc8785_canonical_json(&serde_json::Value::Object(env_map)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("Failed to canonicalize handoff envelope: {e}"));
+        }
+    };
+    if let Err(e) = fs::write(&stage_env_file, canonical_env.as_bytes()) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Failed to write handoff envelope.json: {e}"));
+    }
 
     if let Err(e) = fs::rename(&stage_dir, &final_dir) {
         let _ = fs::remove_dir_all(&stage_dir);
@@ -1869,8 +2169,10 @@ pub(crate) fn run_cli_process_with_limits(
     };
 
     let _ = stdin_thread.join();
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let raw_stdout = stdout_thread.join().unwrap_or_default();
+    let raw_stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = crate::integrations::redact_secrets(&raw_stdout);
+    let stderr = crate::integrations::redact_secrets(&raw_stderr);
     Ok(LocalCliPromptResult {
         ok: status.success(),
         cli_id,
@@ -2024,29 +2326,51 @@ pub mod commands {
         dry_run: Option<bool>,
         resource_dir: Option<&Path>,
     ) -> Result<Vec<InstallReport>, String> {
+        install_agent_configs_ipc_with_options(targets, config_dir, dry_run, resource_dir, None)
+    }
+
+    pub fn install_agent_configs_ipc_with_options(
+        targets: Vec<AgentTarget>,
+        config_dir: Option<String>,
+        dry_run: Option<bool>,
+        resource_dir: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<Vec<InstallReport>, String> {
         if config_dir.is_some() {
             return Err("custom config_dir override is not permitted over IPC".to_string());
         }
-        install_targets_with_resource_dir(&targets, dry_run.unwrap_or(false), resource_dir)
-            .map_err(|e| e.to_string())
+        install_targets_with_options(
+            &targets,
+            dry_run.unwrap_or(false),
+            resource_dir,
+            workspace_root,
+        )
+        .map_err(|e| e.to_string())
     }
 
     #[tauri::command]
     pub fn install_agent_configs(
         app_handle: tauri::AppHandle,
         window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
         targets: Vec<AgentTarget>,
         config_dir: Option<String>,
         dry_run: Option<bool>,
+        workspace_root: Option<String>,
     ) -> Result<Vec<InstallReport>, String> {
         use tauri::Manager;
         require_main_window(&window)?;
         let resource_dir = app_handle.path().resource_dir().ok();
-        install_agent_configs_ipc_with_resource_dir(
+        let active_vault = match workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => Some(PathBuf::from(explicit)),
+            None => state.get_vault_root().ok().map(PathBuf::from),
+        };
+        install_agent_configs_ipc_with_options(
             targets,
             config_dir,
             dry_run,
             resource_dir.as_deref(),
+            active_vault.as_deref(),
         )
     }
 
@@ -2171,7 +2495,7 @@ pub mod commands {
         input: DesktopVaultHandoffInput,
     ) -> Result<DesktopVaultHandoffResult, String> {
         require_main_window(&window)?;
-        let osi_root = default_osi_vault_root();
+        let osi_root = try_default_osi_vault_root()?;
         write_osi_handoff_v2_to_dir(&osi_root, &input)
     }
 
@@ -2377,7 +2701,7 @@ pub fn run() {
                     max_clients: MAX_WS_CLIENTS,
                     handoff_token: generate_handoff_token(),
                     on_handoff_focus: Some(on_handoff_focus),
-                    runtime_file_path: Some(default_desktop_runtime_path()),
+                    runtime_file_path: try_default_desktop_runtime_path().ok(),
                 };
                 let handle = tauri::async_runtime::block_on(WsBridgeHandle::start_with_config(
                     DEFAULT_WS_PORT,
@@ -3379,9 +3703,92 @@ mod tests {
             tmp.path(),
             &DesktopVaultHandoffInput {
                 file_name: "envelope.json".to_string(),
+                ..input.clone()
+            },
+        )
+        .is_err());
+
+        // Loop 9: Verify UUIDv7 artifactId, cleanSha256, absence of provenance.appVersion,
+        // RFC 8785 JCS compact single-line envelope, receipts/ dir, and SVG firewall / leading-dot rejections
+        assert!(!env_text.contains('\n'), "envelope.json must be compact RFC 8785 JCS");
+        let art_id = env_json["artifactId"].as_str().unwrap();
+        assert_eq!(art_id.len(), 36);
+        assert_eq!(&art_id[14..15], "7", "artifactId must be UUIDv7");
+        assert!(env_json["cleanSha256"].as_str().unwrap().len() == 64);
+        assert!(env_json["provenance"].get("appVersion").is_none());
+        assert!(Path::new(&out.envelope_path)
+            .parent()
+            .unwrap()
+            .join("receipts")
+            .is_dir());
+
+        // Reject leading dot, colon, and XSS <script> SVG
+        for bad_name in [".hidden.svg", "bad:name.svg", "HANDOFF.JSON"] {
+            assert!(write_osi_handoff_v2_to_dir(
+                tmp.path(),
+                &DesktopVaultHandoffInput {
+                    file_name: bad_name.to_string(),
+                    ..input.clone()
+                },
+            )
+            .is_err());
+        }
+        let xss_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+        assert!(write_osi_handoff_v2_to_dir(
+            tmp.path(),
+            &DesktopVaultHandoffInput {
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(xss_svg),
                 ..input
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn loop9_runtime_dir_0700_non_symlink_and_installer_jsonc_inline_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join(".sigcurve");
+        let rt_file = rt_dir.join("desktop-runtime.json");
+        let info = ws_bridge::DesktopRuntimeFile {
+            version: "0.3.2".to_string(),
+            pid: 12345,
+            ws_url: "ws://127.0.0.1:47841".to_string(),
+            handoff_token: "a".repeat(64),
+        };
+        ws_bridge::write_desktop_runtime_file(&rt_file, &info).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir_mode = fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&rt_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+
+            let outside = tempfile::tempdir().unwrap();
+            let sym_dir = tmp.path().join(".sigcurve-sym");
+            symlink(outside.path(), &sym_dir).unwrap();
+            assert!(
+                ws_bridge::write_desktop_runtime_file(&sym_dir.join("desktop-runtime.json"), &info)
+                    .is_err()
+            );
+        }
+
+        // JSONC comments + trailing commas + top-level inline mcp_servers promotion + workspace root guard
+        let jsonc = "// comment\n{\n  \"servers\": { \"old\": { \"url\": \"http://127.0.0.1:9/mcp\", }, },\n}";
+        let merged_vs = agent_installer::merge_vscode_mcp_config(Some(jsonc), "mcp.json").unwrap();
+        let parsed_vs: serde_json::Value = serde_json::from_str(&merged_vs).unwrap();
+        assert_eq!(parsed_vs["servers"]["old"]["url"], "http://127.0.0.1:9/mcp");
+        assert!(parsed_vs["servers"]["sigcurve"]["args"][0] == "--workspace-root");
+
+        let inline_toml = "mcp_servers = { other = { command = \"other-bin\" } }\n";
+        let merged_toml =
+            agent_installer::merge_toml_codex_config(Some(inline_toml), "config.toml").unwrap();
+        assert!(merged_toml.contains("other-bin"));
+        assert!(merged_toml.contains("--workspace-root"));
+
+        assert!(agent_installer::validate_installer_workspace_root(Some(Path::new("/"))).is_err());
+        assert!(
+            agent_installer::validate_installer_workspace_root(Some(Path::new("/etc"))).is_err()
+        );
     }
 }

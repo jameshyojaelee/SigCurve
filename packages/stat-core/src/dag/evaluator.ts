@@ -1035,6 +1035,34 @@ function evaluateNonlinearRegressionSpec(
     spec.routQPercent !== undefined ? spec.routQPercent / 100 : undefined;
 
   const isGlobalFit = sharedParameters.length > 0 && seriesData.length >= 2;
+  const minMaxArray = (arr: readonly number[]): [number, number] => {
+    if (arr.length === 0) return [Number.NaN, Number.NaN];
+    let lo = arr[0]!;
+    let hi = arr[0]!;
+    for (let i = 1; i < arr.length; i++) {
+      const v = arr[i]!;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    return [lo, hi];
+  };
+  const derivePow10Metric = (lp: FittedParameterResult, val: number) => {
+    const rawLo = lp.ciLower !== null ? Math.pow(10, lp.ciLower) : null;
+    const rawHi = lp.ciUpper !== null ? Math.pow(10, lp.ciUpper) : null;
+    const ciLower = rawLo !== null && Number.isFinite(rawLo) ? rawLo : null;
+    const ciUpper = rawHi !== null && Number.isFinite(rawHi) ? rawHi : null;
+    const ciStatus =
+      lp.ciStatus === 'fixed'
+        ? ('fixed' as const)
+        : ciLower !== null && ciUpper !== null
+          ? ('bounded' as const)
+          : ciLower === null && ciUpper === null
+            ? ('unbounded' as const)
+            : ciLower === null
+              ? ('lower_unbounded' as const)
+              : ('upper_unbounded' as const);
+    return { value: val, ciLower, ciUpper, ciStatus };
+  };
 
   if (isGlobalFit) {
     const globalInputs: GlobalDatasetInput[] = seriesData.map((ds) => ({
@@ -1073,9 +1101,17 @@ function evaluateNonlinearRegressionSpec(
         };
       });
 
-      const derivedMetrics: NonlinearSeriesFitResult['derivedMetrics'] = {};
+      const paramByName = new Map(parameters.map((p) => [p.name, p]));
+      const derivedMetrics: NonNullable<NonlinearSeriesFitResult['derivedMetrics']> = {};
       for (const [k, v] of Object.entries(dsFit.derivedParameters)) {
-        if (Number.isFinite(v)) derivedMetrics[k] = { value: v };
+        if (!Number.isFinite(v)) continue;
+        if (k === 'EC50' && paramByName.has('LogEC50')) {
+          derivedMetrics[k] = derivePow10Metric(paramByName.get('LogEC50')!, v);
+        } else if (k === 'IC50' && paramByName.has('LogIC50')) {
+          derivedMetrics[k] = derivePow10Metric(paramByName.get('LogIC50')!, v);
+        } else {
+          derivedMetrics[k] = { value: v };
+        }
       }
 
       const residuals: NonlinearResidualPoint[] = ds.x.map((xv, i) => ({
@@ -1089,8 +1125,7 @@ function evaluateNonlinearRegressionSpec(
       }));
 
       const curvePoints = buildCurveGrid(ds.x, (xv) => eq.evaluate(xv, pVec), 120);
-      const xMin = Math.min(...ds.x);
-      const xMax = Math.max(...ds.x);
+      const [xMin, xMax] = minMaxArray(ds.x);
       const safeCond = Number.isFinite(gFit.conditionNumber) ? gFit.conditionNumber : null;
       const illCond = !Number.isFinite(gFit.conditionNumber) || gFit.conditionNumber > 1e6;
       const fitQualityFlags = buildNonlinearFitQualityFlags({
@@ -1104,6 +1139,11 @@ function evaluateNonlinearRegressionSpec(
         parameters,
         derivedMetrics,
       });
+      if (ciMethod === 'profile_likelihood') {
+        fitQualityFlags.warnings.push(
+          'Global shared-parameter fit uses asymptotic Wald confidence intervals across joint datasets (ciMethod="asymptotic").',
+        );
+      }
 
       return {
         seriesId: ds.id,
@@ -1279,23 +1319,6 @@ function evaluateNonlinearRegressionSpec(
     // Derive EC50 / IC50 CIs monotonically from LogEC50 / LogIC50 profile CIs when available (overflow-guarded)
     const paramByName = new Map(parameters.map((p) => [p.name, p]));
     const derivedMetrics: NonNullable<NonlinearSeriesFitResult['derivedMetrics']> = {};
-    const derivePow10Metric = (lp: FittedParameterResult, val: number) => {
-      const rawLo = lp.ciLower !== null ? Math.pow(10, lp.ciLower) : null;
-      const rawHi = lp.ciUpper !== null ? Math.pow(10, lp.ciUpper) : null;
-      const ciLower = rawLo !== null && Number.isFinite(rawLo) ? rawLo : null;
-      const ciUpper = rawHi !== null && Number.isFinite(rawHi) ? rawHi : null;
-      const ciStatus =
-        lp.ciStatus === 'fixed'
-          ? ('fixed' as const)
-          : ciLower !== null && ciUpper !== null
-            ? ('bounded' as const)
-            : ciLower === null && ciUpper === null
-              ? ('unbounded' as const)
-              : ciLower === null
-                ? ('lower_unbounded' as const)
-                : ('upper_unbounded' as const);
-      return { value: val, ciLower, ciUpper, ciStatus };
-    };
     for (const [k, v] of Object.entries(fit.derivedParameters)) {
       if (!Number.isFinite(v)) continue;
       if (k === 'EC50' && paramByName.has('LogEC50')) {
@@ -1320,8 +1343,7 @@ function evaluateNonlinearRegressionSpec(
     }));
 
     // 120-point smooth fitted curve with 95% delta-method confidence band
-    const xMin = Math.min(...ds.x);
-    const xMax = Math.max(...ds.x);
+    const [xMin, xMax] = minMaxArray(ds.x);
     const span = xMax - xMin;
     const gridX = Array.from({ length: 120 }, (_, g) =>
       span > 0 ? xMin + (span * g) / 119 : xMin,

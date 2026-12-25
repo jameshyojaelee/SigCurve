@@ -276,7 +276,11 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
 
   it('executes core scientific tools, codec I/O, code ejection, self-test, and Notion export', async () => {
     const root = makeTempDir();
-    const engine = new SigCurveMcpEngine({ workspaceRoot: root, preloadStarterFixture: true });
+    const engine = new SigCurveMcpEngine({
+      workspaceRoot: root,
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
+    });
 
     const info = await engine.executeTool('workspace_info', { includeResults: true });
     expect(info.isError).toBeUndefined();
@@ -757,6 +761,7 @@ describe('@sigcurve/mcp-server STDIO, 37 tools, multimodal PNG, resources & prom
       workspaceRoot: root,
       wsBridge: mockBridge,
       preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
     });
 
     // 1. clone_family_template (with data & with clearData: true)

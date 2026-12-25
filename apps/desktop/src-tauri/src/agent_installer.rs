@@ -16,6 +16,14 @@ pub const SIGCURVE_MCP_URL: &str = "http://127.0.0.1:47842/mcp";
 
 const MD_START_MARKER: &str = "<!-- sigcurve:start -->";
 const MD_END_MARKER: &str = "<!-- sigcurve:end -->";
+const MAX_INSTALLER_CONFIG_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
@@ -45,6 +53,8 @@ pub enum InstallerError {
     NotARegularFile(String),
     #[error("refusing to overwrite read-only config file: {0}")]
     ReadOnlyTarget(String),
+    #[error("invalid or unsafe MCP workspace root: {0}")]
+    InvalidWorkspaceRoot(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -192,7 +202,13 @@ impl AgentTarget {
                 ))
             }
             Self::Continue => Ok((home.clone(), home.join(".continue").join("config.json"))),
-            Self::Codex => Ok((home.clone(), home.join(".codex").join("config.toml"))),
+            Self::Codex => {
+                if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+                    let root = PathBuf::from(codex_home);
+                    return Ok((root.clone(), root.join("config.toml")));
+                }
+                Ok((home.clone(), home.join(".codex").join("config.toml")))
+            }
             Self::Antigravity => Ok((
                 home.clone(),
                 home.join(".gemini")
@@ -248,14 +264,116 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Strips UTF-8 BOM, `//` line comments, `/* ... */` block comments, and trailing commas
+/// outside double-quoted JSON strings so JSONC config files (VS Code, Cursor, Continue) merge cleanly.
+pub fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let chars: Vec<char> = src.chars().collect();
+    let mut no_comments = String::with_capacity(src.len());
+    let mut in_string = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            no_comments.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                no_comments.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' || chars[i] == '\r' {
+                    no_comments.push(chars[i]);
+                }
+                i += 1;
+            }
+            if i + 1 < chars.len() {
+                i += 2;
+            } else {
+                // Unterminated block comment -> surface invalid JSON cleanly
+                no_comments.push_str("/*");
+                break;
+            }
+            continue;
+        }
+        no_comments.push(ch);
+        i += 1;
+    }
+
+    let c2: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    in_string = false;
+    i = 0;
+    while i < c2.len() {
+        let ch = c2[i];
+        if in_string {
+            out.push(ch);
+            if ch == '\\' && i + 1 < c2.len() {
+                out.push(c2[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < c2.len() && matches!(c2[j], ' ' | '\t' | '\n' | '\r') {
+                j += 1;
+            }
+            if j < c2.len() && matches!(c2[j], '}' | ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn parse_json_root_object(
     existing: Option<&str>,
     path_label: &str,
 ) -> Result<Map<String, Value>, InstallerError> {
     match existing {
-        Some(raw) if !raw.trim().is_empty() => {
+        Some(raw) => {
+            let cleaned = strip_jsonc_comments_and_trailing_commas(raw);
+            if cleaned.trim().is_empty() {
+                return Ok(Map::new());
+            }
             let parsed: Value =
-                serde_json::from_str(raw).map_err(|source| InstallerError::InvalidJson {
+                serde_json::from_str(&cleaned).map_err(|source| InstallerError::InvalidJson {
                     path: path_label.to_string(),
                     source,
                 })?;
@@ -264,7 +382,7 @@ fn parse_json_root_object(
                 _ => Err(InstallerError::JsonNotObject(path_label.to_string())),
             }
         }
-        _ => Ok(Map::new()),
+        None => Ok(Map::new()),
     }
 }
 
@@ -301,11 +419,221 @@ pub struct McpLaunchSpec {
     pub cli_command: String,
 }
 
+fn default_installer_vault_root() -> PathBuf {
+    if let Some(env_vault) = std::env::var_os("OSI_VAULT_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_vault);
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("/Users/shared"))
+        .join("OSI-Vault")
+}
+
+pub fn validate_installer_workspace_root(raw_root: Option<&Path>) -> Result<PathBuf, InstallerError> {
+    let candidate = match raw_root {
+        Some(p) => p.to_path_buf(),
+        None => default_installer_vault_root(),
+    };
+    let s = candidate.to_string_lossy();
+    if s.trim().is_empty() || s.contains('\0') {
+        return Err(InstallerError::InvalidWorkspaceRoot(
+            "workspace root must be non-empty and contain no NUL bytes".to_string(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(InstallerError::SymlinkNotAllowed(
+                candidate.display().to_string(),
+            ));
+        }
+    }
+
+    // Canonicalize deepest existing ancestor so macOS /var -> /private/var compares consistently.
+    let mut cur = if candidate.is_absolute() {
+        candidate.clone()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(&candidate)
+    };
+    let mut tail = Vec::new();
+    let resolved = loop {
+        if let Ok(real) = fs::canonicalize(&cur) {
+            let mut out = real;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            break out;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break cur;
+        }
+        if !cur.pop() {
+            break cur;
+        }
+    };
+
+    let norm = crate::strip_windows_verbatim_prefix(&resolved.display().to_string())
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase();
+    let home_norms: Vec<String> = home_dir()
+        .into_iter()
+        .flat_map(|h| {
+            let raw_h = crate::strip_windows_verbatim_prefix(&h.display().to_string())
+                .trim_end_matches(['/', '\\'])
+                .to_ascii_lowercase();
+            let canon_h = fs::canonicalize(&h)
+                .ok()
+                .map(|c| {
+                    crate::strip_windows_verbatim_prefix(&c.display().to_string())
+                        .trim_end_matches(['/', '\\'])
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_else(|| raw_h.clone());
+            vec![raw_h, canon_h]
+        })
+        .collect();
+
+    let tmp_norm = crate::strip_windows_verbatim_prefix(&std::env::temp_dir().display().to_string())
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase();
+    let forbidden_exact = [
+        "",
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/etc",
+        "/private/etc",
+        "/system",
+        "/users",
+        "/home",
+        "/root",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/opt",
+        "c:",
+        "c:/windows",
+        "c:\\windows",
+        "c:/users",
+        "c:\\users",
+    ];
+    if forbidden_exact.contains(&norm.as_str())
+        || norm == tmp_norm
+        || home_norms.iter().any(|h| !h.is_empty() && &norm == h)
+    {
+        return Err(InstallerError::InvalidWorkspaceRoot(format!(
+            "refusing overly broad or system directory '{}' as MCP --workspace-root",
+            candidate.display()
+        )));
+    }
+    for h in &home_norms {
+        if h.is_empty() {
+            continue;
+        }
+        for dot in [".ssh", ".aws", ".gnupg", ".kube"] {
+            let sub = format!("{h}/{dot}");
+            let sub_win = format!("{h}\\{dot}");
+            if norm == sub
+                || norm == sub_win
+                || norm.starts_with(&format!("{sub}/"))
+                || norm.starts_with(&format!("{sub_win}\\"))
+            {
+                return Err(InstallerError::InvalidWorkspaceRoot(format!(
+                    "refusing sensitive credential directory '{}' as MCP --workspace-root",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn find_executable_binary(bin_name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(extra_dirs.iter().cloned());
+    #[cfg(windows)]
+    let exts = [".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    let exts = [""];
+
+    for dir in dirs {
+        for ext in exts {
+            let cand = dir.join(format!("{bin_name}{ext}"));
+            if is_executable_file(&cand) {
+                return Some(fs::canonicalize(&cand).unwrap_or(cand));
+            }
+        }
+    }
+    None
+}
+
+pub fn find_node_binary() -> String {
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    if let Some(home) = home_dir() {
+        extra.push(home.join(".volta").join("bin"));
+        extra.push(home.join(".fnm").join("current").join("bin"));
+        let nvm_versions = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = fs::read_dir(&nvm_versions) {
+            let mut vers: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path().join("bin")))
+                .collect();
+            vers.sort();
+            vers.reverse();
+            extra.extend(vers);
+        }
+    }
+    find_executable_binary("node", &extra)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "node".to_string())
+}
+
 impl Default for McpLaunchSpec {
     fn default() -> Self {
+        let ws = default_installer_vault_root();
+        let cmd = find_executable_binary(
+            "sigcurve-mcp",
+            &[
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ],
+        )
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "sigcurve-mcp".to_string());
         Self {
-            command: "sigcurve-mcp".to_string(),
-            args: Vec::new(),
+            command: cmd,
+            args: vec![
+                "--workspace-root".to_string(),
+                ws.display().to_string(),
+            ],
             cli_command: "sigcurve".to_string(),
         }
     }
@@ -330,19 +658,46 @@ fn find_bundled_resource_file(resource_dir: &Path, sub_rel: &[&str]) -> Option<P
 }
 
 /// Resolves the Desktop app's bundled `resources/mcp/index.mjs` and `resources/cli/index.mjs`
-/// (falling back to PATH `sigcurve-mcp` / `sigcurve` when not present).
+/// with a concrete `node` binary path and explicit `--workspace-root <vault>`.
 pub fn resolve_launch_spec(resource_dir: Option<&Path>) -> McpLaunchSpec {
-    let mut spec = McpLaunchSpec::default();
+    resolve_launch_spec_with_workspace(resource_dir, None)
+        .unwrap_or_else(|_| McpLaunchSpec::default())
+}
+
+pub fn resolve_launch_spec_with_workspace(
+    resource_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Result<McpLaunchSpec, InstallerError> {
+    let validated_ws = validate_installer_workspace_root(workspace_root)?;
+    let ws_str = validated_ws.display().to_string();
+    let mut spec = McpLaunchSpec {
+        command: find_executable_binary(
+            "sigcurve-mcp",
+            &[
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ],
+        )
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "sigcurve-mcp".to_string()),
+        args: vec!["--workspace-root".to_string(), ws_str.clone()],
+        cli_command: "sigcurve".to_string(),
+    };
     if let Some(res_dir) = resource_dir {
+        let node_bin = find_node_binary();
         if let Some(mcp_path) = find_bundled_resource_file(res_dir, &["mcp", "index.mjs"]) {
-            spec.command = "node".to_string();
-            spec.args = vec![mcp_path.display().to_string()];
+            spec.command = node_bin.clone();
+            spec.args = vec![
+                mcp_path.display().to_string(),
+                "--workspace-root".to_string(),
+                ws_str,
+            ];
         }
         if let Some(cli_path) = find_bundled_resource_file(res_dir, &["cli", "index.mjs"]) {
-            spec.cli_command = format!("node \"{}\"", cli_path.display());
+            spec.cli_command = format!("\"{node_bin}\" \"{}\"", cli_path.display());
         }
     }
-    spec
+    Ok(spec)
 }
 
 /// Non-destructively merges `servers.sigcurve` into VS Code's `mcp.json`, preserving all other entries.
@@ -554,6 +909,16 @@ pub fn merge_toml_codex_config_with_spec(
         let mut servers = Table::new();
         servers.set_implicit(true);
         doc["mcp_servers"] = Item::Table(servers);
+    } else if let Some(inline_tbl) = doc
+        .get("mcp_servers")
+        .and_then(|item| item.as_inline_table())
+        .cloned()
+    {
+        // Promote top-level inline `mcp_servers = { other = { ... } }` into a standard TOML table
+        // so existing sibling entries are preserved without emitting invalid duplicate keys.
+        let mut promoted = inline_tbl.into_table();
+        promoted.set_implicit(true);
+        doc["mcp_servers"] = Item::Table(promoted);
     }
 
     let servers_table = doc
@@ -709,6 +1074,67 @@ pub fn install_targets(
     install_targets_with_resource_dir(targets, dry_run, None)
 }
 
+/// Opens and reads an existing regular config file with `O_NOFOLLOW | O_NONBLOCK` and an 8 MiB cap.
+fn read_bounded_config_bytes(path: &Path) -> Result<Vec<u8>, InstallerError> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(InstallerError::SymlinkNotAllowed(
+            path.display().to_string(),
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(InstallerError::NotARegularFile(path.display().to_string()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(InstallerError::NotARegularFile(path.display().to_string()));
+    }
+    if fmeta.len() > MAX_INSTALLER_CONFIG_BYTES {
+        return Err(InstallerError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "config file exceeds {MAX_INSTALLER_CONFIG_BYTES} byte cap: {}",
+                path.display()
+            ),
+        )));
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(MAX_INSTALLER_CONFIG_BYTES as usize));
+    file.take(MAX_INSTALLER_CONFIG_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_INSTALLER_CONFIG_BYTES {
+        return Err(InstallerError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "config file stream exceeded {MAX_INSTALLER_CONFIG_BYTES} byte cap: {}",
+                path.display()
+            ),
+        )));
+    }
+    Ok(buf)
+}
+
+fn create_private_dir_all(dir: &Path) -> Result<(), InstallerError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 /// Installs/merges SigCurve configuration using bundled Desktop resources (`resources/mcp/index.mjs`
 /// & `resources/cli/index.mjs`) when present, falling back to PATH `sigcurve-mcp`/`sigcurve`.
 pub fn install_targets_with_resource_dir(
@@ -716,7 +1142,16 @@ pub fn install_targets_with_resource_dir(
     dry_run: bool,
     resource_dir: Option<&Path>,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    let spec = resolve_launch_spec(resource_dir);
+    install_targets_with_options(targets, dry_run, resource_dir, None)
+}
+
+pub fn install_targets_with_options(
+    targets: &[AgentTarget],
+    dry_run: bool,
+    resource_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    let spec = resolve_launch_spec_with_workspace(resource_dir, workspace_root)?;
     install_targets_inner(targets, None, dry_run, &spec)
 }
 
@@ -769,7 +1204,9 @@ fn detect_targets_inner(
         let (_, path) = target.resolve_root_and_path(base_dir)?;
         let exists = matches!(fs::symlink_metadata(&path), Ok(m) if m.file_type().is_file());
         let configured = if exists {
-            fs::read_to_string(&path)
+            read_bounded_config_bytes(&path)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
                 .map(|raw| content_has_sigcurve(target, &raw))
                 .unwrap_or(false)
         } else {
@@ -787,13 +1224,23 @@ fn detect_targets_inner(
 }
 
 fn content_has_sigcurve(target: AgentTarget, raw: &str) -> bool {
+    let cleaned = if target.format() == ConfigFormat::Json {
+        strip_jsonc_comments_and_trailing_commas(raw)
+    } else {
+        String::new()
+    };
+    let json_src = if target.format() == ConfigFormat::Json {
+        cleaned.as_str()
+    } else {
+        raw
+    };
     match target {
-        AgentTarget::Vscode => serde_json::from_str::<Value>(raw)
+        AgentTarget::Vscode => serde_json::from_str::<Value>(json_src)
             .ok()
             .and_then(|v| v.get("servers")?.as_object().cloned())
             .map(|m| m.contains_key("sigcurve"))
             .unwrap_or(false),
-        AgentTarget::Continue => serde_json::from_str::<Value>(raw)
+        AgentTarget::Continue => serde_json::from_str::<Value>(json_src)
             .ok()
             .and_then(|v| match v.get("mcpServers") {
                 Some(Value::Array(arr)) => Some(arr.iter().any(|item| {
@@ -810,13 +1257,15 @@ fn content_has_sigcurve(target: AgentTarget, raw: &str) -> bool {
             .parse::<DocumentMut>()
             .ok()
             .and_then(|doc| {
-                doc.get("mcp_servers")?
-                    .as_table()
-                    .map(|t| t.contains_key("sigcurve"))
+                let item = doc.get("mcp_servers")?;
+                if let Some(t) = item.as_table() {
+                    return Some(t.contains_key("sigcurve"));
+                }
+                item.as_inline_table().map(|t| t.contains_key("sigcurve"))
             })
             .unwrap_or(false),
         AgentTarget::Chatgpt => raw.contains(MD_START_MARKER) && raw.contains(SIGCURVE_MCP_URL),
-        _ => serde_json::from_str::<Value>(raw)
+        _ => serde_json::from_str::<Value>(json_src)
             .ok()
             .and_then(|v| v.get("mcpServers")?.as_object().cloned())
             .map(|m| m.contains_key("sigcurve"))
@@ -836,7 +1285,10 @@ fn install_target_inner(
     ensure_no_symlink_subdirs(&root_dir, &path)?;
     let existed = check_target_not_symlink(&path)?;
     let existing_content = if existed {
-        Some(fs::read_to_string(&path)?)
+        let bytes = read_bounded_config_bytes(&path)?;
+        Some(String::from_utf8(bytes).map_err(|e| {
+            InstallerError::Io(std::io::Error::new(ErrorKind::InvalidData, e))
+        })?)
     } else {
         None
     };
@@ -868,7 +1320,7 @@ fn install_target_inner(
     if !dry_run {
         ensure_no_symlink_subdirs(&root_dir, &path)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
 
         if existed {
@@ -919,7 +1371,7 @@ fn open_new_private_file(path: &Path) -> Result<File, std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
@@ -940,9 +1392,8 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
         .unwrap_or("config");
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
 
-    // Read original bytes once before creating the backup file.
-    let mut orig_bytes = Vec::new();
-    File::open(original)?.read_to_end(&mut orig_bytes)?;
+    // Read original bytes once via bounded O_NOFOLLOW | O_NONBLOCK before creating the backup file.
+    let orig_bytes = read_bounded_config_bytes(original)?;
 
     let mut attempt = 0u32;
     let (backup_path, mut backup_file) = loop {
@@ -1049,7 +1500,7 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
     }
 
     Ok(())
@@ -1115,8 +1566,13 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&target_path).unwrap()).unwrap();
         assert_eq!(merged["theme"], "light");
         assert_eq!(merged["mcpServers"]["filesystem"]["command"], "npx");
-        assert_eq!(merged["mcpServers"]["sigcurve"]["command"], "sigcurve-mcp");
-        assert_eq!(merged["mcpServers"]["sigcurve"]["args"], json!([]));
+        assert!(merged["mcpServers"]["sigcurve"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("sigcurve-mcp"));
+        let args_arr = merged["mcpServers"]["sigcurve"]["args"].as_array().unwrap();
+        assert_eq!(args_arr[0], "--workspace-root");
+        assert!(args_arr[1].as_str().unwrap().contains("OSI-Vault"));
         assert_eq!(
             merged["mcpServers"]["sigcurve"]["env"]["SIGCURVE_WS_PORT"],
             "47841"
@@ -1148,7 +1604,14 @@ mod tests {
         let cline_val: Value =
             serde_json::from_str(&fs::read_to_string(&cline_path).unwrap()).unwrap();
         assert_eq!(cline_val["mcpServers"]["other"]["command"], "other-mcp");
-        assert_eq!(cline_val["mcpServers"]["sigcurve"]["command"], "sigcurve-mcp");
+        assert!(cline_val["mcpServers"]["sigcurve"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("sigcurve-mcp"));
+        assert_eq!(
+            cline_val["mcpServers"]["sigcurve"]["args"][0],
+            "--workspace-root"
+        );
         assert_eq!(cline_val["mcpServers"]["sigcurve"]["disabled"], false);
         assert_eq!(
             cline_val["mcpServers"]["sigcurve"]["env"]["SIGCURVE_WS_PORT"],
@@ -1175,7 +1638,11 @@ mod tests {
         assert_eq!(servers.len(), 2, "re-running Continue install must not duplicate sigcurve");
         assert_eq!(servers[0]["name"], "other");
         assert_eq!(servers[1]["name"], "sigcurve");
-        assert_eq!(servers[1]["command"], "sigcurve-mcp");
+        assert!(servers[1]["command"]
+            .as_str()
+            .unwrap()
+            .contains("sigcurve-mcp"));
+        assert_eq!(servers[1]["args"][0], "--workspace-root");
         assert_eq!(servers[1]["env"]["SIGCURVE_WS_URL"], "ws://127.0.0.1:47841");
     }
 
@@ -1204,7 +1671,8 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert!(updated.contains("model = \"gpt-5\""));
         assert!(updated.contains("[mcp_servers.github]"));
         assert!(updated.contains("[mcp_servers.sigcurve]"));
-        assert!(updated.contains("command = \"sigcurve-mcp\""));
+        assert!(updated.contains("sigcurve-mcp"));
+        assert!(updated.contains("--workspace-root"));
         assert!(updated.contains("SIGCURVE_WS_PORT = \"47841\""));
         assert!(updated.contains("SIGCURVE_WS_URL = \"ws://127.0.0.1:47841\""));
         assert!(updated.contains("SIGCURVE_MCP_URL = \"http://127.0.0.1:47842/mcp\""));
@@ -1292,7 +1760,14 @@ args = ["-y", "@modelcontextprotocol/server-github"]
             fs::read_to_string(AgentTarget::Vscode.resolve_path_in_dir(dir.path())).unwrap();
         let vscode_val: Value = serde_json::from_str(&vscode_raw).unwrap();
         assert_eq!(vscode_val["servers"]["sigcurve"]["type"], "stdio");
-        assert_eq!(vscode_val["servers"]["sigcurve"]["command"], "sigcurve-mcp");
+        assert!(vscode_val["servers"]["sigcurve"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("sigcurve-mcp"));
+        assert_eq!(
+            vscode_val["servers"]["sigcurve"]["args"][0],
+            "--workspace-root"
+        );
         assert_eq!(
             vscode_val["servers"]["sigcurve"]["env"]["SIGCURVE_WS_PORT"],
             "47841"
@@ -1443,16 +1918,21 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 
         let claude_json: Value =
             serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
-        assert_eq!(claude_json["mcpServers"]["sigcurve"]["command"], "node");
-        assert_eq!(
-            claude_json["mcpServers"]["sigcurve"]["args"],
-            json!([canon_mcp.display().to_string()])
-        );
+        assert!(claude_json["mcpServers"]["sigcurve"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("node"));
+        let claude_args = claude_json["mcpServers"]["sigcurve"]["args"]
+            .as_array()
+            .unwrap();
+        assert_eq!(claude_args[0], canon_mcp.display().to_string());
+        assert_eq!(claude_args[1], "--workspace-root");
 
         let codex_path = AgentTarget::Codex.resolve_path_in_dir(dir.path());
         let codex_raw = fs::read_to_string(&codex_path).unwrap();
-        assert!(codex_raw.contains("command = \"node\""));
+        assert!(codex_raw.contains("node\""));
         assert!(codex_raw.contains(&canon_mcp.display().to_string()));
+        assert!(codex_raw.contains("--workspace-root"));
 
         let chatgpt_path = AgentTarget::Chatgpt.resolve_path_in_dir(dir.path());
         let chatgpt_raw = fs::read_to_string(&chatgpt_path).unwrap();

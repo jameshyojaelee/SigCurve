@@ -321,23 +321,41 @@ export function computeProfileLikelihoodCIs(
       continue;
     }
 
-    // Case 3: Exact noiseless zero-residual fit (scale-invariant against fit.ssTotal)
-    const ssZeroFloor =
-      Number.isFinite(fit.ssTotal) && fit.ssTotal > 0 ? 1e-30 * fit.ssTotal : 1e-30;
-    if (ssMin <= ssZeroFloor) {
+    // Case 3: Degenerate flat response (ssTotal === 0), rank-deficient / non-identifiable parameter,
+    // or exact zero-residual fit where residual variance s^2 = 0 leaves F-ratio profile CIs undefined.
+    // Never emit fake zero-width { lower: est, upper: est, status: 'bounded' } CIs or step against
+    // Float64 roundoff noise (~1e-30) on flat/unidentifiable curves.
+    let maxWeightedY2 = 0;
+    for (let i = 0; i < n; i++) {
+      const wy2 = weights[i]! * ys[i]! * ys[i]!;
+      if (wy2 > maxWeightedY2) maxWeightedY2 = wy2;
+    }
+    const yEnergyScale = Math.max(
+      Number.isFinite(fit.ssTotal) && fit.ssTotal > 0 ? fit.ssTotal : 0,
+      maxWeightedY2 * Math.max(n, 1),
+      1e-300,
+    );
+    const isFlatResponse = !Number.isFinite(fit.ssTotal) || fit.ssTotal <= 1e-28 * Math.max(maxWeightedY2 * Math.max(n, 1), 1e-300);
+    const isParamNonIdentifiable =
+      fit.rank < fit.nFreeParams ||
+      !Number.isFinite(estInfo?.se ?? Number.NaN) ||
+      (isFlatResponse && fit.nFreeParams >= 2);
+    const ssZeroFloor = 1e-29 * yEnergyScale;
+    if (isParamNonIdentifiable || ssMin <= ssZeroFloor) {
       const entry: ProfileLikelihoodParameterCI = {
         name: spec.name,
         estimate: est,
-        lower: est,
-        upper: est,
-        status: 'bounded',
-        waldLower: est,
-        waldUpper: est,
-        asymmetryRatio: 1,
-        ssTarget: ssMin,
+        lower: null,
+        upper: null,
+        status: 'unbounded',
+        waldLower,
+        waldUpper,
+        asymmetryRatio: null,
+        ssTarget,
       };
       parameterList.push(entry);
       parametersRecord[spec.name] = entry;
+      unboundedParameters.push(spec.name);
       continue;
     }
 
@@ -622,8 +640,9 @@ export function computeProfileLikelihoodCIs(
       const hasFiniteBound = Number.isFinite(hardBound);
       const traceBuf = dir < 0 ? collectedLeft : collectedRight;
 
-      // Already pinned at the hard boundary on this side
-      const boundScale = Math.max(Math.abs(hardBound), Math.abs(est), seValid ? se : 0, 1e-30);
+      // Already pinned at the hard boundary on this side (do NOT include collinear Wald SE in boundScale,
+      // otherwise large SEs like 1e14 make 1e-13 * boundScale swallow true interior estimates!).
+      const boundScale = Math.max(Math.abs(hardBound), Math.abs(est), 1e-30);
       if (hasFiniteBound && dir * (hardBound - est) <= 1e-13 * boundScale) {
         return null;
       }

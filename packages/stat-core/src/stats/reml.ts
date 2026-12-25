@@ -1965,12 +1965,37 @@ function buildTwoWayRemlPostHoc(
         mean: beta[a * C + b]!,
         variance: varE,
       }));
+      const populatedIds = new Set(stats.filter((s) => s.n > 0).map((s) => s.id));
+      if (populatedIds.size < 2) continue;
+      const hasSelectedPairs =
+        spec.selectedPairs !== undefined && spec.selectedPairs.length > 0;
+      const sliceSelectedPairs = hasSelectedPairs
+        ? spec.selectedPairs!.filter(([gA, gB]) => populatedIds.has(gA) && populatedIds.has(gB))
+        : undefined;
+      if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
+        continue;
+      }
+      const useVsControl =
+        !hasSelectedPairs && (spec.method === 'dunnett' || Boolean(spec.controlGroupId));
+      if (useVsControl && spec.controlGroupId && !populatedIds.has(spec.controlGroupId)) {
+        continue;
+      }
+      const subFamily = hasSelectedPairs
+        ? ('selected_pairs' as const)
+        : useVsControl
+          ? ('vs_control' as const)
+          : ('all_pairs' as const);
       const covSlice: number[][] = Array.from({ length: C }, (_, i) =>
         Array.from({ length: C }, (_, j) => covBeta.data[(a * C + i) * P + (a * C + j)]!),
       );
       const res = runPostHoc(
         stats,
-        { ...spec, family: 'all_pairs', alpha: effAlpha },
+        {
+          ...spec,
+          family: subFamily,
+          ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
+          alpha: effAlpha,
+        },
         {
           msError: varE,
           dfError,
@@ -1999,12 +2024,37 @@ function buildTwoWayRemlPostHoc(
         mean: beta[a * C + b]!,
         variance: varE,
       }));
+      const populatedIds = new Set(stats.filter((s) => s.n > 0).map((s) => s.id));
+      if (populatedIds.size < 2) continue;
+      const hasSelectedPairs =
+        spec.selectedPairs !== undefined && spec.selectedPairs.length > 0;
+      const sliceSelectedPairs = hasSelectedPairs
+        ? spec.selectedPairs!.filter(([gA, gB]) => populatedIds.has(gA) && populatedIds.has(gB))
+        : undefined;
+      if (hasSelectedPairs && (!sliceSelectedPairs || sliceSelectedPairs.length === 0)) {
+        continue;
+      }
+      const useVsControl =
+        !hasSelectedPairs && (spec.method === 'dunnett' || Boolean(spec.controlGroupId));
+      if (useVsControl && spec.controlGroupId && !populatedIds.has(spec.controlGroupId)) {
+        continue;
+      }
+      const subFamily = hasSelectedPairs
+        ? ('selected_pairs' as const)
+        : useVsControl
+          ? ('vs_control' as const)
+          : ('all_pairs' as const);
       const covSlice: number[][] = Array.from({ length: R }, (_, i) =>
         Array.from({ length: R }, (_, j) => covBeta.data[(i * C + b) * P + (j * C + b)]!),
       );
       const res = runPostHoc(
         stats,
-        { ...spec, family: 'all_pairs', alpha: effAlpha },
+        {
+          ...spec,
+          family: subFamily,
+          ...(sliceSelectedPairs ? { selectedPairs: sliceSelectedPairs } : {}),
+          alpha: effAlpha,
+        },
         {
           msError: varE,
           dfError,

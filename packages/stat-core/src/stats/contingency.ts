@@ -290,8 +290,8 @@ export function fisherExactRxC(
     ),
   );
 
-  const rowSums = new Int32Array(R);
-  const colSums = new Int32Array(C);
+  const rowSums = new Float64Array(R);
+  const colSums = new Float64Array(C);
   for (let i = 0; i < R; i++) {
     for (let j = 0; j < C; j++) {
       rowSums[i] = rowSums[i]! + mat[i]![j]!;
@@ -299,20 +299,26 @@ export function fisherExactRxC(
     }
   }
 
-  // Precompute ln(k!) up to totalN
-  const lnF = new Float64Array(totalN + 1);
-  for (let k = 2; k <= totalN; k++) {
-    lnF[k] = lnF[k - 1]! + Math.log(k);
+  // Precompute ln(k!) up to totalN when <= 1_000_000; otherwise evaluate lnFactorial(k) on demand
+  // so multi-million / multi-billion count tables never allocate O(totalN) memory or overflow Int32Array.
+  const MAX_PRECOMPUTED_LNF = 1_000_000;
+  const lnFTable =
+    totalN <= MAX_PRECOMPUTED_LNF ? new Float64Array(totalN + 1) : null;
+  if (lnFTable) {
+    for (let k = 2; k <= totalN; k++) {
+      lnFTable[k] = lnFTable[k - 1]! + Math.log(k);
+    }
   }
+  const lnFAt = (k: number): number => (lnFTable ? lnFTable[k]! : lnFactorial(k));
 
-  let lnNum = -lnF[totalN]!;
-  for (let i = 0; i < R; i++) lnNum += lnF[rowSums[i]!]!;
-  for (let j = 0; j < C; j++) lnNum += lnF[colSums[j]!]!;
+  let lnNum = -lnFAt(totalN);
+  for (let i = 0; i < R; i++) lnNum += lnFAt(rowSums[i]!);
+  for (let j = 0; j < C; j++) lnNum += lnFAt(colSums[j]!);
 
   let lnObsDenom = 0;
   for (let i = 0; i < R; i++) {
     for (let j = 0; j < C; j++) {
-      lnObsDenom += lnF[mat[i]![j]!]!;
+      lnObsDenom += lnFAt(mat[i]![j]!);
     }
   }
 
@@ -320,14 +326,14 @@ export function fisherExactRxC(
   const colOrder = Array.from({ length: C }, (_, j) => j).sort(
     (a, b) => colSums[a]! - colSums[b]!,
   );
-  const cSorted = Int32Array.from(colOrder.map((j) => colSums[j]!));
+  const cSorted = Float64Array.from(colOrder.map((j) => colSums[j]!));
 
   // Suffix sums of remaining column totals and suffix sum of ln(c_k!)
-  const cSuffix = new Int32Array(C + 1);
+  const cSuffix = new Float64Array(C + 1);
   const lnCSuffix = new Float64Array(C + 1);
   for (let j = C - 1; j >= 0; j--) {
     cSuffix[j] = cSuffix[j + 1]! + cSorted[j]!;
-    lnCSuffix[j] = lnCSuffix[j + 1]! + lnF[cSorted[j]!]!;
+    lnCSuffix[j] = lnCSuffix[j + 1]! + lnFAt(cSorted[j]!);
   }
 
   // Analytical Jensen lower bound on remaining sum_{i, k>=j} ln(t_{ik}!)
@@ -337,12 +343,12 @@ export function fisherExactRxC(
     const ck = cSorted[j]!;
     const q = Math.floor(ck / R);
     const rem = ck - q * R;
-    const minCol = (R - rem) * lnF[q]! + rem * lnF[q + 1]!;
+    const minCol = (R - rem) * lnFAt(q) + rem * lnFAt(q + 1);
     colMinLn[j] = colMinLn[j + 1]! + minCol;
   }
 
   const threshold = lnObsDenom - 1e-11;
-  const remRows = Int32Array.from(rowSums);
+  const remRows = Float64Array.from(rowSums);
   let pAcc = 0;
   let nodes = 0;
   let budgetExceeded = false;
@@ -355,7 +361,7 @@ export function fisherExactRxC(
       const ri = remRows[i]!;
       const q = Math.floor(ri / remCols);
       const rem = ri - q * remCols;
-      rowMin += (remCols - rem) * lnF[q]! + rem * lnF[q + 1]!;
+      rowMin += (remCols - rem) * lnFAt(q) + rem * lnFAt(q + 1);
     }
     const cMin = colMinLn[colIdx]!;
     return rowMin > cMin ? rowMin : cMin;
@@ -367,7 +373,7 @@ export function fisherExactRxC(
   // Strict upper bound: min(sum_i ln(remRows[i]!), sum_{k>=j} ln(c[k]!)).
   const upperBoundRemaining = (colIdx: number): number => {
     let rowMax = 0;
-    for (let i = 0; i < R; i++) rowMax += lnF[remRows[i]!]!;
+    for (let i = 0; i < R; i++) rowMax += lnFAt(remRows[i]!);
     const colMax = lnCSuffix[colIdx]!;
     return rowMax < colMax ? rowMax : colMax;
   };
@@ -383,7 +389,7 @@ export function fisherExactRxC(
     // Last column is completely determined: t_{i, C-1} = remRows[i]
     if (colIdx === C - 1) {
       let finalLn = curLnDenom;
-      for (let i = 0; i < R; i++) finalLn += lnF[remRows[i]!]!;
+      for (let i = 0; i < R; i++) finalLn += lnFAt(remRows[i]!);
       if (finalLn >= threshold) {
         pAcc += Math.exp(lnNum - finalLn);
       }
@@ -400,9 +406,9 @@ export function fisherExactRxC(
     if (curLnDenom + lowerBoundRemaining(colIdx) >= threshold) {
       const mRem = cSuffix[colIdx]!;
       let sumLnRemR = 0;
-      for (let i = 0; i < R; i++) sumLnRemR += lnF[remRows[i]!]!;
+      for (let i = 0; i < R; i++) sumLnRemR += lnFAt(remRows[i]!);
       const subtreeP = Math.exp(
-        lnNum - curLnDenom + lnF[mRem]! - sumLnRemR - lnCSuffix[colIdx]!,
+        lnNum - curLnDenom + lnFAt(mRem) - sumLnRemR - lnCSuffix[colIdx]!,
       );
       pAcc += subtreeP;
       return;
@@ -413,7 +419,7 @@ export function fisherExactRxC(
     const nextColsTotal = cSuffix[colIdx + 1]!;
 
     // Compute suffix sums of remRows for tight feasibility bounds during row recursion
-    const remRowSuffix = new Int32Array(R + 1);
+    const remRowSuffix = new Float64Array(R + 1);
     for (let i = R - 1; i >= 0; i--) {
       remRowSuffix[i] = remRowSuffix[i + 1]! + remRows[i]!;
     }
@@ -423,7 +429,7 @@ export function fisherExactRxC(
       if (rowIdx === R - 1) {
         if (remCol < 0 || remCol > remRows[rowIdx]!) return;
         remRows[rowIdx] = remRows[rowIdx]! - remCol;
-        dfsColumn(colIdx + 1, colLn + lnF[remCol]!);
+        dfsColumn(colIdx + 1, colLn + lnFAt(remCol));
         remRows[rowIdx] = remRows[rowIdx]! + remCol;
         return;
       }
@@ -436,7 +442,7 @@ export function fisherExactRxC(
 
       for (let x = lo; x <= hi; x++) {
         remRows[rowIdx] = remRows[rowIdx]! - x;
-        fillRow(rowIdx + 1, remCol - x, colLn + lnF[x]!);
+        fillRow(rowIdx + 1, remCol - x, colLn + lnFAt(x));
         remRows[rowIdx] = remRows[rowIdx]! + x;
         if (budgetExceeded) return;
       }
@@ -451,8 +457,16 @@ export function fisherExactRxC(
     return { pValue: Math.min(1, pAcc), exact: true };
   }
 
+  // For massive tables (totalN > 1_000_000) where Mehta-Patel exceeds maxNodes,
+  // avoid allocating an O(totalN) label permutation array and use the asymptotic
+  // Pearson chi-square survival function on the compacted active RxC table.
+  if (totalN > MAX_PRECOMPUTED_LNF) {
+    const chi = pearsonChiSquare(mat, { yatesCorrection: false });
+    return { pValue: chi.pValue, exact: false };
+  }
+
   // Deterministic Monte Carlo fallback (Fisher-Yates permutation of expanded labels)
-  // only triggered for gigantic high-count RxC tables exceeding 2M Mehta-Patel nodes
+  // only triggered for high-count RxC tables (totalN <= 1_000_000) exceeding 2M Mehta-Patel nodes
   const nSim = 50_000;
   let rngState = 0x9e3779b9;
   const nextRand = (): number => {
@@ -487,7 +501,7 @@ export function fisherExactRxC(
         const cj = colLabels[offset++]!;
         counts[cj] = counts[cj]! + 1;
       }
-      for (let c = 0; c < C; c++) simLn += lnF[counts[c]!]!;
+      for (let c = 0; c < C; c++) simLn += lnFAt(counts[c]!);
     }
     if (simLn >= threshold) hits++;
   }

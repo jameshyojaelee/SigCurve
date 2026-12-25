@@ -498,14 +498,22 @@ function computeInvJtWJ(
         Math.abs(freeParams[j]!) <= 1e-6 * yScale,
     );
 
+  const refElas = Math.max(maxElas, wNorm > 0 ? wNorm * yScale : 0);
+
   for (let j = 0; j < p; j++) {
     const off = j * n;
     const norm = colScales[j]!;
     let vanishing = norm <= 0 || !Number.isFinite(norm);
     if (!vanishing && maxColScale > 0 && norm <= colTol * maxColScale) {
-      if (!freeParams || maxElas <= 0) {
+      if (!freeParams || refElas <= 0) {
         vanishing = true;
-      } else if (elas[j]! <= colTol * maxElas && !isNearZeroAdditive(j)) {
+      } else if (elas[j]! <= colTol * refElas && !isNearZeroAdditive(j)) {
+        vanishing = true;
+      }
+    }
+    if (!vanishing && maxColScale > 0 && refElas > 0 && norm <= 1e-10 * maxColScale) {
+      const pMag = freeParams ? (Math.abs(freeParams[j]!) > 0 ? Math.abs(freeParams[j]!) : 1) : 1;
+      if (norm * pMag <= 1e-10 * refElas && !isNearZeroAdditive(j)) {
         vanishing = true;
       }
     }
@@ -593,14 +601,14 @@ function computeInvJtWJ(
 
   // Reflect extreme raw/elasticity scale collapse (e.g. near-vanishing derivatives
   // above machine epsilon) in the reported condition number.
-  if (Number.isFinite(conditionNumber) && freeParams && maxElas > 0 && maxColScale > 0) {
+  if (Number.isFinite(conditionNumber) && freeParams && refElas > 0 && maxColScale > 0) {
     let worstScaleSpread = 1;
     for (let j = 0; j < p; j++) {
-      if (colScales[j]! < 1e-8 * maxColScale && !isNearZeroAdditive(j)) {
+      if (colScales[j]! > 0 && colScales[j]! < 1e-8 * maxColScale && !isNearZeroAdditive(j)) {
         const pMag = Math.abs(freeParams[j]!) > 0 ? Math.abs(freeParams[j]!) : 1;
         const eff = colScales[j]! * pMag;
-        if (eff > 0 && eff < 1e-8 * maxElas) {
-          const spread = maxElas / eff;
+        if (eff > 0 && eff < 1e-8 * refElas) {
+          const spread = refElas / eff;
           if (spread > worstScaleSpread) worstScaleSpread = spread;
         }
       }
@@ -2424,11 +2432,20 @@ export function fitNonlinear(
 
   const wNorm = Math.sqrt(Math.max(sumW, 0));
   let maxAbsY = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
   for (let i = 0; i < n; i++) {
-    const ay = Math.abs(ys[i]!);
+    const yi = ys[i]!;
+    const ay = Math.abs(yi);
     if (ay > maxAbsY) maxAbsY = ay;
+    if (yi < minY) minY = yi;
+    if (yi > maxY) maxY = yi;
   }
-  const yScale = Math.max(maxAbsY, wNorm > 0 ? Math.sqrt(ssTotal) / wNorm : 0, 1e-30);
+  const ySpan = Number.isFinite(maxY - minY) && maxY > minY ? maxY - minY : 0;
+  const yScale =
+    ySpan > 16 * Number.EPSILON * Math.max(maxAbsY, 1e-300)
+      ? Math.max(ySpan, maxAbsY, wNorm > 0 ? Math.sqrt(ssTotal) / wNorm : 0, 1e-30)
+      : Math.max(maxAbsY, 1);
   const covStats = buildCovarianceStats(
     jacAtOpt,
     n,
@@ -2929,13 +2946,23 @@ export function fitGlobalNonlinear(
   const df = Math.max(totalN - nFree, 0);
   let covSumW = 0;
   let covMaxAbsY = 0;
+  let covMinY = Infinity;
+  let covMaxY = -Infinity;
   for (let i = 0; i < totalN; i++) covSumW += Math.max(finalWeights[i]!, 0);
   for (const ds of cleanDS) {
     for (let i = 0; i < ds.ys.length; i++) {
-      const ay = Math.abs(ds.ys[i]!);
+      const yi = ds.ys[i]!;
+      const ay = Math.abs(yi);
       if (ay > covMaxAbsY) covMaxAbsY = ay;
+      if (yi < covMinY) covMinY = yi;
+      if (yi > covMaxY) covMaxY = yi;
     }
   }
+  const globalYSpan = Number.isFinite(covMaxY - covMinY) && covMaxY > covMinY ? covMaxY - covMinY : 0;
+  const globalYScale =
+    globalYSpan > 16 * Number.EPSILON * Math.max(covMaxAbsY, 1e-300)
+      ? Math.max(globalYSpan, covMaxAbsY, 1e-30)
+      : Math.max(covMaxAbsY, 1);
   const covStats = buildCovarianceStats(
     jacAtOpt,
     totalN,
@@ -2943,7 +2970,7 @@ export function fitGlobalNonlinear(
     sol.ssWeighted,
     df,
     sol.freeParams,
-    Math.max(covMaxAbsY, 1e-30),
+    globalYScale,
     Math.sqrt(covSumW),
   );
   const tCrit = df > 0 ? studentTQuantile(0.5 + 0.5 * confidenceLevel, df) : Infinity;

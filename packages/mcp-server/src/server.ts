@@ -504,6 +504,7 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         alpha: { type: 'number', description: 'Grubbs alpha (default 0.05)' },
         columnIds: { type: 'array', items: { type: 'string' } },
         autoExclude: { type: 'boolean', description: 'Record flagged outliers as non-destructive CellExclusion entries (default false)' },
+        saveAnalysis: { type: 'boolean', description: 'Persist Outliers AnalysisNode in workspace (default false; all runs logged to Attempt Ledger)' },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -871,7 +872,8 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         layoutId: { type: 'string', description: 'Optional LayoutSpec ID to render a multi-panel figure' },
         dpi: { type: 'number', description: 'Raster DPI (72..1200, default 150 for fast crisp AI vision)' },
         outPath: { type: 'string', description: 'Optional workspace-contained PNG output path' },
-        approvedSha256: { type: 'string', description: 'Optional hash-bound human approval SHA-256 unlocking inline image/png emission under Summary-Only privacy' },
+        approvedSha256: { type: 'string', description: 'Optional hash-bound human approval SHA-256 unlocking inline image/png emission under Summary-Only privacy (requires out-of-band human grant or humanApprovalToken)' },
+        humanApprovalToken: { type: 'string', description: 'Optional out-of-band HMAC-SHA256 human approval token matching SIGCURVE_HUMAN_APPROVAL_SECRET for approvedSha256' },
       },
       additionalProperties: false,
     },
@@ -907,6 +909,7 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         tableId: { type: 'string' },
         analysisId: { type: 'string' },
         plotId: { type: 'string' },
+        outPath: { type: 'string', description: 'Optional workspace-contained output file path (.R or .py)' },
       },
       required: ['language'],
     },
@@ -1041,7 +1044,11 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         },
         approvedSha256: {
           type: 'string',
-          description: 'Optional hash-bound approval SHA-256 unlocking inline image/png emission under Summary-Only privacy',
+          description: 'Optional hash-bound approval SHA-256 unlocking inline image/png emission under Summary-Only privacy (requires out-of-band human grant or humanApprovalToken)',
+        },
+        humanApprovalToken: {
+          type: 'string',
+          description: 'Optional out-of-band HMAC-SHA256 human approval token matching SIGCURVE_HUMAN_APPROVAL_SECRET for approvedSha256',
         },
         dpi: { type: 'number', description: 'Raster DPI for visual confirmation PNGs (72..300, default 120)' },
       },
@@ -2164,12 +2171,59 @@ export function loadWorkspaceFromPath(
   };
 }
 
-export function serializeTableToCsvText(table: DataTable, delimiter: ',' | '\t' = ','): string {
+export function serializeTableToCsvText(
+  table: DataTable,
+  delimiter: ',' | '\t' = ',',
+  neutralizeFormulas = true,
+): string {
   const sheet = dataTableToXlsxSheet(table);
   if (sheet.rows.length === 0) return '';
   const headers = sheet.rows[0].map((v) => (v === null ? '' : String(v)));
   const rows = sheet.rows.slice(1).map((r) => r.map((v) => (v === null ? '' : String(v))));
-  return serializeCsvGrid(headers, rows, { delimiter });
+  return serializeCsvGrid(headers, rows, { delimiter, neutralizeFormulas });
+}
+
+const MAX_NOTION_IMPORT_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+function readBoundedRegularUtf8File(filePath: string, maxBytes: number, toolLabel: string): string {
+  const lstat = fs.lstatSync(filePath);
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`${toolLabel} refuses to read symbolic link: "${filePath}"`);
+  }
+  if (!lstat.isFile()) {
+    throw new Error(`${toolLabel} requires a regular file: "${filePath}"`);
+  }
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0) |
+    (typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0);
+  const fd = fs.openSync(filePath, openFlags);
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      throw new Error(`${toolLabel} requires a regular file: "${filePath}"`);
+    }
+    if (fstat.size > maxBytes) {
+      throw new Error(
+        `${toolLabel} file exceeds ${maxBytes} byte safety cap (${fstat.size} bytes)`,
+      );
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`${toolLabel} file stream exceeded ${maxBytes} byte safety cap`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function saveWorkspaceToPath(
@@ -2339,8 +2393,12 @@ export interface McpServerOptions {
   wsBridge?: WsBridgeBroadcaster;
   /** Default `false` (P0-SC-6): empty session with lazy evaluation; set `true` only for explicit demo opt-in. */
   preloadStarterFixture?: boolean;
-  /** OSI v2 Privacy Tier (default `'summary_only'`: zero inline image pixels unless hash-bound approval). */
+  /** OSI v2 Privacy Tier (default `'summary_only'`: zero inline image pixels unless out-of-band human grant). */
   privacyTier?: McpPrivacyTier;
+  /** Optional out-of-band human-approved image SHA-256 registry (host/UI managed, never self-granted by LLM). */
+  approvedImageSha256s?: Iterable<string>;
+  /** Optional out-of-band HMAC secret (`SIGCURVE_HUMAN_APPROVAL_SECRET`) for verifying `humanApprovalToken`. */
+  humanApprovalSecret?: string;
   notionFetch?: typeof fetch;
 }
 
@@ -2350,6 +2408,8 @@ export class SigCurveMcpEngine {
   private workspace: SigCurveWorkspace;
   private readonly wsBridge?: WsBridgeBroadcaster;
   private readonly notionFetch?: typeof fetch;
+  private readonly approvedImageSha256s = new Set<string>();
+  private readonly humanApprovalSecret?: string;
   private readonly attemptLedger: AttemptLedgerEntry[] = [];
   private connectedClient: {
     clientId: string;
@@ -2363,6 +2423,15 @@ export class SigCurveMcpEngine {
     this.privacyTier = options.privacyTier ?? 'summary_only';
     this.wsBridge = options.wsBridge;
     this.notionFetch = options.notionFetch;
+    this.humanApprovalSecret =
+      options.humanApprovalSecret?.trim() ||
+      process.env.SIGCURVE_HUMAN_APPROVAL_SECRET?.trim() ||
+      undefined;
+    if (options.approvedImageSha256s) {
+      for (const sha of options.approvedImageSha256s) {
+        this.grantHumanImageApproval(sha);
+      }
+    }
     const shouldPreload = options.preloadStarterFixture === true;
     this.workspace = shouldPreload
       ? createDoseResponseWorkspace()
@@ -2370,6 +2439,56 @@ export class SigCurveMcpEngine {
     if (shouldPreload) {
       this.recompute();
     }
+  }
+
+  /** Host/UI-only out-of-band grant authorizing inline image emission for `sha256` under `summary_only`. */
+  grantHumanImageApproval(sha256: string): void {
+    const clean = sha256.trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(clean)) {
+      this.approvedImageSha256s.add(clean);
+    }
+  }
+
+  /** Revokes an out-of-band human image approval grant. */
+  revokeHumanImageApproval(sha256: string): void {
+    this.approvedImageSha256s.delete(sha256.trim().toLowerCase());
+  }
+
+  /** Computes the out-of-band HMAC-SHA256 token for `sha256` using `secret`. */
+  static computeHumanImageApprovalToken(sha256: string, secret: string): string {
+    return crypto
+      .createHmac('sha256', secret)
+      .update(`sigcurve:image-approval:v1:${sha256.trim().toLowerCase()}`, 'utf8')
+      .digest('hex');
+  }
+
+  /** Verifies that `sha256` has an authentic out-of-band human approval grant (never agent self-echo). */
+  isHumanImageApproved(
+    actualSha256: string,
+    requestedSha256?: unknown,
+    approvalToken?: unknown,
+  ): boolean {
+    const reqSha = typeof requestedSha256 === 'string' ? requestedSha256.trim().toLowerCase() : '';
+    if (reqSha.length !== 64 || reqSha !== actualSha256) {
+      return false;
+    }
+    if (this.approvedImageSha256s.has(actualSha256)) {
+      return true;
+    }
+    if (this.humanApprovalSecret && typeof approvalToken === 'string') {
+      const providedHex = approvalToken.trim().toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(providedHex)) {
+        const expectedHex = SigCurveMcpEngine.computeHumanImageApprovalToken(
+          actualSha256,
+          this.humanApprovalSecret,
+        );
+        return crypto.timingSafeEqual(
+          Buffer.from(providedHex, 'hex'),
+          Buffer.from(expectedHex, 'hex'),
+        );
+      }
+    }
+    return false;
   }
 
   getAttemptLedger(): readonly AttemptLedgerEntry[] {
@@ -2749,7 +2868,7 @@ export class SigCurveMcpEngine {
               error: { code: -32602, message: 'Invalid params: resources/read requires string "uri"' },
             };
           }
-          result = readMcpResource(uri, this.workspace);
+          result = readMcpResource(uri, this.workspace, this.privacyTier);
           break;
         }
 
@@ -2900,7 +3019,11 @@ export class SigCurveMcpEngine {
           schemaVersion: this.workspace.schemaVersion,
           id: this.workspace.id,
           name: this.workspace.name,
-          workspaceRoot: this.workspaceRoot,
+          privacyTier: this.privacyTier,
+          workspaceRoot:
+            this.privacyTier === 'open_local_default'
+              ? this.workspaceRoot
+              : '[REDACTED_SUMMARY_ONLY]',
           tables: this.workspace.tables.map((t) => ({
             id: t.id,
             name: t.name,
@@ -3325,8 +3448,12 @@ export class SigCurveMcpEngine {
         const method = spec.method;
         const qPercent = spec.qPercent ?? 1.0;
         const effAlpha = spec.alpha ?? 0.05;
+        const saveOutliersNode = Boolean(args.saveAnalysis);
+        const outlierNodeId = saveOutliersNode
+          ? `an-outliers-${crypto.randomBytes(3).toString('hex')}`
+          : 'adhoc-outliers';
         const node: AnalysisNode = {
-          id: 'adhoc-outliers',
+          id: outlierNodeId,
           name: `Outliers (${method.toUpperCase()})`,
           sourceId: table.id,
           enabled: true,
@@ -3338,7 +3465,18 @@ export class SigCurveMcpEngine {
         const enrichedResult: AnalysisResult = result.methodSignature
           ? result
           : { ...result, methodSignature };
+        if (saveOutliersNode) {
+          this.workspace.analyses.push(node);
+        }
         let excludedCount = 0;
+        let flaggedCount = 0;
+        if (result.kind === 'outliers') {
+          for (const grp of result.perGroup) {
+            for (const det of grp.detected) {
+              if (det.flagged) flaggedCount++;
+            }
+          }
+        }
         if (Boolean(args.autoExclude) && result.kind === 'outliers') {
           const rawTable = this.resolveMutableRawTableForExclusion(table.id);
           const rawIdx = this.workspace.tables.findIndex((t) => t.id === rawTable.id);
@@ -3389,20 +3527,59 @@ export class SigCurveMcpEngine {
           }
           if (excludedCount > 0 && rawIdx >= 0) {
             this.workspace.tables[rawIdx] = stagedTable;
-            const summary = `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${stagedTable.name}"`;
-            this.appendProvenance('detect_outliers', summary, stagedTable.id);
-            this.recompute();
-            this.emitBridge('exclusion:toggle', {
-              agentAction: 'detect_outliers',
-              summary,
-              tableId: stagedTable.id,
-              excludedCount,
-              workspace: this.workspace,
-            });
-            this.emitAgentActivity('detect_outliers', summary, { tableId: stagedTable.id });
           }
         }
-        return { methodSignature, result: enrichedResult, autoExcludedCount: excludedCount };
+        // Always record every outlier-screening attempt to the tamper-evident Attempt Ledger
+        // and workspace provenance (even when autoExclude=false) so Q%/alpha threshold shopping cannot go unrecorded.
+        const ledgerEntry = this.appendAttemptLedger({
+          tool: 'detect_outliers',
+          analysisKind: 'outliers',
+          sourceId: table.id,
+          ...(saveOutliersNode ? { analysisId: outlierNodeId } : {}),
+          saved: saveOutliersNode || excludedCount > 0,
+          spec,
+        });
+        const summary =
+          excludedCount > 0
+            ? `Auto-excluded ${excludedCount} ${method.toUpperCase()} outlier(s) in "${table.name}" (attempt #${ledgerEntry.seq})`
+            : `Screened "${table.name}" for ${method.toUpperCase()} outliers (${method === 'rout' ? `Q=${qPercent}%` : `alpha=${effAlpha}`}, ${flaggedCount} flagged, autoExclude=${Boolean(args.autoExclude)}, attempt #${ledgerEntry.seq})`;
+        this.appendProvenance(
+          excludedCount > 0 ? 'detect_outliers' : 'detect_outliers_screen',
+          summary,
+          table.id,
+          {
+            method,
+            qPercent,
+            alpha: effAlpha,
+            flaggedCount,
+            autoExclude: Boolean(args.autoExclude),
+            excludedCount,
+            attemptIndex: ledgerEntry.seq,
+            attemptEntryHash: ledgerEntry.entryHash,
+          },
+        );
+        if (excludedCount > 0 || saveOutliersNode) {
+          this.recompute();
+        }
+        if (excludedCount > 0) {
+          this.emitBridge('exclusion:toggle', {
+            agentAction: 'detect_outliers',
+            summary,
+            tableId: table.id,
+            excludedCount,
+            workspace: this.workspace,
+          });
+          this.emitAgentActivity('detect_outliers', summary, { tableId: table.id });
+        }
+        return {
+          ...(saveOutliersNode ? { analysisId: outlierNodeId } : {}),
+          methodSignature,
+          result: enrichedResult,
+          autoExcludedCount: excludedCount,
+          attemptIndex: ledgerEntry.seq,
+          attemptCount: this.attemptLedger.length,
+          attemptEntryHash: ledgerEntry.entryHash,
+        };
       }
 
       case 'run_hypothesis_test': {
@@ -3801,11 +3978,41 @@ export class SigCurveMcpEngine {
           alpha: effAlpha,
         });
         const methodSignature = getAlgorithmSignature('nlreg_model_compare');
+        const ledgerEntry = this.appendAttemptLedger({
+          tool: 'compare_models',
+          analysisKind: 'nonlinear_model_comparison',
+          sourceId: table.id,
+          ...(requestedAnalysisId ? { analysisId: requestedAnalysisId } : {}),
+          saved: false,
+          spec: {
+            nullEquationId: nullEq,
+            altEquationId: altEq,
+            method: (args.method as 'extra_ss_f' | 'aicc' | undefined) ?? 'extra_ss_f',
+            alpha: effAlpha,
+            seriesId: series.id,
+          },
+        });
+        this.appendProvenance(
+          'compare_models',
+          `Compared nonlinear models ${nullEq} vs ${altEq} on "${table.name}" (preferred: ${cmp.preferredModel}, attempt #${ledgerEntry.seq})`,
+          table.id,
+          {
+            nullEquationId: nullEq,
+            altEquationId: altEq,
+            method: cmp.method,
+            preferredModel: cmp.preferredModel,
+            attemptIndex: ledgerEntry.seq,
+            attemptEntryHash: ledgerEntry.entryHash,
+          },
+        );
         return {
           ...(methodSignature ? { methodSignature } : {}),
           comparison: cmp,
           nullFit: { equation: nullEq, rSquared: fitNull.rSquared, aicc: fitNull.aicc },
           altFit: { equation: altEq, rSquared: fitAlt.rSquared, aicc: fitAlt.aicc },
+          attemptIndex: ledgerEntry.seq,
+          attemptCount: this.attemptLedger.length,
+          attemptEntryHash: ledgerEntry.entryHash,
         };
       }
 
@@ -4118,12 +4325,14 @@ export class SigCurveMcpEngine {
           writeFileAtomicSafe(savedPath, pngBytes);
         }
 
-        const approvedSha =
-          typeof args.approvedSha256 === 'string' ? args.approvedSha256.trim().toLowerCase() : '';
         const allowInlinePixels =
           this.privacyTier === 'open_local_default' ||
-          (this.privacyTier === 'summary_only' && approvedSha.length === 64 && approvedSha === sha256);
+          (this.privacyTier === 'summary_only' &&
+            this.isHumanImageApproved(sha256, args.approvedSha256, args.humanApprovalToken));
 
+        const relativeArtifactPath = savedPath
+          ? path.relative(this.workspaceRoot, savedPath)
+          : undefined;
         const summaryPayload = {
           ok: true,
           targetType,
@@ -4137,10 +4346,17 @@ export class SigCurveMcpEngine {
           sha256,
           privacyTier: this.privacyTier,
           pixelsOmitted: !allowInlinePixels,
-          ...(savedPath ? { artifactPath: savedPath } : {}),
+          ...(savedPath
+            ? {
+                artifactPath:
+                  this.privacyTier === 'open_local_default'
+                    ? savedPath
+                    : relativeArtifactPath,
+              }
+            : {}),
           ...(!allowInlinePixels
             ? {
-                approvalHint: `Summary-Only privacy active: pass approvedSha256="${sha256}" to release inline image pixels.`,
+                humanApprovalRequired: true,
               }
             : {}),
           layers: scene.layers.map((l) => ({ id: l.id, nodeCount: l.nodes.length })),
@@ -4246,16 +4462,101 @@ export class SigCurveMcpEngine {
           analysisId,
           plotId,
         };
+        const rFull = lang === 'r' || lang === 'both' ? ejectToRScript(this.workspace, opts) : undefined;
+        const pyFull =
+          lang === 'python' || lang === 'py' || lang === 'both'
+            ? ejectToPythonScript(this.workspace, opts)
+            : undefined;
+
+        const requestedOut =
+          typeof args.outPath === 'string' && args.outPath.trim().length > 0
+            ? args.outPath.trim()
+            : undefined;
+        if (requestedOut) {
+          if (lang === 'both') {
+            throw new Error('eject_code with outPath requires a single language ("r" or "python")');
+          }
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, requestedOut);
+          assertAllowedOutputExtension(safePath, ['.r', '.R', '.py'], 'eject_code');
+          const scriptText = (pyFull ?? rFull) ?? '';
+          writeFileAtomicSafe(safePath, scriptText);
+          const sha256 = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+          return {
+            ok: true,
+            language: pyFull !== undefined ? 'python' : 'r',
+            path:
+              this.privacyTier === 'open_local_default'
+                ? safePath
+                : path.relative(this.workspaceRoot, safePath),
+            bytesWritten: Buffer.byteLength(scriptText, 'utf8'),
+            sha256,
+          };
+        }
+
+        if (this.privacyTier !== 'open_local_default') {
+          const targetAn =
+            (analysisId
+              ? this.workspace.analyses.find((a) => a.id === analysisId)
+              : undefined) ?? this.workspace.analyses[0];
+          const analysisKind = targetAn?.spec.kind ?? 'descriptive';
+          const writeRedactedArtifact = (scriptText: string, ext: 'R' | 'py') => {
+            const sha256 = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+            const relOut = path.join('osi-exports', `repro-${sha256.slice(0, 12)}.${ext}`);
+            const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, relOut);
+            writeFileAtomicSafe(safeOut, scriptText);
+            return { artifactPath: relOut, sha256, byteLength: Buffer.byteLength(scriptText, 'utf8') };
+          };
+          const rStub = `# Summary-Only privacy active: raw observations omitted from inline MCP response.\n# Full standalone R script saved in workspace artifactPath.\ndf <- read.csv("data.csv") # analysisKind: ${analysisKind}\n`;
+          const pyStub = `# Summary-Only privacy active: raw observations omitted from inline MCP response.\n# Full standalone Python script saved in workspace artifactPath.\nimport pandas as pd\ndf = pd.read_csv("data.csv") # analysisKind: ${analysisKind}\n`;
+
+          if (lang === 'both') {
+            const rMeta = writeRedactedArtifact(rFull!, 'R');
+            const pyMeta = writeRedactedArtifact(pyFull!, 'py');
+            return {
+              privacyTier: this.privacyTier,
+              rawDataRedacted: true,
+              r: rStub,
+              python: pyStub,
+              rArtifactPath: rMeta.artifactPath,
+              rSha256: rMeta.sha256,
+              pythonArtifactPath: pyMeta.artifactPath,
+              pythonSha256: pyMeta.sha256,
+            };
+          }
+          if (pyFull !== undefined) {
+            const pyMeta = writeRedactedArtifact(pyFull, 'py');
+            return {
+              language: 'python',
+              privacyTier: this.privacyTier,
+              rawDataRedacted: true,
+              artifactPath: pyMeta.artifactPath,
+              sha256: pyMeta.sha256,
+              byteLength: pyMeta.byteLength,
+              code: pyStub,
+            };
+          }
+          const rMeta = writeRedactedArtifact(rFull!, 'R');
+          return {
+            language: 'r',
+            privacyTier: this.privacyTier,
+            rawDataRedacted: true,
+            artifactPath: rMeta.artifactPath,
+            sha256: rMeta.sha256,
+            byteLength: rMeta.byteLength,
+            code: rStub,
+          };
+        }
+
         if (lang === 'both') {
           return {
-            r: ejectToRScript(this.workspace, opts),
-            python: ejectToPythonScript(this.workspace, opts),
+            r: rFull!,
+            python: pyFull!,
           };
         }
         if (lang === 'python' || lang === 'py') {
-          return { language: 'python', code: ejectToPythonScript(this.workspace, opts) };
+          return { language: 'python', code: pyFull! };
         }
-        return { language: 'r', code: ejectToRScript(this.workspace, opts) };
+        return { language: 'r', code: rFull! };
       }
 
       case 'generate_methods': {
@@ -4349,6 +4650,26 @@ export class SigCurveMcpEngine {
         };
 
         if (mode === 'export') {
+          if (this.privacyTier !== 'open_local_default') {
+            const md = exportNotionMarkdown({
+              ...reportInput,
+              workspace: { ...this.workspace, notes: [] },
+              notes: undefined,
+            });
+            const sha256 = crypto.createHash('sha256').update(md, 'utf8').digest('hex');
+            const relOut = path.join('osi-exports', `notion-export-${sha256.slice(0, 12)}.md`);
+            const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, relOut);
+            writeFileAtomicSafe(safeOut, md);
+            return {
+              ok: true,
+              mode: 'export',
+              privacyTier: this.privacyTier,
+              inlineOmitted: true,
+              artifactPath: relOut,
+              sha256,
+              byteLength: Buffer.byteLength(md, 'utf8'),
+            };
+          }
           return {
             ok: true,
             mode: 'export',
@@ -4360,6 +4681,12 @@ export class SigCurveMcpEngine {
           throw new PolicyRefusalError(
             'STRICT_OFFLINE_BLOCKED',
             'Notion network publish is blocked in Strict Offline privacy mode (use mode="export" for local Markdown).',
+          );
+        }
+        if (this.privacyTier !== 'open_local_default') {
+          throw new PolicyRefusalError(
+            'PRIVACY_TIER_CLOUD_BLOCKED',
+            `Outbound Notion cloud publish is blocked under "${this.privacyTier}" privacy tier (requires --privacy open_local_default; use mode="export" for local artifact export).`,
           );
         }
         const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
@@ -4467,10 +4794,22 @@ export class SigCurveMcpEngine {
           }
         }
 
+        const ledgerEntry = this.appendAttemptLedger({
+          tool: 'auto_analyze_study',
+          analysisKind: analysis.chosenSpec.kind,
+          sourceId: analysis.tableId,
+          ...(apply ? { analysisId: analysis.analysisNode.id } : {}),
+          saved: apply,
+          spec: analysis.chosenSpec,
+        });
         if (apply) {
           this.workspace = analysis.applyToWorkspace(this.workspace);
-          const summary = `Auto-analyzed "${tableId}" -> ${analysis.analysisName}: ${analysis.headlineSummary}`;
-          this.appendProvenance('auto_analyze_study', summary, analysis.analysisNode.id);
+          const summary = `Auto-analyzed "${tableId}" -> ${analysis.analysisName}: ${analysis.headlineSummary} (attempt #${ledgerEntry.seq})`;
+          this.appendProvenance('auto_analyze_study', summary, analysis.analysisNode.id, {
+            attemptIndex: ledgerEntry.seq,
+            attemptEntryHash: ledgerEntry.entryHash,
+            saved: true,
+          });
           this.recompute();
           this.emitBridge('workspace:update', {
             agentAction: 'auto_analyze_study',
@@ -4484,6 +4823,17 @@ export class SigCurveMcpEngine {
             tableId: analysis.tableId,
             plotId: analysis.optimalPlotSpec.id,
           });
+        } else {
+          this.appendProvenance(
+            'auto_analyze_study_adhoc',
+            `Previewed auto-analysis on "${tableId}" -> ${analysis.analysisName} (attempt #${ledgerEntry.seq}, apply=false)`,
+            analysis.tableId,
+            {
+              attemptIndex: ledgerEntry.seq,
+              attemptEntryHash: ledgerEntry.entryHash,
+              saved: false,
+            },
+          );
         }
 
         const { applyToWorkspace: _applyFn, ...serializable } = analysis;
@@ -4621,13 +4971,12 @@ export class SigCurveMcpEngine {
         const beforeCritique = proposeFigureCritique(plot, beforeBuilt.scene, linkedResults);
 
         const content: Array<Record<string, unknown>> = [];
-        const approvedSha =
-          typeof args.approvedSha256 === 'string' ? args.approvedSha256.trim().toLowerCase() : '';
         const emitVisualForPng = (pngBytes: Uint8Array, tag: string): { sha256: string; inline: boolean } => {
           const sha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
           const inline =
             this.privacyTier === 'open_local_default' ||
-            (this.privacyTier === 'summary_only' && approvedSha.length === 64 && approvedSha === sha256);
+            (this.privacyTier === 'summary_only' &&
+              this.isHumanImageApproved(sha256, args.approvedSha256, args.humanApprovalToken));
           if (inline) {
             content.push({
               type: 'image',
@@ -4853,6 +5202,47 @@ export class SigCurveMcpEngine {
           };
         }
 
+        if (this.privacyTier !== 'open_local_default') {
+          const primaryPayload: Uint8Array | string = pkg.bytes ?? pkg.text ?? '';
+          const rawBuf =
+            typeof primaryPayload === 'string'
+              ? Buffer.from(primaryPayload, 'utf8')
+              : Buffer.from(primaryPayload);
+          const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+          const safeBase =
+            path
+              .basename(pkg.filename || `export-${format}.txt`)
+              .replace(/[^a-zA-Z0-9._-]+/g, '-') || `export-${format}.txt`;
+          const relOut = path.join('osi-exports', `${sha256.slice(0, 12)}-${safeBase}`);
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relOut);
+          writeFileAtomicSafe(safePath, primaryPayload);
+          const attachmentNames: string[] = [];
+          if (pkg.attachments && args.writeAttachments !== false) {
+            for (const [attName, attVal] of Object.entries(pkg.attachments)) {
+              const attBase = path.basename(attName);
+              if (!attBase || attBase === '.' || attBase === '..' || attBase !== attName) {
+                continue;
+              }
+              const attRel = path.join('osi-exports', `${sha256.slice(0, 12)}-${attBase}`);
+              const attPath = resolveSafeWorkspacePath(this.workspaceRoot, attRel);
+              writeFileAtomicSafe(attPath, attVal);
+              attachmentNames.push(attRel);
+            }
+          }
+          return {
+            ok: true,
+            privacyTier: this.privacyTier,
+            inlineOmitted: true,
+            format: pkg.format,
+            filename: pkg.filename,
+            mimeType: pkg.mimeType,
+            artifactPath: relOut,
+            bytesWritten: rawBuf.byteLength,
+            sha256,
+            attachmentPaths: attachmentNames,
+          };
+        }
+
         const serializedAttachments: Record<string, { type: 'text' | 'base64'; value: string; byteLength: number }> = {};
         if (pkg.attachments) {
           for (const [attName, attVal] of Object.entries(pkg.attachments)) {
@@ -4917,6 +5307,24 @@ export class SigCurveMcpEngine {
         };
 
         if (Boolean(args.dryRun)) {
+          if (this.privacyTier !== 'open_local_default') {
+            const redactedWs: SigCurveWorkspace = { ...evaluatedWs, notes: [] };
+            const built = buildNotionDatabaseRowPayload(redactedWs, {
+              ...commonOpts,
+              notes: undefined,
+              includeCodeToggles: false,
+            });
+            return {
+              ok: true,
+              dryRun: true,
+              privacyTier: this.privacyTier,
+              rawDataRedacted: true,
+              databaseId,
+              propertiesPreview: built.propertiesPreview,
+              totalBlocks: built.totalBlocks,
+              imagePlaceholders: built.imagePlaceholders,
+            };
+          }
           const built = buildNotionDatabaseRowPayload(evaluatedWs, commonOpts);
           return {
             ok: true,
@@ -4933,6 +5341,12 @@ export class SigCurveMcpEngine {
           throw new PolicyRefusalError(
             'STRICT_OFFLINE_BLOCKED',
             'Notion database publish is blocked in Strict Offline privacy mode (use dryRun=true for local preview).',
+          );
+        }
+        if (this.privacyTier !== 'open_local_default') {
+          throw new PolicyRefusalError(
+            'PRIVACY_TIER_CLOUD_BLOCKED',
+            `Outbound Notion database publish is blocked under "${this.privacyTier}" privacy tier (requires --privacy open_local_default; use dryRun=true for local preview).`,
           );
         }
         const envVar = (args.tokenEnvVar as string | undefined) ?? 'NOTION_TOKEN';
@@ -4972,7 +5386,7 @@ export class SigCurveMcpEngine {
         let rawInput: string | Record<string, unknown>;
         if (typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
           const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
-          rawInput = fs.readFileSync(safePath, 'utf8');
+          rawInput = readBoundedRegularUtf8File(safePath, MAX_NOTION_IMPORT_BYTES, 'notion_import');
         } else if (
           typeof args.input === 'string' ||
           (args.input && typeof args.input === 'object' && !Array.isArray(args.input))
@@ -5291,6 +5705,35 @@ export class SigCurveMcpEngine {
           };
         }
 
+        if (this.privacyTier !== 'open_local_default') {
+          const sha256 = crypto.createHash('sha256').update(bundle.bytes).digest('hex');
+          const safeBase =
+            path
+              .basename(bundle.filename || 'sigcurve-repro-bundle.zip')
+              .replace(/[^a-zA-Z0-9._-]+/g, '-') || 'sigcurve-repro-bundle.zip';
+          const relOut = path.join('osi-exports', `${sha256.slice(0, 12)}-${safeBase}`);
+          const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relOut);
+          writeFileAtomicSafe(safePath, bundle.bytes);
+          const summary = `Exported reproducible .zip bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes) -> ${relOut}`;
+          this.appendProvenance('export_repro_bundle', summary);
+          this.emitAgentActivity('export_repro_bundle', summary, {
+            tableId: typeof args.tableId === 'string' ? args.tableId : this.workspace.tables[0]?.id,
+            plotId: typeof args.plotId === 'string' ? args.plotId : this.workspace.plots[0]?.id,
+          });
+          return {
+            ok: true,
+            privacyTier: this.privacyTier,
+            inlineOmitted: true,
+            filename: bundle.filename,
+            mimeType: bundle.mimeType,
+            artifactPath: relOut,
+            bytesWritten: bundle.bytes.byteLength,
+            sha256,
+            files: bundle.files,
+            summary: bundle.summary,
+          };
+        }
+
         const summary = `Generated reproducible .zip bundle (${bundle.files.length} files, ${bundle.bytes.byteLength} bytes)`;
         this.emitAgentActivity('export_repro_bundle', summary, {
           tableId: typeof args.tableId === 'string' ? args.tableId : this.workspace.tables[0]?.id,
@@ -5324,9 +5767,47 @@ export class SigCurveMcpEngine {
         const parsedPatch = parseAiPatchResponse(rawPatchText);
         validateAiPatchTargets(this.workspace, parsedPatch);
         const existingAnalysisIds = new Set(this.workspace.analyses.map((a) => a.id));
+        const prevAnalysisSpecById = new Map(
+          this.workspace.analyses.map((a) => [a.id, JSON.stringify(a.spec)]),
+        );
         const prevProvLen = this.workspace.provenance.length;
-        const applied = applyAiPatchToWorkspace(this.workspace, parsedPatch);
+        let applied: ReturnType<typeof applyAiPatchToWorkspace>;
+        try {
+          applied = applyAiPatchToWorkspace(this.workspace, parsedPatch);
+        } catch (err) {
+          const maybeCode =
+            err && typeof err === 'object' && 'code' in err
+              ? String((err as { code?: unknown }).code ?? '')
+              : '';
+          if (maybeCode.startsWith('DESIGN_')) {
+            const details =
+              err && typeof err === 'object' && 'details' in err
+                ? ((err as { details?: Record<string, unknown> }).details ?? undefined)
+                : undefined;
+            throw new PolicyRefusalError(
+              maybeCode,
+              err instanceof Error ? err.message : String(err),
+              details,
+            );
+          }
+          throw err;
+        }
         this.workspace = normalizeAiPatchRunFitIds(applied.workspace, existingAnalysisIds);
+        // Log every inferential / statistical analysis created or modified by apply_ai_patch
+        // (`auto_analyze` or `run_fit`) in the tamper-evident Attempt Ledger.
+        for (const an of this.workspace.analyses) {
+          const prevSerialized = prevAnalysisSpecById.get(an.id);
+          if (prevSerialized === undefined || prevSerialized !== JSON.stringify(an.spec)) {
+            this.appendAttemptLedger({
+              tool: 'apply_ai_patch',
+              analysisKind: an.spec.kind,
+              sourceId: an.sourceId,
+              analysisId: an.id,
+              saved: true,
+              spec: an.spec,
+            });
+          }
+        }
         const summary = applied.summary;
         const lastProv =
           this.workspace.provenance.length > prevProvLen

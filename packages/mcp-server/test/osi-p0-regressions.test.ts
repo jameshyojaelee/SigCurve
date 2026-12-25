@@ -544,7 +544,8 @@ describe('OSI Phase 0 P0 Regressions — SigCurve MCP, Security, Privacy & Desig
     expect(plotCfg.isError).toBeUndefined();
     expect(parseToolJson(plotCfg).plot.palette).toBe('okabe_ito');
 
-    // 5. Summary-Only render_plot omits inline image bytes by default, writes artifact PNG, and releases only on exact approvedSha256
+    // 5. Summary-Only render_plot omits inline image bytes by default, writes artifact PNG,
+    // refuses agent self-echo of approvedSha256, and releases ONLY after out-of-band human approval
     const renderDefault = await engine.executeTool('render_plot', {
       plotId: 'plot-dr',
       dpi: 96,
@@ -553,8 +554,9 @@ describe('OSI Phase 0 P0 Regressions — SigCurve MCP, Security, Privacy & Desig
     expect(renderDefault.content.some((c) => c.type === 'image')).toBe(false);
     const renderMeta = parseToolJson(renderDefault);
     expect(renderMeta.pixelsOmitted).toBe(true);
+    expect(renderMeta.approvalHint).toBeUndefined();
     expect(renderMeta.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(fs.existsSync(renderMeta.artifactPath)).toBe(true);
+    expect(fs.existsSync(path.join(root, renderMeta.artifactPath))).toBe(true);
 
     // Wrong approvedSha256 still omits pixels
     const renderWrongHash = await engine.executeTool('render_plot', {
@@ -564,7 +566,16 @@ describe('OSI Phase 0 P0 Regressions — SigCurve MCP, Security, Privacy & Desig
     });
     expect(renderWrongHash.content.some((c) => c.type === 'image')).toBe(false);
 
-    // Matching approvedSha256 releases inline image/png
+    // Turn-2 agent self-echo of sha256 WITHOUT out-of-band human grant MUST still omit pixels
+    const renderSelfEcho = await engine.executeTool('render_plot', {
+      plotId: 'plot-dr',
+      dpi: 96,
+      approvedSha256: renderMeta.sha256,
+    });
+    expect(renderSelfEcho.content.some((c) => c.type === 'image')).toBe(false);
+
+    // Out-of-band human approval grant unlocks inline image/png for that exact sha256
+    engine.grantHumanImageApproval(renderMeta.sha256);
     const renderApproved = await engine.executeTool('render_plot', {
       plotId: 'plot-dr',
       dpi: 96,

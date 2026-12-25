@@ -267,7 +267,66 @@ export function routFromResiduals(
   scale = 1,
 ): RoutResult {
   assertValidQPercent(qPercent);
-  const n = residuals.length;
+  const rawLen = residuals.length;
+  const finiteResiduals: number[] = [];
+  const finiteRawValues: number[] = [];
+  const finiteToRawIdx: number[] = [];
+  for (let i = 0; i < rawLen; i++) {
+    const r = residuals[i]!;
+    const rv = rawValues ? rawValues[i]! : r;
+    if (Number.isFinite(r) && Number.isFinite(rv)) {
+      finiteToRawIdx.push(i);
+      finiteResiduals.push(r);
+      finiteRawValues.push(rv);
+    }
+  }
+
+  // If the caller supplied non-finite residuals/rawValues, compute ROUT strictly on finite entries
+  // and map points & outlierIndices back to the caller's original index space.
+  if (finiteToRawIdx.length < rawLen) {
+    const sub = routFromResiduals(
+      Float64Array.from(finiteResiduals),
+      numParams,
+      qPercent,
+      rawValues ? Float64Array.from(finiteRawValues) : undefined,
+      location,
+      scale,
+    );
+    const subPointByRaw = new Map<number, RoutPointDetail>();
+    for (const pt of sub.points) {
+      const origIdx = finiteToRawIdx[pt.index]!;
+      subPointByRaw.set(origIdx, { ...pt, index: origIdx });
+    }
+    const points: RoutPointDetail[] = new Array(rawLen);
+    for (let i = 0; i < rawLen; i++) {
+      const mapped = subPointByRaw.get(i);
+      if (mapped) {
+        points[i] = mapped;
+      } else {
+        points[i] = {
+          index: i,
+          value: rawValues ? rawValues[i]! : residuals[i]!,
+          residual: residuals[i]!,
+          tScore: NaN,
+          pValue: NaN,
+          qValue: NaN,
+          flagged: false,
+        };
+      }
+    }
+    return {
+      n: sub.n,
+      numParams,
+      location,
+      scale,
+      rsdr: sub.rsdr,
+      qPercent,
+      outlierIndices: sub.outlierIndices.map((idx) => finiteToRawIdx[idx]!),
+      points,
+    };
+  }
+
+  const n = rawLen;
   const df = n - numParams;
   if (n < 3 || df < 1) {
     return {
@@ -459,20 +518,31 @@ export function routOutliers(
   // Shift by sample median so Lorentzian fitting & residuals preserve full precision at high offsets
   const y = new Float64Array(n);
   const absDev = new Float64Array(n);
+  let maxAbsDev = 0;
   for (let i = 0; i < n; i++) {
     const yi = x[i]! - med;
     y[i] = yi;
-    absDev[i] = Math.abs(yi);
+    const ad = Math.abs(yi);
+    absDev[i] = ad;
+    if (ad > maxAbsDev) maxAbsDev = ad;
   }
-  const mad = median(absDev);
-  const { m2 } = welfordMeanM2(y);
-  const sd = Math.sqrt(m2 / (n - 1));
-  const scale = mad > 0 ? mad / MAD_TO_SD : sd;
-
-  if (scale <= 0) {
+  if (maxAbsDev <= 0) {
     return remapIndices(
       routFromResiduals(new Float64Array(n), 1, qPercent, x, med, 0),
     );
+  }
+  const mad = median(absDev);
+  // Never fall back to non-robust classical SD when >50% of values are tied (mad === 0),
+  // because gross outliers would inflate SD and pull Lorentzian location away from the core.
+  // Use the Gaussian-consistent 68.27th percentile of |x - med| when positive (50..68.27% ties),
+  // or a tight machine-relative core floor when >68.27% of the sample is an exact point mass at med.
+  let scale: number;
+  if (mad > 0) {
+    scale = mad / MAD_TO_SD;
+  } else {
+    const sortedAbsDev = sortedCopy(absDev);
+    const p68Abs = quantileSorted(sortedAbsDev, P6827);
+    scale = p68Abs > 0 ? p68Abs : Math.max(1e-300, maxAbsDev * 1e-12);
   }
 
   const locOffset = fitLorentzianOffset(y, scale);

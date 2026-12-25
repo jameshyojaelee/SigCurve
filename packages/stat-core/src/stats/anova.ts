@@ -444,7 +444,11 @@ export function welchOneWayAnova(
   const pValue = fSf(f, df1, df2);
 
   const postHoc = options.postHoc
-    ? runPostHoc(validNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
+    ? runPostHoc(
+        validNamed,
+        { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha },
+        { unpooledWelch: true },
+      )
     : undefined;
 
   return {
@@ -555,7 +559,11 @@ export function brownForsytheOneWayAnova(
   }
 
   const postHoc = options.postHoc
-    ? runPostHoc(validBfNamed, { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha })
+    ? runPostHoc(
+        validBfNamed,
+        { ...options.postHoc, alpha: options.postHoc.alpha ?? alpha },
+        { unpooledWelch: true },
+      )
     : undefined;
 
   return {
@@ -1498,7 +1506,7 @@ export function twoWayAnovaType3(
     kind: 'two_way_anova',
     method: 'ordinary_type3',
     alpha,
-    ssType: 'III',
+    ssType: isRankDeficient ? 'II' : 'III',
     table,
     effects,
     cellSummaries,

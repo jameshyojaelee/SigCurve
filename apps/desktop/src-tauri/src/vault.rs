@@ -1,11 +1,75 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
+
+pub const MAX_VAULT_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+
+/// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifying `is_file()`
+/// on the opened descriptor and capping bytes read at `max_bytes` via `Read::take`.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, VaultError> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(VaultError::NotFound(path.display().to_string()));
+        }
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err(VaultError::SymlinkNotAllowed(path.display().to_string()));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "opened descriptor is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if fmeta.len() > max_bytes {
+        return Err(VaultError::InvalidPath(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes: {}",
+            path.display()
+        )));
+    }
+
+    let cap = (fmeta.len() as usize).min(max_bytes as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(VaultError::InvalidPath(format!(
+            "file stream exceeded maximum allowed size of {max_bytes} bytes: {}",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -297,13 +361,8 @@ impl WorkspaceVault {
         validate_workspace_extension(rel_path.as_ref())?;
         let target = self.resolve_contained(rel_path.as_ref())?;
         validate_workspace_extension(&target)?;
-        if !target.exists() {
-            return Err(VaultError::NotFound(
-                rel_path.as_ref().display().to_string(),
-            ));
-        }
-        let raw = fs::read_to_string(&target)?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        let raw_bytes = read_bounded_regular_file(&target, MAX_VAULT_FILE_BYTES)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
         Ok(parsed)
     }
 
@@ -324,18 +383,7 @@ impl WorkspaceVault {
     /// Reads raw bytes from a contained file in the vault.
     pub fn read_bytes(&self, rel_path: impl AsRef<Path>) -> Result<Vec<u8>, VaultError> {
         let target = self.resolve_contained(rel_path.as_ref())?;
-        if !target.exists() {
-            return Err(VaultError::NotFound(
-                rel_path.as_ref().display().to_string(),
-            ));
-        }
-        if target.is_dir() {
-            return Err(VaultError::InvalidPath(format!(
-                "path is a directory, not a file: {}",
-                target.display()
-            )));
-        }
-        Ok(fs::read(target)?)
+        read_bounded_regular_file(&target, MAX_VAULT_FILE_BYTES)
     }
 
     /// Recursively lists supported SigCurve workspace and scientific data files

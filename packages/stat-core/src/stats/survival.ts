@@ -551,15 +551,21 @@ export function survivalHazardRatios(
   }
 
   // Mantel-Haenszel (Peto) HR = exp((O_A - E_A) / V)
+  // Guard |logHr| > 700 (which occurs on extreme 1-event overlap with tiny variance V ~ 1e-16)
+  // so float64 exp() does not silently overflow finite estimates into Infinity/0.
   let mhHr = NaN;
   let mhLo = NaN;
   let mhHi = NaN;
-  if (V > 0) {
+  if (V > 1e-12) {
     const logHr = (oA - eA) / V;
     const se = 1 / Math.sqrt(V);
-    mhHr = Math.exp(logHr);
-    mhLo = Math.exp(logHr - z * se);
-    mhHi = Math.exp(logHr + z * se);
+    if (Number.isFinite(logHr) && Math.abs(logHr) <= 700) {
+      mhHr = Math.exp(logHr);
+      const loExp = logHr - z * se;
+      const hiExp = logHr + z * se;
+      mhLo = loExp < -700 ? 0 : loExp > 700 ? Infinity : Math.exp(loExp);
+      mhHi = hiExp < -700 ? 0 : hiExp > 700 ? Infinity : Math.exp(hiExp);
+    }
   }
 
   // Log-rank HR = (O_A / E_A) / (O_B / E_B)

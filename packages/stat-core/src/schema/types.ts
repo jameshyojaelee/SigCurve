@@ -969,7 +969,7 @@ export interface TwoWayAnovaResult {
   kind: 'two_way_anova';
   method: TwoWayAnovaSpec['method'];
   alpha: number;
-  ssType: 'III';
+  ssType: 'III' | 'II';
   table: AnovaTableRow[];
   effects: TwoWayAnovaEffect[];
   cellSummaries: Array<{

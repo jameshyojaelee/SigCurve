@@ -493,10 +493,11 @@ export function generateMethodsParagraph(
     }
 
     case 'two_way_anova': {
+      const ssLabel = result.ssType === 'II' ? 'Type II' : 'Type III';
       const modeDesc =
         result.method === 'ordinary_type3'
-          ? 'ordinary two-way ANOVA using Type III sums of squares'
-          : `two-way repeated-measures ANOVA (${result.method.replace('_', ' ')}) with Type III sums of squares`;
+          ? `ordinary two-way ANOVA using ${ssLabel} sums of squares`
+          : `two-way repeated-measures ANOVA (${result.method.replace('_', ' ')}) with ${ssLabel} sums of squares`;
       const interaction = result.effects.find((e) => e.source === 'interaction');
       const interDesc =
         interaction && interaction.f !== undefined && interaction.pValue !== undefined

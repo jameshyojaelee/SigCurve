@@ -454,12 +454,23 @@ export function parseLocaleNumber(
   return val;
 }
 
-const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const FORMULA_LEADING_TRIGGER_RE = /^[\s\u0000-\u001f]*[=+\-@|]|^[\t\r]/;
+
+function shouldNeutralizeFormulaString(s: string): boolean {
+  if (!FORMULA_LEADING_TRIGGER_RE.test(s)) return false;
+  // Exempt strict signed numeric literals (e.g. "-1.25", "+3.5e-2") so genuine numeric strings
+  // stay unprefixed while formulas like "=CMD()", "  =CMD()", "+SUM(A1)", "-1+1" are neutralized.
+  const trimmed = s.trim();
+  if (STD_NUMBER_RE.test(trimmed) || EURO_DECIMAL_RE.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
 
 export interface CsvSerializeOptions {
   delimiter?: CsvDelimiter;
   decimalSeparator?: DecimalSeparator;
-  /** Neutralize spreadsheet formula prefixes (=, +, -, @) on string cells. Default: false for raw scientific fidelity. */
+  /** Neutralize spreadsheet formula prefixes (=, +, -, @, including leading whitespace) on string cells. */
   neutralizeFormulas?: boolean;
   lineEnding?: '\n' | '\r\n';
 }
@@ -477,7 +488,7 @@ export function formatCsvField(
     return s.includes(delim) ? `"${s}"` : s;
   }
   let s = String(val);
-  if (options.neutralizeFormulas && FORMULA_PREFIX_RE.test(s)) {
+  if (options.neutralizeFormulas && shouldNeutralizeFormulaString(s)) {
     s = `'${s}`;
   }
   if (s.includes(delim) || s.includes('"') || s.includes('\n') || s.includes('\r')) {

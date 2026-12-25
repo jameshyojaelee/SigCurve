@@ -252,6 +252,8 @@ export interface PostHocOverrideContext {
   covMatrix?: number[][];
   /** Optional per-pair Satterthwaite df callback for REML contrasts. */
   pairDf?: (idxA: number, idxB: number) => number;
+  /** Use unpooled pairwise Welch-Satterthwaite SE & df (after Welch / Brown-Forsythe 1-way ANOVA). */
+  unpooledWelch?: boolean;
 }
 
 function summarizeGroupInputs(
@@ -393,6 +395,11 @@ export function tukeyHsd(
   options: { alpha?: number; context?: PostHocOverrideContext } = {},
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
+  if (options.context?.unpooledWelch) {
+    throw new Error(
+      "Homoscedastic 'tukey' post-hoc assumes equal group variances and is invalid after Welch or Brown-Forsythe unequal-variance ANOVA; use 'games_howell', 'dunnett_t3', or unpooled Welch-t adjustments ('holm_sidak', 'sidak', 'bonferroni', 'bh_fdr', 'bky_fdr').",
+    );
+  }
   const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
@@ -466,6 +473,11 @@ export function dunnettTest(
   options: { alpha?: number; context?: PostHocOverrideContext } = {},
 ): PostHocResult {
   const alpha = options.alpha ?? 0.05;
+  if (options.context?.unpooledWelch) {
+    throw new Error(
+      "Homoscedastic 'dunnett' post-hoc assumes equal group variances and is invalid after Welch or Brown-Forsythe unequal-variance ANOVA; use 'games_howell', 'dunnett_t3', or unpooled Welch-t adjustments ('holm_sidak', 'sidak', 'bonferroni', 'bh_fdr', 'bky_fdr') with family='vs_control'.",
+    );
+  }
   const rawStats: readonly GroupStatsInput[] =
     groups.length > 0 && 'values' in groups[0]!
       ? summarizeGroupInputs(groups as readonly NamedNumericGroup[]).stats
@@ -568,6 +580,7 @@ export function gamesHowell(
   const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
   const k = stats.length;
+  const { msError, dfError } = pooledErrorFromStats(stats, effContext);
   const pairs = resolvePairs(stats, family, options.controlGroupId, options.selectedPairs);
   const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
 
@@ -575,18 +588,24 @@ export function gamesHowell(
     const gA = stats[i]!;
     const gB = stats[j]!;
     const diff = gA.mean - gB.mean;
-    const vA = gA.variance / gA.n;
-    const vB = gB.variance / gB.n;
-    const se2 = vA + vB;
-    const se = Math.sqrt(se2);
+    let se: number;
+    let dfPair: number;
+    if (effContext?.covMatrix) {
+      se = pairSeFromContext(stats, i, j, msError, effContext);
+      dfPair = effContext.pairDf ? effContext.pairDf(i, j) : dfError;
+    } else {
+      const vA = gA.variance / gA.n;
+      const vB = gB.variance / gB.n;
+      const se2 = vA + vB;
+      se = Math.sqrt(se2);
+      const validN = gA.n >= 2 && gB.n >= 2;
+      dfPair = !validN
+        ? NaN
+        : se2 > 0
+          ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
+          : gA.n + gB.n - 2;
+    }
     const seQ = se / SQRT_2;
-
-    const validN = gA.n >= 2 && gB.n >= 2;
-    const dfPair = !validN
-      ? NaN
-      : se2 > 0
-        ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
-        : gA.n + gB.n - 2;
     const validPair =
       Number.isFinite(dfPair) &&
       dfPair > 0 &&
@@ -647,6 +666,7 @@ export function dunnettT3(
       : (groups as readonly GroupStatsInput[]);
   const { stats, context: effContext } = filterPopulatedStats(rawStats, options.context);
 
+  const { msError, dfError } = pooledErrorFromStats(stats, effContext);
   const pairs = resolvePairs(stats, family, options.controlGroupId, options.selectedPairs);
   const m = pairs.length;
   const slicePrefix = effContext?.sliceLabel ? `${effContext.sliceLabel}:` : '';
@@ -655,16 +675,23 @@ export function dunnettT3(
     const gA = stats[i]!;
     const gB = stats[j]!;
     const diff = gA.mean - gB.mean;
-    const vA = gA.variance / gA.n;
-    const vB = gB.variance / gB.n;
-    const se2 = vA + vB;
-    const se = Math.sqrt(se2);
-    const validN = gA.n >= 2 && gB.n >= 2;
-    const dfPair = !validN
-      ? NaN
-      : se2 > 0
-        ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
-        : gA.n + gB.n - 2;
+    let se: number;
+    let dfPair: number;
+    if (effContext?.covMatrix) {
+      se = pairSeFromContext(stats, i, j, msError, effContext);
+      dfPair = effContext.pairDf ? effContext.pairDf(i, j) : dfError;
+    } else {
+      const vA = gA.variance / gA.n;
+      const vB = gB.variance / gB.n;
+      const se2 = vA + vB;
+      se = Math.sqrt(se2);
+      const validN = gA.n >= 2 && gB.n >= 2;
+      dfPair = !validN
+        ? NaN
+        : se2 > 0
+          ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
+          : gA.n + gB.n - 2;
+    }
     const validPair =
       Number.isFinite(dfPair) &&
       dfPair > 0 &&
@@ -938,9 +965,26 @@ function pairwiseTPostHoc(
   }> = [];
 
   for (const [i, j] of pairs) {
-    const diff = stats[i]!.mean - stats[j]!.mean;
-    const se = pairSeFromContext(stats, i, j, msError, effContext);
-    const dfPair = effContext?.pairDf ? effContext.pairDf(i, j) : dfError;
+    const gA = stats[i]!;
+    const gB = stats[j]!;
+    const diff = gA.mean - gB.mean;
+    let se: number;
+    let dfPair: number;
+    if (effContext?.unpooledWelch && !effContext.covMatrix) {
+      const vA = gA.variance / gA.n;
+      const vB = gB.variance / gB.n;
+      const se2 = vA + vB;
+      se = Math.sqrt(se2);
+      const validN = gA.n >= 2 && gB.n >= 2;
+      dfPair = !validN
+        ? NaN
+        : se2 > 0
+          ? (se2 * se2) / ((vA * vA) / (gA.n - 1) + (vB * vB) / (gB.n - 1))
+          : gA.n + gB.n - 2;
+    } else {
+      se = pairSeFromContext(stats, i, j, msError, effContext);
+      dfPair = effContext?.pairDf ? effContext.pairDf(i, j) : dfError;
+    }
     const validPair =
       Number.isFinite(dfPair) &&
       dfPair > 0 &&

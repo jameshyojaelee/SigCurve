@@ -85,19 +85,32 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Returns the default Desktop runtime discovery path (`~/.sigcurve/desktop-runtime.json`).
-pub fn default_desktop_runtime_path() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        PathBuf::from(home)
+/// Resolves `~/.sigcurve/desktop-runtime.json`, failing closed instead of falling back to
+/// shared `/tmp` when neither `HOME` nor `USERPROFILE` is set.
+pub fn try_default_desktop_runtime_path() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        Ok(PathBuf::from(home)
             .join(".sigcurve")
-            .join("desktop-runtime.json")
+            .join("desktop-runtime.json"))
     } else {
-        std::env::temp_dir().join("sigcurve-desktop-runtime.json")
+        Err("HOME or USERPROFILE environment variable is unset; refusing to fall back to shared /tmp for desktop-runtime.json".to_string())
     }
 }
 
-/// Atomically writes `~/.sigcurve/desktop-runtime.json` with owner-only (`0o600` on Unix) permissions.
+/// Returns the default Desktop runtime discovery path (`~/.sigcurve/desktop-runtime.json`).
+/// Returns an empty sentinel `PathBuf` if `HOME`/`USERPROFILE` is unset (never shared `/tmp`).
+pub fn default_desktop_runtime_path() -> PathBuf {
+    try_default_desktop_runtime_path().unwrap_or_default()
+}
+
+/// Atomically writes `~/.sigcurve/desktop-runtime.json` with owner-only (`0o700` dir / `0o600` file on Unix) permissions.
 pub fn write_desktop_runtime_file(path: &Path, info: &DesktopRuntimeFile) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("desktop runtime path is empty (HOME/USERPROFILE unset)".to_string());
+    }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -111,8 +124,48 @@ pub fn write_desktop_runtime_file(path: &Path, info: &DesktopRuntimeFile) -> Res
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("desktop runtime path has no parent: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create desktop runtime dir {}: {e}", parent.display()))?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlinked desktop runtime directory: {}",
+                parent.display()
+            ));
+        }
+        if !pmeta.file_type().is_dir() {
+            return Err(format!(
+                "desktop runtime parent is not a directory: {}",
+                parent.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|e| format!("failed to create desktop runtime dir {}: {e}", parent.display()))?;
+        let pmeta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("failed to inspect desktop runtime dir {}: {e}", parent.display()))?;
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked desktop runtime directory: {}",
+                parent.display()
+            ));
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "failed to enforce 0700 permissions on desktop runtime dir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create desktop runtime dir {}: {e}", parent.display()))?;
+    }
 
     let payload = serde_json::to_vec_pretty(info)
         .map_err(|e| format!("failed to serialize desktop runtime info: {e}"))?;
@@ -150,7 +203,12 @@ pub fn write_desktop_runtime_file(path: &Path, info: &DesktopRuntimeFile) -> Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to enforce 0600 permissions on desktop runtime staging file: {e}"
+            ));
+        }
     }
 
     let write_res = (|| -> Result<(), std::io::Error> {

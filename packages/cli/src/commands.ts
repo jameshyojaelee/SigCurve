@@ -3069,6 +3069,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         targets,
         dryRun: Boolean(parsed.flags['dry-run']),
         configDir: flagStr(parsed.flags, 'config-dir'),
+        workspaceRoot: flagStr(parsed.flags, 'workspace-root'),
       });
       const summaryLines = results.map(
         (r) => `  [${r.action}] ${r.target} (${r.format}) -> ${r.configPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ''}`,

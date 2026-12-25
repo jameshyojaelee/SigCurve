@@ -1076,7 +1076,7 @@ export const AnalysisResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('two_way_anova'),
     method: z.enum(['ordinary_type3', 'rm_row', 'rm_column', 'rm_both']),
     alpha: z.number(),
-    ssType: z.literal('III'),
+    ssType: z.enum(['III', 'II']),
     table: z.array(AnovaTableRowSchema),
     effects: z.array(
       z.object({

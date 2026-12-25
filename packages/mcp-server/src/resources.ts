@@ -89,12 +89,141 @@ export function listMcpResources(): McpResourceDefinition[] {
   return [...MCP_RESOURCE_DEFINITIONS];
 }
 
+export type ResourcePrivacyTier = 'summary_only' | 'open_local_default' | 'strict_offline';
+
+function summarizeTableStructure(t: SigCurveWorkspace['tables'][number]) {
+  switch (t.kind) {
+    case 'xy':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        rowCount: t.xValues.length,
+        seriesNames: t.series.map((s) => s.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'column':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        rowCount: t.columns.reduce((m, c) => Math.max(m, c.values.length), 0),
+        columnNames: t.columns.map((c) => c.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'grouped':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        rowCount: t.rowLabels.length,
+        groupNames: t.groups.map((g) => g.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'nested':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        groupNames: t.groups.map((g) => g.name),
+        bioReplicateCounts: t.groups.map((g) => g.replicates.length),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'contingency':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        rowCount: t.rowLabels.length,
+        columnNames: t.columns.map((c) => c.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'survival':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        armNames: t.arms.map((a) => a.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'parts_of_whole':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        sliceCount: t.slices.length,
+        activeExclusions: countActiveExclusions(t),
+      };
+    case 'multiple_variables':
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        columnNames: t.columns.map((c) => c.name),
+        activeExclusions: countActiveExclusions(t),
+      };
+  }
+}
+
 export function readMcpResource(
   uri: string,
   workspace: SigCurveWorkspace,
+  privacyTier: ResourcePrivacyTier = 'summary_only',
 ): { contents: Array<{ uri: string; mimeType: string; text: string }> } {
   switch (uri) {
-    case 'sigcurve://workspace/current':
+    case 'sigcurve://workspace/current': {
+      if (privacyTier !== 'open_local_default') {
+        const redactedCurrent = {
+          schemaVersion: workspace.schemaVersion,
+          id: workspace.id,
+          name: workspace.name,
+          updatedAt: workspace.updatedAt,
+          privacyTier,
+          redacted: true,
+          notice:
+            'Raw cell observations, row titles, free-text notes, and host file paths are withheld under Summary-Only / Strict-Offline privacy. Read sigcurve://workspace/summary or sigcurve://workspace/results, or enable --privacy open_local_default.',
+          tables: workspace.tables.map(summarizeTableStructure),
+          transforms: workspace.transforms.map((tr) => ({
+            id: tr.id,
+            name: tr.name,
+            sourceId: tr.sourceId,
+            stepCount: tr.steps.length,
+            enabled: tr.enabled,
+          })),
+          analyses: workspace.analyses.map((a) => ({
+            id: a.id,
+            name: a.name,
+            sourceId: a.sourceId,
+            kind: a.spec.kind,
+            enabled: a.enabled,
+          })),
+          plots: workspace.plots.map((p) => ({
+            id: p.id,
+            name: p.name,
+            kind: p.kind,
+            sourceId: p.sourceId,
+            representation: p.representation,
+            widthMm: p.widthMm,
+            heightMm: p.heightMm,
+          })),
+          layouts: workspace.layouts.map((l) => ({
+            id: l.id,
+            name: l.name,
+            journalPreset: l.journalPreset,
+            panelCount: l.panels.length,
+          })),
+          noteCount: workspace.notes?.length ?? 0,
+        };
+        return {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify(redactedCurrent, null, 2),
+            },
+          ],
+        };
+      }
       return {
         contents: [
           {
@@ -104,6 +233,7 @@ export function readMcpResource(
           },
         ],
       };
+    }
 
     case 'sigcurve://workspace/summary': {
       const summary = {
@@ -212,11 +342,32 @@ export function readMcpResource(
                   aiUnclassifiedActionIds: repro.aiUnclassifiedActions.map((e) => e.id),
                   disclosureStatement: repro.disclosureStatement,
                 },
-                provenance: workspace.provenance,
+                provenance:
+                  privacyTier === 'open_local_default'
+                    ? workspace.provenance
+                    : workspace.provenance.map(({ id, timestamp, actor, action, channel, scope, targetId }) => ({
+                        id,
+                        timestamp,
+                        actor,
+                        action,
+                        ...(channel ? { channel } : {}),
+                        ...(scope ? { scope } : {}),
+                        ...(targetId ? { targetId } : {}),
+                      })),
                 exclusionsByTable: workspace.tables.map((t) => ({
                   tableId: t.id,
                   tableName: t.name,
-                  exclusions: t.exclusions,
+                  exclusions:
+                    privacyTier === 'open_local_default'
+                      ? t.exclusions
+                      : t.exclusions.map(({ id, cellRef, active, source, ruleDetail, timestamp }) => ({
+                          id,
+                          cellRef,
+                          active,
+                          source,
+                          ...(ruleDetail ? { ruleDetail } : {}),
+                          timestamp,
+                        })),
                 })),
               },
               null,

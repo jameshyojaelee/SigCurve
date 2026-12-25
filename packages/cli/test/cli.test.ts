@@ -940,7 +940,7 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
     expect(toml1).not.toContain('old-node');
     expect(toml1).not.toContain('/stale/entry.js');
     expect(toml1).toContain('[mcp_servers."other-tool"]');
-    expect(toml1).toContain('command = "sigcurve-mcp"');
+    expect(toml1).toContain('--workspace-root');
     if (process.platform !== 'win32') {
       expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
       expect(fs.statSync(res1[0]!.backupPath!).mode & 0o777).toBe(0o600);
@@ -975,7 +975,7 @@ describe('@sigcurve/cli headless commands & JSON contracts', () => {
     expect(toml2).not.toContain('inline-old');
     expect(toml2).not.toContain('OLD_ENV');
     expect(toml2).toContain('keep_me = { command = "keep", args = [] }');
-    expect(toml2).toContain('command = "sigcurve-mcp"');
+    expect(toml2).toContain('--workspace-root');
 
     // Case 3: Symlink target MUST be refused
     const victim = path.join(dir, 'victim.toml');
