@@ -40,9 +40,11 @@ import {
 import {
   detectLocalAiClis,
   invokeDesktop,
+  listenLocalCliStream,
   runLocalCliPrompt,
   type LocalAiCliId,
   type LocalAiCliInfo,
+  type LocalCliStreamEvent,
   type NotionProxyResponse,
 } from '../store/desktopBridge';
 import { buildResolvedPlotScene, resolvePlotLinkedResults } from '../store/plotScene';
@@ -323,6 +325,8 @@ export function AssistantDrawer({
     gemini: '',
   });
   const [llmBusy, setLlmBusy] = useState(false);
+  const [llmPhase, setLlmPhase] = useState('Thinking…');
+  const [llmElapsedMs, setLlmElapsedMs] = useState(0);
   const [llmStatus, setLlmStatus] = useState<{ tone: 'success' | 'warn'; text: string } | null>(null);
   const [llmReplyPreview, setLlmReplyPreview] = useState<string | null>(null);
 
@@ -344,12 +348,15 @@ export function AssistantDrawer({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const llmRequestIdRef = useRef(0);
+  const activeCliStreamIdRef = useRef<string | null>(null);
+  const llmReplyPreRef = useRef<HTMLPreElement | null>(null);
   const llmAbortRef = useRef<AbortController | null>(null);
   const llmModeTouchedRef = useRef(false);
   const cliManuallySelectedRef = useRef(false);
 
   const handleCancelLlm = () => {
     llmRequestIdRef.current += 1;
+    activeCliStreamIdRef.current = null;
     if (llmAbortRef.current) {
       llmAbortRef.current.abort();
       llmAbortRef.current = null;
@@ -400,6 +407,52 @@ export function AssistantDrawer({
       active = false;
     };
   }, [open, s.isDesktop]);
+
+  // Subscribe to real-time Local CLI NDJSON streaming events when drawer is open on Desktop
+  useEffect(() => {
+    if (!open || !s.isDesktop || s.isOsiMobile) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenLocalCliStream((ev: LocalCliStreamEvent) => {
+      if (disposed || !activeCliStreamIdRef.current || ev.requestId !== activeCliStreamIdRef.current) {
+        return;
+      }
+      if (ev.kind === 'status' && ev.phase) {
+        setLlmPhase(ev.phase);
+      } else if (ev.kind === 'tool_start') {
+        setLlmPhase(ev.tool ? `Running ${ev.tool}…` : (ev.phase ?? 'Running tool…'));
+      } else if (ev.kind === 'delta' && ev.text) {
+        setLlmPhase('Responding…');
+        setLlmReplyPreview((prev) => (prev ?? '') + ev.text);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open, s.isDesktop, s.isOsiMobile]);
+
+  useEffect(() => {
+    if (!llmBusy) {
+      setLlmElapsedMs(0);
+      return;
+    }
+    const started = performance.now();
+    setLlmElapsedMs(0);
+    const id = window.setInterval(() => {
+      setLlmElapsedMs(Math.max(0, performance.now() - started));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [llmBusy]);
+
+  useEffect(() => {
+    if (llmBusy && llmReplyPreRef.current) {
+      llmReplyPreRef.current.scrollTop = llmReplyPreRef.current.scrollHeight;
+    }
+  }, [llmReplyPreview, llmBusy]);
 
   // Close drawer on Escape
   useEffect(() => {
@@ -591,9 +644,15 @@ export function AssistantDrawer({
         cliSpecParts.length > 0 ? `${selectedCli} CLI (${cliSpecParts.join(', ')})` : `${selectedCli} CLI`;
       const reqId = llmRequestIdRef.current + 1;
       llmRequestIdRef.current = reqId;
+      const streamReqId = `sc-cli-${Date.now().toString(36)}-${reqId}`;
+      activeCliStreamIdRef.current = streamReqId;
+      setLlmPhase('Thinking…');
       setLlmBusy(true);
       try {
-        const res = await runLocalCliPrompt(selectedCli, pack.prompt, cliOpts);
+        const res = await runLocalCliPrompt(selectedCli, pack.prompt, {
+          ...cliOpts,
+          requestId: streamReqId,
+        });
         if (llmRequestIdRef.current !== reqId) return;
         if (!res.ok) {
           setLlmStatus({
@@ -626,6 +685,7 @@ export function AssistantDrawer({
         });
       } finally {
         if (llmRequestIdRef.current === reqId) {
+          activeCliStreamIdRef.current = null;
           setLlmBusy(false);
         }
       }
@@ -678,6 +738,7 @@ export function AssistantDrawer({
     const controller = new AbortController();
     llmAbortRef.current = controller;
 
+    setLlmPhase(llmMode === 'ollama' ? 'Thinking (Local Ollama)…' : `Thinking (${byokProvider})…`);
     setLlmBusy(true);
     try {
       let res: NotionProxyResponse;
@@ -1238,9 +1299,17 @@ export function AssistantDrawer({
               <Icon name="sparkle" size={14} />
             </span>
             <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-              <strong style={{ fontSize: 13.5, color: 'var(--ink)', lineHeight: '17px' }}>
-                Science Assistant
-              </strong>
+              <div className="sc-row" style={{ gap: 6 }}>
+                <strong style={{ fontSize: 13.5, color: 'var(--ink)', lineHeight: '17px' }}>
+                  Science Assistant
+                </strong>
+                {llmBusy && (
+                  <span className="sc-ai-working-pill" data-testid="assistant-working-pill">
+                    <span className="sc-ai-working-dot" aria-hidden="true" />
+                    Working · {(llmElapsedMs / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
               <span style={{ fontSize: 11, color: 'var(--mute)', lineHeight: '14px' }}>
                 Local checks · optional AI connections
               </span>
@@ -2909,6 +2978,38 @@ export function AssistantDrawer({
                       </>
                     )}
 
+                    {llmBusy && (
+                      <div
+                        className="sc-ai-thinking-bar"
+                        role="status"
+                        aria-live="polite"
+                        data-testid="assistant-llm-thinking"
+                      >
+                        <span className="sc-ai-thinking-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        <span className="sc-ai-thinking-phase">
+                          <strong>
+                            {llmMode === 'cli'
+                              ? selectedCli === 'claude'
+                                ? 'Claude CLI'
+                                : selectedCli === 'codex'
+                                  ? 'Codex CLI'
+                                  : 'Gemini CLI'
+                              : llmMode === 'ollama'
+                                ? 'Local Ollama'
+                                : byokProvider}
+                          </strong>{' '}
+                          · {llmPhase}
+                        </span>
+                        <span className="sc-mono sc-ai-thinking-timer">
+                          {(llmElapsedMs / 1000).toFixed(1)}s
+                        </span>
+                      </div>
+                    )}
+
                     {llmStatus && (
                       <div
                         className={`sc-badge ${llmStatus.tone === 'success' ? 'sc-badge-success' : 'sc-badge-warn'}`}
@@ -2938,7 +3039,8 @@ export function AssistantDrawer({
                           </button>
                         </div>
                         <pre
-                          className="sc-code-pre"
+                          ref={llmReplyPreRef}
+                          className={`sc-code-pre${llmBusy ? ' sc-ai-reply-streaming' : ''}`}
                           data-testid="assistant-llm-reply-preview"
                           style={{
                             maxHeight: 220,
@@ -2950,6 +3052,7 @@ export function AssistantDrawer({
                           }}
                         >
                           {llmReplyPreview}
+                          {llmBusy && <span className="sc-ai-stream-cursor" aria-hidden="true" />}
                         </pre>
                       </div>
                     )}

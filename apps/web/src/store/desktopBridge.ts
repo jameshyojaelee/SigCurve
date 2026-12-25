@@ -735,6 +735,22 @@ export async function detectLocalAiClis(): Promise<LocalAiCliInfo[]> {
 export interface LocalCliPromptOptions {
   model?: string;
   effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  requestId?: string;
+}
+
+export interface LocalCliStreamEvent {
+  requestId: string;
+  kind: 'status' | 'tool_start' | 'delta' | 'done' | 'error';
+  phase?: string | null;
+  tool?: string | null;
+  text?: string | null;
+}
+
+export async function listenLocalCliStream(
+  handler: (event: LocalCliStreamEvent) => void,
+): Promise<() => void> {
+  if (!isStandaloneDesktopRuntime()) return () => {};
+  return listenOsiEvent<LocalCliStreamEvent>('sigcurve://local-cli-stream', handler);
 }
 
 export async function runLocalCliPrompt(
@@ -754,6 +770,9 @@ export async function runLocalCliPrompt(
   }
   if (options?.effort) {
     payload.effort = options.effort;
+  }
+  if (options?.requestId?.trim()) {
+    payload.requestId = options.requestId.trim();
   }
   return invokeDesktop<LocalCliPromptResult>('run_local_cli_prompt', payload);
 }
