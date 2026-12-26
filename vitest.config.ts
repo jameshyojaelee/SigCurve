@@ -1,8 +1,10 @@
 import { defineConfig } from 'vitest/config';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
+const localForks = Math.min(8, Math.max(4, os.availableParallelism?.() ?? os.cpus().length));
 
 export default defineConfig({
   resolve: {
@@ -18,11 +20,11 @@ export default defineConfig({
     testTimeout: 90_000,
     hookTimeout: 60_000,
     teardownTimeout: 30_000,
-    maxConcurrency: 5,
+    maxConcurrency: 8,
     pool: 'forks',
     poolOptions: {
       forks: {
-        maxForks: process.env.CI ? 2 : 4,
+        maxForks: process.env.CI ? 2 : localForks,
       },
     },
     include: [
