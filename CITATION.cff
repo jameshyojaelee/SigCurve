@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use SigCurve in your research, please cite it using the metadata below."
+type: software
+title: "SigCurve"
+abstract: "SigCurve is an open-source, local-first application for biostatistics, nonlinear curve fitting, and scientific graphing. It opens existing GraphPad Prism tables and runs on the desktop, in the browser, and from the command line."
+authors:
+  - family-names: Lee
+    given-names: James Hyojae
+    orcid: "https://orcid.org/0000-0003-3079-5484"
+  - name: "SigCurve Contributors"
+repository-code: "https://github.com/jameshyojaelee/SigCurve"
+license: MIT
+keywords:
+  - "biostatistics"
+  - "curve fitting"
+  - "dose-response"
+  - "scientific graphing"
