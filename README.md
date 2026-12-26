@@ -100,6 +100,14 @@ npm run dev:web                  # Launch local SigCurve Studio at http://localh
 
 More detail is in the [migration guide](docs/MIGRATION_GUIDE.md), [file format spec](docs/FORMAT_SPEC.md), and [architecture notes](docs/ARCHITECTURE_PLAN.md).
 
+## Citation
+
+If you use SigCurve in your research, please cite it:
+
+> Lee, J. H., & SigCurve Contributors. *SigCurve* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25663070
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25663070).
+
 ## License
 
 [MIT](LICENSE), with [third-party notices](THIRD_PARTY_NOTICES.md). SigCurve is part of [Open Science Infra](https://openscienceinfra.com).

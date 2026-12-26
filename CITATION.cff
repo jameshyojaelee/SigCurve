@@ -10,6 +10,7 @@ authors:
   - name: "SigCurve Contributors"
 repository-code: "https://github.com/jameshyojaelee/SigCurve"
 license: MIT
+doi: "10.5281/zenodo.25663070"
 keywords:
   - "biostatistics"
   - "curve fitting"
