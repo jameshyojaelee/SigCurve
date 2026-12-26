@@ -11,13 +11,13 @@ on:
         required: false
         default: ''
       macos_runner:
-        description: 'macOS runner label (macos-15-intel avoids arm64 capacity queue timeouts)'
+        description: 'macOS runner label (Apple Silicon macos-15 builds Universal ~3x faster than Intel)'
         type: choice
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-15'
         options:
-          - macos-15-intel
           - macos-15
+          - macos-15-intel
           - macos-latest
 
 permissions:
@@ -151,7 +151,6 @@ jobs:
 
   prepare-release:
     name: Create Draft Release
-    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -220,7 +219,7 @@ jobs:
       matrix:
         include:
           - label: macOS Universal
-            platform: ${{ inputs.macos_runner || 'macos-15-intel' }}
+            platform: ${{ inputs.macos_runner || 'macos-15' }}
             rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             artifact_name: 'desktop-macos-universal'
           - label: Windows x64
@@ -327,8 +326,11 @@ jobs:
       - name: Build Windows x64 installers (NSIS + WiX MSI)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
+          pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
           npm run build -w @sigcurve/desktop -- --bundles nsis,msi
           mkdir -p release-artifacts
           cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-artifacts/
@@ -365,7 +367,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare-release, release-desktop]
+    needs: [prepare-release, verify, release-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
