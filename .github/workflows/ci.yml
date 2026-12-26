@@ -88,8 +88,8 @@ jobs:
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run Vitest unit & integration tests
-        run: npm test
+      - name: Run Vitest unit & integration tests (stat-core, cli, mcp-server, web)
+        run: npx vitest run --exclude 'packages/stat-data/test/**'
 
       - name: Run Live CLI Parity & GxP Certificate Gate
         run: node packages/cli/dist/index.js verify --parity --certificate /tmp/sigcurve-ci-cert.json
@@ -212,9 +212,9 @@ jobs:
           python3 -m pip install --quiet numpy scipy pandas matplotlib statsmodels lifelines
           npm ci && npm run build
 
-      - name: Run Ejected R/Python Live Numerical Parity & 400-Case Differential Oracle
+      - name: Run stat-data (Ejected R/Python Parity, Repro Bundles) & 400-Case Differential Oracle
         run: |
           python3 -c "import numpy, scipy, pandas, matplotlib, statsmodels, lifelines"
           Rscript --vanilla -e 'stopifnot(all(vapply(c("ggplot2","tibble","survival","car","emmeans","nlme","lme4","pROC","mvtnorm","jsonlite"), requireNamespace, logical(1), quietly = TRUE)))'
-          npx vitest run packages/stat-data/test/eject-numerical-parity.test.ts
+          npx vitest run packages/stat-data/test
           python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 400
