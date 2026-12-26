@@ -1,6 +1,6 @@
 {
   "name": "@sigcurve/desktop",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "SigCurve thin Tauri v2 native desktop shell with Rust vault, localhost WS bridge, allowlisted Notion proxy, bundled CLI/MCP resources, and file associations",
   "license": "MIT",
