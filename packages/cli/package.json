@@ -1,6 +1,6 @@
 {
   "name": "@sigcurve/cli",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Full-parity headless SigCurve CLI with --json, batch templates, Prism conversion, R/Python ejection, semantic diff, Notion ELN publishing, and AI agent config installers",
   "license": "MIT",
   "repository": {
@@ -36,9 +36,9 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@sigcurve/stat-core": "0.3.3",
-    "@sigcurve/stat-data": "0.3.3",
-    "@sigcurve/mcp-server": "0.3.3"
+    "@sigcurve/stat-core": "0.3.4",
+    "@sigcurve/stat-data": "0.3.4",
+    "@sigcurve/mcp-server": "0.3.4"
   },
   "files": ["dist", "LICENSE", "README.md"]
 }

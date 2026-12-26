@@ -3,7 +3,7 @@ import webPackage from '../../package.json';
 export const SIGCURVE_APP_VERSION: string =
   typeof webPackage?.version === 'string' && webPackage.version.trim().length > 0
     ? webPackage.version.trim()
-    : '0.3.3';
+    : '0.3.4';
 
 export const SIGCURVE_REPO = 'jameshyojaelee/SigCurve';
 export const OPENSCIENCEINFRA_UPDATES_API_URL =
