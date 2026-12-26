@@ -4,7 +4,15 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
 
 permissions:
   contents: read
@@ -13,10 +21,14 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  verify:
-    name: Build, Typecheck, Unit, Rust, E2E & Differential Oracle
-    runs-on: ubuntu-latest
+  web-unit-cli:
+    name: Manifests, Build, Typecheck, Vitest & CLI Parity
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,58 +79,11 @@ jobs:
           console.log(`Verified all 9 manifests match version ${expected}`);
           NODE
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Linux Tauri v2 & R differential oracle dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            pkg-config \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            r-base-core \
-            r-cran-jsonlite \
-            r-cran-survival \
-            r-cran-nlme \
-            r-cran-car \
-            r-cran-emmeans \
-            r-cran-lme4 \
-            r-cran-proc \
-            r-cran-mvtnorm \
-            r-cran-ggplot2 \
-            r-cran-tibble
-
-      - name: Install Python scientific oracle packages
-        run: python3 -m pip install --quiet numpy scipy pandas matplotlib statsmodels lifelines
-
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build all 5 TypeScript workspaces
-        run: npm run build
-
-      - name: Build bundled desktop CLI & MCP resources
-        run: npm run build:desktop-resources
+      - name: Build all 5 TypeScript workspaces & desktop resources
+        run: npm run build && npm run build:desktop-resources
 
       - name: Run TypeScript typecheck
         run: npm run typecheck
@@ -126,23 +91,70 @@ jobs:
       - name: Run Vitest unit & integration tests
         run: npm test
 
-      - name: Run Rust desktop unit & security tests
-        run: npm run test:rust
-
-      - name: Verify Linux desktop binary compiles with Tauri context
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
-
-      - name: Run Ejected R/Python Live Numerical Parity Gate
-        run: |
-          python3 -c "import numpy, scipy, pandas, matplotlib, statsmodels, lifelines"
-          Rscript --vanilla -e 'stopifnot(all(vapply(c("ggplot2","tibble","survival","car","emmeans","nlme","lme4","pROC","mvtnorm","jsonlite"), requireNamespace, logical(1), quietly = TRUE)))'
-          npx vitest run packages/stat-data/test/eject-numerical-parity.test.ts
-
       - name: Run Live CLI Parity & GxP Certificate Gate
         run: node packages/cli/dist/index.js verify --parity --certificate /tmp/sigcurve-ci-cert.json
 
-      - name: Run Expanded Python + R Differential Math Oracle Gate
-        run: python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 400
+  rust-tauri:
+    name: Rust Desktop Tests & Tauri Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 & mold dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential pkg-config clang mold \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: true
+
+      - name: Prepare minimal frontend dist stub for Tauri check
+        run: |
+          mkdir -p apps/web/dist apps/desktop/src-tauri/resources/cli apps/desktop/src-tauri/resources/mcp
+          test -f apps/web/dist/index.html || echo '<!doctype html>' > apps/web/dist/index.html
+          test -f apps/desktop/src-tauri/resources/cli/index.mjs || echo '' > apps/desktop/src-tauri/resources/cli/index.mjs
+          test -f apps/desktop/src-tauri/resources/mcp/index.mjs || echo '' > apps/desktop/src-tauri/resources/mcp/index.mjs
+
+      - name: Run Rust desktop unit, security tests & Tauri context check
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          npm run test:rust
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  playwright-e2e:
+    name: Playwright E2E Suite
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies & build workspaces
+        run: npm ci && npm run build
 
       - name: Cache Playwright browsers
         id: playwright-cache
@@ -151,8 +163,58 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
 
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium (or OS deps only on cache hit)
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Run Playwright E2E tests
         run: npm run test:e2e
+
+  r-python-oracle:
+    name: R & Python Differential Math Oracle Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Python with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Python scientific oracle wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-oracle-${{ runner.os }}-py312-v1
+
+      - name: Install R statistical oracle packages (no GTK/WebKit bloat)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            r-base-core r-cran-jsonlite r-cran-survival r-cran-nlme r-cran-car \
+            r-cran-emmeans r-cran-lme4 r-cran-proc r-cran-mvtnorm r-cran-ggplot2 r-cran-tibble
+
+      - name: Install Python scientific oracle packages & build JS workspaces
+        run: |
+          python3 -m pip install --quiet numpy scipy pandas matplotlib statsmodels lifelines
+          npm ci && npm run build
+
+      - name: Run Ejected R/Python Live Numerical Parity & 400-Case Differential Oracle
+        run: |
+          python3 -c "import numpy, scipy, pandas, matplotlib, statsmodels, lifelines"
+          Rscript --vanilla -e 'stopifnot(all(vapply(c("ggplot2","tibble","survival","car","emmeans","nlme","lme4","pROC","mvtnorm","jsonlite"), requireNamespace, logical(1), quietly = TRUE)))'
+          npx vitest run packages/stat-data/test/eject-numerical-parity.test.ts
+          python3 scripts/r_scipy_diff_fuzz.py --seed 42 --cases 400
