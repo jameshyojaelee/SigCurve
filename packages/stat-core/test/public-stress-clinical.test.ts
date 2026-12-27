@@ -38,6 +38,7 @@ import {
 import {
   compareSurvivalCurves,
   runSurvivalAnalysis,
+  survivalHazardRatios,
 } from '../src/stats/survival.js';
 import {
   correlationMatrix,
@@ -297,6 +298,37 @@ describe('Survival regressions (CLIN-BUG-06, 12, 13)', () => {
   const arm1 = { id: 'a1', name: 'Arm 1', times: [1, 2, 3, 4, 5, 6, 8, 10], status: [1, 1, 1, 0, 1, 1, 1, 0] };
   const arm2 = { id: 'a2', name: 'Arm 2', times: [2, 4, 6, 8, 10, 12, 14, 16], status: [1, 0, 1, 1, 0, 1, 1, 0] };
   const arm3 = { id: 'a3', name: 'Arm 3', times: [5, 7, 9, 12, 15, 18, 21, 24], status: [0, 1, 0, 1, 0, 1, 0, 0] };
+
+  it('keeps subjects censored at an event time in that risk set, even for unsorted arms', () => {
+    const a = { id: 'a', name: 'A', times: [3, 1, 2, 1], status: [1, 1, 0, 0] };
+    const b = { id: 'b', name: 'B', times: [2, 1, 4], status: [1, 0, 1] };
+    // One event at each time, with risk sets (4,3), (2,2), (1,1), (0,1).
+    const cmp = compareSurvivalCurves([a, b]);
+    expect(cmp.observed).toEqual([2, 2]);
+    expect(cmp.expected[0]).toBeCloseTo(11 / 7, 14);
+    expect(cmp.expected[1]).toBeCloseTo(17 / 7, 14);
+    expect(cmp.chi2).toBeCloseTo(18 / 73, 14);
+    const hr = survivalHazardRatios(a, b);
+    expect(hr.mantelHaenszel.hr).toBeCloseTo(Math.exp(42 / 73), 14);
+    expect(hr.logRank.hr).toBeCloseTo(17 / 11, 14);
+  });
+
+  it('handles 25,000 distinct event times without rescanning both arms for every time', () => {
+    const n = 25_000;
+    const times = Float64Array.from({ length: n }, (_, i) => n - i);
+    const status = new Uint8Array(n).fill(1);
+    const a = { id: 'a', name: 'A', times, status };
+    const b = { id: 'b', name: 'B', times, status };
+    const start = performance.now();
+    const cmp = compareSurvivalCurves([a, b]);
+    const hr = survivalHazardRatios(a, b);
+    const elapsed = performance.now() - start;
+    expect(cmp.expected).toEqual([n, n]);
+    expect(cmp.chi2).toBe(0);
+    expect(hr.logRank.hr).toBe(1);
+    expect(hr.mantelHaenszel.hr).toBe(1);
+    expect(elapsed).toBeLessThan(2_000);
+  });
 
   it('CLIN-BUG-06: log_rank_trend validates scores.length === K consistently for both < K and > K', () => {
     const shortScores = compareSurvivalCurves([arm1, arm2, arm3], {
