@@ -18,6 +18,9 @@ import {
   createDefaultPlotSpec,
   createEmptyWorkspace,
   evaluateWorkspace,
+  parseCensoredCellText,
+  summarizeCellAnnotations,
+  type CellAnnotation,
   type CellExclusion,
   type CellValue,
   type ColumnTable,
@@ -221,14 +224,38 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     numCols >= 2 &&
     /\b(x|dose|conc|concentration|log|time|day|hour|min|sec|wavelength|cycle)\b/.test(firstHeader);
 
+  const cellAnnotations: CellAnnotation[] = [];
+  const parseCsvNumericWithCensored = (
+    raw: string | undefined,
+    columnId: string,
+    subcolumnIndex: number,
+    rowIndex: number,
+  ): CellValue => {
+    const val = parseLocaleNumber(raw ?? '', parsed.decimalSeparator);
+    if (val !== null) return val;
+    if (raw) {
+      const ann = parseCensoredCellText(raw, parsed.decimalSeparator);
+      if (ann) {
+        cellAnnotations.push({
+          cellRef: { columnId, subcolumnIndex, rowIndex },
+          ...ann,
+        });
+      }
+    }
+    return null;
+  };
+
   if (looksLikeXy) {
-    const xValues = dataRows.map((r) => parseLocaleNumber(r[0] ?? '', parsed.decimalSeparator));
+    const xValues = dataRows.map((r, rowIdx) => parseCsvNumericWithCensored(r[0], '__x__', 0, rowIdx));
     const series = [];
     for (let c = 1; c < numCols; c++) {
+      const sid = `series-${c}`;
       series.push({
-        id: `series-${c}`,
+        id: sid,
         name: headers[c] ?? `Series ${c}`,
-        subcolumns: [dataRows.map((r) => parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator))],
+        subcolumns: [
+          dataRows.map((r, rowIdx) => parseCsvNumericWithCensored(r[c], sid, 0, rowIdx)),
+        ],
       });
     }
     const xy: XYTable = {
@@ -243,6 +270,7 @@ function csvTextToTable(text: string, fileName: string): DataTable {
       subcolumnCount: 1,
       series,
       exclusions: [],
+      ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
     };
     return xy;
   }
@@ -293,12 +321,16 @@ function csvTextToTable(text: string, fileName: string): DataTable {
         ...(isPairedUnitHeader ? { matchedRows: true } : {}),
         yTitle: 'Value',
         rowTitles: col0Raw,
-        columns: Array.from({ length: numCols - 1 }, (_, i) => ({
-          id: `col-${i + 1}`,
-          name: headers[i + 1] ?? `Group ${i + 1}`,
-          values: dataRows.map((r) => parseLocaleNumber(r[i + 1] ?? '', parsed.decimalSeparator)),
-        })),
+        columns: Array.from({ length: numCols - 1 }, (_, i) => {
+          const cid = `col-${i + 1}`;
+          return {
+            id: cid,
+            name: headers[i + 1] ?? `Group ${i + 1}`,
+            values: dataRows.map((r, rowIdx) => parseCsvNumericWithCensored(r[i + 1], cid, 0, rowIdx)),
+          };
+        }),
         exclusions: [],
+        ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       };
       return colTable;
     }
@@ -309,12 +341,16 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     name: baseName,
     kind: 'column',
     yTitle: 'Value',
-    columns: Array.from({ length: numCols }, (_, c) => ({
-      id: `col-${c + 1}`,
-      name: headers[c] ?? `Group ${c + 1}`,
-      values: dataRows.map((r) => parseLocaleNumber(r[c] ?? '', parsed.decimalSeparator)),
-    })),
+    columns: Array.from({ length: numCols }, (_, c) => {
+      const cid = `col-${c + 1}`;
+      return {
+        id: cid,
+        name: headers[c] ?? `Group ${c + 1}`,
+        values: dataRows.map((r, rowIdx) => parseCsvNumericWithCensored(r[c], cid, 0, rowIdx)),
+      };
+    }),
     exclusions: [],
+    ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
   };
   return colTable;
 }
@@ -457,13 +493,26 @@ export function previewImportFile(
     const ws = importXlsxToWorkspace(toBytes(), {
       workspaceName: fileName.replace(/\.xlsx$/i, ''),
     });
+    const xlsxWarnings: string[] = [];
+    for (const tbl of ws.tables) {
+      const summary = summarizeCellAnnotations(tbl);
+      if (summary.total > 0) {
+        const sampleStr =
+          summary.samples.length > 0
+            ? ` (e.g., ${summary.samples.map((s) => `"${s}"`).join(', ')})`
+            : '';
+        xlsxWarnings.push(
+          `Table "${tbl.name}": preserved ${summary.total} censored/non-numeric cell(s)${sampleStr}; excluded from numeric analyses unless transformed.`,
+        );
+      }
+    }
     return {
       fileName,
       detectedFormat: 'xlsx',
       formatLabel: 'Excel Workbook (.xlsx, string-safe gene headers)',
       workspace: ws,
       tables: ws.tables,
-      warnings: [],
+      warnings: xlsxWarnings,
       overflowWells: [],
     };
   }
@@ -522,12 +571,23 @@ export function previewImportFile(
 
   // Fallback: RFC 4180 CSV / TSV
   const table = csvTextToTable(text, fileName);
+  const csvWarnings: string[] = [];
+  const csvAnn = summarizeCellAnnotations(table);
+  if (csvAnn.total > 0) {
+    const sampleStr =
+      csvAnn.samples.length > 0
+        ? ` (e.g., ${csvAnn.samples.map((s) => `"${s}"`).join(', ')})`
+        : '';
+    csvWarnings.push(
+      `Table "${table.name}": preserved ${csvAnn.total} censored/non-numeric cell(s)${sampleStr}; excluded from numeric analyses unless transformed.`,
+    );
+  }
   return {
     fileName,
     detectedFormat: 'csv',
     formatLabel: 'Delimited Table (CSV / TSV)',
     tables: [table],
-    warnings: [],
+    warnings: csvWarnings,
     overflowWells: [],
     rawText: text,
   };

@@ -40,14 +40,17 @@ import {
   normalizePaletteId,
   PaletteIdSchema,
   ParameterConstraintSchema,
+  parseCensoredCellText,
   PostHocSpecSchema,
   proposeFigureCritique,
+  removeCellAnnotation,
   RobustLossModeSchema,
   runScientificSelfTest,
   SIGCURVE_ENGINE_VERSION,
   StudyDesignSchema,
   tQuantile,
   TransformStepSchema,
+  upsertCellAnnotation,
   validateStudyDesignForInference,
   WeightingModeSchema,
   type AnalysisNode,
@@ -197,6 +200,7 @@ const ROW_PRESERVING_TRANSFORM_KINDS = new Set<TransformStep['kind']>([
   'normalize_0_100',
   'baseline_subtract',
   'fold_change',
+  'handle_censored',
 ]);
 
 const ALLOWED_REPRO_BUNDLE_EXTENSIONS = ['.zip'] as const;
@@ -438,7 +442,7 @@ const RAW_SIGCURVE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'apply_transform',
     description:
-      'Add and evaluate a reactive TransformNode (log10, ln, normalize_0_100, baseline_subtract, fold_change, ddCt, prune_rows, formula_col) chained from a table or upstream transform.',
+      'Add and evaluate a reactive TransformNode (log10, ln, normalize_0_100, baseline_subtract, fold_change, ddCt, prune_rows, formula_col, handle_censored) chained from a table or upstream transform.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1465,6 +1469,7 @@ const NESTED_ALLOWED_KEYS = {
   survivalObservation: ['time', 'event', 'status'],
   partsSlice: ['id', 'label', 'value', 'color'],
   cellExclusion: ['id', 'cellRef', 'active', 'source', 'ruleDetail', 'reason', 'timestamp'],
+  cellAnnotation: ['cellRef', 'rawText', 'kind', 'operator', 'limit'],
   cellRef: ['columnId', 'subcolumnIndex', 'rowIndex'],
   repeatedMeasures: ['rowFactor', 'columnFactor', 'subjectIds'],
 } as const;
@@ -1516,6 +1521,16 @@ const TRANSFORM_STEP_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> =
   ],
   prune_rows: ['id', 'kind', 'mode', 'step', 'startRow', 'endRow', 'minX', 'maxX'],
   formula_col: ['id', 'kind', 'targetColumnId', 'outputColumnName', 'expression', 'variables'],
+  handle_censored: [
+    'id',
+    'kind',
+    'leftRule',
+    'leftFallbackLimit',
+    'rightRule',
+    'rightFallbackLimit',
+    'columnIds',
+    'includeX',
+  ],
 };
 
 const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
@@ -1526,6 +1541,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1549,6 +1565,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1564,6 +1581,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1584,6 +1602,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1600,6 +1619,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1615,6 +1635,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1629,6 +1650,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1643,6 +1665,7 @@ const DATA_TABLE_KEYS_BY_KIND: Readonly<Record<string, readonly string[]>> = {
     'sourceFile',
     'rowTitles',
     'exclusions',
+    'cellAnnotations',
     'design',
     'metadata',
     'kind',
@@ -1704,6 +1727,14 @@ function checkDataTableNestedClosed(
       const exPath = pathPrefix ? `${pathPrefix}.exclusions[${i}]` : `exclusions[${i}]`;
       if (checkPlainObjectKeys(rec.exclusions[i], NESTED_ALLOWED_KEYS.cellExclusion, exPath, hits)) {
         checkPlainObjectKeys(rec.exclusions[i].cellRef, NESTED_ALLOWED_KEYS.cellRef, `${exPath}.cellRef`, hits);
+      }
+    }
+  }
+  if (Array.isArray(rec.cellAnnotations)) {
+    for (let i = 0; i < rec.cellAnnotations.length; i++) {
+      const annPath = pathPrefix ? `${pathPrefix}.cellAnnotations[${i}]` : `cellAnnotations[${i}]`;
+      if (checkPlainObjectKeys(rec.cellAnnotations[i], NESTED_ALLOWED_KEYS.cellAnnotation, annPath, hits)) {
+        checkPlainObjectKeys(rec.cellAnnotations[i].cellRef, NESTED_ALLOWED_KEYS.cellRef, `${annPath}.cellRef`, hits);
       }
     }
   }
@@ -6438,6 +6469,7 @@ function cloneFamilyTemplateForWorkspace(
   };
   if (options.clearData) {
     clonedTable = clearTableMeasurementValues(clonedTable);
+    delete clonedTable.cellAnnotations;
   }
 
   const linkedTransforms: TransformNode[] = [];
@@ -6890,11 +6922,26 @@ function applyCellUpdate(
     );
   }
   const numVal: number | null = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const censoredAnn =
+    typeof value === 'string' && numVal === null ? parseCensoredCellText(value) : null;
+  const syncNumericAnnotation = (ref: CellRef) => {
+    if (censoredAnn) {
+      table.cellAnnotations = upsertCellAnnotation(table.cellAnnotations, {
+        cellRef: ref,
+        ...censoredAnn,
+      });
+    } else if (table.cellAnnotations) {
+      const nextAnns = removeCellAnnotation(table.cellAnnotations, ref);
+      if (nextAnns) table.cellAnnotations = nextAnns;
+      else delete table.cellAnnotations;
+    }
+  };
   switch (table.kind) {
     case 'xy': {
       if (columnId === '__x__') {
         while (table.xValues.length < rowIndex) table.xValues.push(null);
         table.xValues[rowIndex] = numVal;
+        syncNumericAnnotation({ columnId: '__x__', subcolumnIndex: 0, rowIndex });
         return;
       }
       const ser = table.series.find((s) => s.id === columnId);
@@ -6903,6 +6950,7 @@ function applyCellUpdate(
       const subCol = ser.subcolumns[subcolumnIndex]!;
       while (subCol.length < rowIndex) subCol.push(null);
       subCol[rowIndex] = numVal;
+      syncNumericAnnotation({ columnId, subcolumnIndex, rowIndex });
       table.subcolumnCount = Math.max(
         table.subcolumnCount,
         ...table.series.map((s) => s.subcolumns.length),
@@ -6914,6 +6962,7 @@ function applyCellUpdate(
       if (!col) throw new Error(`Column "${columnId}" not found`);
       while (col.values.length < rowIndex) col.values.push(null);
       col.values[rowIndex] = numVal;
+      syncNumericAnnotation({ columnId, subcolumnIndex: 0, rowIndex });
       return;
     }
     case 'grouped': {
@@ -6923,6 +6972,7 @@ function applyCellUpdate(
       const subCol = grp.subcolumns[subcolumnIndex]!;
       while (subCol.length < rowIndex) subCol.push(null);
       subCol[rowIndex] = numVal;
+      syncNumericAnnotation({ columnId, subcolumnIndex, rowIndex });
       table.subcolumnCount = Math.max(
         table.subcolumnCount,
         ...table.groups.map((g) => g.subcolumns.length),
@@ -6937,6 +6987,7 @@ function applyCellUpdate(
       const vals = grp.replicates[subcolumnIndex]!.values;
       while (vals.length < rowIndex) vals.push(null);
       vals[rowIndex] = numVal;
+      syncNumericAnnotation({ columnId, subcolumnIndex, rowIndex });
       return;
     }
     case 'contingency': {
@@ -6944,6 +6995,7 @@ function applyCellUpdate(
       if (!col) throw new Error(`Contingency column "${columnId}" not found`);
       while (col.counts.length < rowIndex) col.counts.push(null);
       col.counts[rowIndex] = numVal;
+      syncNumericAnnotation({ columnId, subcolumnIndex: 0, rowIndex });
       return;
     }
     case 'survival': {
@@ -6952,9 +7004,11 @@ function applyCellUpdate(
       if (subcolumnIndex === 1) {
         while (arm.status.length < rowIndex) arm.status.push(null);
         arm.status[rowIndex] = numVal === 0 || numVal === 1 ? numVal : null;
+        syncNumericAnnotation({ columnId, subcolumnIndex: 1, rowIndex });
       } else {
         while (arm.times.length < rowIndex) arm.times.push(null);
         arm.times[rowIndex] = numVal;
+        syncNumericAnnotation({ columnId, subcolumnIndex: 0, rowIndex });
       }
       return;
     }
@@ -6965,18 +7019,25 @@ function applyCellUpdate(
           throw new Error(`Slice at rowIndex ${rowIndex} not found in table "${table.id}"`);
         }
         slice.value = numVal;
+        syncNumericAnnotation({ columnId: 'values', subcolumnIndex: 0, rowIndex });
         return;
       }
-      const slice = table.slices.find((s) => s.id === columnId);
-      if (!slice) throw new Error(`Slice "${columnId}" not found`);
-      slice.value = numVal;
+      const sliceIdx = table.slices.findIndex((s) => s.id === columnId);
+      if (sliceIdx < 0) throw new Error(`Slice "${columnId}" not found`);
+      table.slices[sliceIdx]!.value = numVal;
+      syncNumericAnnotation({ columnId: 'values', subcolumnIndex: 0, rowIndex: sliceIdx });
       return;
     }
     case 'multiple_variables': {
       const col = table.columns.find((c) => c.id === columnId);
       if (!col) throw new Error(`Column "${columnId}" not found`);
       while (col.values.length < rowIndex) col.values.push(null);
-      col.values[rowIndex] = value;
+      if (col.kind === 'numeric') {
+        col.values[rowIndex] = numVal;
+        syncNumericAnnotation({ columnId, subcolumnIndex: 0, rowIndex });
+      } else {
+        col.values[rowIndex] = value;
+      }
       return;
     }
   }

@@ -11,6 +11,10 @@
 import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
 import {
   createEmptyWorkspace,
+  getCellAnnotation,
+  parseCensoredCellText,
+  type CellAnnotation,
+  type CellRef,
   type ColumnTable,
   type DataTable,
   type MultipleVariablesTable,
@@ -830,7 +834,16 @@ export function writeXlsxWorkbook(workbook: XlsxWorkbook): Uint8Array {
   return zipSync(files, { level: 6 });
 }
 
-/** Convert a `DataTable` into a clean `XlsxSheet` preserving all string identifiers verbatim. */
+function resolveXlsxCellOutput(
+  table: DataTable,
+  ref: CellRef,
+  val: XlsxCellValue | undefined,
+): XlsxCellValue {
+  if (val !== null && val !== undefined) return val;
+  return getCellAnnotation(table, ref)?.rawText ?? null;
+}
+
+/** Convert a `DataTable` into a clean `XlsxSheet` preserving all string identifiers and censored annotations verbatim. */
 export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
   const rows: XlsxCellValue[][] = [];
   switch (table.kind) {
@@ -844,11 +857,18 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
       const nRows = Math.max(
         table.xValues.length,
         ...table.series.flatMap((s) => s.subcolumns.map((sc) => sc.length)),
+        ...(table.cellAnnotations ?? []).map((a) => a.cellRef.rowIndex + 1),
       );
       for (let r = 0; r < nRows; r++) {
-        const row: XlsxCellValue[] = [table.xValues[r] ?? null];
+        const row: XlsxCellValue[] = [
+          resolveXlsxCellOutput(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }, table.xValues[r]),
+        ];
         for (const s of table.series) {
-          for (const sc of s.subcolumns) row.push(sc[r] ?? null);
+          s.subcolumns.forEach((sc, sci) => {
+            row.push(
+              resolveXlsxCellOutput(table, { columnId: s.id, subcolumnIndex: sci, rowIndex: r }, sc[r]),
+            );
+          });
         }
         rows.push(row);
       }
@@ -856,9 +876,17 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
     }
     case 'column': {
       rows.push(table.columns.map((c) => c.name));
-      const nRows = Math.max(0, ...table.columns.map((c) => c.values.length));
+      const nRows = Math.max(
+        0,
+        ...table.columns.map((c) => c.values.length),
+        ...(table.cellAnnotations ?? []).map((a) => a.cellRef.rowIndex + 1),
+      );
       for (let r = 0; r < nRows; r++) {
-        rows.push(table.columns.map((c) => c.values[r] ?? null));
+        rows.push(
+          table.columns.map((c) =>
+            resolveXlsxCellOutput(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r }, c.values[r]),
+          ),
+        );
       }
       break;
     }
@@ -871,7 +899,11 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
       for (let r = 0; r < table.rowLabels.length; r++) {
         const row: XlsxCellValue[] = [table.rowLabels[r]];
         for (const g of table.groups) {
-          for (const sc of g.subcolumns) row.push(sc[r] ?? null);
+          g.subcolumns.forEach((sc, sci) => {
+            row.push(
+              resolveXlsxCellOutput(table, { columnId: g.id, subcolumnIndex: sci, rowIndex: r }, sc[r]),
+            );
+          });
         }
         rows.push(row);
       }
@@ -886,11 +918,18 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
           if (rep.values.length > maxRows) maxRows = rep.values.length;
         }
       }
+      for (const a of table.cellAnnotations ?? []) {
+        if (a.cellRef.rowIndex + 1 > maxRows) maxRows = a.cellRef.rowIndex + 1;
+      }
       rows.push(header);
       for (let r = 0; r < maxRows; r++) {
         const row: XlsxCellValue[] = [];
         for (const g of table.groups) {
-          for (const rep of g.replicates) row.push(rep.values[r] ?? null);
+          g.replicates.forEach((rep, ri) => {
+            row.push(
+              resolveXlsxCellOutput(table, { columnId: g.id, subcolumnIndex: ri, rowIndex: r }, rep.values[r]),
+            );
+          });
         }
         rows.push(row);
       }
@@ -899,7 +938,12 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
     case 'contingency': {
       rows.push([table.rowFactorName ?? 'Row', ...table.columns.map((c) => c.name)]);
       for (let r = 0; r < table.rowLabels.length; r++) {
-        rows.push([table.rowLabels[r], ...table.columns.map((c) => c.counts[r] ?? null)]);
+        rows.push([
+          table.rowLabels[r],
+          ...table.columns.map((c) =>
+            resolveXlsxCellOutput(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r }, c.counts[r]),
+          ),
+        ]);
       }
       break;
     }
@@ -913,21 +957,39 @@ export function dataTableToXlsxSheet(table: DataTable): XlsxSheet {
       rows.push(header);
       for (let r = 0; r < maxRows; r++) {
         const row: XlsxCellValue[] = [];
-        for (const arm of table.arms) row.push(arm.times[r] ?? null, arm.status[r] ?? null);
+        for (const arm of table.arms) {
+          row.push(
+            resolveXlsxCellOutput(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: r }, arm.times[r]),
+            resolveXlsxCellOutput(table, { columnId: arm.id, subcolumnIndex: 1, rowIndex: r }, arm.status[r]),
+          );
+        }
         rows.push(row);
       }
       break;
     }
     case 'parts_of_whole': {
       rows.push(['Category', table.valueTitle ?? 'Value']);
-      for (const sl of table.slices) rows.push([sl.label, sl.value]);
+      table.slices.forEach((sl, r) => {
+        rows.push([
+          sl.label,
+          resolveXlsxCellOutput(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r }, sl.value),
+        ]);
+      });
       break;
     }
     case 'multiple_variables': {
       rows.push(table.columns.map((c) => c.name));
-      const nRows = Math.max(0, ...table.columns.map((c) => c.values.length));
+      const nRows = Math.max(
+        0,
+        ...table.columns.map((c) => c.values.length),
+        ...(table.cellAnnotations ?? []).map((a) => a.cellRef.rowIndex + 1),
+      );
       for (let r = 0; r < nRows; r++) {
-        rows.push(table.columns.map((c) => c.values[r] ?? null));
+        rows.push(
+          table.columns.map((c) =>
+            resolveXlsxCellOutput(table, { columnId: c.id, subcolumnIndex: 0, rowIndex: r }, c.values[r]),
+          ),
+        );
       }
       break;
     }
@@ -991,9 +1053,10 @@ export function importXlsxToWorkspace(
     });
     const nCols = activeColIndices.length;
 
-    // Inspect each column to see if numeric or string/gene IDs, ignoring blank columns & Excel error tokens
+    // Inspect each column to see if numeric (including censored tokens) or string/gene IDs, ignoring blank columns & Excel error tokens
     const colStats = activeColIndices.map((c) => {
       let numCount = 0;
+      let censoredCount = 0;
       let nonEmptyNonError = 0;
       for (const r of dataRows) {
         const v = r[c];
@@ -1001,18 +1064,41 @@ export function importXlsxToWorkspace(
         if (typeof v === 'string' && EXCEL_ERROR_TOKEN_RE.test(v.trim())) continue;
         nonEmptyNonError++;
         if (typeof v === 'number' && Number.isFinite(v)) numCount++;
+        else if (typeof v === 'string' && parseCensoredCellText(v) !== null) censoredCount++;
       }
-      return { numCount, nonEmptyNonError };
+      return { numCount, censoredCount, nonEmptyNonError };
     });
 
     const colIsNumeric = colStats.map(
-      ({ numCount, nonEmptyNonError }) => nonEmptyNonError === 0 || numCount === nonEmptyNonError,
+      ({ numCount, censoredCount, nonEmptyNonError }) =>
+        nonEmptyNonError === 0 || (numCount > 0 && numCount + censoredCount === nonEmptyNonError),
     );
     const hasStringDataCol = colStats.some(
-      ({ numCount, nonEmptyNonError }) => nonEmptyNonError > 0 && numCount < nonEmptyNonError,
+      ({ numCount, censoredCount, nonEmptyNonError }) =>
+        nonEmptyNonError > 0 && (numCount === 0 || numCount + censoredCount < nonEmptyNonError),
     );
     const targetKind: TableKind =
       options.tableKind ?? (hasStringDataCol ? 'multiple_variables' : 'column');
+
+    const cellAnnotations: CellAnnotation[] = [];
+    const readNumericWithCensored = (
+      rawVal: XlsxCellValue | undefined,
+      columnId: string,
+      subcolumnIndex: number,
+      rowIndex: number,
+    ): number | null => {
+      if (typeof rawVal === 'number' && Number.isFinite(rawVal)) return rawVal;
+      if (typeof rawVal === 'string') {
+        const parsedAnn = parseCensoredCellText(rawVal);
+        if (parsedAnn) {
+          cellAnnotations.push({
+            cellRef: { columnId, subcolumnIndex, rowIndex },
+            ...parsedAnn,
+          });
+        }
+      }
+      return null;
+    };
 
     if (targetKind === 'xy' && nCols >= 2) {
       const xCol = activeColIndices[0];
@@ -1022,20 +1108,22 @@ export function importXlsxToWorkspace(
         kind: 'xy',
         xTitle: headerRow[0],
         xFormat: 'numbers',
-        xValues: dataRows.map((r) => (typeof r[xCol] === 'number' && Number.isFinite(r[xCol]) ? (r[xCol] as number) : null)),
+        xValues: dataRows.map((r, rowIdx) => readNumericWithCensored(r[xCol], '__x__', 0, rowIdx)),
         subcolumnFormat: 'replicates',
         subcolumnCount: 1,
         series: headerRow.slice(1).map((h, idx) => {
           const c = activeColIndices[idx + 1];
+          const sid = `ser-${idx}`;
           return {
-            id: `ser-${idx}`,
+            id: sid,
             name: h,
             subcolumns: [
-              dataRows.map((r) => (typeof r[c] === 'number' && Number.isFinite(r[c]) ? (r[c] as number) : null)),
+              dataRows.map((r, rowIdx) => readNumericWithCensored(r[c], sid, 0, rowIdx)),
             ],
           };
         }),
         exclusions: [],
+        ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       };
       ws.tables.push(xy);
     } else if (targetKind === 'multiple_variables') {
@@ -1046,20 +1134,25 @@ export function importXlsxToWorkspace(
         columns: headerRow.map((h, idx) => {
           const c = activeColIndices[idx];
           const isNum = colIsNumeric[idx];
+          const cid = `var-${idx}`;
           return {
-            id: `var-${idx}`,
+            id: cid,
             name: h,
             kind: isNum ? 'numeric' : 'categorical',
-            values: dataRows.map((r) => {
+            values: dataRows.map((r, rowIdx) => {
               const v = r[c];
               if (v === null || v === undefined) return null;
               if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-              if (isNum && typeof v === 'string' && EXCEL_ERROR_TOKEN_RE.test(v.trim())) return null;
+              if (isNum) {
+                if (typeof v === 'string' && EXCEL_ERROR_TOKEN_RE.test(v.trim())) return null;
+                return readNumericWithCensored(v, cid, 0, rowIdx);
+              }
               return v;
             }),
           };
         }),
         exclusions: [],
+        ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       };
       ws.tables.push(mv);
     } else {
@@ -1069,15 +1162,15 @@ export function importXlsxToWorkspace(
         kind: 'column',
         columns: headerRow.map((h, idx) => {
           const c = activeColIndices[idx];
+          const cid = `col-${idx}`;
           return {
-            id: `col-${idx}`,
+            id: cid,
             name: h,
-            values: dataRows.map((r) =>
-              typeof r[c] === 'number' && Number.isFinite(r[c]) ? (r[c] as number) : null,
-            ),
+            values: dataRows.map((r, rowIdx) => readNumericWithCensored(r[c], cid, 0, rowIdx)),
           };
         }),
         exclusions: [],
+        ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       };
       ws.tables.push(colTable);
     }

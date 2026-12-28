@@ -41,6 +41,21 @@ export interface CellExclusion {
   timestamp: string;
 }
 
+export type CellAnnotationKind = 'left_censored' | 'right_censored' | 'non_numeric';
+
+export type CensorOperator = '<' | '<=' | '>' | '>=';
+
+export interface CellAnnotation {
+  cellRef: CellRef;
+  /** Original literal cell text preserved verbatim (e.g. "<3.2", "<=0.05", ">100", "BLQ", "ND"). */
+  rawText: string;
+  kind: CellAnnotationKind;
+  /** Comparison operator when rawText encodes a numeric bound (e.g. "<", "<=", ">", ">="). */
+  operator?: CensorOperator;
+  /** Parsed finite numeric bound when present (e.g. 3.2 for "<3.2"). */
+  limit?: number;
+}
+
 // ============================================================================
 // 2. The 8 Prism-Compatible Data Table Archetypes
 // ============================================================================
@@ -109,6 +124,8 @@ export interface BaseDataTable {
   sourceFile?: string;
   rowTitles?: string[];
   exclusions: CellExclusion[];
+  /** Preserved non-numeric / censored cell text (e.g. "<3.2", ">100", "BLQ", "ND") keyed by CellRef. */
+  cellAnnotations?: CellAnnotation[];
   design?: StudyDesign;
   metadata?: MetadataMap;
 }
@@ -372,6 +389,31 @@ export interface FormulaColTransformStep {
   variables?: Record<string, string>;
 }
 
+export type CensoredSubstitutionRule =
+  | 'exclude'
+  | 'half_limit'
+  | 'limit_div_sqrt2'
+  | 'limit'
+  | 'zero'
+  | 'constant';
+
+export interface HandleCensoredTransformStep {
+  id: string;
+  kind: 'handle_censored';
+  /** Substitution rule for left-censored observations (e.g. `<3.2`, `<=0.5`, `BLQ`, `ND`). */
+  leftRule: CensoredSubstitutionRule;
+  /** Optional fallback numeric limit (LLOQ/LOD) for bound-less left-censored tokens (e.g. `BLQ`, `ND`) or explicit value when `leftRule === 'constant'`. */
+  leftFallbackLimit?: number;
+  /** Optional substitution rule for right-censored observations (e.g. `>100`, `>=500`, `OVRFLW`). Default: `'exclude'`. */
+  rightRule?: CensoredSubstitutionRule;
+  /** Optional fallback numeric limit (ULOQ) for bound-less right-censored tokens (e.g. `OVRFLW`, `ALQ`) or explicit value when `rightRule === 'constant'`. */
+  rightFallbackLimit?: number;
+  /** Optional column ID filter (omit to apply to all numeric columns). */
+  columnIds?: string[];
+  /** Whether to also substitute censored X values in XY tables (default: false). */
+  includeX?: boolean;
+}
+
 export type TransformStep =
   | Log10TransformStep
   | LnTransformStep
@@ -380,7 +422,8 @@ export type TransformStep =
   | FoldChangeTransformStep
   | DdCtTransformStep
   | PruneRowsTransformStep
-  | FormulaColTransformStep;
+  | FormulaColTransformStep
+  | HandleCensoredTransformStep;
 
 export interface TransformNode {
   id: string;
@@ -1700,6 +1743,7 @@ export type GuardrailCode =
   | 'singular_reml_boundary'
   | 'rout_outliers_detected'
   | 'exclusions_active'
+  | 'censored_values_present'
   | 'sem_vs_sd_caution'
   | 'low_sample_size'
   | 'ambiguous_fit'

@@ -15,8 +15,14 @@
 import { SIGCURVE_ENGINE_VERSION } from '@sigcurve/stat-core';
 import {
   createEmptyWorkspace,
+  getCellAnnotation,
   isCellExcluded,
+  parseCensoredCellText,
+  parsePrismNonNumericAnnotation,
+  summarizeCellAnnotations,
+  type CellAnnotation,
   type CellExclusion,
+  type CellRef,
   type CellValue,
   type ColumnTable,
   type ContingencyTable,
@@ -24,6 +30,7 @@ import {
   type GroupedTable,
   type MultipleVariablesTable,
   type NestedTable,
+  type ParsedCellAnnotation,
   type PartsOfWholeTable,
   type SigCurveWorkspace,
   type SubcolumnFormat,
@@ -113,6 +120,12 @@ function normalizePzfxSummarySubcolumns(
   subs: ParsedSubcolumn[],
   colId: string,
   addExclusion: (columnId: string, subcolumnIndex: number, rowIndex: number) => void,
+  addAnnotation: (
+    columnId: string,
+    subcolumnIndex: number,
+    rowIndex: number,
+    ann: ParsedCellAnnotation,
+  ) => void,
 ): CellValue[][] {
   if (subs.length === 0) return [[]];
   const f = (yFormatAttr ?? '').toLowerCase().trim();
@@ -129,6 +142,7 @@ function normalizePzfxSummarySubcolumns(
     });
     for (let sci = 0; sci < subs.length; sci++) {
       for (const r of subs[sci].excludedRows) addExclusion(colId, sci, r);
+      for (const a of subs[sci].annotations) addAnnotation(colId, sci, a.rowIndex, a.annotation);
     }
     const out: CellValue[][] = [means, sds];
     for (let sci = 2; sci < subs.length; sci++) {
@@ -147,6 +161,9 @@ function normalizePzfxSummarySubcolumns(
     for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
     for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 2, r);
     for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 1, r);
+    for (const a of subs[0]?.annotations ?? []) addAnnotation(colId, 0, a.rowIndex, a.annotation);
+    for (const a of subs[1]?.annotations ?? []) addAnnotation(colId, 2, a.rowIndex, a.annotation);
+    for (const a of subs[2]?.annotations ?? []) addAnnotation(colId, 1, a.rowIndex, a.annotation);
     return [means, lowers, uppers, nulls];
   }
 
@@ -160,6 +177,9 @@ function normalizePzfxSummarySubcolumns(
     for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
     for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 1, r);
     for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 2, r);
+    for (const a of subs[0]?.annotations ?? []) addAnnotation(colId, 0, a.rowIndex, a.annotation);
+    for (const a of subs[1]?.annotations ?? []) addAnnotation(colId, 1, a.rowIndex, a.annotation);
+    for (const a of subs[2]?.annotations ?? []) addAnnotation(colId, 2, a.rowIndex, a.annotation);
     return [means, lowers, uppers, nulls];
   }
 
@@ -185,11 +205,15 @@ function normalizePzfxSummarySubcolumns(
     for (const r of subs[0]?.excludedRows ?? []) addExclusion(colId, 0, r);
     for (const r of subs[1]?.excludedRows ?? []) addExclusion(colId, 2, r);
     for (const r of subs[2]?.excludedRows ?? []) addExclusion(colId, 1, r);
+    for (const a of subs[0]?.annotations ?? []) addAnnotation(colId, 0, a.rowIndex, a.annotation);
+    for (const a of subs[1]?.annotations ?? []) addAnnotation(colId, 2, a.rowIndex, a.annotation);
+    for (const a of subs[2]?.annotations ?? []) addAnnotation(colId, 1, a.rowIndex, a.annotation);
     return [means, lowers, uppers, nulls];
   }
 
   return subs.map((sc, sci) => {
     for (const r of sc.excludedRows) addExclusion(colId, sci, r);
+    for (const a of sc.annotations) addAnnotation(colId, sci, a.rowIndex, a.annotation);
     return sc.values;
   });
 }
@@ -246,6 +270,7 @@ interface ParsedSubcolumn {
   values: CellValue[];
   rawTexts: string[];
   excludedRows: number[];
+  annotations: Array<{ rowIndex: number; annotation: ParsedCellAnnotation }>;
 }
 
 function parseSubcolumnElement(subEl: XmlElement): ParsedSubcolumn {
@@ -253,6 +278,7 @@ function parseSubcolumnElement(subEl: XmlElement): ParsedSubcolumn {
   const values: CellValue[] = [];
   const rawTexts: string[] = [];
   const excludedRows: number[] = [];
+  const annotations: Array<{ rowIndex: number; annotation: ParsedCellAnnotation }> = [];
 
   for (let r = 0; r < dNodes.length; r++) {
     const d = dNodes[r];
@@ -260,11 +286,17 @@ function parseSubcolumnElement(subEl: XmlElement): ParsedSubcolumn {
     rawTexts.push(txt);
     const num = txt === '' ? null : parsePzfxNumber(txt);
     values.push(num);
+    if (txt !== '' && num === null) {
+      const parsedAnn = parsePrismNonNumericAnnotation(txt);
+      if (parsedAnn) {
+        annotations.push({ rowIndex: r, annotation: parsedAnn });
+      }
+    }
     if (d.attrs.Excluded === '1' || d.attrs.Excluded?.toLowerCase() === 'true') {
       excludedRows.push(r);
     }
   }
-  return { values, rawTexts, excludedRows };
+  return { values, rawTexts, excludedRows, annotations };
 }
 
 function parseTableElement(
@@ -291,6 +323,8 @@ function parseTableElement(
   const xColEl = findChild(tableEl, 'XColumn') ?? findChild(tableEl, 'XAdvancedColumn');
   const yColEls = findChildren(tableEl, 'YColumn');
   const exclusions: CellExclusion[] = [];
+  const cellAnnotations: CellAnnotation[] = [];
+  const annotationKeys = new Set<string>();
   let exCounter = 0;
 
   const addExclusion = (columnId: string, subcolumnIndex: number, rowIndex: number) => {
@@ -304,6 +338,36 @@ function parseTableElement(
       reason: 'Imported excluded observation from GraphPad Prism .pzfx',
       timestamp: now,
     });
+  };
+
+  const addAnnotation = (
+    columnId: string,
+    subcolumnIndex: number,
+    rowIndex: number,
+    annotation: ParsedCellAnnotation,
+  ) => {
+    const key = `${columnId}\0${subcolumnIndex}\0${rowIndex}`;
+    if (annotationKeys.has(key)) return;
+    annotationKeys.add(key);
+    cellAnnotations.push({
+      cellRef: { columnId, subcolumnIndex, rowIndex },
+      ...annotation,
+    });
+  };
+
+  const finalizeTable = <T extends DataTable>(tbl: T): T => {
+    if (cellAnnotations.length > 0) {
+      const summary = summarizeCellAnnotations({ cellAnnotations });
+      const sampleStr =
+        summary.samples.length > 0
+          ? ` (e.g., ${summary.samples.map((s) => `"${s}"`).join(', ')})`
+          : '';
+      warnings.push(
+        `Table "${title}": preserved ${summary.total} censored/non-numeric cell(s)${sampleStr}; they remain excluded from numeric analyses unless transformed.`,
+      );
+      return { ...tbl, cellAnnotations };
+    }
+    return tbl;
   };
 
   // Determine effective table kind
@@ -343,6 +407,7 @@ function parseTableElement(
       const xSubs = xColEl ? findChildren(xColEl, 'Subcolumn').map(parseSubcolumnElement) : [];
       const xValues: CellValue[] = xSubs[0]?.values ?? [];
       for (const r of xSubs[0]?.excludedRows ?? []) addExclusion('__x__', 0, r);
+      for (const a of xSubs[0]?.annotations ?? []) addAnnotation('__x__', 0, a.rowIndex, a.annotation);
 
       let xFormat: XYTable['xFormat'] = 'numbers';
       let xError: CellValue[] | undefined = xSubs[1]?.values;
@@ -351,6 +416,7 @@ function parseTableElement(
       if (xFormatAttr === 'sd' || xFormatAttr === 'sdn' || xFormatAttr === 'mean_sd') {
         xFormat = 'mean_sd';
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
       } else if (
         xFormatAttr === 'se' ||
         xFormatAttr === 'sen' ||
@@ -360,10 +426,13 @@ function parseTableElement(
       ) {
         xFormat = 'mean_sem';
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
       } else if (xFormatAttr === 'error') {
         xFormat = xSubs.length >= 3 ? 'mean_ci' : 'mean_sd';
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
         for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
+        for (const a of xSubs[2]?.annotations ?? []) addAnnotation('__x__', 2, a.rowIndex, a.annotation);
       } else if (
         xFormatAttr === 'low-high' ||
         xFormatAttr === 'lowhigh' ||
@@ -372,6 +441,8 @@ function parseTableElement(
         xFormat = 'mean_ci';
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 1, r);
         for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 2, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
+        for (const a of xSubs[2]?.annotations ?? []) addAnnotation('__x__', 2, a.rowIndex, a.annotation);
       } else if (
         xFormatAttr === 'upper-lower-limits' ||
         xFormatAttr === 'upperlower' ||
@@ -388,6 +459,8 @@ function parseTableElement(
         xErrorUpper = xSubs[1] ? padCellValues(xSubs[1].values, rowLen) : undefined;
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 2, r);
         for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 2, a.rowIndex, a.annotation);
+        for (const a of xSubs[2]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
       } else if (
         xFormatAttr === 'plus-minus' ||
         xFormatAttr === 'plusminus' ||
@@ -416,6 +489,8 @@ function parseTableElement(
         });
         for (const r of xSubs[1]?.excludedRows ?? []) addExclusion('__x__', 2, r);
         for (const r of xSubs[2]?.excludedRows ?? []) addExclusion('__x__', 1, r);
+        for (const a of xSubs[1]?.annotations ?? []) addAnnotation('__x__', 2, a.rowIndex, a.annotation);
+        for (const a of xSubs[2]?.annotations ?? []) addAnnotation('__x__', 1, a.rowIndex, a.annotation);
       } else {
         if (
           xFormatAttr === 'date' ||
@@ -429,6 +504,7 @@ function parseTableElement(
         }
         for (let xsci = 1; xsci < xSubs.length; xsci++) {
           for (const r of xSubs[xsci].excludedRows) addExclusion('__x__', xsci, r);
+          for (const a of xSubs[xsci].annotations) addAnnotation('__x__', xsci, a.rowIndex, a.annotation);
         }
       }
 
@@ -437,7 +513,7 @@ function parseTableElement(
         const yTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Series ${yi + 1}`;
         const sid = slugId('ser', yTitle, yi);
         const subs = findChildren(yc, 'Subcolumn').map(parseSubcolumnElement);
-        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, sid, addExclusion);
+        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, sid, addExclusion, addAnnotation);
         if (subcolumns.length > maxSub) maxSub = subcolumns.length;
         return {
           id: sid,
@@ -462,7 +538,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return xyTable;
+      return finalizeTable(xyTable);
     }
 
     case 'grouped': {
@@ -472,7 +548,7 @@ function parseTableElement(
         const gTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Group ${yi + 1}`;
         const gid = slugId('grp', gTitle, yi);
         const subs = findChildren(yc, 'Subcolumn').map(parseSubcolumnElement);
-        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, gid, addExclusion);
+        const subcolumns = normalizePzfxSummarySubcolumns(yFormatAttr, subs, gid, addExclusion, addAnnotation);
         if (subcolumns.length > maxSub) maxSub = subcolumns.length;
         for (const sc of subcolumns) {
           if (sc.length > maxRows) maxRows = sc.length;
@@ -500,7 +576,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return groupedTable;
+      return finalizeTable(groupedTable);
     }
 
     case 'nested': {
@@ -513,6 +589,7 @@ function parseTableElement(
           const subTitleEl = findChild(subEl, 'Title');
           const repName = subTitleEl ? getAllText(subTitleEl).trim() || `Replicate ${ri + 1}` : `Replicate ${ri + 1}`;
           for (const r of parsed.excludedRows) addExclusion(gid, ri, r);
+          for (const a of parsed.annotations) addAnnotation(gid, ri, a.rowIndex, a.annotation);
           return {
             id: slugId('rep', `${gTitle}-${repName}`, ri),
             name: repName,
@@ -530,7 +607,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return nestedTable;
+      return finalizeTable(nestedTable);
     }
 
     case 'contingency': {
@@ -539,9 +616,12 @@ function parseTableElement(
         const cTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Column ${yi + 1}`;
         const cid = slugId('ccol', cTitle, yi);
         const sub = findChild(yc, 'Subcolumn');
-        const parsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
+        const parsed = sub
+          ? parseSubcolumnElement(sub)
+          : { values: [], rawTexts: [], excludedRows: [], annotations: [] };
         if (parsed.values.length > maxRows) maxRows = parsed.values.length;
         for (const r of parsed.excludedRows) addExclusion(cid, 0, r);
+        for (const a of parsed.annotations) addAnnotation(cid, 0, a.rowIndex, a.annotation);
         return { id: cid, name: cTitle, counts: parsed.values };
       });
       const resolvedRows = Array.from({ length: maxRows }, (_, r) => rowTitles?.[r] || `Row ${r + 1}`);
@@ -554,19 +634,29 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return contTable;
+      return finalizeTable(contTable);
     }
 
     case 'survival': {
       const xSub = xColEl ? findChild(xColEl, 'Subcolumn') : undefined;
-      const xParsed = xSub ? parseSubcolumnElement(xSub) : { values: [], rawTexts: [], excludedRows: [] };
+      const xParsed = xSub
+        ? parseSubcolumnElement(xSub)
+        : { values: [], rawTexts: [], excludedRows: [], annotations: [] };
+      const xAnnByRow = new Map<number, ParsedCellAnnotation>(
+        xParsed.annotations.map((a) => [a.rowIndex, a.annotation]),
+      );
       const xTitle = xColEl ? getAllText(findChild(xColEl, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() : '';
 
       const arms = yColEls.map((yc, yi) => {
         const aTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Arm ${yi + 1}`;
         const aid = slugId('arm', aTitle, yi);
         const sub = findChild(yc, 'Subcolumn');
-        const yParsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
+        const yParsed = sub
+          ? parseSubcolumnElement(sub)
+          : { values: [], rawTexts: [], excludedRows: [], annotations: [] };
+        const yAnnByRow = new Map<number, ParsedCellAnnotation>(
+          yParsed.annotations.map((a) => [a.rowIndex, a.annotation]),
+        );
         const times: CellValue[] = [];
         const status: SurvivalEventStatus[] = [];
         const len = Math.max(xParsed.values.length, yParsed.values.length);
@@ -574,10 +664,14 @@ function parseTableElement(
         for (let r = 0; r < len; r++) {
           const t = xParsed.values[r] ?? null;
           const st = yParsed.values[r] ?? null;
-          if (t === null && st === null) continue;
-          if (st === null) continue; // Prism survival puts blanks in other arms' rows
+          const yAnn = yAnnByRow.get(r);
+          if (t === null && st === null && !yAnn) continue;
+          if (st === null && !yAnn) continue; // Prism survival puts blanks in other arms' rows
           times.push(t);
           status.push(st === 1 ? 1 : st === 0 ? 0 : null);
+          const xAnn = xAnnByRow.get(r);
+          if (xAnn) addAnnotation(aid, 0, obsIdx, xAnn);
+          if (yAnn) addAnnotation(aid, 1, obsIdx, yAnn);
           if (yParsed.excludedRows.includes(r)) {
             addExclusion(aid, 0, obsIdx);
           }
@@ -595,7 +689,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return survTable;
+      return finalizeTable(survTable);
     }
 
     case 'parts_of_whole': {
@@ -603,13 +697,18 @@ function parseTableElement(
       const yTitleEl = firstY ? findChild(firstY, 'Title') : undefined;
       const valueTitle = yTitleEl ? getAllText(yTitleEl).trim() || undefined : undefined;
       const sub = firstY ? findChild(firstY, 'Subcolumn') : undefined;
-      const parsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
+      const parsed = sub
+        ? parseSubcolumnElement(sub)
+        : { values: [], rawTexts: [], excludedRows: [], annotations: [] };
       const slices = parsed.values.map((v, r) => {
         const label = rowTitles?.[r] || `Slice ${r + 1}`;
         const sid = slugId('slice', label, r);
         if (parsed.excludedRows.includes(r)) addExclusion(sid, 0, 0);
         return { id: sid, label, value: v };
       });
+      for (const a of parsed.annotations) {
+        addAnnotation('values', 0, a.rowIndex, a.annotation);
+      }
       const partsTable: PartsOfWholeTable = {
         id: tableId,
         name: title,
@@ -619,7 +718,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return partsTable;
+      return finalizeTable(partsTable);
     }
 
     case 'multiple_variables': {
@@ -628,15 +727,21 @@ function parseTableElement(
         const cTitle = getAllText(findChild(yc, 'Title') ?? { tag: '', attrs: {}, children: [], text: '' }).trim() || `Var ${yi + 1}`;
         const cid = slugId('var', cTitle, yi);
         const sub = findChild(yc, 'Subcolumn');
-        const parsed = sub ? parseSubcolumnElement(sub) : { values: [], rawTexts: [], excludedRows: [] };
+        const parsed = sub
+          ? parseSubcolumnElement(sub)
+          : { values: [], rawTexts: [], excludedRows: [], annotations: [] };
         const nonEmptyTexts = parsed.rawTexts.filter((t) => t !== '');
         const hasLeadingZeroId = nonEmptyTexts.some((t) => LEADING_ZERO_ID_RE.test(t));
         const numCount = parsed.values.filter(
           (v, idx) => v !== null && !LEADING_ZERO_ID_RE.test(parsed.rawTexts[idx] ?? ''),
         ).length;
+        const censoredCount = parsed.rawTexts.filter(
+          (t, idx) => t !== '' && parsed.values[idx] === null && parseCensoredCellText(t) !== null,
+        ).length;
         const isNumeric =
           !hasLeadingZeroId &&
-          (nonEmptyTexts.length === 0 || numCount >= nonEmptyTexts.length * 0.6);
+          (nonEmptyTexts.length === 0 ||
+            (numCount > 0 && numCount + censoredCount >= nonEmptyTexts.length * 0.6));
         const allLeadingZeroIds =
           hasLeadingZeroId && nonEmptyTexts.every((t) => LEADING_ZERO_ID_RE.test(t));
         const colKind: MultipleVariablesTable['columns'][number]['kind'] = isNumeric
@@ -645,6 +750,9 @@ function parseTableElement(
             ? 'id'
             : 'categorical';
         for (const r of parsed.excludedRows) addExclusion(cid, 0, r);
+        if (isNumeric) {
+          for (const a of parsed.annotations) addAnnotation(cid, 0, a.rowIndex, a.annotation);
+        }
         return {
           id: cid,
           name: cTitle,
@@ -662,7 +770,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return mvTable;
+      return finalizeTable(mvTable);
     }
 
     case 'column':
@@ -674,8 +782,9 @@ function parseTableElement(
         if (subs.length > 1) {
           warnings.push(`OneWay table "${title}" column "${cTitle}" has ${subs.length} subcolumns; flattening first subcolumn.`);
         }
-        const first = subs[0] ?? { values: [], rawTexts: [], excludedRows: [] };
+        const first = subs[0] ?? { values: [], rawTexts: [], excludedRows: [], annotations: [] };
         for (const r of first.excludedRows) addExclusion(cid, 0, r);
+        for (const a of first.annotations) addAnnotation(cid, 0, a.rowIndex, a.annotation);
         return {
           id: cid,
           name: cTitle,
@@ -691,7 +800,7 @@ function parseTableElement(
         exclusions,
         metadata: baseMetadata,
       };
-      return colTable;
+      return finalizeTable(colTable);
     }
   }
 }
@@ -786,32 +895,67 @@ function serializeDataCell(val: number | string | null | undefined, excluded: bo
   return `        <d${exAttr}>${escapeXml(val)}</d>`;
 }
 
+function resolvePzfxCellOutput(
+  table: DataTable,
+  ref: CellRef,
+  val: number | string | null | undefined,
+): number | string | null {
+  if (val !== null && val !== undefined) {
+    if (typeof val === 'number') {
+      if (Number.isFinite(val)) return val;
+    } else {
+      return val;
+    }
+  }
+  return getCellAnnotation(table, ref)?.rawText ?? null;
+}
+
+function maxAnnotatedRowLen(
+  table: DataTable,
+  columnId: string,
+  subcolumnIndex: number,
+  currentLen: number,
+): number {
+  const anns = table.cellAnnotations;
+  if (!anns || anns.length === 0) return currentLen;
+  let maxLen = currentLen;
+  for (const ann of anns) {
+    if (ann.cellRef.columnId === columnId && ann.cellRef.subcolumnIndex === subcolumnIndex) {
+      if (ann.cellRef.rowIndex + 1 > maxLen) maxLen = ann.cellRef.rowIndex + 1;
+    }
+  }
+  return maxLen;
+}
+
 function buildPzfxMeanCiSubcolumns(
   table: DataTable,
   colId: string,
   subcolumns: CellValue[][],
   rowCount: number,
-): Array<Array<{ val: CellValue; ex: boolean }>> {
+): Array<Array<{ val: number | string | null; ex: boolean }>> {
   const is4Sub = subcolumns.length >= 4;
-  const outMean: Array<{ val: CellValue; ex: boolean }> = [];
-  const outUpper: Array<{ val: CellValue; ex: boolean }> = [];
-  const outLower: Array<{ val: CellValue; ex: boolean }> = [];
+  const outMean: Array<{ val: number | string | null; ex: boolean }> = [];
+  const outUpper: Array<{ val: number | string | null; ex: boolean }> = [];
+  const outLower: Array<{ val: number | string | null; ex: boolean }> = [];
 
   for (let r = 0; r < rowCount; r++) {
     const mean = subcolumns[0]?.[r] ?? null;
     const meanEx = isCellExcluded(table, { columnId: colId, subcolumnIndex: 0, rowIndex: r });
-    outMean.push({ val: mean, ex: meanEx });
+    outMean.push({
+      val: resolvePzfxCellOutput(table, { columnId: colId, subcolumnIndex: 0, rowIndex: r }, mean),
+      ex: meanEx,
+    });
 
     if (is4Sub) {
       // 4-subcol canonical [mean, ci_lower, ci_upper, n] -> Prism upper-lower-limits [mean, ci_upper, ci_lower]
       const ciLower = subcolumns[1]?.[r] ?? null;
       const ciUpper = subcolumns[2]?.[r] ?? null;
       outUpper.push({
-        val: ciUpper,
+        val: resolvePzfxCellOutput(table, { columnId: colId, subcolumnIndex: 2, rowIndex: r }, ciUpper),
         ex: isCellExcluded(table, { columnId: colId, subcolumnIndex: 2, rowIndex: r }),
       });
       outLower.push({
-        val: ciLower,
+        val: resolvePzfxCellOutput(table, { columnId: colId, subcolumnIndex: 1, rowIndex: r }, ciLower),
         ex: isCellExcluded(table, { columnId: colId, subcolumnIndex: 1, rowIndex: r }),
       });
     } else {
@@ -826,8 +970,14 @@ function buildPzfxMeanCiSubcolumns(
         mean !== null && hw !== null && Number.isFinite(mean) && Number.isFinite(hw)
           ? mean - Math.abs(hw)
           : null;
-      outUpper.push({ val: upper, ex: hwEx });
-      outLower.push({ val: lower, ex: hwEx });
+      outUpper.push({
+        val: resolvePzfxCellOutput(table, { columnId: colId, subcolumnIndex: 2, rowIndex: r }, upper),
+        ex: hwEx,
+      });
+      outLower.push({
+        val: resolvePzfxCellOutput(table, { columnId: colId, subcolumnIndex: 1, rowIndex: r }, lower),
+        ex: hwEx,
+      });
     }
   }
   return [outMean, outUpper, outLower];
@@ -874,12 +1024,14 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       );
       for (let xsci = 0; xsci < xSubcols.length; xsci++) {
         const vals = xSubcols[xsci];
+        const xLen = maxAnnotatedRowLen(table, '__x__', xsci, vals.length);
         parts.push('      <Subcolumn>');
-        for (let r = 0; r < vals.length; r++) {
+        for (let r = 0; r < xLen; r++) {
+          const ref: CellRef = { columnId: '__x__', subcolumnIndex: xsci, rowIndex: r };
           parts.push(
             serializeDataCell(
-              vals[r],
-              isCellExcluded(table, { columnId: '__x__', subcolumnIndex: xsci, rowIndex: r }),
+              resolvePzfxCellOutput(table, ref, vals[r]),
+              isCellExcluded(table, ref),
             ),
           );
         }
@@ -891,7 +1043,7 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         if (isMeanCi) {
           const rowCount = Math.max(
             table.xValues.length,
-            ...s.subcolumns.map((sc) => sc.length),
+            ...s.subcolumns.map((sc, sci) => maxAnnotatedRowLen(table, s.id, sci, sc.length)),
           );
           const ciSubs = buildPzfxMeanCiSubcolumns(table, s.id, s.subcolumns, rowCount);
           parts.push(
@@ -914,10 +1066,15 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
           );
           for (let sci = 0; sci < scLen; sci++) {
             const vals = s.subcolumns[sci] ?? [];
+            const rowLen = maxAnnotatedRowLen(table, s.id, sci, vals.length);
             parts.push('      <Subcolumn>');
-            for (let r = 0; r < vals.length; r++) {
+            for (let r = 0; r < rowLen; r++) {
+              const ref: CellRef = { columnId: s.id, subcolumnIndex: sci, rowIndex: r };
               parts.push(
-                serializeDataCell(vals[r], isCellExcluded(table, { columnId: s.id, subcolumnIndex: sci, rowIndex: r })),
+                serializeDataCell(
+                  resolvePzfxCellOutput(table, ref, vals[r]),
+                  isCellExcluded(table, ref),
+                ),
               );
             }
             parts.push('      </Subcolumn>');
@@ -937,13 +1094,22 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       const rt = rowTitlesXml(table.rowTitles);
       if (rt) parts.push(rt);
       for (const col of table.columns) {
+        const rowLen = maxAnnotatedRowLen(table, col.id, 0, col.values.length);
+        const cells: string[] = [];
+        for (let r = 0; r < rowLen; r++) {
+          const ref: CellRef = { columnId: col.id, subcolumnIndex: 0, rowIndex: r };
+          cells.push(
+            serializeDataCell(
+              resolvePzfxCellOutput(table, ref, col.values[r]),
+              isCellExcluded(table, ref),
+            ),
+          );
+        }
         parts.push(
           '    <YColumn Width="90" Decimals="4" Subcolumns="1">',
           `      <Title>${escapeXml(col.name)}</Title>`,
           '      <Subcolumn>',
-          ...col.values.map((v, r) =>
-            serializeDataCell(v, isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })),
-          ),
+          ...cells,
           '      </Subcolumn>',
           '    </YColumn>',
         );
@@ -964,7 +1130,9 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       ];
       const maxRows = Math.max(
         table.rowLabels.length,
-        ...table.groups.flatMap((g) => g.subcolumns.map((sc) => sc.length)),
+        ...table.groups.flatMap((g) =>
+          g.subcolumns.map((sc, sci) => maxAnnotatedRowLen(table, g.id, sci, sc.length)),
+        ),
       );
       const effectiveRowLabels = Array.from(
         { length: maxRows },
@@ -996,8 +1164,12 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
             const sc = grp.subcolumns[sci] ?? [];
             parts.push('      <Subcolumn>');
             for (let r = 0; r < maxRows; r++) {
+              const ref: CellRef = { columnId: grp.id, subcolumnIndex: sci, rowIndex: r };
               parts.push(
-                serializeDataCell(sc[r] ?? null, isCellExcluded(table, { columnId: grp.id, subcolumnIndex: sci, rowIndex: r })),
+                serializeDataCell(
+                  resolvePzfxCellOutput(table, ref, sc[r] ?? null),
+                  isCellExcluded(table, ref),
+                ),
               );
             }
             parts.push('      </Subcolumn>');
@@ -1022,15 +1194,20 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         );
         for (let ri = 0; ri < grp.replicates.length; ri++) {
           const rep = grp.replicates[ri];
+          const rowLen = Math.max(
+            maxAnnotatedRowLen(table, grp.id, ri, rep.values.length),
+            maxAnnotatedRowLen(table, rep.id, 0, rep.values.length),
+          );
           parts.push(
             '      <Subcolumn>',
             `        <Title>${escapeXml(rep.name)}</Title>`,
           );
-          for (let r = 0; r < rep.values.length; r++) {
+          for (let r = 0; r < rowLen; r++) {
+            const ref: CellRef = { columnId: grp.id, subcolumnIndex: ri, rowIndex: r };
             const ex =
-              isCellExcluded(table, { columnId: grp.id, subcolumnIndex: ri, rowIndex: r }) ||
+              isCellExcluded(table, ref) ||
               isCellExcluded(table, { columnId: rep.id, subcolumnIndex: 0, rowIndex: r });
-            parts.push(serializeDataCell(rep.values[r], ex));
+            parts.push(serializeDataCell(resolvePzfxCellOutput(table, ref, rep.values[r]), ex));
           }
           parts.push('      </Subcolumn>');
         }
@@ -1048,13 +1225,22 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
       const rt = rowTitlesXml(table.rowLabels);
       if (rt) parts.push(rt);
       for (const col of table.columns) {
+        const rowLen = maxAnnotatedRowLen(table, col.id, 0, col.counts.length);
+        const cells: string[] = [];
+        for (let r = 0; r < rowLen; r++) {
+          const ref: CellRef = { columnId: col.id, subcolumnIndex: 0, rowIndex: r };
+          cells.push(
+            serializeDataCell(
+              resolvePzfxCellOutput(table, ref, col.counts[r]),
+              isCellExcluded(table, ref),
+            ),
+          );
+        }
         parts.push(
           '    <YColumn Width="90" Decimals="0" Subcolumns="1">',
           `      <Title>${escapeXml(col.name)}</Title>`,
           '      <Subcolumn>',
-          ...col.counts.map((v, r) =>
-            serializeDataCell(v, isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })),
-          ),
+          ...cells,
           '      </Subcolumn>',
           '    </YColumn>',
         );
@@ -1065,17 +1251,31 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
 
     case 'survival': {
       // Prism survival format: stacked rows where each observation occupies its own X row and only its arm's Y cell is populated
-      const allTimes: CellValue[] = [];
-      const armRows: Array<Array<{ val: CellValue; ex: boolean }>> = table.arms.map(() => []);
+      const allTimes: Array<number | string | null> = [];
+      const armRows: Array<Array<{ val: number | string | null; ex: boolean }>> = table.arms.map(() => []);
       for (let ai = 0; ai < table.arms.length; ai++) {
         const arm = table.arms[ai];
-        const len = Math.min(arm.times.length, arm.status.length);
+        const len = Math.max(
+          Math.min(arm.times.length, arm.status.length),
+          maxAnnotatedRowLen(table, arm.id, 0, 0),
+          maxAnnotatedRowLen(table, arm.id, 1, 0),
+        );
         for (let r = 0; r < len; r++) {
-          allTimes.push(arm.times[r]);
+          const timeOut = resolvePzfxCellOutput(
+            table,
+            { columnId: arm.id, subcolumnIndex: 0, rowIndex: r },
+            arm.times[r],
+          );
+          const statusOut = resolvePzfxCellOutput(
+            table,
+            { columnId: arm.id, subcolumnIndex: 1, rowIndex: r },
+            arm.status[r],
+          );
+          allTimes.push(timeOut);
           for (let aj = 0; aj < table.arms.length; aj++) {
             if (aj === ai) {
               armRows[aj].push({
-                val: arm.status[r],
+                val: statusOut,
                 ex: isCellExcluded(table, { columnId: arm.id, subcolumnIndex: 0, rowIndex: r }),
               });
             } else {
@@ -1126,7 +1326,12 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
             isCellExcluded(table, { columnId: sl.id, subcolumnIndex: 0, rowIndex: r }) ||
             isCellExcluded(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: r }) ||
             isCellExcluded(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: r });
-          return serializeDataCell(sl.value, ex);
+          const outVal = resolvePzfxCellOutput(
+            table,
+            { columnId: 'values', subcolumnIndex: 0, rowIndex: r },
+            sl.value,
+          );
+          return serializeDataCell(outVal, ex);
         }),
         '      </Subcolumn>',
         '    </YColumn>',
@@ -1141,13 +1346,22 @@ function serializeTableToPzfx(table: DataTable, index: number): string {
         titleXml,
       ];
       for (const col of table.columns) {
+        const rowLen = maxAnnotatedRowLen(table, col.id, 0, col.values.length);
+        const cells: string[] = [];
+        for (let r = 0; r < rowLen; r++) {
+          const ref: CellRef = { columnId: col.id, subcolumnIndex: 0, rowIndex: r };
+          cells.push(
+            serializeDataCell(
+              resolvePzfxCellOutput(table, ref, col.values[r]),
+              isCellExcluded(table, ref),
+            ),
+          );
+        }
         parts.push(
           '    <YColumn Width="90" Decimals="4" Subcolumns="1">',
           `      <Title>${escapeXml(col.name)}</Title>`,
           '      <Subcolumn>',
-          ...col.values.map((v, r) =>
-            serializeDataCell(v, isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r })),
-          ),
+          ...cells,
           '      </Subcolumn>',
           '    </YColumn>',
         );

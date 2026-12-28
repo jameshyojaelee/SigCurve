@@ -12,6 +12,11 @@ import {
   countActiveExclusions,
   evaluateExpression,
   getActiveExclusion,
+  getCellAnnotation,
+  parseCensoredCellText,
+  removeCellAnnotation,
+  upsertCellAnnotation,
+  type CellAnnotation,
   type CellExclusion,
   type CellRef,
   type DataTable,
@@ -444,31 +449,51 @@ export function getRawCellValue(
   col: GridColumnDescriptor,
   rowIndex: number,
 ): number | string | null {
+  let raw: number | string | null;
   switch (table.kind) {
     case 'xy':
-      if (col.columnId === '__x__') return table.xValues[rowIndex] ?? null;
-      return table.series.find((s) => s.id === col.columnId)?.subcolumns[col.subcolumnIndex]?.[rowIndex] ?? null;
+      raw =
+        col.columnId === '__x__'
+          ? (table.xValues[rowIndex] ?? null)
+          : (table.series.find((s) => s.id === col.columnId)?.subcolumns[col.subcolumnIndex]?.[rowIndex] ?? null);
+      break;
     case 'column':
-      return table.columns.find((c) => c.id === col.columnId)?.values[rowIndex] ?? null;
+      raw = table.columns.find((c) => c.id === col.columnId)?.values[rowIndex] ?? null;
+      break;
     case 'grouped':
       if (col.columnId === '__row_label__') return table.rowLabels[rowIndex] ?? '';
-      return table.groups.find((g) => g.id === col.columnId)?.subcolumns[col.subcolumnIndex]?.[rowIndex] ?? null;
+      raw = table.groups.find((g) => g.id === col.columnId)?.subcolumns[col.subcolumnIndex]?.[rowIndex] ?? null;
+      break;
     case 'nested':
-      return table.groups.find((g) => g.id === col.columnId)?.replicates[col.subcolumnIndex]?.values[rowIndex] ?? null;
+      raw = table.groups.find((g) => g.id === col.columnId)?.replicates[col.subcolumnIndex]?.values[rowIndex] ?? null;
+      break;
     case 'contingency':
       if (col.columnId === '__row_label__') return table.rowLabels[rowIndex] ?? '';
-      return table.columns.find((c) => c.id === col.columnId)?.counts[rowIndex] ?? null;
+      raw = table.columns.find((c) => c.id === col.columnId)?.counts[rowIndex] ?? null;
+      break;
     case 'survival': {
       const arm = table.arms.find((a) => a.id === col.columnId);
       if (!arm) return null;
-      return col.subcolumnIndex === 0 ? (arm.times[rowIndex] ?? null) : (arm.status[rowIndex] ?? null);
+      raw = col.subcolumnIndex === 0 ? (arm.times[rowIndex] ?? null) : (arm.status[rowIndex] ?? null);
+      break;
     }
     case 'parts_of_whole':
       if (col.columnId === '__slice_label__') return table.slices[rowIndex]?.label ?? '';
-      return table.slices[rowIndex]?.value ?? null;
+      raw = table.slices[rowIndex]?.value ?? null;
+      break;
     case 'multiple_variables':
-      return table.columns.find((c) => c.id === col.columnId)?.values[rowIndex] ?? null;
+      raw = table.columns.find((c) => c.id === col.columnId)?.values[rowIndex] ?? null;
+      break;
   }
+  if (raw === null && !col.isText) {
+    const ann = getCellAnnotation(table, {
+      columnId: col.columnId,
+      subcolumnIndex: col.subcolumnIndex,
+      rowIndex,
+    });
+    if (ann) return ann.rawText;
+  }
+  return raw;
 }
 
 function parseFormulaOrNumber(raw: string): { ok: true; value: number | null } | { ok: false } {
@@ -733,20 +758,40 @@ export function setRawCellValue(
   }
 
   const parsed = parseFormulaOrNumber(rawStr);
-  if (!parsed.ok) {
+  const censoredAnn = !parsed.ok ? parseCensoredCellText(rawStr) : null;
+  if (!parsed.ok && !censoredAnn) {
     return { table, parseError: true };
   }
-  const numVal = parsed.value;
+  const numVal = parsed.ok ? parsed.value : null;
+  const targetRef: CellRef = {
+    columnId: col.columnId,
+    subcolumnIndex: col.subcolumnIndex,
+    rowIndex,
+  };
+  const nextCellAnnotations: CellAnnotation[] | undefined = censoredAnn
+    ? upsertCellAnnotation(table.cellAnnotations, { cellRef: targetRef, ...censoredAnn })
+    : removeCellAnnotation(table.cellAnnotations, targetRef);
+  const withAnnotations = <T extends DataTable>(nextTbl: T): T => {
+    if (nextCellAnnotations && nextCellAnnotations.length > 0) {
+      return { ...nextTbl, cellAnnotations: nextCellAnnotations };
+    }
+    if ('cellAnnotations' in nextTbl && nextTbl.cellAnnotations !== undefined) {
+      const copy = { ...nextTbl };
+      delete copy.cellAnnotations;
+      return copy;
+    }
+    return nextTbl;
+  };
 
   switch (table.kind) {
     case 'xy':
       if (col.columnId === '__x__') {
         const nextX = padNull(table.xValues, rowIndex, null);
         nextX[rowIndex] = numVal;
-        return { table: { ...table, xValues: nextX }, parseError: false };
+        return { table: withAnnotations({ ...table, xValues: nextX }), parseError: false };
       }
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           series: table.series.map((s) => {
             if (s.id !== col.columnId) return s;
@@ -760,13 +805,13 @@ export function setRawCellValue(
             });
             return { ...s, subcolumns: subs };
           }),
-        },
+        }),
         parseError: false,
       };
 
     case 'column':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           columns: table.columns.map((c) => {
             if (c.id !== col.columnId) return c;
@@ -774,13 +819,13 @@ export function setRawCellValue(
             vals[rowIndex] = numVal;
             return { ...c, values: vals };
           }),
-        },
+        }),
         parseError: false,
       };
 
     case 'grouped':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           groups: table.groups.map((g) => {
             if (g.id !== col.columnId) return g;
@@ -794,13 +839,13 @@ export function setRawCellValue(
             });
             return { ...g, subcolumns: subs };
           }),
-        },
+        }),
         parseError: false,
       };
 
     case 'nested':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           groups: table.groups.map((g) => {
             if (g.id !== col.columnId) return g;
@@ -812,13 +857,13 @@ export function setRawCellValue(
             });
             return { ...g, replicates: reps };
           }),
-        },
+        }),
         parseError: false,
       };
 
     case 'contingency':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           columns: table.columns.map((c) => {
             if (c.id !== col.columnId) return c;
@@ -826,13 +871,13 @@ export function setRawCellValue(
             counts[rowIndex] = numVal !== null ? Math.max(0, Math.round(numVal)) : null;
             return { ...c, counts };
           }),
-        },
+        }),
         parseError: false,
       };
 
     case 'survival':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           arms: table.arms.map((a) => {
             if (a.id !== col.columnId) return a;
@@ -845,7 +890,7 @@ export function setRawCellValue(
             status[rowIndex] = numVal === null ? null : numVal ? 1 : 0;
             return { ...a, status };
           }),
-        },
+        }),
         parseError: false,
       };
 
@@ -855,12 +900,12 @@ export function setRawCellValue(
         slices.push({ id: `sl-${slices.length + 1}`, label: `Slice ${slices.length + 1}`, value: null });
       }
       slices[rowIndex] = { ...slices[rowIndex], value: numVal };
-      return { table: { ...table, slices }, parseError: false };
+      return { table: withAnnotations({ ...table, slices }), parseError: false };
     }
 
     case 'multiple_variables':
       return {
-        table: {
+        table: withAnnotations({
           ...table,
           columns: table.columns.map((c) => {
             if (c.id !== col.columnId) return c;
@@ -868,7 +913,7 @@ export function setRawCellValue(
             vals[rowIndex] = numVal;
             return { ...c, values: vals };
           }),
-        },
+        }),
         parseError: false,
       };
   }
@@ -893,6 +938,11 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
       };
     });
     const newLenBySeries = new Map(nextSeries.map((ser) => [ser.id, ser.subcolumns.length]));
+    const nextAnns = t.cellAnnotations?.filter((ann) => {
+      if (ann.cellRef.columnId === '__x__') return true;
+      const maxSub = newLenBySeries.get(ann.cellRef.columnId);
+      return maxSub !== undefined && ann.cellRef.subcolumnIndex < maxSub;
+    });
     return {
       ...t,
       subcolumnCount: Math.max(1, ...nextSeries.map((ser) => ser.subcolumns.length)),
@@ -902,6 +952,7 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
         const maxSub = newLenBySeries.get(ex.cellRef.columnId);
         return maxSub !== undefined && ex.cellRef.subcolumnIndex < maxSub;
       }),
+      ...(nextAnns && nextAnns.length > 0 ? { cellAnnotations: nextAnns } : { cellAnnotations: undefined }),
     };
   }
   if (t.kind === 'grouped' && t.subcolumnFormat === 'replicates') {
@@ -917,6 +968,10 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
       };
     });
     const newLenByGroup = new Map(nextGroups.map((g) => [g.id, g.subcolumns.length]));
+    const nextAnns = t.cellAnnotations?.filter((ann) => {
+      const maxSub = newLenByGroup.get(ann.cellRef.columnId);
+      return maxSub !== undefined && ann.cellRef.subcolumnIndex < maxSub;
+    });
     return {
       ...t,
       subcolumnCount: Math.max(1, ...nextGroups.map((g) => g.subcolumns.length)),
@@ -925,6 +980,7 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
         const maxSub = newLenByGroup.get(ex.cellRef.columnId);
         return maxSub !== undefined && ex.cellRef.subcolumnIndex < maxSub;
       }),
+      ...(nextAnns && nextAnns.length > 0 ? { cellAnnotations: nextAnns } : { cellAnnotations: undefined }),
     };
   }
   if (t.kind === 'nested') {
@@ -935,6 +991,11 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
     );
     const newLenByGroup = new Map(nextGroups.map((g) => [g.id, g.replicates.length]));
     const validRepIds = new Set(nextGroups.flatMap((g) => g.replicates.map((r) => r.id)));
+    const nextAnns = t.cellAnnotations?.filter((ann) => {
+      const maxSub = newLenByGroup.get(ann.cellRef.columnId);
+      if (maxSub !== undefined) return ann.cellRef.subcolumnIndex < maxSub;
+      return validRepIds.has(ann.cellRef.columnId);
+    });
     return {
       ...t,
       groups: nextGroups,
@@ -943,6 +1004,7 @@ export function removeLastSubcolumnReplicateFromTable(t: DataTable): DataTable {
         if (maxSub !== undefined) return ex.cellRef.subcolumnIndex < maxSub;
         return validRepIds.has(ex.cellRef.columnId);
       }),
+      ...(nextAnns && nextAnns.length > 0 ? { cellAnnotations: nextAnns } : { cellAnnotations: undefined }),
     };
   }
   return t;
@@ -1963,11 +2025,24 @@ export function DataGrid({
             ? { ...ex, cellRef: { ...ex.cellRef, rowIndex: ex.cellRef.rowIndex - 1 } }
             : ex,
         );
+    const remapAnnotations = (annotations: CellAnnotation[] | undefined): CellAnnotation[] | undefined => {
+      if (!annotations || annotations.length === 0) return undefined;
+      const next = annotations
+        .filter((ann) => ann.cellRef.rowIndex !== rowIdx)
+        .map((ann) =>
+          ann.cellRef.rowIndex > rowIdx
+            ? { ...ann, cellRef: { ...ann.cellRef, rowIndex: ann.cellRef.rowIndex - 1 } }
+            : ann,
+        );
+      return next.length > 0 ? next : undefined;
+    };
 
     s.updateTable(
       table.id,
       (t) => {
         const nextEx = remapExclusions(t.exclusions);
+        const nextAnns = remapAnnotations(t.cellAnnotations);
+        const annPatch = nextAnns ? { cellAnnotations: nextAnns } : { cellAnnotations: undefined };
         switch (t.kind) {
           case 'xy':
             return {
@@ -1978,12 +2053,14 @@ export function DataGrid({
                 subcolumns: ser.subcolumns.map(spliceAt),
               })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'column':
             return {
               ...t,
               columns: t.columns.map((c) => ({ ...c, values: spliceAt(c.values) })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'grouped':
             return {
@@ -1994,6 +2071,7 @@ export function DataGrid({
                 subcolumns: g.subcolumns.map(spliceAt),
               })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'nested':
             return {
@@ -2003,6 +2081,7 @@ export function DataGrid({
                 replicates: g.replicates.map((r) => ({ ...r, values: spliceAt(r.values) })),
               })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'contingency':
             return {
@@ -2010,6 +2089,7 @@ export function DataGrid({
               rowLabels: spliceAt(t.rowLabels),
               columns: t.columns.map((c) => ({ ...c, counts: spliceAt(c.counts) })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'survival':
             return {
@@ -2020,18 +2100,21 @@ export function DataGrid({
                 status: spliceAt(a.status),
               })),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'parts_of_whole':
             return {
               ...t,
               slices: spliceAt(t.slices),
               exclusions: nextEx,
+              ...annPatch,
             };
           case 'multiple_variables':
             return {
               ...t,
               columns: t.columns.map((c) => ({ ...c, values: spliceAt(c.values) })),
               exclusions: nextEx,
+              ...annPatch,
             };
         }
       },
@@ -2094,21 +2177,26 @@ export function DataGrid({
       table.id,
       (t) => {
         const nextEx = t.exclusions.filter((ex) => ex.cellRef.columnId !== columnId);
+        const filteredAnns = t.cellAnnotations?.filter((ann) => ann.cellRef.columnId !== columnId);
+        const annPatch =
+          filteredAnns && filteredAnns.length > 0
+            ? { cellAnnotations: filteredAnns }
+            : { cellAnnotations: undefined };
         switch (t.kind) {
           case 'xy':
-            return { ...t, series: t.series.filter((ser) => ser.id !== columnId), exclusions: nextEx };
+            return { ...t, series: t.series.filter((ser) => ser.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'column':
-            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'grouped':
-            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx };
+            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'nested':
-            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx };
+            return { ...t, groups: t.groups.filter((g) => g.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'contingency':
-            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'survival':
-            return { ...t, arms: t.arms.filter((a) => a.id !== columnId), exclusions: nextEx };
+            return { ...t, arms: t.arms.filter((a) => a.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'multiple_variables':
-            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx };
+            return { ...t, columns: t.columns.filter((c) => c.id !== columnId), exclusions: nextEx, ...annPatch };
           case 'parts_of_whole':
             return t;
         }
@@ -2890,6 +2978,13 @@ export function DataGrid({
                       ? { columnId: col.columnId, subcolumnIndex: col.subcolumnIndex, rowIndex: r }
                       : null;
                     const ex = cellRef ? getActiveExclusion(table, cellRef) : undefined;
+                    const ann = !col.isText
+                      ? getCellAnnotation(table, {
+                          columnId: col.columnId,
+                          subcolumnIndex: col.subcolumnIndex,
+                          rowIndex: r,
+                        })
+                      : undefined;
                     const isSel = safeRow === r && safeCol === c;
                     const inRange =
                       selectionBounds.cellCount > 1 &&
@@ -2920,6 +3015,7 @@ export function DataGrid({
                       isSel ? 'selected' : '',
                       inRange ? 'in-range' : '',
                       ex ? 'excluded' : '',
+                      ann && !ex ? 'censored-cell' : '',
                       errVal ? 'parse-error' : '',
                       isEmpty && !errVal ? 'empty-cell' : '',
                       isJustEdited && !isSel ? 'sc-cell-edited' : '',
@@ -2927,11 +3023,16 @@ export function DataGrid({
                       .filter(Boolean)
                       .join(' ');
 
+                    const annTitle = ann
+                      ? `${ann.kind === 'left_censored' ? 'Left-censored' : ann.kind === 'right_censored' ? 'Right-censored' : 'Preserved text'}${ann.operator && ann.limit !== undefined ? ` (${ann.operator} ${ann.limit})` : ''}: "${ann.rawText}" · Preserved verbatim; excluded from numeric stats unless transformed`
+                      : undefined;
+
                     return (
                       <td
                         key={`${r}-${col.key}`}
                         data-cell={`${r}:${c}`}
                         data-in-range={inRange ? 'true' : undefined}
+                        data-censored={ann ? ann.kind : undefined}
                         className={cls}
                         style={{
                           width: col.width,
@@ -2942,10 +3043,10 @@ export function DataGrid({
                         }}
                         title={
                           ex
-                            ? `Excluded (${ex.source.toUpperCase()}): ${ex.reason}${ex.ruleDetail ? ` · ${ex.ruleDetail}` : ''}`
+                            ? `Excluded (${ex.source.toUpperCase()}): ${ex.reason}${ex.ruleDetail ? ` · ${ex.ruleDetail}` : ''}${annTitle ? ` | ${annTitle}` : ''}`
                             : errVal
                               ? `Parse error: "${errVal}"`
-                              : undefined
+                              : annTitle
                         }
                         onMouseDown={(ev) => {
                           if (isEdit || ev.button !== 0) return;

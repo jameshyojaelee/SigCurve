@@ -19,6 +19,7 @@ import {
 } from '@sigcurve/stat-core';
 import {
   isCellExcluded,
+  summarizeCellAnnotations,
   type AnalysisNode,
   type ColumnTable,
   type DataTable,
@@ -3552,6 +3553,25 @@ export function ejectToRScript(
   const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
+  const annSummary = summarizeCellAnnotations(table);
+  const censSubCount =
+    typeof table.metadata?.censoredSubstitutedCount === 'number'
+      ? table.metadata.censoredSubstitutedCount
+      : 0;
+  const censCommentLines: string[] = [];
+  if (censSubCount > 0) {
+    const leftRule = typeof table.metadata?.censoredLeftRule === 'string' ? table.metadata.censoredLeftRule : 'exclude';
+    const rightRule = typeof table.metadata?.censoredRightRule === 'string' ? table.metadata.censoredRightRule : 'exclude';
+    censCommentLines.push(
+      `# Censored values substituted prior to analysis (${censSubCount} cell(s); left=${rComment(leftRule)}, right=${rComment(rightRule)}).`,
+    );
+  }
+  if (annSummary.total > 0) {
+    const sampleStr = annSummary.samples.length > 0 ? ` (${annSummary.samples.map(rComment).join(', ')})` : '';
+    censCommentLines.push(
+      `# Preserved censored/non-numeric annotations omitted from numeric stats: ${annSummary.total}${sampleStr}`,
+    );
+  }
   const { required, optional } = collectRequiredRPackages(table, analysis);
   const allPkgs = [...required, ...optional];
   const outFile = options.defaultOutputFile ?? 'sigcurve_figure.pdf';
@@ -3575,6 +3595,7 @@ export function ejectToRScript(
             .join('; ')}`,
         ]
       : ['# Active exclusions: none']),
+    ...censCommentLines,
     '# =============================================================================',
     ...buildMethodProvenanceHeaderR(workspace, relevantAnalyses),
     '',

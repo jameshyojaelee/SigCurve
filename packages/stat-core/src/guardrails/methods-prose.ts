@@ -11,9 +11,11 @@
 
 import {
   countActiveExclusions,
+  summarizeCellAnnotations,
   type AnalysisNode,
   type AnalysisResult,
   type AnalysisSpec,
+  type CensoredSubstitutionRule,
   type DataTable,
   type PlotSpec,
   type PostHocMethod,
@@ -74,6 +76,29 @@ function fmtCiPct(alpha: number): string {
   return Number.isInteger(rounded) ? String(rounded) : Number(pct.toPrecision(4)).toString();
 }
 
+function formatCensoredRuleProse(
+  rule: CensoredSubstitutionRule | string | undefined,
+  fallbackLimit?: number,
+): string {
+  switch (rule) {
+    case 'half_limit':
+      return 'LOD/2';
+    case 'limit_div_sqrt2':
+      return 'LOD/√2';
+    case 'limit':
+      return 'the detection/quantitation limit';
+    case 'zero':
+      return '0';
+    case 'constant':
+      return fallbackLimit !== undefined && Number.isFinite(fallbackLimit)
+        ? String(fallbackLimit)
+        : 'a constant';
+    case 'exclude':
+    default:
+      return 'exclusion (NA)';
+  }
+}
+
 function describeTransformStepKind(step: TransformStep): string {
   switch (step.kind) {
     case 'log10':
@@ -92,6 +117,18 @@ function describeTransformStepKind(step: TransformStep): string {
       return 'formula';
     case 'prune_rows':
       return 'row pruning';
+    case 'handle_censored': {
+      const parts: string[] = [];
+      if (step.leftRule !== 'exclude') {
+        parts.push(`left-censored → ${formatCensoredRuleProse(step.leftRule, step.leftFallbackLimit)}`);
+      }
+      if (step.rightRule && step.rightRule !== 'exclude') {
+        parts.push(`right-censored → ${formatCensoredRuleProse(step.rightRule, step.rightFallbackLimit)}`);
+      }
+      return parts.length > 0
+        ? `censored-value substitution (${parts.join('; ')})`
+        : 'censored-value handling (excluded)';
+    }
     default:
       return String((step as { kind?: string }).kind ?? 'custom');
   }
@@ -154,6 +191,69 @@ function describeExclusions(table?: DataTable): string | null {
   const n = active.length;
   const ruleSuffix = rules.size > 0 && rules.size <= 2 ? ` (${Array.from(rules).join('; ')})` : '';
   return `${n} observation${n === 1 ? ' was' : 's were'} excluded non-destructively prior to analysis (${parts.join(', ')}${ruleSuffix}), preserving all raw source values in the audit trail.`;
+}
+
+function describeCensoredHandling(table?: DataTable): string | null {
+  if (!table) return null;
+  const sentences: string[] = [];
+
+  const meta = table.metadata;
+  const subTotal =
+    typeof meta?.censoredSubstitutedCount === 'number' ? meta.censoredSubstitutedCount : 0;
+  if (subTotal > 0) {
+    const leftCount =
+      typeof meta?.censoredLeftSubstitutedCount === 'number'
+        ? meta.censoredLeftSubstitutedCount
+        : 0;
+    const rightCount =
+      typeof meta?.censoredRightSubstitutedCount === 'number'
+        ? meta.censoredRightSubstitutedCount
+        : 0;
+    const leftRule = typeof meta?.censoredLeftRule === 'string' ? meta.censoredLeftRule : undefined;
+    const rightRule = typeof meta?.censoredRightRule === 'string' ? meta.censoredRightRule : undefined;
+    const leftFallback =
+      typeof meta?.censoredLeftFallbackLimit === 'number' ? meta.censoredLeftFallbackLimit : undefined;
+    const rightFallback =
+      typeof meta?.censoredRightFallbackLimit === 'number' ? meta.censoredRightFallbackLimit : undefined;
+
+    const clauses: string[] = [];
+    if (leftCount > 0) {
+      clauses.push(
+        `${leftCount} left-censored observation${leftCount === 1 ? '' : 's'} substituted with ${formatCensoredRuleProse(leftRule, leftFallback)}`,
+      );
+    }
+    if (rightCount > 0) {
+      clauses.push(
+        `${rightCount} right-censored observation${rightCount === 1 ? '' : 's'} substituted with ${formatCensoredRuleProse(rightRule, rightFallback)}`,
+      );
+    }
+    if (clauses.length > 0) {
+      sentences.push(
+        `Censored values were handled explicitly prior to analysis (${clauses.join('; ')}), while preserving original censored annotations in the raw source table.`,
+      );
+    }
+  }
+
+  const ann = summarizeCellAnnotations(table);
+  if (ann.total > 0) {
+    const kindParts: string[] = [];
+    if (ann.leftCensored > 0) {
+      kindParts.push(`${ann.leftCensored} left-censored`);
+    }
+    if (ann.rightCensored > 0) {
+      kindParts.push(`${ann.rightCensored} right-censored`);
+    }
+    if (ann.nonNumeric > 0) {
+      kindParts.push(`${ann.nonNumeric} non-numeric`);
+    }
+    const sampleNote =
+      ann.samples.length > 0 ? ` (e.g., ${ann.samples.join(', ')})` : '';
+    sentences.push(
+      `${ann.total} ${kindParts.join(', ')} cell annotation${ann.total === 1 ? ' was' : 's were'} preserved verbatim${sampleNote} and omitted from numeric calculations.`,
+    );
+  }
+
+  return sentences.length > 0 ? sentences.join(' ') : null;
 }
 
 function describePlotPresentation(
@@ -702,6 +802,8 @@ export function generateMethodsParagraph(
   if (includeExclusions) {
     const exclText = describeExclusions(context.table);
     if (exclText) sentences.push(exclText);
+    const censText = describeCensoredHandling(context.table);
+    if (censText) sentences.push(censText);
   }
 
   if (includePresentation && context.linkedPlots && context.linkedPlots.length > 0) {
@@ -765,6 +867,15 @@ export function generateWorkspaceMethodsSection(
     if (totalExcl > 0) {
       fallback.push(
         `${totalExcl} cell observation${totalExcl === 1 ? ' was' : 's were'} excluded non-destructively while preserving all raw source values.`,
+      );
+    }
+    const totalAnns = workspace.tables.reduce(
+      (acc, t) => acc + summarizeCellAnnotations(t).total,
+      0,
+    );
+    if (totalAnns > 0) {
+      fallback.push(
+        `${totalAnns} censored or non-numeric cell annotation${totalAnns === 1 ? ' was' : 's were'} preserved verbatim in the source tables.`,
       );
     }
     const sourceId = workspace.plots[0]?.sourceId;

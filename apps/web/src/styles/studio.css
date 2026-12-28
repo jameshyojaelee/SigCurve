@@ -2103,7 +2103,7 @@ button.sc-magic-pill:hover:not(:disabled) {
   color: var(--accent);
 }
 
-.sc-grid-table tbody tr.sc-grid-row-active td.sc-grid-cell:not(.selected):not(.in-range):not(.excluded):not(.parse-error):not(.row-title-cell) {
+.sc-grid-table tbody tr.sc-grid-row-active td.sc-grid-cell:not(.selected):not(.in-range):not(.excluded):not(.censored-cell):not(.parse-error):not(.row-title-cell) {
   background: color-mix(in srgb, var(--accent) 3.5%, var(--elev));
 }
 
@@ -2131,7 +2131,7 @@ button.sc-magic-pill:hover:not(:disabled) {
   transition: background-color 60ms var(--ease-out);
 }
 
-.sc-grid-cell:hover:not(.selected):not(.in-range):not(.excluded):not(.parse-error) {
+.sc-grid-cell:hover:not(.selected):not(.in-range):not(.excluded):not(.censored-cell):not(.parse-error) {
   background: var(--subtle-bg);
 }
 
@@ -2180,6 +2180,21 @@ button.sc-magic-pill:hover:not(:disabled) {
 }
 
 .sc-grid-cell.in-range.selected.excluded {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.sc-grid-cell.censored-cell {
+  font-style: italic;
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 9%, var(--elev));
+}
+
+.sc-grid-cell.in-range.censored-cell {
+  background: color-mix(in srgb, var(--accent) 14%, color-mix(in srgb, var(--amber) 9%, var(--elev))) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.sc-grid-cell.in-range.selected.censored-cell {
   box-shadow: inset 0 0 0 2px var(--accent);
 }
 

@@ -1,5 +1,10 @@
 import { useMemo, useState } from 'react';
-import type { TransformNode, TransformStep } from '@sigcurve/stat-core';
+import {
+  summarizeCellAnnotations,
+  type CensoredSubstitutionRule,
+  type TransformNode,
+  type TransformStep,
+} from '@sigcurve/stat-core';
 import { useStudio } from '../store/workspaceStore';
 import { buildGridColumns, DataGrid, getRawCellValue } from './DataGrid';
 import { Icon } from './UI';
@@ -19,6 +24,7 @@ const STEP_OPTIONS: readonly StepOptionMeta[] = [
   { kind: 'baseline_subtract', label: 'Baseline Subtract', hint: 'Offset or % change' },
   { kind: 'fold_change', label: 'Fold-Change', hint: 'Ratio vs control' },
   { kind: 'ddCt', label: 'qPCR ΔΔCt', hint: 'Livak 2^(−ΔΔCt)' },
+  { kind: 'handle_censored', label: 'Handle Censored / BLQ', hint: 'LOD/2, LOD/√2, LOD, custom' },
   { kind: 'prune_rows', label: 'Prune Rows', hint: 'Drop missing or slice' },
   { kind: 'formula_col', label: 'Formula Column', hint: 'Safe fx expression' },
 ];
@@ -44,6 +50,8 @@ function createDefaultStep(kind: TransformStep['kind']): TransformStep {
       return { id, kind: 'fold_change', controlSource: 'first_column', log2Output: false };
     case 'ddCt':
       return { id, kind: 'ddCt', efficiency: 2.0, outputMode: 'fold_change' };
+    case 'handle_censored':
+      return { id, kind: 'handle_censored', leftRule: 'half_limit', rightRule: 'exclude' };
     case 'prune_rows':
       return { id, kind: 'prune_rows', mode: 'drop_missing' };
     case 'formula_col':
@@ -82,10 +90,30 @@ function getStepTitle(step: TransformStep): string {
       return step.log2Output ? 'Log₂ Fold-Change' : 'Fold-Change';
     case 'ddCt':
       return 'qPCR ΔΔCt';
+    case 'handle_censored':
+      return 'Handle Censored / BLQ';
     case 'prune_rows':
       return 'Prune Rows';
     case 'formula_col':
       return `fx · ${step.outputColumnName || 'Derived'}`;
+  }
+}
+
+function formatCensoredRuleShort(rule: CensoredSubstitutionRule | undefined, fallback?: number): string {
+  switch (rule) {
+    case 'half_limit':
+      return 'LOD / 2';
+    case 'limit_div_sqrt2':
+      return 'LOD / √2';
+    case 'limit':
+      return 'LOD';
+    case 'zero':
+      return '0';
+    case 'constant':
+      return fallback !== undefined ? String(fallback) : 'Constant';
+    case 'exclude':
+    default:
+      return 'Exclude (NA)';
   }
 }
 
@@ -134,6 +162,14 @@ function getStepSummary(step: TransformStep): string {
               ? 'ΔΔCt'
               : '2^(−ΔΔCt)';
       return `Livak ${mode} · E = ${(step.efficiency ?? 2.0).toFixed(1)}`;
+    }
+    case 'handle_censored': {
+      const leftTxt = `<L → ${formatCensoredRuleShort(step.leftRule, step.leftFallbackLimit)}`;
+      const rightTxt =
+        step.rightRule && step.rightRule !== 'exclude'
+          ? ` · >U → ${formatCensoredRuleShort(step.rightRule, step.rightFallbackLimit)}`
+          : '';
+      return `${leftTxt}${rightTxt}`;
     }
     case 'prune_rows':
       if (step.mode === 'every_kth') return `Keep every ${step.step ?? 2} rows`;
@@ -746,6 +782,129 @@ export function TransformView({ transform }: { transform: TransformNode }) {
                     </>
                   )}
 
+                  {step.kind === 'handle_censored' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <select
+                          className="sc-select"
+                          aria-label="Left-censored substitution rule"
+                          data-testid="censored-left-rule-select"
+                          style={{ flex: 1 }}
+                          value={step.leftRule}
+                          onChange={(e) =>
+                            updateStep(step.id, (st) =>
+                              st.kind === 'handle_censored'
+                                ? { ...st, leftRule: e.target.value as CensoredSubstitutionRule }
+                                : st,
+                            )
+                          }
+                        >
+                          <option value="exclude">&lt;L: Keep excluded (NA)</option>
+                          <option value="half_limit">&lt;L: LOD / 2</option>
+                          <option value="limit_div_sqrt2">&lt;L: LOD / √2</option>
+                          <option value="limit">&lt;L: LOD (limit)</option>
+                          <option value="zero">&lt;L: Zero (0)</option>
+                          <option value="constant">&lt;L: Custom constant</option>
+                        </select>
+                        {step.leftRule !== 'exclude' && step.leftRule !== 'zero' && (
+                          <input
+                            type="number"
+                            step="any"
+                            className="sc-input sc-mono"
+                            aria-label={step.leftRule === 'constant' ? 'Left constant value' : 'Fallback LLOQ / LOD'}
+                            data-testid="censored-left-limit-input"
+                            placeholder={step.leftRule === 'constant' ? 'Value' : 'BLQ LOD'}
+                            style={{ width: 78 }}
+                            value={step.leftFallbackLimit ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Number(raw);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'handle_censored'
+                                  ? {
+                                      ...st,
+                                      leftFallbackLimit:
+                                        val !== undefined && Number.isFinite(val) ? val : undefined,
+                                    }
+                                  : st,
+                              );
+                            }}
+                          />
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <select
+                          className="sc-select"
+                          aria-label="Right-censored substitution rule"
+                          data-testid="censored-right-rule-select"
+                          style={{ flex: 1 }}
+                          value={step.rightRule ?? 'exclude'}
+                          onChange={(e) =>
+                            updateStep(step.id, (st) =>
+                              st.kind === 'handle_censored'
+                                ? { ...st, rightRule: e.target.value as CensoredSubstitutionRule }
+                                : st,
+                            )
+                          }
+                        >
+                          <option value="exclude">&gt;U: Keep excluded (NA)</option>
+                          <option value="limit">&gt;U: ULOQ (limit)</option>
+                          <option value="constant">&gt;U: Custom constant</option>
+                        </select>
+                        {step.rightRule && step.rightRule !== 'exclude' && step.rightRule !== 'zero' && (
+                          <input
+                            type="number"
+                            step="any"
+                            className="sc-input sc-mono"
+                            aria-label={step.rightRule === 'constant' ? 'Right constant value' : 'Fallback ULOQ'}
+                            data-testid="censored-right-limit-input"
+                            placeholder={step.rightRule === 'constant' ? 'Value' : 'ULOQ'}
+                            style={{ width: 78 }}
+                            value={step.rightFallbackLimit ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw === '' ? undefined : Number(raw);
+                              updateStep(step.id, (st) =>
+                                st.kind === 'handle_censored'
+                                  ? {
+                                      ...st,
+                                      rightFallbackLimit:
+                                        val !== undefined && Number.isFinite(val) ? val : undefined,
+                                    }
+                                  : st,
+                              );
+                            }}
+                          />
+                        )}
+                      </div>
+                      {sourceTable?.kind === 'xy' && (
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            fontSize: 11,
+                            color: 'var(--mute)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(step.includeX)}
+                            onChange={(e) =>
+                              updateStep(step.id, (st) =>
+                                st.kind === 'handle_censored'
+                                  ? { ...st, includeX: e.target.checked }
+                                  : st,
+                              )
+                            }
+                          />
+                          <span>Also substitute censored X values</span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
                   {step.kind === 'formula_col' && (
                     <>
                       <input
@@ -855,6 +1014,17 @@ export function TransformView({ transform }: { transform: TransformNode }) {
             {previewGrid && (
               <span className="sc-badge sc-mono">
                 {previewGrid.rowCount} rows × {previewGrid.columns.length} cols
+              </span>
+            )}
+            {typeof derivedTable?.metadata?.censoredSubstitutedCount === 'number' &&
+              derivedTable.metadata.censoredSubstitutedCount > 0 && (
+                <span className="sc-badge sc-badge-fit" data-testid="censored-substituted-badge">
+                  {derivedTable.metadata.censoredSubstitutedCount} censored substituted
+                </span>
+              )}
+            {sourceTable && summarizeCellAnnotations(sourceTable).total > 0 && (
+              <span className="sc-badge">
+                {summarizeCellAnnotations(sourceTable).total} raw censored
               </span>
             )}
           </div>

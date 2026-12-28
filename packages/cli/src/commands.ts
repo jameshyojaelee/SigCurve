@@ -860,6 +860,11 @@ function remapTransformStepColumns(
             }
           : {}),
       };
+    case 'handle_censored':
+      return {
+        ...step,
+        ...(step.columnIds ? { columnIds: remapIdList(step.columnIds, colMap) } : {}),
+      };
     default:
       return step;
   }

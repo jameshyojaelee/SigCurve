@@ -20,6 +20,7 @@ import {
   getEffectiveNumericValues,
   getSummarySubcolumnLayout,
   isSummarySubcolumnFormat,
+  summarizeCellAnnotations,
   type AnalysisNode,
   type AnalysisResult,
   type AssumptionsAnalysisResult,
@@ -411,6 +412,28 @@ export function evaluateGuardrails(input: EvaluateGuardrailsInput): GuardrailDia
         targetId: table.id,
         title: `${activeCount} non-destructive exclusion${activeCount === 1 ? '' : 's'} active`,
         message: `Table "${table.name}" has ${activeCount} masked cell${activeCount === 1 ? '' : 's'} (${parts.join(', ')}). Raw values remain preserved and will be documented in the Methods paragraph.`,
+      });
+    }
+
+    const annSummary = summarizeCellAnnotations(table);
+    if (annSummary.total > 0) {
+      const kindParts: string[] = [];
+      if (annSummary.leftCensored > 0) kindParts.push(`${annSummary.leftCensored} left-censored`);
+      if (annSummary.rightCensored > 0) kindParts.push(`${annSummary.rightCensored} right-censored`);
+      if (annSummary.nonNumeric > 0) kindParts.push(`${annSummary.nonNumeric} non-numeric`);
+      const sampleSuffix =
+        annSummary.samples.length > 0
+          ? ` (e.g., ${annSummary.samples.map((s) => `"${s}"`).join(', ')})`
+          : '';
+      diagnostics.push({
+        id: nextId('cens'),
+        code: 'censored_values_present',
+        severity: 'info',
+        targetType: 'table',
+        targetId: table.id,
+        title: `${annSummary.total} censored/non-numeric cell${annSummary.total === 1 ? '' : 's'} preserved`,
+        message: `Table "${table.name}" contains ${annSummary.total} preserved cell annotation${annSummary.total === 1 ? '' : 's'} (${kindParts.join(', ')})${sampleSuffix}. They are excluded from numeric analyses by default; add a "Handle Censored / BLQ" transform to substitute them explicitly (e.g., LOD/2 or LOD/√2) with Methods disclosure.`,
+        citation: 'Hornung & Reed (1990) Appl Occup Environ Hyg 5(1):46–51; FDA Bioanalytical Method Validation Guidance (2018)',
       });
     }
 

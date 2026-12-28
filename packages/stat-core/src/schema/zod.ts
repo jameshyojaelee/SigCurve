@@ -10,6 +10,7 @@ import {
   type AnalysisNode,
   type AnalysisResult,
   type AnalysisSpec,
+  type CellAnnotation,
   type CellExclusion,
   type ComputedWorkspaceSnapshot,
   type DataTable,
@@ -58,6 +59,24 @@ export const CellExclusionSchema = z
     timestamp: z.string().min(1),
   })
   .strict() satisfies z.ZodType<CellExclusion>;
+
+export const CellAnnotationKindSchema = z.enum([
+  'left_censored',
+  'right_censored',
+  'non_numeric',
+]);
+
+export const CensorOperatorSchema = z.enum(['<', '<=', '>', '>=']);
+
+export const CellAnnotationSchema = z
+  .object({
+    cellRef: CellRefSchema,
+    rawText: z.string().min(1),
+    kind: CellAnnotationKindSchema,
+    operator: CensorOperatorSchema.optional(),
+    limit: z.number().finite().optional(),
+  })
+  .strict() satisfies z.ZodType<CellAnnotation>;
 
 // ============================================================================
 // 2. All 8 Data Table Archetypes
@@ -126,6 +145,7 @@ const BaseDataTableShape = {
   sourceFile: z.string().optional(),
   rowTitles: z.array(z.string()).optional(),
   exclusions: z.array(CellExclusionSchema),
+  cellAnnotations: z.array(CellAnnotationSchema).optional(),
   design: StudyDesignSchema.optional(),
   metadata: MetadataMapSchema.optional(),
 };
@@ -303,6 +323,15 @@ export const DataTableSchema = z.discriminatedUnion('kind', [
 
 export const TransformTargetAxisSchema = z.enum(['x', 'y', 'both', 'columns']);
 
+export const CensoredSubstitutionRuleSchema = z.enum([
+  'exclude',
+  'half_limit',
+  'limit_div_sqrt2',
+  'limit',
+  'zero',
+  'constant',
+]);
+
 export const TransformStepSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -405,6 +434,18 @@ export const TransformStepSchema = z.discriminatedUnion('kind', [
       outputColumnName: z.string().min(1),
       expression: z.string().min(1),
       variables: z.record(z.string(), z.string()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      kind: z.literal('handle_censored'),
+      leftRule: CensoredSubstitutionRuleSchema,
+      leftFallbackLimit: z.number().finite().optional(),
+      rightRule: CensoredSubstitutionRuleSchema.optional(),
+      rightFallbackLimit: z.number().finite().optional(),
+      columnIds: z.array(z.string()).optional(),
+      includeX: z.boolean().optional(),
     })
     .strict(),
 ]) satisfies z.ZodType<TransformStep>;
@@ -1840,6 +1881,7 @@ export const GuardrailDiagnosticSchema = z.object({
     'singular_reml_boundary',
     'rout_outliers_detected',
     'exclusions_active',
+    'censored_values_present',
     'sem_vs_sd_caution',
     'low_sample_size',
     'ambiguous_fit',

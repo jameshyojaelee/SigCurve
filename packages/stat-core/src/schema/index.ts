@@ -8,13 +8,16 @@ export * from './zod.js';
 import {
   DEFAULT_COLUMN_REPRESENTATION,
   SIGCURVE_SCHEMA_VERSION,
+  type CellAnnotation,
   type CellExclusion,
   type CellRef,
+  type CensorOperator,
   type ColumnRepresentation,
   type DataTable,
   type ErrorBarStyle,
   type JournalPresetId,
   type LayoutSpec,
+  type NestedTable,
   type PaletteId,
   type PanelLabelStyle,
   type PartsOfWholeTable,
@@ -435,6 +438,322 @@ export function countActiveExclusions(table: Pick<DataTable, 'exclusions'>): num
     if (ex.active) count += 1;
   }
   return count;
+}
+
+// ============================================================================
+// Cell Annotations (Censored Values & Preserved Non-Numeric Text)
+// ============================================================================
+
+export type ParsedCellAnnotation = Omit<CellAnnotation, 'cellRef'>;
+
+const BOUND_STD_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const BOUND_US_THOUSANDS_RE = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+(?:[eE][+-]?\d+)?|,\d{3}(?:[eE][+-]?\d+)?)$/;
+const BOUND_US_SINGLE_THOUSAND_RE = /^[+-]?[1-9]\d{0,2},\d{3}$/;
+const BOUND_EURO_THOUSANDS_RE = /^[+-]?\d{1,3}(?:\.\d{3})+,\d+(?:[eE][+-]?\d+)?$/;
+const BOUND_EURO_DECIMAL_RE = /^[+-]?(?:\d+,\d*|,\d+)(?:[eE][+-]?\d+)?$/;
+const INEQUALITY_PREFIX_RE = /^(<=|>=|<|>|≤|≥)\s*(.+)$/;
+const IEEE_NON_FINITE_SENTINEL_RE = /^[+-]?(?:nan|inf|infinity)$/i;
+
+const LEFT_CENSORED_TEXT_RE =
+  /^(?:blq|bql|bdl|bloq|lloq|llq|nd|n\.d\.|undetermined|below\s+(?:lod|lloq|loq|dl|detection|limit|quantitation)|not\s+detected|non[- ]?detect|oor\s*<|oor\s*\(<\)|(?:<=|<|≤)\s*(?:lod|lloq|loq|dl|llq|blq))$/i;
+
+const RIGHT_CENSORED_TEXT_RE =
+  /^(?:alq|aql|uloq|ulq|ovrflw|overflow|saturated|tntc|too\s+numerous\s+to\s+count|above\s+(?:uloq|loq|lod|range|limit)|oor\s*>|oor\s*\(>\)|(?:>=|>|≥)\s*(?:uloq|ulq|loq|lod|alq))$/i;
+
+function parseCensorBoundNumber(
+  rawNum: string,
+  decimalSeparator?: '.' | ',',
+): number | null {
+  const txt = rawNum.trim();
+  if (!txt) return null;
+  if (BOUND_STD_NUMBER_RE.test(txt)) {
+    const val = Number(txt);
+    return Number.isFinite(val) ? val : null;
+  }
+  if (BOUND_US_THOUSANDS_RE.test(txt)) {
+    const val = Number(txt.replaceAll(',', ''));
+    return Number.isFinite(val) ? val : null;
+  }
+  if (BOUND_EURO_THOUSANDS_RE.test(txt)) {
+    const val = Number(txt.replaceAll('.', '').replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  if (BOUND_US_SINGLE_THOUSAND_RE.test(txt) && decimalSeparator === '.') {
+    const val = Number(txt.replaceAll(',', ''));
+    return Number.isFinite(val) ? val : null;
+  }
+  if (BOUND_EURO_DECIMAL_RE.test(txt)) {
+    const val = Number(txt.replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  return null;
+}
+
+/**
+ * Parse a recognized censored/limit-of-detection cell token (e.g. `<3.2`, `<=0.05`,
+ * `>100`, `BLQ`, `BDL`, `ND`, `Undetermined`, `OVRFLW`, `ALQ`, `OOR <`).
+ * Returns `null` for plain numbers, blanks, or unrecognized free text.
+ */
+export function parseCensoredCellText(
+  raw: string,
+  decimalSeparator?: '.' | ',',
+): ParsedCellAnnotation | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const ineq = INEQUALITY_PREFIX_RE.exec(trimmed);
+  if (ineq) {
+    const rawOp = ineq[1]!;
+    const operator: CensorOperator =
+      rawOp === '≤' ? '<=' : rawOp === '≥' ? '>=' : (rawOp as CensorOperator);
+    const kind = operator.startsWith('<') ? 'left_censored' : 'right_censored';
+    const limit = parseCensorBoundNumber(ineq[2]!, decimalSeparator);
+    if (limit !== null) {
+      return {
+        rawText: trimmed,
+        kind,
+        operator,
+        limit,
+      };
+    }
+  }
+
+  if (LEFT_CENSORED_TEXT_RE.test(trimmed)) {
+    return { rawText: trimmed, kind: 'left_censored' };
+  }
+  if (RIGHT_CENSORED_TEXT_RE.test(trimmed)) {
+    return { rawText: trimmed, kind: 'right_censored' };
+  }
+  return null;
+}
+
+/**
+ * Parse any non-empty, non-numeric Prism cell token for lossless round-tripping.
+ * Recognizes censored bounds/tokens first, ignores IEEE non-finite sentinels
+ * (`NaN`, `Inf`, `-Infinity`), and preserves all other text as `non_numeric`.
+ */
+export function parsePrismNonNumericAnnotation(
+  raw: string,
+  decimalSeparator?: '.' | ',',
+): ParsedCellAnnotation | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (IEEE_NON_FINITE_SENTINEL_RE.test(trimmed)) return null;
+  return parseCensoredCellText(trimmed, decimalSeparator) ?? {
+    rawText: trimmed,
+    kind: 'non_numeric',
+  };
+}
+
+interface AnnotationIndexCacheEntry {
+  annotationsRef: readonly CellAnnotation[];
+  length: number;
+  firstRef: CellAnnotation | undefined;
+  lastRef: CellAnnotation | undefined;
+  byKey: Map<string, CellAnnotation>;
+}
+
+const annotationIndexCache = new WeakMap<
+  Pick<DataTable, 'cellAnnotations'>,
+  AnnotationIndexCacheEntry
+>();
+
+function getAnnotationIndex(
+  table: Pick<DataTable, 'cellAnnotations'>,
+): Map<string, CellAnnotation> | undefined {
+  const annotations = table.cellAnnotations;
+  if (!annotations || annotations.length === 0) return undefined;
+  const len = annotations.length;
+  const firstRef = annotations[0];
+  const lastRef = annotations[len - 1];
+
+  const cached = annotationIndexCache.get(table);
+  if (
+    cached &&
+    cached.annotationsRef === annotations &&
+    cached.length === len &&
+    cached.firstRef === firstRef &&
+    cached.lastRef === lastRef
+  ) {
+    return cached.byKey;
+  }
+
+  const byKey = new Map<string, CellAnnotation>();
+  for (let i = 0; i < len; i += 1) {
+    const ann = annotations[i]!;
+    const key = makeExclusionKey(
+      ann.cellRef.columnId,
+      ann.cellRef.subcolumnIndex,
+      ann.cellRef.rowIndex,
+    );
+    byKey.set(key, ann);
+  }
+
+  annotationIndexCache.set(table, {
+    annotationsRef: annotations,
+    length: len,
+    firstRef,
+    lastRef,
+    byKey,
+  });
+  return byKey;
+}
+
+function isNestedTableLike(
+  table: Pick<DataTable, 'cellAnnotations'>,
+): table is NestedTable {
+  return (
+    'kind' in table &&
+    (table as Partial<DataTable>).kind === 'nested' &&
+    Array.isArray((table as Partial<NestedTable>).groups)
+  );
+}
+
+function getExactCellAnnotation(
+  table: Pick<DataTable, 'cellAnnotations'>,
+  ref: CellRef,
+): CellAnnotation | undefined {
+  const byKey = getAnnotationIndex(table);
+  if (!byKey) return undefined;
+  return byKey.get(makeExclusionKey(ref.columnId, ref.subcolumnIndex, ref.rowIndex));
+}
+
+/**
+ * Look up a preserved cell annotation (censored bound or raw text) for a CellRef,
+ * unifying `PartsOfWholeTable` (`'values'` / `'slices'` / `slice.id`) and
+ * `NestedTable` (`group.id` + `repIdx` / `rep.id` + `0`) addressing schemes.
+ */
+export function getCellAnnotation(
+  table: Pick<DataTable, 'cellAnnotations'>,
+  ref: CellRef,
+): CellAnnotation | undefined {
+  if (!table.cellAnnotations || table.cellAnnotations.length === 0) return undefined;
+  const direct = getExactCellAnnotation(table, ref);
+  if (direct !== undefined) return direct;
+
+  if (ref.subcolumnIndex === 0 && isPartsOfWholeTable(table as Pick<DataTable, 'exclusions'>)) {
+    const pow = table as unknown as PartsOfWholeTable;
+    let sliceIdx = -1;
+    if (ref.columnId === 'values' || ref.columnId === 'slices') {
+      sliceIdx = ref.rowIndex;
+    } else {
+      const idx = pow.slices.findIndex((s) => s.id === ref.columnId);
+      if (idx !== -1 && (ref.rowIndex === 0 || ref.rowIndex === idx)) {
+        sliceIdx = idx;
+      }
+    }
+    if (sliceIdx >= 0 && sliceIdx < pow.slices.length) {
+      const slice = pow.slices[sliceIdx]!;
+      return (
+        getExactCellAnnotation(table, { columnId: 'values', subcolumnIndex: 0, rowIndex: sliceIdx }) ??
+        getExactCellAnnotation(table, { columnId: 'slices', subcolumnIndex: 0, rowIndex: sliceIdx }) ??
+        getExactCellAnnotation(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: 0 }) ??
+        (sliceIdx !== 0
+          ? getExactCellAnnotation(table, { columnId: slice.id, subcolumnIndex: 0, rowIndex: sliceIdx })
+          : undefined)
+      );
+    }
+  }
+
+  if (isNestedTableLike(table)) {
+    const grp = table.groups.find((g) => g.id === ref.columnId);
+    if (grp) {
+      const rep = grp.replicates[ref.subcolumnIndex];
+      if (rep) {
+        return getExactCellAnnotation(table, {
+          columnId: rep.id,
+          subcolumnIndex: 0,
+          rowIndex: ref.rowIndex,
+        });
+      }
+    } else if (ref.subcolumnIndex === 0) {
+      for (const g of table.groups) {
+        const repIdx = g.replicates.findIndex((r) => r.id === ref.columnId);
+        if (repIdx !== -1) {
+          return getExactCellAnnotation(table, {
+            columnId: g.id,
+            subcolumnIndex: repIdx,
+            rowIndex: ref.rowIndex,
+          });
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export interface CellAnnotationSummary {
+  total: number;
+  leftCensored: number;
+  rightCensored: number;
+  nonNumeric: number;
+  samples: string[];
+}
+
+/**
+ * Summarize preserved cell annotations in a DataTable (counts by kind + up to 3 distinct samples).
+ */
+export function summarizeCellAnnotations(
+  table: Pick<DataTable, 'cellAnnotations'>,
+): CellAnnotationSummary {
+  const annotations = table.cellAnnotations;
+  if (!annotations || annotations.length === 0) {
+    return { total: 0, leftCensored: 0, rightCensored: 0, nonNumeric: 0, samples: [] };
+  }
+  let leftCensored = 0;
+  let rightCensored = 0;
+  let nonNumeric = 0;
+  const samples: string[] = [];
+  const seenSamples = new Set<string>();
+  for (const ann of annotations) {
+    if (ann.kind === 'left_censored') leftCensored++;
+    else if (ann.kind === 'right_censored') rightCensored++;
+    else nonNumeric++;
+    if (samples.length < 3 && !seenSamples.has(ann.rawText)) {
+      seenSamples.add(ann.rawText);
+      samples.push(ann.rawText);
+    }
+  }
+  return {
+    total: annotations.length,
+    leftCensored,
+    rightCensored,
+    nonNumeric,
+    samples,
+  };
+}
+
+function sameCellRef(a: CellRef, b: CellRef): boolean {
+  return (
+    a.columnId === b.columnId &&
+    a.subcolumnIndex === b.subcolumnIndex &&
+    a.rowIndex === b.rowIndex
+  );
+}
+
+/**
+ * Immutably upsert a CellAnnotation into an annotations list.
+ */
+export function upsertCellAnnotation(
+  annotations: readonly CellAnnotation[] | undefined,
+  nextAnnotation: CellAnnotation,
+): CellAnnotation[] {
+  const list = annotations ? annotations.filter((a) => !sameCellRef(a.cellRef, nextAnnotation.cellRef)) : [];
+  list.push(nextAnnotation);
+  return list;
+}
+
+/**
+ * Immutably remove any CellAnnotation matching a CellRef (returns `undefined` if empty).
+ */
+export function removeCellAnnotation(
+  annotations: readonly CellAnnotation[] | undefined,
+  ref: CellRef,
+): CellAnnotation[] | undefined {
+  if (!annotations || annotations.length === 0) return undefined;
+  const next = annotations.filter((a) => !sameCellRef(a.cellRef, ref));
+  return next.length > 0 ? next : undefined;
 }
 
 function normalizeCellValue(val: number | string | null | undefined): number | string | null {

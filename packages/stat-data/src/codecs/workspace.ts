@@ -11,6 +11,7 @@
  */
 
 import {
+  getCellAnnotation,
   parseWorkspace,
   safeParseWorkspace,
   type AnalysisResult,
@@ -202,9 +203,13 @@ export interface WorkspaceSemanticDiff {
 function extractFlatCells(table: DataTable): Map<string, { ref: CellRef; value: number | string | null }> {
   const map = new Map<string, { ref: CellRef; value: number | string | null }>();
   const put = (columnId: string, subcolumnIndex: number, rowIndex: number, value: number | string | null | undefined) => {
-    const norm = value === undefined ? null : value;
+    const ref: CellRef = { columnId, subcolumnIndex, rowIndex };
+    const norm =
+      value === undefined || value === null
+        ? (getCellAnnotation(table, ref)?.rawText ?? null)
+        : value;
     const key = `${columnId}::${subcolumnIndex}::${rowIndex}`;
-    map.set(key, { ref: { columnId, subcolumnIndex, rowIndex }, value: norm });
+    map.set(key, { ref, value: norm });
   };
 
   switch (table.kind) {
@@ -250,6 +255,12 @@ function extractFlatCells(table: DataTable): Map<string, { ref: CellRef; value: 
         c.values.forEach((v, r) => put(c.id, 0, r, v));
       }
       break;
+  }
+  for (const ann of table.cellAnnotations ?? []) {
+    const key = `${ann.cellRef.columnId}::${ann.cellRef.subcolumnIndex}::${ann.cellRef.rowIndex}`;
+    if (!map.has(key) || map.get(key)?.value === null) {
+      map.set(key, { ref: ann.cellRef, value: ann.rawText });
+    }
   }
   return map;
 }

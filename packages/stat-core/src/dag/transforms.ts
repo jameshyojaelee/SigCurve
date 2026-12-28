@@ -17,14 +17,17 @@ import {
   isCellExcluded,
   isSummarySubcolumnFormat,
   type BaselineSubtractTransformStep,
+  type CellAnnotation,
   type CellExclusion,
   type CellValue,
+  type CensoredSubstitutionRule,
   type ColumnTable,
   type DataTable,
   type DdCtTransformStep,
   type FoldChangeTransformStep,
   type FormulaColTransformStep,
   type GroupedTable,
+  type HandleCensoredTransformStep,
   type LnTransformStep,
   type Log10TransformStep,
   type MultipleVariablesTable,
@@ -1395,6 +1398,14 @@ function applyPruneRows(table: DataTable, step: PruneRowsTransformStep): DataTab
     out.rowTitles = keptIndices.map((r) => out.rowTitles![r] ?? '');
   }
   out.exclusions = remapExclusions(table, keptIndices, oldToNew);
+  if (table.cellAnnotations && table.cellAnnotations.length > 0) {
+    const remapped = remapCellAnnotations(table, keptIndices, oldToNew);
+    if (remapped.length > 0) {
+      out.cellAnnotations = remapped;
+    } else {
+      delete out.cellAnnotations;
+    }
+  }
 
   switch (out.kind) {
     case 'xy':
@@ -1495,6 +1506,11 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       existing.name = step.outputColumnName;
       existing.values = values;
       out.exclusions = out.exclusions.filter((ex) => ex.cellRef.columnId !== colId);
+      if (out.cellAnnotations) {
+        const nextAnns = out.cellAnnotations.filter((ann) => ann.cellRef.columnId !== colId);
+        if (nextAnns.length > 0) out.cellAnnotations = nextAnns;
+        else delete out.cellAnnotations;
+      }
     } else {
       out.columns.push({ id: colId, name: step.outputColumnName, values });
     }
@@ -1528,6 +1544,11 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       existing.kind = 'numeric';
       existing.values = values;
       out.exclusions = out.exclusions.filter((ex) => ex.cellRef.columnId !== colId);
+      if (out.cellAnnotations) {
+        const nextAnns = out.cellAnnotations.filter((ann) => ann.cellRef.columnId !== colId);
+        if (nextAnns.length > 0) out.cellAnnotations = nextAnns;
+        else delete out.cellAnnotations;
+      }
     } else {
       out.columns.push({
         id: colId,
@@ -1712,6 +1733,11 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       existing.name = step.outputColumnName;
       existing.subcolumns = subcolumns;
       out.exclusions = out.exclusions.filter((ex) => ex.cellRef.columnId !== colId);
+      if (out.cellAnnotations) {
+        const nextAnns = out.cellAnnotations.filter((ann) => ann.cellRef.columnId !== colId);
+        if (nextAnns.length > 0) out.cellAnnotations = nextAnns;
+        else delete out.cellAnnotations;
+      }
     } else {
       out.series.push({ id: colId, name: step.outputColumnName, subcolumns });
     }
@@ -1846,6 +1872,11 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       existing.name = step.outputColumnName;
       existing.subcolumns = subcolumns;
       out.exclusions = out.exclusions.filter((ex) => ex.cellRef.columnId !== colId);
+      if (out.cellAnnotations) {
+        const nextAnns = out.cellAnnotations.filter((ann) => ann.cellRef.columnId !== colId);
+        if (nextAnns.length > 0) out.cellAnnotations = nextAnns;
+        else delete out.cellAnnotations;
+      }
     } else {
       out.groups.push({ id: colId, name: step.outputColumnName, subcolumns });
     }
@@ -1887,10 +1918,314 @@ function applyFormulaCol(table: DataTable, step: FormulaColTransformStep): DataT
       out.exclusions = out.exclusions.filter(
         (ex) => ex.cellRef.columnId !== colId && !oldRepIds.has(ex.cellRef.columnId),
       );
+      if (out.cellAnnotations) {
+        const nextAnns = out.cellAnnotations.filter(
+          (ann) => ann.cellRef.columnId !== colId && !oldRepIds.has(ann.cellRef.columnId),
+        );
+        if (nextAnns.length > 0) out.cellAnnotations = nextAnns;
+        else delete out.cellAnnotations;
+      }
     } else {
       out.groups.push({ id: colId, name: step.outputColumnName, replicates });
     }
     return out;
+  }
+
+  return out;
+}
+
+// ============================================================================
+// 9. Handle Censored / BLQ Values (Opt-In Auditable Substitution)
+// ============================================================================
+
+function remapCellAnnotations(
+  table: DataTable,
+  keptIndices: readonly number[],
+  oldToNewRow: ReadonlyMap<number, number>,
+): CellAnnotation[] {
+  const annotations = table.cellAnnotations;
+  if (!annotations || annotations.length === 0) return [];
+  const out: CellAnnotation[] = [];
+  if (table.kind === 'parts_of_whole') {
+    const keptSliceIds = new Set<string>();
+    for (const r of keptIndices) {
+      const sl = table.slices[r];
+      if (sl) keptSliceIds.add(sl.id);
+    }
+    for (const ann of annotations) {
+      if (ann.cellRef.columnId === 'values' || ann.cellRef.columnId === 'slices') {
+        const nextRow = oldToNewRow.get(ann.cellRef.rowIndex);
+        if (nextRow !== undefined) {
+          out.push({
+            ...ann,
+            cellRef: { ...ann.cellRef, rowIndex: nextRow },
+          });
+        }
+      } else if (keptSliceIds.has(ann.cellRef.columnId)) {
+        const origIdx = table.slices.findIndex((s) => s.id === ann.cellRef.columnId);
+        if (ann.cellRef.rowIndex === 0 || ann.cellRef.rowIndex === origIdx) {
+          out.push({
+            ...ann,
+            cellRef: { ...ann.cellRef, rowIndex: 0 },
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  for (const ann of annotations) {
+    const nextRow = oldToNewRow.get(ann.cellRef.rowIndex);
+    if (nextRow !== undefined) {
+      out.push({
+        ...ann,
+        cellRef: { ...ann.cellRef, rowIndex: nextRow },
+      });
+    }
+  }
+  return out;
+}
+
+function resolveCensoredSubstitutionValue(
+  rule: CensoredSubstitutionRule,
+  inlineLimit: number | undefined,
+  fallbackLimit: number | undefined,
+): number | null {
+  switch (rule) {
+    case 'exclude':
+      return null;
+    case 'zero':
+      return 0;
+    case 'constant':
+      return fallbackLimit !== undefined && Number.isFinite(fallbackLimit) ? fallbackLimit : null;
+    case 'half_limit': {
+      const limit =
+        inlineLimit !== undefined && Number.isFinite(inlineLimit)
+          ? inlineLimit
+          : fallbackLimit !== undefined && Number.isFinite(fallbackLimit)
+            ? fallbackLimit
+            : null;
+      return limit !== null ? safeFinite(limit / 2) : null;
+    }
+    case 'limit_div_sqrt2': {
+      const limit =
+        inlineLimit !== undefined && Number.isFinite(inlineLimit)
+          ? inlineLimit
+          : fallbackLimit !== undefined && Number.isFinite(fallbackLimit)
+            ? fallbackLimit
+            : null;
+      return limit !== null ? safeFinite(limit / Math.SQRT2) : null;
+    }
+    case 'limit': {
+      const limit =
+        inlineLimit !== undefined && Number.isFinite(inlineLimit)
+          ? inlineLimit
+          : fallbackLimit !== undefined && Number.isFinite(fallbackLimit)
+            ? fallbackLimit
+            : null;
+      return limit !== null ? safeFinite(limit) : null;
+    }
+  }
+}
+
+function assignNumericAtCellRef(
+  table: DataTable,
+  ann: CellAnnotation,
+  val: number,
+  includeX: boolean,
+  columnIdsFilter: readonly string[] | undefined,
+): boolean {
+  const { columnId, subcolumnIndex, rowIndex } = ann.cellRef;
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || !Number.isInteger(subcolumnIndex) || subcolumnIndex < 0) {
+    return false;
+  }
+
+  const writePadded = (arr: CellValue[], idx: number, value: number) => {
+    while (arr.length <= idx) arr.push(null);
+    arr[idx] = value;
+  };
+
+  switch (table.kind) {
+    case 'xy': {
+      if (columnId === '__x__') {
+        if (!includeX) return false;
+        if (subcolumnIndex === 0) {
+          writePadded(table.xValues, rowIndex, val);
+          return true;
+        }
+        if (subcolumnIndex === 1 && table.xError) {
+          writePadded(table.xError, rowIndex, val);
+          return true;
+        }
+        if (subcolumnIndex === 2 && table.xErrorUpper) {
+          writePadded(table.xErrorUpper, rowIndex, val);
+          return true;
+        }
+        return false;
+      }
+      if (!matchesFilter(columnId, columnIdsFilter)) return false;
+      const series = table.series.find((s) => s.id === columnId);
+      if (!series || subcolumnIndex >= series.subcolumns.length) return false;
+      writePadded(series.subcolumns[subcolumnIndex]!, rowIndex, val);
+      return true;
+    }
+    case 'column': {
+      if (subcolumnIndex !== 0 || !matchesFilter(columnId, columnIdsFilter)) return false;
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col) return false;
+      writePadded(col.values, rowIndex, val);
+      return true;
+    }
+    case 'grouped': {
+      if (!matchesFilter(columnId, columnIdsFilter)) return false;
+      const grp = table.groups.find((g) => g.id === columnId);
+      if (!grp || subcolumnIndex >= grp.subcolumns.length) return false;
+      writePadded(grp.subcolumns[subcolumnIndex]!, rowIndex, val);
+      return true;
+    }
+    case 'nested': {
+      const grpById = table.groups.find((g) => g.id === columnId);
+      if (grpById) {
+        if (!matchesFilter(grpById.id, columnIdsFilter)) return false;
+        const rep = grpById.replicates[subcolumnIndex];
+        if (!rep) return false;
+        if (isNestedCellExcluded(table, grpById.id, rep.id, subcolumnIndex, rowIndex)) return false;
+        writePadded(rep.values, rowIndex, val);
+        return true;
+      }
+      if (subcolumnIndex === 0) {
+        for (const g of table.groups) {
+          const repIdx = g.replicates.findIndex((r) => r.id === columnId);
+          if (repIdx !== -1) {
+            if (!matchesFilter(g.id, columnIdsFilter)) return false;
+            const rep = g.replicates[repIdx]!;
+            if (isNestedCellExcluded(table, g.id, rep.id, repIdx, rowIndex)) return false;
+            writePadded(rep.values, rowIndex, val);
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case 'contingency': {
+      if (subcolumnIndex !== 0 || !matchesFilter(columnId, columnIdsFilter)) return false;
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col) return false;
+      writePadded(col.counts, rowIndex, val);
+      return true;
+    }
+    case 'survival': {
+      // Never substitute continuous limits into the 0/1 event status subcolumn
+      if (subcolumnIndex !== 0 || !matchesFilter(columnId, columnIdsFilter)) return false;
+      const arm = table.arms.find((a) => a.id === columnId);
+      if (!arm) return false;
+      writePadded(arm.times, rowIndex, val);
+      return true;
+    }
+    case 'parts_of_whole': {
+      if (subcolumnIndex !== 0) return false;
+      let sliceIdx = -1;
+      if (columnId === 'values' || columnId === 'slices') {
+        sliceIdx = rowIndex;
+      } else {
+        const idx = table.slices.findIndex((s) => s.id === columnId);
+        if (idx !== -1 && (rowIndex === 0 || rowIndex === idx)) sliceIdx = idx;
+      }
+      if (sliceIdx < 0 || sliceIdx >= table.slices.length) return false;
+      if (columnIdsFilter && columnIdsFilter.length > 0 && !columnIdsFilter.includes(table.slices[sliceIdx]!.id)) {
+        return false;
+      }
+      table.slices[sliceIdx]!.value = val;
+      return true;
+    }
+    case 'multiple_variables': {
+      if (subcolumnIndex !== 0 || !matchesFilter(columnId, columnIdsFilter)) return false;
+      const col = table.columns.find((c) => c.id === columnId);
+      if (!col || col.kind !== 'numeric') return false;
+      while (col.values.length <= rowIndex) col.values.push(null);
+      col.values[rowIndex] = val;
+      return true;
+    }
+  }
+}
+
+function applyHandleCensored(
+  table: DataTable,
+  step: HandleCensoredTransformStep,
+): DataTable {
+  const out = cloneTable(table);
+  const annotations = out.cellAnnotations;
+  if (!annotations || annotations.length === 0) return out;
+
+  const leftRule = step.leftRule;
+  const rightRule = step.rightRule ?? 'exclude';
+  const includeX = Boolean(step.includeX);
+
+  const remaining: CellAnnotation[] = [];
+  let leftSubstituted = 0;
+  let rightSubstituted = 0;
+
+  for (const ann of annotations) {
+    if (isCellExcluded(out, ann.cellRef)) {
+      remaining.push(ann);
+      continue;
+    }
+
+    let replacement: number | null = null;
+    if (ann.kind === 'left_censored') {
+      replacement = resolveCensoredSubstitutionValue(leftRule, ann.limit, step.leftFallbackLimit);
+    } else if (ann.kind === 'right_censored') {
+      replacement = resolveCensoredSubstitutionValue(rightRule, ann.limit, step.rightFallbackLimit);
+    }
+
+    if (replacement === null) {
+      remaining.push(ann);
+      continue;
+    }
+
+    const assigned = assignNumericAtCellRef(out, ann, replacement, includeX, step.columnIds);
+    if (assigned) {
+      if (ann.kind === 'left_censored') leftSubstituted++;
+      else if (ann.kind === 'right_censored') rightSubstituted++;
+    } else {
+      remaining.push(ann);
+    }
+  }
+
+  if (remaining.length > 0) {
+    out.cellAnnotations = remaining;
+  } else {
+    delete out.cellAnnotations;
+  }
+
+  const totalSubstituted = leftSubstituted + rightSubstituted;
+  if (totalSubstituted > 0) {
+    const prevTotal =
+      typeof out.metadata?.censoredSubstitutedCount === 'number'
+        ? out.metadata.censoredSubstitutedCount
+        : 0;
+    const prevLeft =
+      typeof out.metadata?.censoredLeftSubstitutedCount === 'number'
+        ? out.metadata.censoredLeftSubstitutedCount
+        : 0;
+    const prevRight =
+      typeof out.metadata?.censoredRightSubstitutedCount === 'number'
+        ? out.metadata.censoredRightSubstitutedCount
+        : 0;
+    const prevLeftRule =
+      typeof out.metadata?.censoredLeftRule === 'string' ? out.metadata.censoredLeftRule : undefined;
+    const prevRightRule =
+      typeof out.metadata?.censoredRightRule === 'string' ? out.metadata.censoredRightRule : undefined;
+    out.metadata = {
+      ...(out.metadata ?? {}),
+      censoredSubstitutedCount: prevTotal + totalSubstituted,
+      censoredLeftSubstitutedCount: prevLeft + leftSubstituted,
+      censoredRightSubstitutedCount: prevRight + rightSubstituted,
+      censoredLeftRule: leftSubstituted > 0 ? leftRule : (prevLeftRule ?? leftRule),
+      censoredRightRule: rightSubstituted > 0 ? rightRule : (prevRightRule ?? rightRule),
+      ...(step.leftFallbackLimit !== undefined ? { censoredLeftFallbackLimit: step.leftFallbackLimit } : {}),
+      ...(step.rightFallbackLimit !== undefined ? { censoredRightFallbackLimit: step.rightFallbackLimit } : {}),
+    };
   }
 
   return out;
@@ -1920,6 +2255,8 @@ export function applyTransformStep(table: DataTable, step: TransformStep): DataT
       return applyPruneRows(table, step);
     case 'formula_col':
       return applyFormulaCol(table, step);
+    case 'handle_censored':
+      return applyHandleCensored(table, step);
   }
 }
 

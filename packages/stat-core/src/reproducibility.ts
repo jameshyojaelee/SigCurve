@@ -10,6 +10,7 @@
 import { evaluateWorkspace } from './dag/evaluator.js';
 import type {
   AnalysisResult,
+  CellAnnotation,
   CellExclusion,
   ComputedWorkspaceSnapshot,
   DataTable,
@@ -483,11 +484,26 @@ function canonicalizeActiveExclusions(exclusions: readonly CellExclusion[]) {
     .sort((a, b) => compareUtf16(canonicalJsonStringify(a), canonicalJsonStringify(b)));
 }
 
+function canonicalizeCellAnnotations(annotations: readonly CellAnnotation[]) {
+  return annotations
+    .map((ann) => ({
+      cellRef: ann.cellRef,
+      rawText: ann.rawText,
+      kind: ann.kind,
+      ...(ann.operator !== undefined ? { operator: ann.operator } : {}),
+      ...(ann.limit !== undefined ? { limit: ann.limit } : {}),
+    }))
+    .sort((a, b) => compareUtf16(canonicalJsonStringify(a), canonicalJsonStringify(b)));
+}
+
 function canonicalizeScientificTable(tbl: DataTable): Record<string, unknown> {
   const base = {
     id: tbl.id,
     kind: tbl.kind,
     exclusions: canonicalizeActiveExclusions(tbl.exclusions),
+    ...(tbl.cellAnnotations && tbl.cellAnnotations.length > 0
+      ? { cellAnnotations: canonicalizeCellAnnotations(tbl.cellAnnotations) }
+      : {}),
   };
 
   switch (tbl.kind) {

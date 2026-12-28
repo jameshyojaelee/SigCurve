@@ -14,7 +14,10 @@
  */
 
 import {
+  getCellAnnotation,
   isCellExcluded,
+  parseCensoredCellText,
+  type CellAnnotation,
   type CellValue,
   type ColumnTable,
   type DataTable,
@@ -24,6 +27,7 @@ import {
   type NestedGroupColumn,
   type NestedTable,
   type NumericDataColumn,
+  type ParsedCellAnnotation,
   type XYSeriesColumn,
   type XYTable,
 } from '@sigcurve/stat-core/schema';
@@ -686,6 +690,7 @@ function profileCsvColumns(grid: ParsedCsvGrid, headersOverride?: readonly strin
   return effectiveHeaders.map((name, index) => {
     let nonEmptyCount = 0;
     let numericCount = 0;
+    let censoredCount = 0;
     const uniqueSet = new Set<string>();
     const sampleValues: string[] = [];
 
@@ -695,6 +700,8 @@ function profileCsvColumns(grid: ParsedCsvGrid, headersOverride?: readonly strin
       nonEmptyCount += 1;
       if (parseLocaleNumber(cell, grid.decimalSeparator) !== null) {
         numericCount += 1;
+      } else if (parseCensoredCellText(cell, grid.decimalSeparator) !== null) {
+        censoredCount += 1;
       }
       if (!uniqueSet.has(cell)) {
         uniqueSet.add(cell);
@@ -702,10 +709,11 @@ function profileCsvColumns(grid: ParsedCsvGrid, headersOverride?: readonly strin
       }
     }
 
+    const effectiveNumeric = numericCount > 0 ? numericCount + censoredCount : numericCount;
     return {
       name,
       index,
-      numericRatio: nonEmptyCount > 0 ? numericCount / nonEmptyCount : 0,
+      numericRatio: nonEmptyCount > 0 ? effectiveNumeric / nonEmptyCount : 0,
       uniqueCount: uniqueSet.size,
       nonEmptyCount,
       sampleValues,
@@ -1065,14 +1073,18 @@ export function pivotTidyCsvToPrismTable(
     const xSet = new Set<number>();
     const seriesOrder: string[] = [];
     const seriesSeen = new Set<string>();
-    const cellMap = new Map<string, Array<{ repKey: string; value: number }>>();
+    const cellMap = new Map<
+      string,
+      Array<{ repKey: string; value: CellValue; annotation?: ParsedCellAnnotation }>
+    >();
 
     let usedRows = 0;
     for (let r = 0; r < grid.rows.length; r++) {
       const row = grid.rows[r];
       const xNum = parseLocaleNumber(row[xRowIdx], grid.decimalSeparator);
       const yNum = parseLocaleNumber(row[valIdx], grid.decimalSeparator);
-      if (xNum === null || yNum === null) continue;
+      const yAnn = yNum === null ? parseCensoredCellText(row[valIdx] ?? '', grid.decimalSeparator) : null;
+      if (xNum === null || (yNum === null && !yAnn)) continue;
       const seriesName = (grpIdx !== -1 ? row[grpIdx]?.trim() : '') || resolved.valueColumn;
       const repKey = batchIdx !== -1 ? (row[batchIdx]?.trim() || String(r)) : String(r);
 
@@ -1087,7 +1099,7 @@ export function pivotTidyCsvToPrismTable(
         list = [];
         cellMap.set(key, list);
       }
-      list.push({ repKey, value: yNum });
+      list.push({ repKey, value: yNum, ...(yAnn ? { annotation: yAnn } : {}) });
       usedRows += 1;
     }
 
@@ -1098,7 +1110,9 @@ export function pivotTidyCsvToPrismTable(
     }
 
     const seriesIds = makeUniqueIds(seriesOrder, 'ser');
+    const cellAnnotations: CellAnnotation[] = [];
     const series: XYSeriesColumn[] = seriesOrder.map((name, sIdx) => {
+      const sid = seriesIds[sIdx];
       const subcolumns: CellValue[][] = Array.from({ length: subcolumnCount }, () =>
         Array<CellValue>(xValues.length).fill(null),
       );
@@ -1107,10 +1121,16 @@ export function pivotTidyCsvToPrismTable(
         if (!entries) continue;
         for (let rep = 0; rep < entries.length && rep < subcolumnCount; rep++) {
           subcolumns[rep][xi] = entries[rep].value;
+          if (entries[rep].annotation) {
+            cellAnnotations.push({
+              cellRef: { columnId: sid, subcolumnIndex: rep, rowIndex: xi },
+              ...entries[rep].annotation!,
+            });
+          }
         }
       }
       return {
-        id: seriesIds[sIdx],
+        id: sid,
         name,
         subcolumns,
         subcolumnLabels: Array.from({ length: subcolumnCount }, (_, i) => `Rep ${i + 1}`),
@@ -1129,6 +1149,7 @@ export function pivotTidyCsvToPrismTable(
       subcolumnCount,
       series,
       exclusions: [],
+      ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       metadata: {
         tidySource: true,
         inputRows: grid.rows.length,
@@ -1144,13 +1165,17 @@ export function pivotTidyCsvToPrismTable(
       );
     }
     const groupOrder: string[] = [];
-    const groupBatches = new Map<string, Map<string, CellValue[]>>();
+    const groupBatches = new Map<
+      string,
+      Map<string, Array<{ value: CellValue; annotation?: ParsedCellAnnotation }>>
+    >();
     let usedRows = 0;
     let missingReplicateRows = 0;
 
     for (const row of grid.rows) {
       const yNum = parseLocaleNumber(row[valIdx], grid.decimalSeparator);
-      if (yNum === null) continue;
+      const yAnn = yNum === null ? parseCensoredCellText(row[valIdx] ?? '', grid.decimalSeparator) : null;
+      if (yNum === null && !yAnn) continue;
       const gName = (grpIdx !== -1 ? row[grpIdx]?.trim() : '') || 'Group 1';
       const bName = row[batchIdx]?.trim() ?? '';
       if (!bName) {
@@ -1159,7 +1184,7 @@ export function pivotTidyCsvToPrismTable(
       }
       let bMap = groupBatches.get(gName);
       if (!bMap) {
-        bMap = new Map<string, CellValue[]>();
+        bMap = new Map<string, Array<{ value: CellValue; annotation?: ParsedCellAnnotation }>>();
         groupBatches.set(gName, bMap);
         groupOrder.push(gName);
       }
@@ -1168,7 +1193,7 @@ export function pivotTidyCsvToPrismTable(
         vals = [];
         bMap.set(bName, vals);
       }
-      vals.push(yNum);
+      vals.push({ value: yNum, ...(yAnn ? { annotation: yAnn } : {}) });
       usedRows += 1;
     }
 
@@ -1179,18 +1204,31 @@ export function pivotTidyCsvToPrismTable(
     }
 
     const groupIds = makeUniqueIds(groupOrder, 'grp');
+    const cellAnnotations: CellAnnotation[] = [];
     const groups: NestedGroupColumn[] = groupOrder.map((gName, gIdx) => {
+      const gid = groupIds[gIdx];
       const bMap = groupBatches.get(gName)!;
       const bNames = Array.from(bMap.keys());
-      const repIds = makeUniqueIds(bNames, `${groupIds[gIdx]}-rep`);
-      const replicates: NestedBioReplicate[] = bNames.map((bName, bIdx) => ({
-        id: repIds[bIdx],
-        name: bName,
-        batchId: bName,
-        values: bMap.get(bName)!,
-      }));
+      const repIds = makeUniqueIds(bNames, `${gid}-rep`);
+      const replicates: NestedBioReplicate[] = bNames.map((bName, bIdx) => {
+        const entries = bMap.get(bName)!;
+        entries.forEach((entry, rIdx) => {
+          if (entry.annotation) {
+            cellAnnotations.push({
+              cellRef: { columnId: gid, subcolumnIndex: bIdx, rowIndex: rIdx },
+              ...entry.annotation,
+            });
+          }
+        });
+        return {
+          id: repIds[bIdx],
+          name: bName,
+          batchId: bName,
+          values: entries.map((e) => e.value),
+        };
+      });
       return {
-        id: groupIds[gIdx],
+        id: gid,
         name: gName,
         replicates,
       };
@@ -1205,6 +1243,7 @@ export function pivotTidyCsvToPrismTable(
       yTitle: grid.headers[valIdx],
       groups,
       exclusions: [],
+      ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       metadata: {
         tidySource: true,
         inputRows: grid.rows.length,
@@ -1223,7 +1262,10 @@ export function pivotTidyCsvToPrismTable(
     const rowSeen = new Set<string>();
     const groupOrder: string[] = [];
     const groupSeen = new Set<string>();
-    const cellMap = new Map<string, Array<{ subj?: string; value: number }>>();
+    const cellMap = new Map<
+      string,
+      Array<{ subj?: string; value: CellValue; annotation?: ParsedCellAnnotation }>
+    >();
     const subjectOrder: string[] = [];
     const subjectSeen = new Set<string>();
     const subjectsByGroup = new Map<string, Set<string>>();
@@ -1233,7 +1275,8 @@ export function pivotTidyCsvToPrismTable(
 
     for (const row of grid.rows) {
       const yNum = parseLocaleNumber(row[valIdx], grid.decimalSeparator);
-      if (yNum === null) continue;
+      const yAnn = yNum === null ? parseCensoredCellText(row[valIdx] ?? '', grid.decimalSeparator) : null;
+      if (yNum === null && !yAnn) continue;
       const rLabel = row[xRowIdx]?.trim();
       if (!rLabel) continue;
       const gName = (grpIdx !== -1 ? row[grpIdx]?.trim() : '') || 'Group 1';
@@ -1270,7 +1313,7 @@ export function pivotTidyCsvToPrismTable(
         }
         gSet.add(subj);
       }
-      list.push({ subj, value: yNum });
+      list.push({ subj, value: yNum, ...(yAnn ? { annotation: yAnn } : {}) });
       usedRows += 1;
     }
 
@@ -1292,9 +1335,14 @@ export function pivotTidyCsvToPrismTable(
     }
 
     const groupIds = makeUniqueIds(groupOrder, 'grp');
+    const cellAnnotations: CellAnnotation[] = [];
     const groups: GroupedDataColumn[] = groupOrder.map((gName, gIdx) => {
+      const gid = groupIds[gIdx];
       const subcolumns: CellValue[][] = Array.from({ length: subcolumnCount }, () =>
         Array<CellValue>(rowLabels.length).fill(null),
+      );
+      const occupied = Array.from({ length: subcolumnCount }, () =>
+        Array<boolean>(rowLabels.length).fill(false),
       );
       const gSubjects = groupSubjectsMap.get(gName) ?? [];
       const subjToIdx = new Map<string, number>();
@@ -1304,31 +1352,52 @@ export function pivotTidyCsvToPrismTable(
         const entries = cellMap.get(`${gName}\u0000${rowLabels[ri]}`);
         if (!entries) continue;
         if (alignBySubject) {
-          const unlabeled: number[] = [];
+          const unlabeled: Array<{ value: CellValue; annotation?: ParsedCellAnnotation }> = [];
           for (const entry of entries) {
             if (entry.subj !== undefined && subjToIdx.has(entry.subj)) {
-              subcolumns[subjToIdx.get(entry.subj)!][ri] = entry.value;
+              const sc = subjToIdx.get(entry.subj)!;
+              subcolumns[sc][ri] = entry.value;
+              occupied[sc][ri] = true;
+              if (entry.annotation) {
+                cellAnnotations.push({
+                  cellRef: { columnId: gid, subcolumnIndex: sc, rowIndex: ri },
+                  ...entry.annotation,
+                });
+              }
             } else {
-              unlabeled.push(entry.value);
+              unlabeled.push(entry);
             }
           }
           // Place any rows lacking a subject ID into remaining empty slots
           let nextFree = 0;
-          for (const val of unlabeled) {
-            while (nextFree < subcolumnCount && subcolumns[nextFree][ri] !== null) nextFree++;
+          for (const entry of unlabeled) {
+            while (nextFree < subcolumnCount && occupied[nextFree][ri]) nextFree++;
             if (nextFree < subcolumnCount) {
-              subcolumns[nextFree][ri] = val;
+              subcolumns[nextFree][ri] = entry.value;
+              occupied[nextFree][ri] = true;
+              if (entry.annotation) {
+                cellAnnotations.push({
+                  cellRef: { columnId: gid, subcolumnIndex: nextFree, rowIndex: ri },
+                  ...entry.annotation,
+                });
+              }
               nextFree++;
             }
           }
         } else {
           for (let sc = 0; sc < entries.length && sc < subcolumnCount; sc++) {
             subcolumns[sc][ri] = entries[sc].value;
+            if (entries[sc].annotation) {
+              cellAnnotations.push({
+                cellRef: { columnId: gid, subcolumnIndex: sc, rowIndex: ri },
+                ...entries[sc].annotation!,
+              });
+            }
           }
         }
       }
       return {
-        id: groupIds[gIdx],
+        id: gid,
         name: gName,
         subcolumns,
         subcolumnLabels: Array.from(
@@ -1370,6 +1439,7 @@ export function pivotTidyCsvToPrismTable(
         : {}),
       groups,
       exclusions: [],
+      ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
       metadata: {
         tidySource: true,
         inputRows: grid.rows.length,
@@ -1380,8 +1450,14 @@ export function pivotTidyCsvToPrismTable(
 
   // Default: `column`
   const groupOrder: string[] = [];
-  const groupValues = new Map<string, CellValue[]>();
-  const subjectByGroup = new Map<string, Map<string, number>>();
+  const groupValues = new Map<
+    string,
+    Array<{ value: CellValue; annotation?: ParsedCellAnnotation }>
+  >();
+  const subjectByGroup = new Map<
+    string,
+    Map<string, { value: CellValue; annotation?: ParsedCellAnnotation }>
+  >();
   const subjectOrder: string[] = [];
   const subjectSeen = new Set<string>();
   let hasDuplicateSubjectInGroup = false;
@@ -1389,7 +1465,8 @@ export function pivotTidyCsvToPrismTable(
 
   for (const row of grid.rows) {
     const yNum = parseLocaleNumber(row[valIdx], grid.decimalSeparator);
-    if (yNum === null) continue;
+    const yAnn = yNum === null ? parseCensoredCellText(row[valIdx] ?? '', grid.decimalSeparator) : null;
+    if (yNum === null && !yAnn) continue;
     const gName = (grpIdx !== -1 ? row[grpIdx]?.trim() : '') || resolved.valueColumn;
     let list = groupValues.get(gName);
     if (!list) {
@@ -1397,7 +1474,8 @@ export function pivotTidyCsvToPrismTable(
       groupValues.set(gName, list);
       groupOrder.push(gName);
     }
-    list.push(yNum);
+    const item = { value: yNum, ...(yAnn ? { annotation: yAnn } : {}) };
+    list.push(item);
 
     if (batchIdx !== -1) {
       const subj = row[batchIdx]?.trim();
@@ -1408,11 +1486,11 @@ export function pivotTidyCsvToPrismTable(
         }
         let sMap = subjectByGroup.get(gName);
         if (!sMap) {
-          sMap = new Map<string, number>();
+          sMap = new Map<string, { value: CellValue; annotation?: ParsedCellAnnotation }>();
           subjectByGroup.set(gName, sMap);
         }
         if (sMap.has(subj)) hasDuplicateSubjectInGroup = true;
-        else sMap.set(subj, yNum);
+        else sMap.set(subj, item);
       }
     }
     usedRows += 1;
@@ -1432,13 +1510,27 @@ export function pivotTidyCsvToPrismTable(
   const matchedRows = sharedSubjects >= 2;
 
   const colIds = makeUniqueIds(groupOrder, 'col');
-  const columns: NumericDataColumn[] = groupOrder.map((gName, idx) => ({
-    id: colIds[idx],
-    name: gName,
-    values: matchedRows
-      ? subjectOrder.map((subj) => subjectByGroup.get(gName)?.get(subj) ?? null)
-      : groupValues.get(gName)!,
-  }));
+  const cellAnnotations: CellAnnotation[] = [];
+  const columns: NumericDataColumn[] = groupOrder.map((gName, idx) => {
+    const cid = colIds[idx];
+    const items = matchedRows
+      ? subjectOrder.map((subj) => subjectByGroup.get(gName)?.get(subj))
+      : groupValues.get(gName)!;
+    const values: CellValue[] = items.map((entry, rIdx) => {
+      if (entry?.annotation) {
+        cellAnnotations.push({
+          cellRef: { columnId: cid, subcolumnIndex: 0, rowIndex: rIdx },
+          ...entry.annotation,
+        });
+      }
+      return entry?.value ?? null;
+    });
+    return {
+      id: cid,
+      name: gName,
+      values,
+    };
+  });
 
   return {
     id: tableId,
@@ -1448,6 +1540,7 @@ export function pivotTidyCsvToPrismTable(
     ...(matchedRows ? { matchedRows: true, rowTitles: subjectOrder } : {}),
     columns,
     exclusions: [],
+    ...(cellAnnotations.length > 0 ? { cellAnnotations } : {}),
     metadata: {
       tidySource: true,
       inputRows: grid.rows.length,
@@ -1464,6 +1557,7 @@ export function serializeTableToTidyCsv(
   table: DataTable,
   options: CsvSerializeOptions = {},
 ): string {
+  const hasAnnotations = Boolean(table.cellAnnotations && table.cellAnnotations.length > 0);
   switch (table.kind) {
     case 'xy': {
       if (table.subcolumnFormat && table.subcolumnFormat !== 'replicates') {
@@ -1479,51 +1573,58 @@ export function serializeTableToTidyCsv(
         const headers = isAsymCi
           ? ['x', 'series', 'mean', 'ci_lower', 'ci_upper', 'n', 'excluded']
           : ['x', 'series', 'mean', errHeader, 'n', 'excluded'];
+        if (hasAnnotations) headers.push('censored_raw');
         const rows: Array<Array<string | number | null>> = [];
         for (const s of table.series) {
           for (let r = 0; r < table.xValues.length; r++) {
             const x = table.xValues[r];
             const mean = s.subcolumns[0]?.[r];
-            if (x === null || mean === null || mean === undefined) continue;
+            const meanAnn = getCellAnnotation(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
+            if (x === null || ((mean === null || mean === undefined) && !meanAnn)) continue;
             const ex =
               isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
               isCellExcluded(table, { columnId: s.id, subcolumnIndex: 0, rowIndex: r });
-            if (isAsymCi) {
-              rows.push([
-                x,
-                s.name,
-                mean,
-                s.subcolumns[1]?.[r] ?? null,
-                s.subcolumns[2]?.[r] ?? null,
-                s.subcolumns[3]?.[r] ?? null,
-                ex ? 'true' : 'false',
-              ]);
-            } else {
-              rows.push([
-                x,
-                s.name,
-                mean,
-                s.subcolumns[1]?.[r] ?? null,
-                s.subcolumns[2]?.[r] ?? null,
-                ex ? 'true' : 'false',
-              ]);
-            }
+            const row: Array<string | number | null> = isAsymCi
+              ? [
+                  x,
+                  s.name,
+                  mean ?? null,
+                  s.subcolumns[1]?.[r] ?? null,
+                  s.subcolumns[2]?.[r] ?? null,
+                  s.subcolumns[3]?.[r] ?? null,
+                  ex ? 'true' : 'false',
+                ]
+              : [
+                  x,
+                  s.name,
+                  mean ?? null,
+                  s.subcolumns[1]?.[r] ?? null,
+                  s.subcolumns[2]?.[r] ?? null,
+                  ex ? 'true' : 'false',
+                ];
+            if (hasAnnotations) row.push(meanAnn?.rawText ?? null);
+            rows.push(row);
           }
         }
         return serializeCsvGrid(headers, rows, options);
       }
-      const headers = ['x', 'series', 'replicate', 'y', 'excluded'];
+      const headers = hasAnnotations
+        ? ['x', 'series', 'replicate', 'y', 'excluded', 'censored_raw']
+        : ['x', 'series', 'replicate', 'y', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const s of table.series) {
         for (let sc = 0; sc < s.subcolumns.length; sc++) {
           for (let r = 0; r < table.xValues.length; r++) {
             const x = table.xValues[r];
             const y = s.subcolumns[sc]?.[r];
-            if (x === null || y === null || y === undefined) continue;
+            const yAnn = getCellAnnotation(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
+            if (x === null || ((y === null || y === undefined) && !yAnn)) continue;
             const ex =
               isCellExcluded(table, { columnId: '__x__', subcolumnIndex: 0, rowIndex: r }) ||
               isCellExcluded(table, { columnId: s.id, subcolumnIndex: sc, rowIndex: r });
-            rows.push([x, s.name, sc + 1, y, ex ? 'true' : 'false']);
+            const row: Array<string | number | null> = [x, s.name, sc + 1, y ?? null, ex ? 'true' : 'false'];
+            if (hasAnnotations) row.push(yAnn?.rawText ?? null);
+            rows.push(row);
           }
         }
       }
@@ -1531,15 +1632,26 @@ export function serializeTableToTidyCsv(
     }
 
     case 'column': {
-      const headers = ['group', 'subject', 'value', 'excluded'];
+      const headers = hasAnnotations
+        ? ['group', 'subject', 'value', 'excluded', 'censored_raw']
+        : ['group', 'subject', 'value', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const col of table.columns) {
-        for (let r = 0; r < col.values.length; r++) {
+        const len = Math.max(
+          col.values.length,
+          ...(table.cellAnnotations ?? [])
+            .filter((a) => a.cellRef.columnId === col.id && a.cellRef.subcolumnIndex === 0)
+            .map((a) => a.cellRef.rowIndex + 1),
+        );
+        for (let r = 0; r < len; r++) {
           const v = col.values[r];
-          if (v === null || v === undefined) continue;
+          const ann = getCellAnnotation(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r });
+          if ((v === null || v === undefined) && !ann) continue;
           const ex = isCellExcluded(table, { columnId: col.id, subcolumnIndex: 0, rowIndex: r });
           const subj = table.rowTitles?.[r] ?? String(r + 1);
-          rows.push([col.name, subj, v, ex ? 'true' : 'false']);
+          const row: Array<string | number | null> = [col.name, subj, v ?? null, ex ? 'true' : 'false'];
+          if (hasAnnotations) row.push(ann?.rawText ?? null);
+          rows.push(row);
         }
       }
       return serializeCsvGrid(headers, rows, options);
@@ -1559,45 +1671,58 @@ export function serializeTableToTidyCsv(
         const headers = isAsymCi
           ? ['row_factor', 'col_factor', 'mean', 'ci_lower', 'ci_upper', 'n', 'excluded']
           : ['row_factor', 'col_factor', 'mean', errHeader, 'n', 'excluded'];
+        if (hasAnnotations) headers.push('censored_raw');
         const rows: Array<Array<string | number | null>> = [];
         for (const g of table.groups) {
           for (let r = 0; r < table.rowLabels.length; r++) {
             const mean = g.subcolumns[0]?.[r];
-            if (mean === null || mean === undefined) continue;
+            const ann = getCellAnnotation(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
+            if ((mean === null || mean === undefined) && !ann) continue;
             const ex = isCellExcluded(table, { columnId: g.id, subcolumnIndex: 0, rowIndex: r });
-            if (isAsymCi) {
-              rows.push([
-                table.rowLabels[r],
-                g.name,
-                mean,
-                g.subcolumns[1]?.[r] ?? null,
-                g.subcolumns[2]?.[r] ?? null,
-                g.subcolumns[3]?.[r] ?? null,
-                ex ? 'true' : 'false',
-              ]);
-            } else {
-              rows.push([
-                table.rowLabels[r],
-                g.name,
-                mean,
-                g.subcolumns[1]?.[r] ?? null,
-                g.subcolumns[2]?.[r] ?? null,
-                ex ? 'true' : 'false',
-              ]);
-            }
+            const row: Array<string | number | null> = isAsymCi
+              ? [
+                  table.rowLabels[r],
+                  g.name,
+                  mean ?? null,
+                  g.subcolumns[1]?.[r] ?? null,
+                  g.subcolumns[2]?.[r] ?? null,
+                  g.subcolumns[3]?.[r] ?? null,
+                  ex ? 'true' : 'false',
+                ]
+              : [
+                  table.rowLabels[r],
+                  g.name,
+                  mean ?? null,
+                  g.subcolumns[1]?.[r] ?? null,
+                  g.subcolumns[2]?.[r] ?? null,
+                  ex ? 'true' : 'false',
+                ];
+            if (hasAnnotations) row.push(ann?.rawText ?? null);
+            rows.push(row);
           }
         }
         return serializeCsvGrid(headers, rows, options);
       }
-      const headers = ['row_factor', 'col_factor', 'subject', 'value', 'excluded'];
+      const headers = hasAnnotations
+        ? ['row_factor', 'col_factor', 'subject', 'value', 'excluded', 'censored_raw']
+        : ['row_factor', 'col_factor', 'subject', 'value', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const g of table.groups) {
         for (let sc = 0; sc < g.subcolumns.length; sc++) {
           for (let r = 0; r < table.rowLabels.length; r++) {
             const v = g.subcolumns[sc]?.[r];
-            if (v === null || v === undefined) continue;
+            const ann = getCellAnnotation(table, { columnId: g.id, subcolumnIndex: sc, rowIndex: r });
+            if ((v === null || v === undefined) && !ann) continue;
             const ex = isCellExcluded(table, { columnId: g.id, subcolumnIndex: sc, rowIndex: r });
-            rows.push([table.rowLabels[r], g.name, `${g.id}_S${sc + 1}`, v, ex ? 'true' : 'false']);
+            const row: Array<string | number | null> = [
+              table.rowLabels[r],
+              g.name,
+              `${g.id}_S${sc + 1}`,
+              v ?? null,
+              ex ? 'true' : 'false',
+            ];
+            if (hasAnnotations) row.push(ann?.rawText ?? null);
+            rows.push(row);
           }
         }
       }
@@ -1605,18 +1730,28 @@ export function serializeTableToTidyCsv(
     }
 
     case 'nested': {
-      const headers = ['condition', 'bio_replicate', 'value', 'excluded'];
+      const headers = hasAnnotations
+        ? ['condition', 'bio_replicate', 'value', 'excluded', 'censored_raw']
+        : ['condition', 'bio_replicate', 'value', 'excluded'];
       const rows: Array<Array<string | number | null>> = [];
       for (const g of table.groups) {
         for (let ri = 0; ri < g.replicates.length; ri++) {
           const rep = g.replicates[ri];
           for (let r = 0; r < rep.values.length; r++) {
             const v = rep.values[r];
-            if (v === null || v === undefined) continue;
+            const ann = getCellAnnotation(table, { columnId: g.id, subcolumnIndex: ri, rowIndex: r });
+            if ((v === null || v === undefined) && !ann) continue;
             const ex =
               isCellExcluded(table, { columnId: g.id, subcolumnIndex: ri, rowIndex: r }) ||
               isCellExcluded(table, { columnId: rep.id, subcolumnIndex: 0, rowIndex: r });
-            rows.push([g.name, rep.batchId ?? rep.name, v, ex ? 'true' : 'false']);
+            const row: Array<string | number | null> = [
+              g.name,
+              rep.batchId ?? rep.name,
+              v ?? null,
+              ex ? 'true' : 'false',
+            ];
+            if (hasAnnotations) row.push(ann?.rawText ?? null);
+            rows.push(row);
           }
         }
       }

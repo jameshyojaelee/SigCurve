@@ -22,6 +22,7 @@ import {
 } from '@sigcurve/stat-core';
 import {
   isCellExcluded,
+  summarizeCellAnnotations,
   type AnalysisNode,
   type ColumnTable,
   type DataTable,
@@ -4075,6 +4076,25 @@ export function ejectToPythonScript(
   const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
+  const annSummary = summarizeCellAnnotations(table);
+  const censSubCount =
+    typeof table.metadata?.censoredSubstitutedCount === 'number'
+      ? table.metadata.censoredSubstitutedCount
+      : 0;
+  const censCommentLines: string[] = [];
+  if (censSubCount > 0) {
+    const leftRule = typeof table.metadata?.censoredLeftRule === 'string' ? table.metadata.censoredLeftRule : 'exclude';
+    const rightRule = typeof table.metadata?.censoredRightRule === 'string' ? table.metadata.censoredRightRule : 'exclude';
+    censCommentLines.push(
+      `# Censored values substituted prior to analysis (${censSubCount} cell(s); left=${pyComment(leftRule)}, right=${pyComment(rightRule)}).`,
+    );
+  }
+  if (annSummary.total > 0) {
+    const sampleStr = annSummary.samples.length > 0 ? ` (${annSummary.samples.map(pyComment).join(', ')})` : '';
+    censCommentLines.push(
+      `# Preserved censored/non-numeric annotations omitted from numeric stats: ${annSummary.total}${sampleStr}`,
+    );
+  }
   const isGroupedNonSummary =
     table.kind === 'grouped' && (!table.subcolumnFormat || table.subcolumnFormat === 'replicates');
   const needsStatsmodels = isGroupedNonSummary || analysis?.spec.kind === 'reml_mixed';
@@ -4104,6 +4124,7 @@ export function ejectToPythonScript(
     ...(activeExclusions.length > 0
       ? [`# Non-destructive exclusions (${activeExclusions.length}) documented and filtered cleanly.`]
       : ['# Active exclusions: none']),
+    ...censCommentLines,
     '# =============================================================================',
     ...buildMethodProvenanceHeaderPython(workspace, relevantAnalyses),
     '',
