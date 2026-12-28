@@ -322,6 +322,46 @@ export function buildNumberAtRiskTable(
   return { times, arms: armRows };
 }
 
+/** Visit event times in ascending order, advancing each arm once through its sorted observations. */
+function forEachRiskSet(
+  arms: readonly SurvivalArmInput[],
+  visit: (atRisk: Float64Array, events: Float64Array, totalAtRisk: number, totalEvents: number) => void,
+): void {
+  const groups = arms.map((arm) => {
+    const { t, e } = cleanSurvivalPairs(arm.times, arm.status);
+    const eventTimes = e.includes(1) ? t.filter((_, i) => e[i] === 1).sort() : new Float64Array();
+    return { times: t, eventTimes, firstAtRisk: 0, nextEvent: 0 };
+  });
+  if (groups.every((g) => g.eventTimes.length === 0)) return;
+  // cleanSurvivalPairs owns these buffers, so sorting does not change the input.
+  for (const group of groups) group.times.sort();
+
+  const atRisk = new Float64Array(arms.length);
+  const events = new Float64Array(arms.length);
+  for (;;) {
+    let time = Infinity;
+    for (const g of groups) {
+      if (g.nextEvent < g.eventTimes.length) time = Math.min(time, g.eventTimes[g.nextEvent]!);
+    }
+    if (time === Infinity) break;
+
+    let totalAtRisk = 0;
+    let totalEvents = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]!;
+      // Subjects censored at this time are still at risk for all events tied with them.
+      while (g.firstAtRisk < g.times.length && g.times[g.firstAtRisk]! < time) g.firstAtRisk++;
+      const start = g.nextEvent;
+      while (g.nextEvent < g.eventTimes.length && g.eventTimes[g.nextEvent] === time) g.nextEvent++;
+      atRisk[i] = g.times.length - g.firstAtRisk;
+      events[i] = g.nextEvent - start;
+      totalAtRisk += atRisk[i]!;
+      totalEvents += events[i]!;
+    }
+    visit(atRisk, events, totalAtRisk, totalEvents);
+  }
+}
+
 /**
  * Exact K-arm Log-rank (Mantel-Cox), Gehan-Breslow-Wilcoxon, or Log-rank test for trend.
  * Matches R survival::survdiff(rho = 0) and Python lifelines (logrank & wilcoxon) to < 1e-12.
@@ -352,46 +392,12 @@ export function compareSurvivalCurves(
     };
   }
 
-  const cleaned = arms.map((a) => cleanSurvivalPairs(a.times, a.status));
-
-  // Collect all unique sorted event times across all arms
-  const evSet = new Set<number>();
-  for (const a of cleaned) {
-    for (let i = 0; i < a.t.length; i++) {
-      if (a.e[i] === 1) evSet.add(a.t[i]!);
-    }
-  }
-  const eventTimes = Array.from(evSet).sort((a, b) => a - b);
-
   const U = new Float64Array(K);
   const V: number[][] = Array.from({ length: K }, () => new Array<number>(K).fill(0));
   const obsTot = new Float64Array(K);
   const expTot = new Float64Array(K);
-  const ng = new Float64Array(K);
-  const dg = new Float64Array(K);
 
-  for (const et of eventTimes) {
-    let N = 0;
-    let D = 0;
-    for (let g = 0; g < K; g++) {
-      const a = cleaned[g]!;
-      let nRisk = 0;
-      let dEv = 0;
-      for (let i = 0; i < a.t.length; i++) {
-        const ti = a.t[i]!;
-        if (ti >= et) {
-          nRisk++;
-          if (ti === et && a.e[i] === 1) dEv++;
-        }
-      }
-      ng[g] = nRisk;
-      dg[g] = dEv;
-      N += nRisk;
-      D += dEv;
-    }
-
-    if (N === 0 || D === 0) continue;
-
+  forEachRiskSet(arms, (ng, dg, N, D) => {
     const w = test === 'gehan_breslow_wilcoxon' ? N : 1;
 
     for (let g = 0; g < K; g++) {
@@ -409,7 +415,7 @@ export function compareSurvivalCurves(
         }
       }
     }
-  }
+  });
 
   let chi2 = 0;
   let df: number;
@@ -534,14 +540,7 @@ export function survivalHazardRatios(
   alpha = 0.05,
 ): HazardRatioPairResult {
   assertValidAlpha(alpha);
-  const cA = cleanSurvivalPairs(armA.times, armA.status);
-  const cB = cleanSurvivalPairs(armB.times, armB.status);
   const z = normalQuantile(1 - alpha / 2);
-
-  const evSet = new Set<number>();
-  for (let i = 0; i < cA.t.length; i++) if (cA.e[i] === 1) evSet.add(cA.t[i]!);
-  for (let i = 0; i < cB.t.length; i++) if (cB.e[i] === 1) evSet.add(cB.t[i]!);
-  const eventTimes = Array.from(evSet).sort((a, b) => a - b);
 
   let oA = 0;
   let oB = 0;
@@ -549,35 +548,17 @@ export function survivalHazardRatios(
   let eB = 0;
   let V = 0;
 
-  for (const et of eventTimes) {
-    let nA = 0;
-    let dA = 0;
-    for (let i = 0; i < cA.t.length; i++) {
-      if (cA.t[i]! >= et) {
-        nA++;
-        if (cA.t[i]! === et && cA.e[i] === 1) dA++;
-      }
-    }
-    let nB = 0;
-    let dB = 0;
-    for (let i = 0; i < cB.t.length; i++) {
-      if (cB.t[i]! >= et) {
-        nB++;
-        if (cB.t[i]! === et && cB.e[i] === 1) dB++;
-      }
-    }
-    const N = nA + nB;
-    const D = dA + dB;
-    if (N === 0 || D === 0) continue;
-
-    oA += dA;
-    oB += dB;
+  forEachRiskSet([armA, armB], (ng, dg, N, D) => {
+    const nA = ng[0]!;
+    const nB = ng[1]!;
+    oA += dg[0]!;
+    oB += dg[1]!;
     eA += (nA * D) / N;
     eB += (nB * D) / N;
     if (N > 1) {
       V += (nA * nB * D * (N - D)) / (N * N * (N - 1));
     }
-  }
+  });
 
   // Mantel-Haenszel (Peto) HR = exp((O_A - E_A) / V)
   // Guard |logHr| > 700 (which occurs on extreme 1-event overlap with tiny variance V ~ 1e-16)
