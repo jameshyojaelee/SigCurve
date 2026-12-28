@@ -25,15 +25,6 @@
   </p>
 </div>
 
-## Install
-
-| Platform | Download | Notes |
-| :--- | :--- | :--- |
-| macOS (Apple Silicon and Intel) | [SigCurve-macOS.dmg](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-macOS.dmg) | On first launch, use System Settings → Privacy & Security → Open Anyway, or run `xattr -cr /Applications/SigCurve.app` |
-| Windows 10/11 (x64) | [SigCurve-Windows-Setup.exe](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Windows-Setup.exe) | Also available as an [.msi](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Windows.msi) |
-| Linux (x64) | [.deb](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.deb), [.AppImage](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.AppImage), or [.rpm](https://github.com/jameshyojaelee/SigCurve/releases/latest/download/SigCurve-Linux-x64.rpm) | ARM64 builds are on the [download page](https://jameshyojaelee.github.io/SigCurve/download/) |
-| Browser | [Launch Web Studio](https://jameshyojaelee.github.io/SigCurve/) | Works in Chrome, Safari, Edge, and Firefox. Data isn't uploaded |
-
 ## What it does
 
 - Imports and exports Prism `.pzfx` (v5–9) and `.prism` (v10) tables, and reads Excel `.xlsx` without turning gene names into dates.
