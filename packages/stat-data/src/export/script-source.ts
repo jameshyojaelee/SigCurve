@@ -12,6 +12,8 @@ import {
   type ColumnTable,
   type DataTable,
   type EquationId,
+  type OneWayAnovaSpec,
+  type PostHocMethod,
   type SigCurveWorkspace,
   type TwoSampleTestSpec,
 } from '@sigcurve/stat-core/schema';
@@ -163,4 +165,19 @@ export function scriptComparison(table: ColumnTable, spec: TwoSampleTestSpec, pa
   const [a, b] = [labels[pair.a - 1], labels[pair.b - 1]];
   const { difference, alternative } = describeTwoSampleDirection(spec.method, spec.tail, a!, b!);
   return `Comparison: ${difference}${alternative ? `, one-sided test for ${alternative}` : ''}`;
+}
+
+/** Pairwise comparisons that both scripts calculate after each one-way ANOVA. */
+const SCRIPT_POST_HOC: Partial<Record<OneWayAnovaSpec['method'], readonly PostHocMethod[]>> = {
+  ordinary: ['tukey', 'dunnett', 'games_howell', 'bonferroni', 'sidak', 'holm_sidak', 'bh_fdr', 'bky_fdr'],
+  welch: ['games_howell'],
+  kruskal_wallis: ['dunn'],
+  rm_one_way: ['tukey', 'dunnett', 'bonferroni', 'sidak', 'holm_sidak', 'bh_fdr', 'bky_fdr'],
+};
+
+/** The chosen comparison if a script can calculate it. Any other is left out with a message, never printed unadjusted. */
+export function scriptPostHoc(spec: OneWayAnovaSpec): { method?: PostHocMethod; omitted?: string } {
+  const method = spec.postHoc?.method;
+  if (!method || SCRIPT_POST_HOC[spec.method]?.includes(method)) return { method };
+  return { omitted: `The pairwise comparisons (${method}) are not included in this script. See them in SigCurve.` };
 }

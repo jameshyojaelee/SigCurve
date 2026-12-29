@@ -37,6 +37,7 @@ import {
   scriptColumnLabels,
   scriptColumnPair,
   scriptComparison,
+  scriptPostHoc,
   toSchemaEquationId,
   withDistinctLevels,
 } from './script-source.js';
@@ -3637,7 +3638,8 @@ function buildAnalysisAndPlotPython(
         (spec.method === 'ordinary' || spec.method === 'welch' ||
           spec.method === 'kruskal_wallis' || spec.method === 'rm_one_way')
       ) {
-        const postHocMethod = spec.postHoc?.method;
+        const { method: postHocMethod, omitted } = scriptPostHoc(spec);
+        if (omitted) lines.push(`print(${pyStr(omitted)}, file=sys.stderr)`);
         const postHocFamily = spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
         const alpha = spec.alpha ?? 0.05;
         const fdrQ = spec.postHoc?.fdrQ ?? alpha;
@@ -3729,6 +3731,7 @@ function buildAnalysisAndPlotPython(
         } else if (spec.method === 'rm_one_way') {
           const appliedCorr = spec.sphericityCorrection ?? 'geisser_greenhouse';
           const rmCols = selectedAnovaCols;
+          if (postHocMethod === 'dunnett') lines.push(...emitDunnettHelperPython());
           const ctrlName = spec.postHoc?.controlGroupId
             ? findColName(spec.postHoc.controlGroupId, 0)
             : (rmCols[0] ?? '');
@@ -3803,6 +3806,9 @@ function buildAnalysisAndPlotPython(
                   '            raw_ps.append(rp); pair_meta.append((i, j, diff, float(t_v), rp))',
                   '    m_cmp = len(raw_ps)',
                   '    adj_ps = list(raw_ps)',
+                  ...(postHocMethod === 'dunnett'
+                    ? ['    adj_ps = [_dunnett_exact_pvalue(abs(meta[3]), [np.sqrt(0.5)] * m_cmp, df2) for meta in pair_meta]']
+                    : []),
                   '    if ph_method == "bonferroni":',
                   '        adj_ps = [float(min(1.0, m_cmp * p)) for p in raw_ps]',
                   '    elif ph_method == "sidak":',
@@ -3828,7 +3834,7 @@ function buildAnalysisAndPlotPython(
                   '            q_prime = q_tgt / (1.0 + q_tgt)',
                   '            r1 = max([rank_i + 1 for rank_i, idx_ in enumerate(ord_idx) if raw_ps[idx_] <= ((rank_i + 1) / m_cmp) * q_prime], default=0)',
                   '            m0 = m_cmp - r1',
-                  '            adj_ps = [0.0] * m_cmp if m0 == 0 else [float(min(1.0, bh[idx_] * (m0 / m_cmp) * (1.0 + q_tgt))) for idx_ in range(m_cmp)]',
+                  '            adj_ps = [float(min(1.0, bh[idx_] * ((m0 or m_cmp) / m_cmp) * (1.0 + q_tgt))) for idx_ in range(m_cmp)]',
                   '    posthoc_out = [{"groupA": rm_cols[i], "groupB": rm_cols[j], "meanDiff": diff, "statistic": st_v, "rawPValue": rp, "adjustedPValue": adj_ps[idx_]} for idx_, (i, j, diff, st_v, rp) in enumerate(pair_meta)]',
                   '    parity_summary = {',
                   '        "analysisKind": "one_way_anova", "method": "rm_one_way",',
@@ -3873,7 +3879,7 @@ function buildAnalysisAndPlotPython(
           const ctrlName = spec.postHoc?.controlGroupId
             ? findColName(spec.postHoc.controlGroupId, 0)
             : (selectedAnovaCols[0] ?? '');
-          const effPostHoc = postHocMethod ?? 'tukey';
+          const effPostHoc = omitted ? undefined : (postHocMethod ?? 'tukey');
           lines.push(
             `aov_cols = [${selectedAnovaCols.map(pyStr).join(', ')}]`,
             'valid_pairs = [(g, df[df["group"] == g]["value"].to_numpy(dtype=float)) for g in aov_cols]',
@@ -3889,7 +3895,11 @@ function buildAnalysisAndPlotPython(
             '    mse = ss_within / df2',
             '    print(f"1-Way ANOVA: F({df1}, {df2}) = {f_stat:.4f}, p = {p_val:.6g}")',
             '    posthoc_out = []',
-            ...(effPostHoc === 'dunnett'
+            ...(!effPostHoc
+              ? [
+                  '    parity_summary = {"analysisKind": "one_way_anova", "method": "ordinary", "f": float(f_stat), "df1": int(df1), "df2": int(df2), "pValue": float(p_val)}',
+                ]
+              : effPostHoc === 'dunnett'
               ? [
                   `    ctrl_name = ${pyStr(ctrlName)}`,
                   '    ctrl_idx = v_names.index(ctrl_name) if ctrl_name in v_names else 0',
@@ -3973,7 +3983,7 @@ function buildAnalysisAndPlotPython(
                       '            q_prime = q_tgt / (1.0 + q_tgt)',
                       '            r1 = max([rank_i + 1 for rank_i, idx_ in enumerate(ord_idx) if raw_ps[idx_] <= ((rank_i + 1) / m_cmp) * q_prime], default=0)',
                       '            m0 = m_cmp - r1',
-                      '            adj_ps = [0.0] * m_cmp if m0 == 0 else [float(min(1.0, bh[idx_] * (m0 / m_cmp) * (1.0 + q_tgt))) for idx_ in range(m_cmp)]',
+                      '            adj_ps = [float(min(1.0, bh[idx_] * ((m0 or m_cmp) / m_cmp) * (1.0 + q_tgt))) for idx_ in range(m_cmp)]',
                       '    for idx_, (i, j, diff, t_val, rp) in enumerate(pair_meta):',
                       '        posthoc_out.append({"groupA": v_names[i], "groupB": v_names[j], "meanDiff": diff, "statistic": float(t_val), "rawPValue": rp, "adjustedPValue": adj_ps[idx_]})',
                       '        print(f"  {ph_method} {v_names[i]} vs {v_names[j]}: diff = {diff:.4f}, t = {t_val:.4f}, adj.p = {adj_ps[idx_]:.6g}")',
