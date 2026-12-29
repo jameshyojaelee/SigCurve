@@ -581,6 +581,35 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
     }
   });
 
+  it.each(['ordinary_type3', 'rm_row', 'rm_column', 'rm_both'] as const)(
+    'two-way ANOVA %s keeps rows and groups with the same name apart',
+    async (method) => {
+      const ws = createEmptyWorkspace({ id: 'names', name: 'Repeated names' });
+      const table: GroupedTable = {
+        id: 'readings', kind: 'grouped', name: 'Readings', exclusions: [],
+        rowLabels: ['r', 'r', 'q'], subcolumnFormat: 'replicates', subcolumnCount: 4,
+        groups: [
+          { id: 'a', name: 'Same', subcolumns: [[20.4, 20, 23], [18.1, 22.1, 22.7], [18.7, 22.4, 24.2], [23, 19.7, 24]] },
+          { id: 'b', name: 'Same', subcolumns: [[21.1, 25.8, 24.2], [22.4, 25.8, 24.2], [21, 24.6, 27.1], [21.7, 24.9, 23]] },
+          { id: 'c', name: 'Other', subcolumns: [[21.3, 23.5, 25.8], [21.9, 23.3, 25.5], [22.2, 25.7, 26.4], [23.4, 24.1, 28]] },
+        ],
+      };
+      ws.tables.push(table);
+      ws.analyses.push({ id: 'an', name: 'ANOVA', sourceId: table.id, enabled: true, spec: { kind: 'two_way_anova', method } });
+      const { effects } = evaluateWorkspace(ws).snapshot.results.an as TwoWayAnovaResult;
+      const { pyJson, rJson } = await runEjectedPair(`names_${method}`, ws, 'an');
+      for (const out of [pyJson, rJson]) {
+        if (!out) continue;
+        const printed = out.effects as Record<string, { f: number; pValue: number }>;
+        for (const source of ['row_factor', 'column_factor', 'interaction'] as const) {
+          const wanted = effects.find((e) => e.source === source)!;
+          expectClose(printed[source]!.f, wanted.f, { rel: 1e-6, abs: 1e-6, label: `${source} F` });
+          expectClose(printed[source]!.pValue, wanted.pValue, { rel: 1e-6, abs: 1e-9, label: `${source} p` });
+        }
+      }
+    },
+  );
+
   it('Family 6: 4PL (steep partial curve) & 5PL (asymmetric S=0.35 LogEC50) + Asymmetrical Profile-Likelihood 95% CIs', async () => {
     // 6A: 4PL steep partial inhibitor curve (profile-likelihood CI differs noticeably from symmetric Wald CI!)
     const ws4 = createEmptyWorkspace({ id: 'ws-4pl', name: '4PL Profile CI Parity' });

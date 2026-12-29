@@ -40,6 +40,7 @@ import {
   scriptColumnPair,
   scriptComparison,
   toSchemaEquationId,
+  withDistinctLevels,
 } from './script-source.js';
 
 export interface EjectROptions {
@@ -3550,7 +3551,8 @@ export function ejectToRScript(
   workspace: SigCurveWorkspace,
   options: EjectROptions = {},
 ): string {
-  const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
+  const { table: source, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
+  const table = withDistinctLevels(source);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
   const annSummary = summarizeCellAnnotations(table);

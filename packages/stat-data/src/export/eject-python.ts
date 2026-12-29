@@ -13,6 +13,7 @@
 
 import {
   computeRawDataSha256,
+  distinctLabels,
   getMethodSignatureForAnalysis,
   parseRichTextRuns,
   SIGCURVE_ENGINE_VERSION,
@@ -37,6 +38,7 @@ import {
   scriptColumnPair,
   scriptComparison,
   toSchemaEquationId,
+  withDistinctLevels,
 } from './script-source.js';
 
 export interface PythonParitySupport {
@@ -319,20 +321,7 @@ function formatCiPctPy(alpha: number | undefined): string {
  * @internal Shared by the Python, R and Repro Bundle exporters so parity keys always agree.
  */
 export function disambiguateFrameLabels(labels: readonly string[]): string[] {
-  const bases = labels.map((raw) => raw || 'Unnamed');
-  const reserved = new Set(bases);
-  const seen = new Set<string>();
-  return bases.map((base) => {
-    let label = base;
-    if (seen.has(base)) {
-      let n = 2;
-      while (reserved.has(`${base} (${n})`)) n++;
-      label = `${base} (${n})`;
-      reserved.add(label);
-    }
-    seen.add(label);
-    return label;
-  });
+  return distinctLabels(labels.map((raw) => raw || 'Unnamed'));
 }
 
 type MultipleVariablesTable = Extract<DataTable, { kind: 'multiple_variables' }>;
@@ -4073,7 +4062,8 @@ export function ejectToPythonScript(
   workspace: SigCurveWorkspace,
   options: EjectPythonOptions = {},
 ): string {
-  const { table, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
+  const { table: source, plot, analysis, relevantAnalyses, input } = resolveScriptSource(workspace, options);
+  const table = withDistinctLevels(source);
   const pal = getPalette(plot?.palette ?? 'okabe_ito');
   const activeExclusions = table.exclusions.filter((e) => e.active);
   const annSummary = summarizeCellAnnotations(table);

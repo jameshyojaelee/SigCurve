@@ -1,8 +1,10 @@
 import {
   describeTwoSampleDirection,
+  distinctLabels,
   evaluateWorkspace,
   getEquation,
   resolveTwoSampleGroupIndices,
+  withDistinctRows,
 } from '@sigcurve/stat-core';
 import {
   EquationIdSchema,
@@ -134,6 +136,13 @@ export function resolveScriptSource(workspace: SigCurveWorkspace, options: Scrip
   const analysis = options.analysisId ? byId.get(options.analysisId) : preferred;
   const relevantAnalyses = analysis ? [...new Set([analysis, ...linked, ...local])] : [];
   return { table, plot, analysis, relevantAnalyses, input };
+}
+
+/** Scripts tell the cells of a grouped table apart by label. Rows get the names used in the results. */
+export function withDistinctLevels(table: DataTable): DataTable {
+  if (table.kind !== 'grouped') return table;
+  const names = distinctLabels(table.groups.map((g) => g.name));
+  return { ...withDistinctRows(table), groups: table.groups.map((g, i) => ({ ...g, name: names[i]! })) };
 }
 
 /** Keep repeated axis labels distinguishable without changing the workspace or the comparison keys. */
