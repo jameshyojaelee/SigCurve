@@ -298,9 +298,11 @@ pub fn redact_secrets(input: &str) -> String {
 }
 
 impl IntegrationState {
-    /// Initializes desktop integration state with `strict_offline = true` (strict offline privacy
-    /// by default) and hardened `reqwest::Client` instances with automatic redirects disabled
-    /// and DNS resolution pinned through `PublicOnlyDnsResolver` (closing DNS-rebinding TOCTOU).
+    /// Initializes desktop integration state with `strict_offline = false` (local-first default
+    /// matching the OSI suite so quiet daily update checks work out of the box; users can enable
+    /// Strict Offline Mode at any time in Settings) and hardened `reqwest::Client` instances with
+    /// automatic redirects disabled and DNS resolution pinned through `PublicOnlyDnsResolver`
+    /// (closing DNS-rebinding TOCTOU).
     /// Local Ollama uses a dedicated `.no_proxy()` client with a 180s timeout so cold-loading
     /// local 7B+ models does not abort prematurely and never leaks through system proxies.
     pub fn new() -> Self {
@@ -319,7 +321,7 @@ impl IntegrationState {
         Self {
             client,
             ollama_client,
-            strict_offline: AtomicBool::new(true),
+            strict_offline: AtomicBool::new(false),
             approved_elabftw_base_url: Mutex::new(None),
         }
     }
@@ -1685,16 +1687,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_offline_defaults_to_true_and_toggles_cleanly() {
+    fn strict_offline_defaults_to_false_and_toggles_cleanly() {
         let state = IntegrationState::new();
         assert!(
-            state.is_strict_offline(),
-            "strict_offline must default to true for local-first privacy"
+            !state.is_strict_offline(),
+            "strict_offline must default to false so quiet daily update checks work out of the box"
         );
-        assert!(!state.set_strict_offline(false));
-        assert!(!state.is_strict_offline());
         assert!(state.set_strict_offline(true));
         assert!(state.is_strict_offline());
+        assert!(!state.set_strict_offline(false));
+        assert!(!state.is_strict_offline());
     }
 
     #[test]
@@ -1978,6 +1980,7 @@ mod tests {
     #[tokio::test]
     async fn execute_notion_and_eln_requests_hard_block_when_strict_offline_is_true() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
 
         let req = NotionApiRequest {
@@ -2385,6 +2388,7 @@ mod tests {
     #[tokio::test]
     async fn llm_proxy_allows_local_ollama_offline_and_hard_blocks_cloud_byok_when_strict_offline() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
 
         // 1. Local Ollama passes strict_offline policy gate and pins strictly to 127.0.0.1:11434
@@ -2535,6 +2539,7 @@ mod tests {
     #[test]
     fn strict_offline_blocks_ollama_redirects_to_disallowed_paths_like_api_pull() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
 
         let cur = url::Url::parse("http://127.0.0.1:11434/api/chat").unwrap();

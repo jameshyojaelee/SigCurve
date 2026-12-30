@@ -3926,6 +3926,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_latest_release_is_hard_blocked_in_strict_offline_mode() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
         let err = fetch_latest_release_checked(&state, GITHUB_LATEST_RELEASE_URL, "0.2.0")
             .await
@@ -3939,6 +3940,7 @@ mod tests {
     #[test]
     fn local_cli_request_enforces_strict_offline_allowlist_and_size_cap() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
         let offline_err = validate_local_cli_request(&state, "claude", "Analyze this table", None, None)
             .expect_err("strict offline mode must block local cloud CLIs");
@@ -4146,6 +4148,7 @@ mod tests {
     #[test]
     fn open_release_url_enforces_strict_offline_mode() {
         let state = IntegrationState::new();
+        state.set_strict_offline(true);
         assert!(state.is_strict_offline());
 
         let err = validate_open_release_url(&state, SIGCURVE_RELEASES_URL)

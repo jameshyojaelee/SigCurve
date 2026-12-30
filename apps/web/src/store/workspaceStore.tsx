@@ -2058,7 +2058,7 @@ export function StudioProvider({
   const isDesktop = isDesktopRuntime();
   const isStandaloneDesktop = isStandaloneDesktopRuntime();
   const [strictOffline, setStrictOfflineState] = useState<boolean>(() =>
-    isDesktop ? true : readStorage(STORAGE_STRICT_OFFLINE_KEY) === 'true',
+    readStorage(STORAGE_STRICT_OFFLINE_KEY) === 'true',
   );
   const [desktopOfflineHydrated, setDesktopOfflineHydrated] = useState<boolean>(() => !isDesktop);
   const consumedHandoffIdsRef = useRef<Set<string>>(new Set());
