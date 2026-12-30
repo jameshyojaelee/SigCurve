@@ -125,6 +125,7 @@ import {
   type SurvivalArmInput,
   type TwoWayObservation,
 } from '../stats/index.js';
+import { withDistinctRows } from './row-levels.js';
 import { applyTransformNode } from './transforms.js';
 
 export interface EvaluateWorkspaceOptions {
@@ -2363,7 +2364,7 @@ function evaluateTwoWayAnovaSpec(table: DataTable, spec: TwoWayAnovaSpec): Analy
   if (table.kind !== 'grouped') {
     throw new Error(`2-way ANOVA requires a Grouped table (got "${table.kind}")`);
   }
-  const grpTable = table as GroupedTable;
+  const grpTable = withDistinctRows(table as GroupedTable);
   const isSummary = isSummarySubcolumnFormat(grpTable);
 
   if (isSummary) {
@@ -2681,7 +2682,7 @@ function evaluateRemlMixedSpec(table: DataTable, spec: RemlMixedSpec): AnalysisR
   if (table.kind !== 'grouped') {
     throw new Error(`2-way RM REML requires a Grouped table (got "${table.kind}")`);
   }
-  const grpTable = table as GroupedTable;
+  const grpTable = withDistinctRows(table as GroupedTable);
   if (isSummarySubcolumnFormat(grpTable)) {
     throw new Error(
       `REML mixed-effects (${spec.design}) requires replicate subcolumns (raw subject profiles), not pre-summarized "${grpTable.subcolumnFormat}" data.`,

@@ -17,6 +17,7 @@
  * - Schema-driven `buildPlotScene(PlotSpec, DataTable, AnalysisResult[])` & `buildLayoutScene(LayoutSpec, Workspace)`
  */
 
+import { distinctRowLabels } from '../dag/row-levels.js';
 import { tQuantile } from '../math/index.js';
 import { interpolateYFromX, resolveEquation, type EquationDefinition, type NonlinearFitResult } from '../nlreg/index.js';
 import {
@@ -2959,10 +2960,11 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
 
   // Build cell X coordinate registry up front to size significance bracket headroom
   const cellXMap = new Map<string, number>();
-  const rowLabelSet = new Set(table.rowLabels);
+  const rowKeys = distinctRowLabels(table.rowLabels);
+  const rowLabelSet = new Set(rowKeys);
   const rowCenterMap = new Map<string, number>();
   for (let r = 0; r < nRows; r++) {
-    const rowLabel = table.rowLabels[r]!;
+    const rowLabel = rowKeys[r]!;
     rowCenterMap.set(rowLabel, xCats[r]!.xMm);
     const clusterLeft = xCats[r]!.xMm - (subSlotW * nCols) / 2;
     for (let g = 0; g < table.groups.length; g++) {
@@ -2986,7 +2988,7 @@ export function buildGroupedPlotScene(input: GroupedPlotRenderInput): SceneDocum
     const byRow = rowCenterMap.get(endpointId);
     if (byRow !== undefined) return byRow;
     if (table.rowLabels.length > 0) {
-      const firstRowHit = cellXMap.get(`${table.rowLabels[0]}::${endpointId}`);
+      const firstRowHit = cellXMap.get(`${rowKeys[0]}::${endpointId}`);
       if (firstRowHit !== undefined) return firstRowHit;
     }
     return undefined;

@@ -4,6 +4,8 @@
 
 export { applyTransformNode, applyTransformStep } from './transforms.js';
 
+export { distinctLabels, withDistinctRows } from './row-levels.js';
+
 export {
   evaluateAnalysisNode,
   resolveTwoSampleGroupIndices,
