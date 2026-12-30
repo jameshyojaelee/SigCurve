@@ -495,6 +495,21 @@ export async function openReleaseUrlDesktop(url: string): Promise<boolean> {
   return true;
 }
 
+export async function installSignedUpdateDesktop(): Promise<
+  'installed' | 'fallback' | 'up-to-date'
+> {
+  if (!isStandaloneDesktopRuntime()) return 'fallback';
+  try {
+    await invokeDesktop<void>('install_signed_update');
+    return 'installed';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('NO_SIGNED_MANIFEST:')) return 'fallback';
+    if (msg.startsWith('UP_TO_DATE:')) return 'up-to-date';
+    throw err instanceof Error ? err : new Error(msg);
+  }
+}
+
 export async function detectAgentConfigs(): Promise<AgentTargetStatus[]> {
   if (!isStandaloneDesktopRuntime()) return [];
   return invokeDesktop<AgentTargetStatus[]>('detect_agent_configs');

@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": "all",
     "category": "Medical",
     "shortDescription": "Open-source, local-first, AI-native biostatistics, nonlinear regression, and publication graphing workbench",
@@ -124,6 +125,15 @@
       "appimage": {
         "bundleMediaFramework": false
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGNDRDMUJGNERCMkQ2RkQKUldUOTFySk52OEZFejRFWjlvUFRUWU5vMERqa1ExOTVCcXdaUlJCVlNOZGZxbjlCa2lTQW5UK0wK",
+      "endpoints": [
+        "https://openscienceinfra.com/api/updates/sigcurve/latest.json",
+        "https://github.com/jameshyojaelee/SigCurve/releases/latest/download/latest.json"
+      ]
     }
   }
 }

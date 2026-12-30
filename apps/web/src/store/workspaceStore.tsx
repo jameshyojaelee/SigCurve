@@ -76,6 +76,7 @@ import {
   isDesktopRuntime,
   isOsiMobileHost,
   isStandaloneDesktopRuntime,
+  installSignedUpdateDesktop,
   listenOsiEvent,
   openReleaseUrlDesktop,
   pickOsiFiles,
@@ -98,6 +99,7 @@ import {
   recordUpdateCheckTimestamp,
   shouldRunScheduledUpdateCheck,
   SIGCURVE_APP_VERSION,
+  SIGCURVE_DOWNLOAD_PAGE_URL,
   writeCheckUpdatesOnStartup,
   writeDismissedUpdateVersion,
   type ReleaseInfo,
@@ -4471,6 +4473,27 @@ export function StudioProvider({
   const openUpdateUrl = useCallback(
     async (url: string) => {
       if (isDesktop) {
+        if (url === SIGCURVE_DOWNLOAD_PAGE_URL) {
+          notify('Checking Ed25519-signed update…');
+          try {
+            const outcome = await installSignedUpdateDesktop();
+            if (outcome === 'installed') {
+              notify('Signed update installed — restarting…');
+              return;
+            }
+            if (outcome === 'up-to-date') {
+              notify('SigCurve is already on the latest signed release.');
+              return;
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/strict offline/i.test(msg)) {
+              notify(msg);
+              return;
+            }
+            // Fall through to opening the verified download URL if signed install fails
+          }
+        }
         try {
           await openReleaseUrlDesktop(url);
           return;

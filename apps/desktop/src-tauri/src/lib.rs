@@ -3140,6 +3140,94 @@ pub mod commands {
             .map_err(|e| format!("Failed to open browser for release link: {e}"))
     }
 
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SignedUpdateProgress {
+        pub phase: &'static str,
+        pub downloaded_bytes: u64,
+        pub total_bytes: Option<u64>,
+    }
+
+    /// 1-click Ed25519-signed in-app updater via `tauri-plugin-updater` + `tauri-plugin-process`.
+    /// Strictly blocked when Strict Offline Mode is enabled. Returns `NO_SIGNED_MANIFEST:` on 404
+    /// so the UI can transparently fall back to opening the verified release page.
+    #[tauri::command]
+    pub async fn install_signed_update(
+        app: tauri::AppHandle,
+        window: tauri::WebviewWindow,
+        integration: tauri::State<'_, IntegrationState>,
+    ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tauri::Emitter;
+        use tauri_plugin_updater::UpdaterExt;
+
+        require_main_window(&window)?;
+        if integration.is_strict_offline() {
+            return Err(
+                "Strict Offline Mode is active: signed in-app updates are blocked.".to_string(),
+            );
+        }
+        let updater = app
+            .updater()
+            .map_err(|e| format!("Updater unavailable: {e}"))?;
+        let maybe_update = updater.check().await.map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("404")
+                || lower.contains("not found")
+                || lower.contains("could not fetch a valid release json")
+            {
+                format!("NO_SIGNED_MANIFEST: {msg}")
+            } else {
+                format!("Signed update check failed: {msg}")
+            }
+        })?;
+        let Some(update) = maybe_update else {
+            return Err("UP_TO_DATE: Already running the latest signed release.".to_string());
+        };
+
+        let _ = app.emit(
+            "sigcurve:update-progress",
+            SignedUpdateProgress {
+                phase: "started",
+                downloaded_bytes: 0,
+                total_bytes: None,
+            },
+        );
+        let downloaded = AtomicU64::new(0);
+        let app_chunk = app.clone();
+        let app_finish = app.clone();
+        update
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    let total_so_far =
+                        downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+                    let _ = app_chunk.emit(
+                        "sigcurve:update-progress",
+                        SignedUpdateProgress {
+                            phase: "progress",
+                            downloaded_bytes: total_so_far,
+                            total_bytes: content_len,
+                        },
+                    );
+                },
+                move || {
+                    let _ = app_finish.emit(
+                        "sigcurve:update-progress",
+                        SignedUpdateProgress {
+                            phase: "finished",
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(|e| format!("Signed update install failed: {e}"))?;
+
+        app.restart();
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "camelCase")]
     pub struct PlatformInfo {
@@ -3212,6 +3300,8 @@ pub fn run() {
     {
         use tauri::{Emitter, Manager};
         let app = tauri::Builder::default()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_process::init())
             .manage(DesktopState::default())
             .manage(IntegrationState::new())
             .setup(|app| {
@@ -3281,6 +3371,7 @@ pub fn run() {
                 commands::run_local_cli_prompt,
                 commands::check_latest_release,
                 commands::open_release_url,
+                commands::install_signed_update,
                 commands::get_opened_files,
                 commands::read_opened_file,
                 commands::save_file_with_dialog,
