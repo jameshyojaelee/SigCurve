@@ -8,8 +8,8 @@ import {
   type SuiteHandoffPayload,
 } from '../src/index.js';
 
-describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication Hardening', () => {
-  it('P0-SC-11-3 & #90 P1-3: preserves crossed-donor pairing with tech reps, preserves all columns/MFI without pseudoreplication, and passes StudyDesign inference gate', () => {
+describe('@sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication Hardening', () => {
+  it('preserves crossed-donor pairing with tech reps, preserves all columns/MFI without pseudoreplication, and passes StudyDesign inference gate', () => {
     const rowTitles = [
       'D1_Veh_1.fcs',
       'D1_Veh_2.fcs',
@@ -96,7 +96,7 @@ describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication H
     }
     expect(evaluateWorkspace(resCrossed.workspace).errors).toEqual({});
 
-    // 2. #90 P1-3: Crossed donor with explicit user_confirmed StudyDesign & technicalRepOf
+    // 2. Crossed donor with explicit user_confirmed StudyDesign & technicalRepOf
     // MUST NOT self-contradict with DESIGN_PSEUDOREPLICATION_REFUSED after unit-mean aggregation!
     const crossedWithDesign: SuiteHandoffPayload = {
       ...crossedNoDesign,
@@ -165,7 +165,7 @@ describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication H
     expect(evaluateWorkspace(resNested.workspace).errors).toEqual({});
   });
 
-  it('P0-SC-11-2 & #90 P1-1: parseOsiTableV1ToSuiteHandoff natively ingests FlowCyto OsiTableV1Document, CLI wrappers, and generic osi.table/1 JSONs', () => {
+  it('parseOsiTableV1ToSuiteHandoff natively ingests FlowCyto OsiTableV1Document, CLI wrappers, and generic osi.table/1 JSONs', () => {
     // 1. FlowCyto OsiTableV1Document with sigcurveTables + mismatched design sampleIds vs rowTitles
     const flowcytoOsiTable = {
       schemaVersion: OSI_TABLE_V1_CONTRACT,
@@ -310,7 +310,7 @@ describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication H
     expect(importSuiteHandoffToWorkspace(parsedNumIds).biologicalMode).toBe('paired_crossed');
   });
 
-  it('#90 P1-2 & P2-SC-11-8: pStash plasmid descriptors default to descriptive stats and live re-sync preserves osi-handoff-v2 protocol', () => {
+  it('pStash plasmid descriptors default to descriptive stats and live re-sync preserves osi-handoff-v2 protocol', () => {
     const pstashPayload: SuiteHandoffPayload = {
       protocol: OSI_HANDOFF_V2_PROTOCOL,
       sourceApp: 'pstash',
@@ -339,7 +339,7 @@ describe('Loop 11 @sigcurve/stat-data Cross-Studio Handoff & Pseudoreplication H
     // Must NOT auto-run one_way_anova + Tukey on plasmid coordinates!
     expect(created.workspace.analyses[0]!.spec.kind).toBe('descriptive');
 
-    // P2-SC-11-8: Live re-sync preserves osi-handoff-v2 in provenance details
+    // Live re-sync preserves osi-handoff-v2 in provenance details
     const synced = importSuiteHandoffToWorkspace(
       { ...pstashPayload, sentAt: '2026-12-25T12:15:00.000Z' },
       created.workspace,

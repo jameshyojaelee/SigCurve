@@ -7,7 +7,7 @@ import {
   serializeCsvGrid,
 } from '../src/index.js';
 
-describe('Loop 9 @sigcurve/stat-data CSV Formula Hardening & OSI Handoff v2 Parity', () => {
+describe('@sigcurve/stat-data CSV Formula Hardening & OSI Handoff v2 Parity', () => {
   it('P2-SC2-1: neutralizeFormulas catches leading whitespace/control chars before =,+,-,@ while preserving signed numbers', () => {
     expect(formatCsvField(' =CMD()', { neutralizeFormulas: true })).toBe("' =CMD()");
     expect(formatCsvField('  \t@SUM(A1:A5)', { neutralizeFormulas: true })).toBe("'  \t@SUM(A1:A5)");

@@ -15,8 +15,8 @@ import {
   type XYTable,
 } from '../src/index.js';
 
-describe('Loop 3 Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core)', () => {
-  describe('SC-P0-2: StudyDesign n_bio >= 2 & archetype-wide pseudoreplication refusals', () => {
+describe('Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core)', () => {
+  describe('StudyDesign n_bio >= 2 & archetype-wide pseudoreplication refusals', () => {
     it('refuses n_bio = 1 under DESIGN_INSUFFICIENT_UNITS and warns on n_bio = 2', () => {
       const oneBioTable: ColumnTable = {
         id: 't-1bio',
@@ -173,7 +173,7 @@ describe('Loop 3 Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core
     });
   });
 
-  describe('SC-P1-1: 4PL/5PL curve-fit metrology diagnostics, fitQualityFlags & overflow safety', () => {
+  describe('4PL/5PL curve-fit metrology diagnostics, fitQualityFlags & overflow safety', () => {
     it('flags incomplete 4PL curves with unbounded/extrapolated/collinear diagnostics and overflow-safe IC50', () => {
       const ws = createEmptyWorkspace({ id: 'ws-incomplete-4pl' });
       const xy: XYTable = {
@@ -291,7 +291,7 @@ describe('Loop 3 Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core
     });
   });
 
-  describe('SC-P1-2: Scale-invariant 1/SD^2 zero-SD floor & LM stationarity check', () => {
+  describe('Scale-invariant 1/SD^2 zero-SD floor & LM stationarity check', () => {
     it('prevents 10^14x weight inversion across micro-scale (1e-6) and macro-scale (1e6) 1/SD^2 data', () => {
       const x = [-9, -8, -7, -6, -5, -4];
       const trueTop = 1e-6;
@@ -363,7 +363,7 @@ describe('Loop 3 Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core
     });
   });
 
-  describe('SC-P1-3 & SC-P2-1: Dunn refusal on parametric stats, 2-way selected_pairs/vs_control & RM anchor', () => {
+  describe('Dunn refusal on parametric stats, 2-way selected_pairs/vs_control & RM anchor', () => {
     it('refuses postHoc method="dunn" on parametric GroupStatsInput / 2-way RM ANOVA instead of mislabeling Bonferroni t', () => {
       expect(() =>
         runPostHoc(
@@ -478,7 +478,7 @@ describe('Loop 3 Hardening & Curve-Fit Metrology Guardrails (@sigcurve/stat-core
       }
     });
 
-    it('preserves unshifted group means in rmOneWayAnova across large anchor offsets (SC-P2-1)', () => {
+    it('preserves unshifted group means in rmOneWayAnova across large anchor offsets', () => {
       const rm = rmOneWayAnova(
         [
           [1000.1, 1005.1, 1012.1],

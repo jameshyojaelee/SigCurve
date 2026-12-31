@@ -13,7 +13,7 @@ afterEach(() => {
   }
 });
 
-describe('Loop 11 Web Importers & OSI v2 Desktop Bridge Hardening (P0-SC-11-2)', () => {
+describe('Web Importers & OSI v2 Desktop Bridge Hardening', () => {
   it('accepts osi-handoff-v2 payloads from FlowCyto and pStash in tryParseSuiteHandoffJson and previewImportFile', () => {
     const flowcytoV2 = {
       protocol: OSI_HANDOFF_V2_PROTOCOL,

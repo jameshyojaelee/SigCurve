@@ -14,7 +14,7 @@ import {
   createEmptyWorkspace,
 } from '../src/index.js';
 
-describe('Loop 9 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
+describe('@sigcurve/stat-core Scientific & Numerical Hardening', () => {
   it('P0-SC2-3: fitRemlTwoWayRM games_howell and dunnett_t3 use REML marginal-mean covariance SE + Satterthwaite df, and honor selectedPairs / controlGroupId', () => {
     const obs2 = [
       { subject: 'S1', row: 'G1', col: 'T0', y: 10 },

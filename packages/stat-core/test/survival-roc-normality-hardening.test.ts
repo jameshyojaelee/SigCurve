@@ -18,8 +18,8 @@ import {
   wilsonCI,
 } from '../src/index.js';
 
-describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
-  it('P0-SC-11-1: log_rank_trend is strictly shift- and scale-invariant across picomolar, nanomolar, and extreme finite dose scores', () => {
+describe('@sigcurve/stat-core Survival, ROC & Normality Hardening', () => {
+  it('log_rank_trend is strictly shift- and scale-invariant across picomolar, nanomolar, and extreme finite dose scores', () => {
     const arms = [
       { id: 'ctrl', name: 'Ctrl', times: [1, 2, 3, 4, 5, 6, 7, 8], status: [1, 1, 1, 1, 1, 1, 1, 1] },
       { id: 'low', name: 'Low', times: [4, 5, 6, 7, 8, 9, 10, 11], status: [1, 1, 1, 1, 1, 1, 1, 1] },
@@ -60,7 +60,7 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     expect(extremeSpan.significant).toBe(true);
   });
 
-  it('P1-SC-11-4: runRocAnalysis pairedComparison performs listwise deletion BEFORE direction="auto", exposes paired flag, and throws on unequal lengths', () => {
+  it('runRocAnalysis pairedComparison performs listwise deletion BEFORE direction="auto", exposes paired flag, and throws on unequal lengths', () => {
     const m1 = {
       id: 'm1',
       name: 'Marker 1',
@@ -109,7 +109,7 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     ).toThrow(RangeError);
   });
 
-  it('P1-SC-11-5 & P2-SC-11-9: ROC midpoints avoid overflow, alpha/bounds are validated, and zero-variance seDiff refuses p=0', () => {
+  it('ROC midpoints avoid overflow, alpha/bounds are validated, and zero-variance seDiff refuses p=0', () => {
     // Large finite scores (~1e308) must not overflow midpoints to Infinity
     const bigRoc = computeRocCurve([1e308, 1.1e308], [1.2e308, 1.3e308]);
     expect(bigRoc.auc).toBe(1);
@@ -142,7 +142,7 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     expect(Number.isNaN(hanleyMcNeilSE(1.5, 10, 10))).toBe(true);
     expect(Number.isNaN(hanleyMcNeilSE(-0.2, 10, 10))).toBe(true);
 
-    // P2-SC-11-9: Degenerate seDiff === 0 with aucDiff !== 0 refuses fabricating p = 0 ****
+    // Degenerate seDiff === 0 with aucDiff !== 0 refuses fabricating p = 0 ****
     const degPaired = compareRocCurvesDeLongPaired(
       [0, 0, 1, 1],
       [1, 2, 10, 11],
@@ -163,7 +163,7 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     expect(degUnpaired.stars).toBe('ns');
   });
 
-  it('P1-SC-11-6 & P2-SC-11-9: normality tests reject zero-variance & n<8 AD, lognormalityComparison scales to 1e200, and alpha is validated', () => {
+  it('normality tests reject zero-variance & n<8 AD, lognormalityComparison scales to 1e200, and alpha is validated', () => {
     const constant10 = Array.from({ length: 10 }, () => 5);
     const sw = shapiroWilk(constant10);
     expect(Number.isNaN(sw.w)).toBe(true);
@@ -221,7 +221,7 @@ describe('Loop 11 @sigcurve/stat-core Scientific & Numerical Hardening', () => {
     }
   });
 
-  it('P1-SC-11-7: kaplanMeier returns null median on censored S(t)=0.5 plateau and throws on mismatched/malformed inputs', () => {
+  it('kaplanMeier returns null median on censored S(t)=0.5 plateau and throws on mismatched/malformed inputs', () => {
     // S(2) = 0.5 and remaining 2 subjects censored at t = 10 -> median not reached (null, matching R survfit NA)
     const kmPlateau = kaplanMeier([1, 2, 10, 10], [1, 1, 0, 0]);
     expect(kmPlateau.medianSurvival).toBeNull();

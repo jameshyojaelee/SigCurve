@@ -275,7 +275,7 @@ function csvTextToTable(text: string, fileName: string): DataTable {
     return xy;
   }
 
-  // Loop 14 P1-1: Tokenize col 0 header on non-alphanumerics (handles snake_case like `sample_id`,
+  // Tokenize col 0 header on non-alphanumerics (handles snake_case like `sample_id`,
   // `donor_id`, `unit_id`, `sample_name` where regex `\b` fails because `_` is a word char).
   const ROW_LABEL_HEADER_TOKENS = new Set([
     'donor', 'sample', 'subject', 'replicate', 'unit', 'id', 'row',

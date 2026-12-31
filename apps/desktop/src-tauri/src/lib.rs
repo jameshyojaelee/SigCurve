@@ -1030,7 +1030,7 @@ pub fn write_osi_handoff_v2_to_dir(
         }
         let bridge_meta_val = serde_json::Value::Object(bridge_meta);
         if let Ok(meta_json) = rfc8785_canonical_json(&bridge_meta_val) {
-            // Loop 14 P2-1: Store bridge-meta.json inside `receipts/` so the bundle root strictly
+            // Store bridge-meta.json inside `receipts/` so the bundle root strictly
             // contains ONLY the 3 OSI handoff v2 entries (`envelope.json`, `payload`, `receipts`).
             if let Err(e) = write_private_file_0600(
                 &stage_dir.join("receipts").join("bridge-meta.json"),
@@ -4340,7 +4340,7 @@ mod tests {
         )
         .is_err());
 
-        // Loop 9: Verify UUIDv7 artifactId, cleanSha256, absence of provenance.appVersion,
+        // Verify UUIDv7 artifactId, cleanSha256, absence of provenance.appVersion,
         // RFC 8785 JCS compact single-line envelope, receipts/ dir, and SVG firewall / leading-dot rejections
         assert!(!env_text.contains('\n'), "envelope.json must be compact RFC 8785 JCS");
         let art_id = env_json["artifactId"].as_str().unwrap();
@@ -4470,7 +4470,7 @@ mod tests {
     }
 
     #[test]
-    fn loop9_runtime_dir_0700_non_symlink_and_installer_jsonc_inline_toml() {
+    fn runtime_dir_0700_non_symlink_and_installer_jsonc_inline_toml() {
         let tmp = tempfile::tempdir().unwrap();
         let rt_dir = tmp.path().join(".sigcurve");
         let rt_file = rt_dir.join("desktop-runtime.json");
@@ -4518,8 +4518,8 @@ mod tests {
     }
 
     #[test]
-    fn loop11_osi_handoff_allowlist_and_palette_dimension_validation() {
-        // P0-SC-11-2: OS file-open allowlist accepts .osi-handoff.json, .osi-table.json, .table.json
+    fn osi_handoff_allowlist_and_palette_dimension_validation() {
+        // OS file-open allowlist accepts .osi-handoff.json, .osi-table.json, .table.json
         assert!(is_supported_sigcurve_file(Path::new(
             "/vault/flowcyto-v2.osi-handoff.json"
         )));
@@ -4531,7 +4531,7 @@ mod tests {
         )));
         assert!(!is_supported_sigcurve_file(Path::new("/vault/random.json")));
 
-        // P2-SC-11-8: palette_id rejects C0/C1 control chars, NFD, >64 chars, and non-slug chars;
+        // palette_id rejects C0/C1 control chars, NFD, >64 chars, and non-slug chars;
         // width_mm/height_mm are validated and persisted in bridge-meta.json (without violating envelope.json)
         let tmp = tempfile::tempdir().unwrap();
         let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 60\"><rect width=\"100\" height=\"60\" fill=\"#ffffff\"/></svg>";
@@ -4539,7 +4539,7 @@ mod tests {
             to_app: "figsmith".to_string(),
             payload_contract: "osi.panel.svg/1".to_string(),
             mime_type: "image/svg+xml".to_string(),
-            label: "Loop 11 Panel".to_string(),
+            label: "Handoff Panel".to_string(),
             file_name: "panel.svg".to_string(),
             bytes_base64: base64::engine::general_purpose::STANDARD.encode(svg_bytes),
             palette_id: Some("okabe-ito".to_string()),
@@ -4549,9 +4549,9 @@ mod tests {
         };
 
         let out = write_osi_handoff_v2_to_dir(tmp.path(), &base_input)
-            .expect("valid Loop 11 handoff succeeds");
+            .expect("valid OSI handoff succeeds");
         let handoff_dir = Path::new(&out.envelope_path).parent().unwrap();
-        // Loop 13 (P2-SC-14-4): Top-level Handoff/<uuid>/ MUST contain strictly 3 entries
+        // Top-level Handoff/<uuid>/ MUST contain strictly 3 entries
         // (envelope.json, payload/, receipts/); bridge-meta.json lives under receipts/.
         let mut top_entries: Vec<String> = fs::read_dir(handoff_dir)
             .unwrap()
@@ -4576,7 +4576,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&out.envelope_path).unwrap()).unwrap();
         assert!(env_json.get("widthMm").is_none());
         assert!(env_json.get("heightMm").is_none());
-        // Loop 13 (P1-SC-13-4): Upstream rawInputSha256s forwarded, lowercased, and deduplicated
+        // Upstream rawInputSha256s forwarded, lowercased, and deduplicated
         assert_eq!(
             env_json["provenance"]["rawInputSha256s"],
             serde_json::json!(["a".repeat(64), "b".repeat(64)])

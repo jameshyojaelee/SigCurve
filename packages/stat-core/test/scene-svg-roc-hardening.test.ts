@@ -10,8 +10,8 @@ import {
   type TwoSampleTestResult,
 } from '../src/index.js';
 
-describe('Loop 13 @sigcurve/stat-core Scene SVG ID & ROC Hardening', () => {
-  it('P1-3 (Unique SVG bracket IDs): disambiguates SVG id="bracket-..." when >=2 analyses target the same group pair', () => {
+describe('@sigcurve/stat-core Scene SVG ID & ROC Hardening', () => {
+  it('Unique SVG bracket IDs: disambiguates SVG id="bracket-..." when >=2 analyses target the same group pair', () => {
     const table: ColumnTable = {
       id: 'tbl-paired',
       name: 'Paired Comparison',
@@ -79,7 +79,7 @@ describe('Loop 13 @sigcurve/stat-core Scene SVG ID & ROC Hardening', () => {
     expect(uniqueIds.size).toBe(idMatches.length);
   });
 
-  it('P1-SC-14-2 (DeLong paired ROC): throws RangeError directly when labels/scoresA/scoresB lengths differ', () => {
+  it('DeLong paired ROC: throws RangeError directly when labels/scoresA/scoresB lengths differ', () => {
     expect(() =>
       compareRocCurvesDeLongPaired([0, 1, 0], [1, 2], [1, 2, 3]),
     ).toThrow(RangeError);

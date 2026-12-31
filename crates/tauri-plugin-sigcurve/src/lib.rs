@@ -736,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn loop9_set_vault_root_rejects_external_and_symlink_paths_before_mkdir_and_redacts_secrets() {
+    fn set_vault_root_rejects_external_and_symlink_paths_before_mkdir_and_redacts_secrets() {
         let base = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let state = SigCurvePluginState::default();

@@ -7,8 +7,8 @@ import {
   type SuiteHandoffPayload,
 } from '../src/index.js';
 
-describe('Loop 13 @sigcurve/stat-data Cross-Studio Seam Hardening', () => {
-  it('P0-1 (QC-failed & excluded samples): excludes qcPassed=false and role=excluded even when also listed in design.samples or conditionAssignments', () => {
+describe('@sigcurve/stat-data Cross-Studio Seam Hardening', () => {
+  it('QC-failed & excluded samples: excludes qcPassed=false and role=excluded even when also listed in design.samples or conditionAssignments', () => {
     const payload: SuiteHandoffPayload = {
       protocol: OSI_HANDOFF_V2_PROTOCOL,
       sourceApp: 'flowcyto',
@@ -95,7 +95,7 @@ describe('Loop 13 @sigcurve/stat-data Cross-Studio Seam Hardening', () => {
     expect(evaluateWorkspace(res.workspace).errors).toEqual({});
   });
 
-  it('P0-2 (pStash / designEligible=false): keeps plasmid feature tables in direct/descriptive mode even with sampleMetadata', () => {
+  it('pStash / designEligible=false: keeps plasmid feature tables in direct/descriptive mode even with sampleMetadata', () => {
     const basePstash: SuiteHandoffPayload = {
       protocol: OSI_HANDOFF_V2_PROTOCOL,
       sourceApp: 'pstash',
@@ -147,7 +147,7 @@ describe('Loop 13 @sigcurve/stat-data Cross-Studio Seam Hardening', () => {
     expect(resOtherApp.workspace.tables[0]!.kind).toBe('column');
   });
 
-  it('P1-4 (3-studio provenance): preserves upstream rawInputSha256s + sourceSha256 on workspace metadata and extracts deduplicated lowercase digests', () => {
+  it('3-studio provenance: preserves upstream rawInputSha256s + sourceSha256 on workspace metadata and extracts deduplicated lowercase digests', () => {
     const raw1 = 'a'.repeat(64);
     const raw2 = 'b'.repeat(64);
     const srcSha = 'c'.repeat(64);

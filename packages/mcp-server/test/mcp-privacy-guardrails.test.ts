@@ -10,7 +10,7 @@ import {
 } from '../../cli/src/agent-configs.js';
 
 const tempDirs: string[] = [];
-function makeTempDir(prefix = 'sigcurve-loop9-'): string {
+function makeTempDir(prefix = 'sigcurve-mcp-privacy-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -27,8 +27,8 @@ afterEach(() => {
   }
 });
 
-describe('Loop 9 @sigcurve/mcp-server & @sigcurve/cli Hardening', () => {
-  it('P0-SC2-1: default summary_only privacy redacts sigcurve://workspace/current, blocks outbound Notion, prevents agent render_plot self-approval, and withholds inline raw exports', async () => {
+describe('@sigcurve/mcp-server & @sigcurve/cli Privacy & Security Hardening', () => {
+  it('default summary_only privacy redacts sigcurve://workspace/current, blocks outbound Notion, prevents agent render_plot self-approval, and withholds inline raw exports', async () => {
     const root = makeTempDir();
     const secret = 'test-out-of-band-human-secret-key';
     let networkCalled = false;

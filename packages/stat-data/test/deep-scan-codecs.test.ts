@@ -47,7 +47,7 @@ function toBase64Url(bytes: Uint8Array): string {
 
 const NOW = '2026-12-20T00:00:00.000Z';
 
-describe('Deep-Scan Wave 1 — Core Codec Hardening (Probe 5 C1–C6, H1–H5, M1–M5, L1 + Probe 4 C4)', () => {
+describe('Core Codec Hardening — mean_ci_n, Exclusions, Escaping & Round-Trip Parity', () => {
   // -------------------------------------------------------------------------
   // C1: Canonical mean_ci_n 4-subcol asymmetric contract + Probe 4 C4 exclusions
   // -------------------------------------------------------------------------

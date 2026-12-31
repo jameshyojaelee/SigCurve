@@ -1086,7 +1086,7 @@ function buildAssignmentLookup(
   const isExcluded = (sampleName: string): boolean =>
     keyForms(sampleName).some((k) => excludedKeys.has(k));
 
-  // Loop 13 P0-1: Collect ALL excluded / QC-failed sample keys across both `design.samples`
+  // Collect ALL excluded / QC-failed sample keys across both `design.samples`
   // and `sampleMetadata` BEFORE registering any assignment, so neither `design.samples` nor
   // `conditionAssignments` can leak excluded or `qcPassed === false` samples into inference.
   if (payload.design?.samples) {
@@ -1165,7 +1165,7 @@ function detectBiologicalMode(
   payload: SuiteHandoffPayload,
   lookup: Map<string, NormalizedAssignment>,
 ): { mode: HandoffBiologicalMode; conditions: string[]; donors: string[] } {
-  // Loop 13 P0-2: Never upgrade non-statistical descriptor tables (`pStash` plasmid coords/strand)
+  // Never upgrade non-statistical descriptor tables (`pStash` plasmid coords/strand)
   // or payloads explicitly marked `designEligible: false` into paired/SuperPlot Nested REML inference.
   if (
     payload.designEligible === false ||
@@ -1230,7 +1230,7 @@ function detectBiologicalMode(
     if (conds.size >= 2) crossedDonorCount += 1;
   }
 
-  // P0-SC-11-3: Preserve cross-condition donor pairing whenever the same donors appear
+  // Preserve cross-condition donor pairing whenever the same donors appear
   // in >= 2 conditions (even with technical replicates per donor×condition), unless the
   // study design explicitly declares unitVsCondition === 'nested'.
   const explicitNested = payload.design?.unitVsCondition === 'nested';

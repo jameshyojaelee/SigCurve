@@ -14,8 +14,8 @@ afterEach(() => {
   }
 });
 
-describe('Loop 13 Web Importers, Desktop Vault Bridge & Security Policy', () => {
-  it('P1-SC-14-1: promotes snake_case OSI headers (sample_id, donor_id, unit_id, sample_name) to rowTitles without fake null columns', () => {
+describe('Web Importers, Desktop Vault Bridge & Security Policy', () => {
+  it('promotes snake_case OSI headers (sample_id, donor_id, unit_id, sample_name) to rowTitles without fake null columns', () => {
     for (const [header, expectMatched] of [
       ['sample_id', false],
       ['sample_name', false],
@@ -37,7 +37,7 @@ describe('Loop 13 Web Importers, Desktop Vault Bridge & Security Policy', () => 
     }
   });
 
-  it('P1-SC-14-1: promotes unique integer donor/subject IDs in col 0 into rowTitles + matchedRows', () => {
+  it('promotes unique integer donor/subject IDs in col 0 into rowTitles + matchedRows', () => {
     const csv = 'donor,Control,Treated\n1,10,20\n2,12,24\n3,11,22\n';
     const preview = previewImportFile('numeric-donors.csv', csv);
     expect(preview.detectedFormat).toBe('csv');
@@ -52,7 +52,7 @@ describe('Loop 13 Web Importers, Desktop Vault Bridge & Security Policy', () => 
     }
   });
 
-  it('P1-4: writeOsiHandoffToDesktopVault forwards rawInputSha256s to Tauri command', async () => {
+  it('writeOsiHandoffToDesktopVault forwards rawInputSha256s to Tauri command', async () => {
     const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
     const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
       calls.push({ cmd, args });
@@ -86,7 +86,7 @@ describe('Loop 13 Web Importers, Desktop Vault Bridge & Security Policy', () => 
     expect(sentInput.rawInputSha256s).toEqual(upstreamDigests);
   });
 
-  it('P2: SECURITY.md exists at repo root and workspaceStore sanitizes standalone desktop handoff labels', () => {
+  it('SECURITY.md exists at repo root and workspaceStore sanitizes standalone desktop handoff labels', () => {
     const repoRoot = path.resolve(import.meta.dirname, '../../..');
     const secPath = path.join(repoRoot, 'SECURITY.md');
     expect(fs.existsSync(secPath)).toBe(true);
