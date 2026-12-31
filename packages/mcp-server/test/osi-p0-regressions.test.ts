@@ -612,10 +612,15 @@ describe('OSI Phase 0 P0 Regressions — SigCurve MCP, Security, Privacy & Desig
     });
 
     const lines: string[] = [];
+    let stdoutBuf = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split('\n')) {
-        if (line.trim()) lines.push(line);
+      stdoutBuf += chunk.toString('utf8');
+      let idx: number;
+      while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        if (line) lines.push(line);
       }
     });
     child.stderr.on('data', (chunk: Buffer) => {
