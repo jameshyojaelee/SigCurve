@@ -35,6 +35,7 @@ import {
   type ContingencyTable,
   type GroupedTable,
   type NestedTable,
+  type PostHocSpec,
   type SigCurveWorkspace,
   type SurvivalTable,
   type XYTable,
@@ -502,6 +503,66 @@ describe('Hard Numerical Parity: SigCurve stat-core vs Executed Python & R Scrip
         }
       }
     }
+  });
+
+  describe('pairwise comparisons after a one-way ANOVA', () => {
+    const makeWs = (method: 'ordinary' | 'rm_one_way', postHoc: PostHocSpec): SigCurveWorkspace => {
+      const ws = createEmptyWorkspace({ id: 'pairs', name: 'Pairs' });
+      const table: ColumnTable = {
+        id: 'readings', kind: 'column', name: 'Readings', exclusions: [],
+        columns: [
+          { id: 'a', name: 'A', values: [10.1, 11.2, 9.3, 10.6, 9.7, 12.4] },
+          { id: 'b', name: 'B', values: [11.4, 11.6, 11.1, 10.9, 11.7, 12.6] },
+          { id: 'c', name: 'C', values: [14.2, 15.1, 13.3, 15.9, 13.7, 16.4] },
+          { id: 'd', name: 'D', values: [18.9, 19.7, 17.8, 18.2, 19.9, 20.1] },
+        ],
+      };
+      ws.tables.push(table);
+      ws.analyses.push({
+        id: 'an', name: 'ANOVA', sourceId: table.id, enabled: true,
+        spec: { kind: 'one_way_anova', method, postHoc },
+      });
+      return ws;
+    };
+
+    it.each([
+      ['rm_one_way', 'dunnett'],
+      ['rm_one_way', 'bky_fdr'],
+      ['ordinary', 'bky_fdr'],
+    ] as const)('%s with %s prints the adjusted p values of the app', async (method, postHoc) => {
+      // At q = 0.2 the first stage rejects every pair.
+      const ws = makeWs(method, postHoc === 'dunnett' ? { method: postHoc, controlGroupId: 'a' } : { method: postHoc, fdrQ: 0.2 });
+      const wanted = (evaluateWorkspace(ws).snapshot.results.an as OneWayAnovaResult).postHoc!.comparisons;
+      expect(wanted.every((c) => c.adjustedPValue > c.rawPValue!)).toBe(true);
+      const { pyJson, rJson } = await runEjectedPair(`pairs_${method}_${postHoc}`, ws, 'an');
+      for (const out of [pyJson, rJson]) {
+        if (!out) continue;
+        const pairs = out.postHoc as Array<{ groupA: string; groupB: string; adjustedPValue: number }>;
+        expect(pairs.map((p) => [p.groupA, p.groupB])).toEqual(wanted.map((c) => [c.groupAName, c.groupBName]));
+        pairs.forEach((p, i) =>
+          expectClose(p.adjustedPValue, wanted[i]!.adjustedPValue, { rel: 1e-6, abs: 1e-10, label: `${p.groupA} vs ${p.groupB}` }),
+        );
+      }
+    });
+
+    it.each([
+      ['ordinary', 'dunnett_t3'],
+      ['ordinary', 'dunn'],
+      ['rm_one_way', 'dunnett_t3'],
+      ['rm_one_way', 'games_howell'],
+    ] as const)('%s with %s says that the comparisons are missing', async (method, postHoc) => {
+      const ws = makeWs(method, { method: postHoc });
+      const wanted = evaluateWorkspace(ws).snapshot.results.an as OneWayAnovaResult;
+      const { pyCode, rCode, pyJson, rJson } = await runEjectedPair(`missing_${method}_${postHoc}`, ws, 'an');
+      for (const code of [pyCode, rCode]) {
+        expect(code).toContain(`The pairwise comparisons (${postHoc}) are not included in this script.`);
+      }
+      for (const out of [pyJson, rJson]) {
+        if (!out) continue;
+        expect(out.postHoc).toBeUndefined();
+        expectClose(out.pValue as number, wanted.omnibus.pValue, { rel: 1e-6, abs: 1e-12, label: 'p' });
+      }
+    });
   });
 
   it('Family 5: Unbalanced 2-Way ANOVA Type III SS (F, df, SS, pValue for row, column & interaction)', async () => {

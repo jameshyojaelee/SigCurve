@@ -39,9 +39,35 @@ import {
   scriptColumnLabels,
   scriptColumnPair,
   scriptComparison,
+  scriptPostHoc,
   toSchemaEquationId,
   withDistinctLevels,
 } from './script-source.js';
+
+/** R function for the exact two-sided Dunnett p value. */
+const DUNNETT_HELPER_R = [
+  'dunnett_exact_p_r <- function(t_abs, lambdas, df) {',
+  '  # Exact deterministic Dunnett multivariate-t p-value (handles unequal n, avoids emmeans dunnettx approximation)',
+  '  rt <- sqrt(1 - lambdas^2)',
+  '  log_c <- 0.5 * df * log(0.5 * df) - lgamma(0.5 * df)',
+  '  inner_z <- function(z, s) {',
+  '    vapply(z, function(zi) {',
+  '      hi <- (t_abs * s + lambdas * zi) / rt; lo <- (-t_abs * s + lambdas * zi) / rt',
+  '      q <- pmin(pmax(pnorm(-hi) + pnorm(lo), 0), 1 - 1e-15)',
+  '      (-expm1(sum(log1p(-q)))) * dnorm(zi)',
+  '    }, numeric(1))',
+  '  }',
+  '  outer_s <- function(s_vec) {',
+  '    vapply(s_vec, function(s) {',
+  '      if (s <= 0) return(0)',
+  '      iv <- integrate(inner_z, -8, 8, s = s, rel.tol = 1e-9, abs.tol = 1e-12)$value',
+  '      iv * exp(log(2) + log_c + (df - 1) * log(s) - 0.5 * df * s^2)',
+  '    }, numeric(1))',
+  '  }',
+  '  val <- integrate(outer_s, 0, Inf, rel.tol = 1e-8, abs.tol = 1e-12)$value',
+  '  max(0, min(1, val))',
+  '}',
+];
 
 export interface EjectROptions {
   tableId?: string;
@@ -2467,7 +2493,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
       }
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'rm_one_way') {
       const sphCorr = spec.sphericityCorrection ?? 'geisser_greenhouse';
-      const postHocMethod = spec.postHoc?.method;
+      const { method: postHocMethod, omitted } = scriptPostHoc(spec);
+      if (omitted) lines.push(`message(${rStr(omitted)})`);
       const postHocFamily =
         spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
       const alpha = spec.alpha ?? 0.05;
@@ -2555,6 +2582,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
               '  m_cmp <- length(pairs_i)',
               '  diffs <- numeric(m_cmp); stats_v <- numeric(m_cmp); raw_ps <- numeric(m_cmp); adj_ps <- rep(1, m_cmp)',
               `  ph_method <- ${rStr(postHocMethod)}`,
+              ...(postHocMethod === 'dunnett' ? DUNNETT_HELPER_R.map((line) => `  ${line}`) : []),
               '  se_rm <- sqrt(ms_err * (2 / n_subj))',
               '  for (idx_ in seq_len(m_cmp)) {',
               '    i <- pairs_i[idx_]; j <- pairs_j[idx_]',
@@ -2584,11 +2612,12 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
               `      q_tgt <- ${fdrQ}; q_prime <- q_tgt / (1 + q_tgt); ord_p <- order(raw_ps)`,
               '      hits <- which(raw_ps[ord_p] <= (seq_len(m_cmp) / m_cmp) * q_prime)',
               '      r1 <- if (length(hits) > 0L) max(hits) else 0L; m0 <- m_cmp - r1',
-              '      adj_ps <- if (m0 == 0L) rep(0, m_cmp) else pmin(1, bh * (m0 / m_cmp) * (1 + q_tgt))',
+              '      adj_ps <- pmin(1, bh * ((if (m0 == 0L) m_cmp else m0) / m_cmp) * (1 + q_tgt))',
               '    }',
-              '  } else if (ph_method != "tukey") {',
-              '    adj_ps <- raw_ps',
               '  }',
+              ...(postHocMethod === 'dunnett'
+                ? ['  adj_ps <- vapply(stats_v, function(t_v) dunnett_exact_p_r(abs(t_v), rep(sqrt(0.5), m_cmp), df2_raw), numeric(1))']
+                : []),
               '  ph_out <- lapply(seq_len(m_cmp), function(idx_) list(groupA = rm_levels[pairs_i[idx_]], groupB = rm_levels[pairs_j[idx_]], meanDiff = diffs[idx_], statistic = stats_v[idx_], rawPValue = raw_ps[idx_], adjustedPValue = adj_ps[idx_]))',
               '  parity_summary <- list(analysisKind = "one_way_anova", method = "rm_one_way", f = f_val, df1 = df1_eff, df2 = df2_eff, df1Raw = df1_raw, df2Raw = df2_raw, pValue = active_p, uncorrectedPValue = p_uncorr, ggPValue = p_gg, hfPValue = p_hf, epsilonGG = eps_gg, epsilonHF = eps_hf, sphericityCorrection = sph_corr, nSubjects = n_subj, postHocMethod = ph_method, postHoc = ph_out)',
             ]
@@ -2598,7 +2627,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '}',
       );
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'kruskal_wallis') {
-      const kwPostHoc = spec.postHoc?.method;
+      const { method: kwPostHoc, omitted } = scriptPostHoc(spec);
+      if (omitted) lines.push(`message(${rStr(omitted)})`);
       const kwFamily = spec.postHoc?.family ?? 'all_pairs';
       const ctrlName = findColName(spec.postHoc?.controlGroupId, 0);
       const selectedCols = selectColLabels(spec.columnIds);
@@ -2637,7 +2667,8 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '}',
       );
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'welch') {
-      const welchPostHoc = spec.postHoc?.method;
+      const { method: welchPostHoc, omitted } = scriptPostHoc(spec);
+      if (omitted) lines.push(`message(${rStr(omitted)})`);
       const selectedCols = selectColLabels(spec.columnIds);
       lines.push(
         `welch_cols <- ${rVecStr(selectedCols)}`,
@@ -2666,11 +2697,12 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         '}',
       );
     } else if (spec?.kind === 'one_way_anova' && spec.method === 'ordinary') {
-      const postHocMethod = spec.postHoc?.method;
+      const { method: postHocMethod, omitted } = scriptPostHoc(spec);
+      if (omitted) lines.push(`message(${rStr(omitted)})`);
       const postHocFamily = spec.postHoc?.family ?? (postHocMethod === 'dunnett' ? 'vs_control' : 'all_pairs');
       const alpha = spec.alpha ?? 0.05;
       const fdrQ = spec.postHoc?.fdrQ ?? alpha;
-      const effPostHoc = postHocMethod ?? 'tukey';
+      const effPostHoc = omitted ? undefined : (postHocMethod ?? 'tukey');
       const ctrlName = findColName(spec.postHoc?.controlGroupId, 0);
       const selectedCols = selectColLabels(spec.columnIds);
       lines.push(
@@ -2679,29 +2711,17 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
         'df_aov$group <- factor(as.character(df_aov$group), levels = aov_cols)',
       );
 
-      if (effPostHoc === 'dunnett') {
+      if (!effPostHoc) {
         lines.push(
-          'dunnett_exact_p_r <- function(t_abs, lambdas, df) {',
-          '  # Exact deterministic Dunnett multivariate-t p-value (handles unequal n, avoids emmeans dunnettx approximation)',
-          '  rt <- sqrt(1 - lambdas^2)',
-          '  log_c <- 0.5 * df * log(0.5 * df) - lgamma(0.5 * df)',
-          '  inner_z <- function(z, s) {',
-          '    vapply(z, function(zi) {',
-          '      hi <- (t_abs * s + lambdas * zi) / rt; lo <- (-t_abs * s + lambdas * zi) / rt',
-          '      q <- pmin(pmax(pnorm(-hi) + pnorm(lo), 0), 1 - 1e-15)',
-          '      (-expm1(sum(log1p(-q)))) * dnorm(zi)',
-          '    }, numeric(1))',
-          '  }',
-          '  outer_s <- function(s_vec) {',
-          '    vapply(s_vec, function(s) {',
-          '      if (s <= 0) return(0)',
-          '      iv <- integrate(inner_z, -8, 8, s = s, rel.tol = 1e-9, abs.tol = 1e-12)$value',
-          '      iv * exp(log(2) + log_c + (df - 1) * log(s) - 0.5 * df * s^2)',
-          '    }, numeric(1))',
-          '  }',
-          '  val <- integrate(outer_s, 0, Inf, rel.tol = 1e-8, abs.tol = 1e-12)$value',
-          '  max(0, min(1, val))',
+          'if (nrow(df_aov) > 0 && nlevels(droplevels(df_aov$group)) >= 2) {',
+          '  sm <- summary(aov(value ~ group, data = df_aov))[[1]]',
+          '  print(sm)',
+          '  parity_summary <- list(analysisKind = "one_way_anova", method = "ordinary", f = sm[1, "F value"], df1 = sm[1, "Df"], df2 = sm[2, "Df"], pValue = sm[1, "Pr(>F)"])',
           '}',
+        );
+      } else if (effPostHoc === 'dunnett') {
+        lines.push(
+          ...DUNNETT_HELPER_R,
           'if (nrow(df_aov) > 0 && nlevels(droplevels(df_aov$group)) >= 2) {',
           '  fit_aov <- aov(value ~ group, data = df_aov)',
           '  sm <- summary(fit_aov)[[1]]',
@@ -2819,7 +2839,7 @@ function buildAnalysisBlockR(table: DataTable, analysis?: AnalysisNode): string[
           `      q_tgt <- ${fdrQ}; q_prime <- q_tgt / (1 + q_tgt); ord <- order(raw_ps)`,
           '      hits <- which(raw_ps[ord] <= (seq_len(m_cmp) / m_cmp) * q_prime)',
           '      r1 <- if (length(hits) > 0) max(hits) else 0L; m0 <- m_cmp - r1',
-          '      adj_ps <- if (m0 == 0L) rep(0, m_cmp) else pmin(1, bh * (m0 / m_cmp) * (1 + q_tgt))',
+          '      adj_ps <- pmin(1, bh * ((if (m0 == 0L) m_cmp else m0) / m_cmp) * (1 + q_tgt))',
           '    }',
           '  }',
           '  ph_out <- list()',
