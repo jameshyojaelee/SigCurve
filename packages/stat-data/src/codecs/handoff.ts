@@ -43,6 +43,16 @@ import {
   type WorkspaceNote,
   type XYTable,
 } from '@sigcurve/stat-core/schema';
+import {
+  importOsiLiveV2PayloadToWorkspace,
+  OSI_LIVE_V2_PROTOCOL,
+  verifyOsiEnvelope,
+  type ImportOsiLiveDoseResponseResult,
+  type ImportOsiLiveSuperPlotResult,
+  type OsiSignedEnvelopeV2,
+  type SigCurveOsiLivePayloadV2,
+  type VerifyOsiEnvelopeOptions,
+} from './osiLiveV2.js';
 
 // ---------------------------------------------------------------------------
 // Shared Protocol Constants & Limits
@@ -550,7 +560,10 @@ export type SuiteHandoffPayload = z.infer<typeof SuiteHandoffPayloadSchema>;
 export type HandoffBiologicalMode = 'superplot' | 'paired_crossed' | 'condition_grouped' | 'direct';
 
 export interface WorkspaceHandoffMeta {
-  protocol: typeof SUITE_HANDOFF_PROTOCOL | typeof OSI_HANDOFF_V2_PROTOCOL;
+  protocol:
+    | typeof SUITE_HANDOFF_PROTOCOL
+    | typeof OSI_HANDOFF_V2_PROTOCOL
+    | typeof OSI_LIVE_V2_PROTOCOL;
   handoffId: string;
   sourceApp: string;
   sourceVersion?: string;
@@ -938,7 +951,8 @@ export function getWorkspaceHandoffMeta(
   const meta = ws.metadata;
   const metaProtocol =
     meta?.suiteHandoffProtocol === SUITE_HANDOFF_PROTOCOL ||
-    meta?.suiteHandoffProtocol === OSI_HANDOFF_V2_PROTOCOL
+    meta?.suiteHandoffProtocol === OSI_HANDOFF_V2_PROTOCOL ||
+    meta?.suiteHandoffProtocol === OSI_LIVE_V2_PROTOCOL
       ? meta.suiteHandoffProtocol
       : null;
   if (
@@ -986,7 +1000,8 @@ export function getWorkspaceHandoffMeta(
   const constants = note?.constants;
   const noteProtocol =
     constants?.protocol === SUITE_HANDOFF_PROTOCOL ||
-    constants?.protocol === OSI_HANDOFF_V2_PROTOCOL
+    constants?.protocol === OSI_HANDOFF_V2_PROTOCOL ||
+    constants?.protocol === OSI_LIVE_V2_PROTOCOL
       ? constants.protocol
       : null;
   if (
@@ -3123,4 +3138,36 @@ export function parseOsiTableV1ToSuiteHandoff(raw: unknown): SuiteHandoffPayload
     ...(parsedDoc.provenance ? { provenance: parsedDoc.provenance } : {}),
     tables,
   });
+}
+
+/**
+ * Verify an inbound signed `osi-live-v2` envelope (HMAC-SHA256, loopback origin, TTL/skew,
+ * and replay-nonce cache) and import its SuperPlot or Cell Painting Dose-Response payload
+ * directly into a `SigCurveWorkspace`, preserving 100% compatibility with legacy
+ * `sigcurve-handoff-v1` and `osi-handoff-v2` handoffs.
+ */
+export async function importVerifiedOsiLiveV2EnvelopeToWorkspace(
+  rawEnvelope: unknown,
+  secret: string | Uint8Array,
+  existingWorkspace?: SigCurveWorkspace,
+  options?: VerifyOsiEnvelopeOptions & { viabilityCutoffPct?: number },
+): Promise<{
+  envelope: OsiSignedEnvelopeV2<SigCurveOsiLivePayloadV2>;
+  result:
+    | ({ kind: 'sigcurve.superplot_sync.v2' } & ImportOsiLiveSuperPlotResult)
+    | ({ kind: 'sigcurve.dose_response_sync.v2' } & ImportOsiLiveDoseResponseResult);
+}> {
+  const verified = await verifyOsiEnvelope(rawEnvelope, secret, {
+    ...options,
+    expectedTargetApp: options?.expectedTargetApp ?? 'sigcurve',
+  });
+  const result = importOsiLiveV2PayloadToWorkspace(verified.envelope.payload, existingWorkspace, {
+    sourceApp: verified.envelope.sourceApp,
+    syncedAtIso: verified.envelope.sentAtIso,
+    viabilityCutoffPct: options?.viabilityCutoffPct,
+  });
+  return {
+    envelope: verified.envelope,
+    result,
+  };
 }

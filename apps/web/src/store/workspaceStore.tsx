@@ -53,9 +53,11 @@ import {
   exportSceneToPdf,
   exportSceneToSvg,
   getWorkspaceHandoffMeta,
+  importDoseResponseSyncV2ToWorkspace,
   importInstrumentToWorkspace,
   extractWorkspaceRawInputSha256s,
   importSuiteHandoffToWorkspace,
+  importSuperPlotSyncV2ToWorkspace,
   safeDeserializeWorkspace,
   safeParseAiPatchResponse,
   serializeWorkspace,
@@ -2821,6 +2823,59 @@ export function StudioProvider({
         },
         onSuiteHandoff: (payload) => {
           receiveSuiteHandoffRef.current(payload, 'ws');
+        },
+        onOsiSuperPlotSync: (payload, envelope) => {
+          const prevWs = workspaceRef.current;
+          const res = importSuperPlotSyncV2ToWorkspace(payload, prevWs, {
+            sourceApp: envelope.sourceApp,
+            syncedAtIso: envelope.sentAtIso,
+          });
+          lastUndoCoalesceRef.current = null;
+          pushHistoryAndSetWorkspace(res.workspace, prevWs);
+          setActiveFixtureId('custom');
+          if (res.mode === 'created') {
+            setDismissedGuardrails(new Set());
+            setResolvedTables(Object.fromEntries(res.workspace.tables.map((t) => [t.id, t])));
+            setSection('graphs');
+            setActiveId(res.plot.id);
+            setSelectedElement(null);
+            setSplitViewState(true);
+            writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+          } else {
+            setLastReactiveEditAt((n) => n + 1);
+          }
+          runEvaluation(res.workspace);
+          pushAgentFeed('osi-live-v2:superplot', res.summary, envelope.sentAtIso);
+          notify(res.summary);
+        },
+        onOsiDoseResponseSync: (payload, envelope) => {
+          const prevWs = workspaceRef.current;
+          const res = importDoseResponseSyncV2ToWorkspace(payload, prevWs, {
+            sourceApp: envelope.sourceApp,
+            syncedAtIso: envelope.sentAtIso,
+          });
+          lastUndoCoalesceRef.current = null;
+          pushHistoryAndSetWorkspace(res.workspace, prevWs);
+          setActiveFixtureId('custom');
+          if (res.mode === 'created') {
+            setDismissedGuardrails(new Set());
+            setResolvedTables(Object.fromEntries(res.workspace.tables.map((t) => [t.id, t])));
+            setSection('graphs');
+            setActiveId(res.dataset.plot.id);
+            setSelectedElement(null);
+            setSplitViewState(true);
+            writeStorage(STORAGE_SPLIT_VIEW_KEY, 'true');
+          } else {
+            setLastReactiveEditAt((n) => n + 1);
+          }
+          runEvaluation(res.workspace);
+          pushAgentFeed('osi-live-v2:dose-response', res.summary, envelope.sentAtIso);
+          notify(res.summary);
+          if (!payload.fourPlFit) {
+            void wsClientRef.current?.sendOsiLiveEnvelope(res.enrichedPayload, {
+              targetApp: envelope.sourceApp,
+            });
+          }
         },
         onSelectNode: ({ section: sec, id }) => {
           if (

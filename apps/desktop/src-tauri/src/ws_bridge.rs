@@ -1,12 +1,15 @@
 use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, OwnedSemaphorePermit, Semaphore};
@@ -18,6 +21,21 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_WS_HOST: &str = "127.0.0.1";
 pub const DEFAULT_WS_PORT: u16 = 47841;
+pub const OSI_LIVE_V2_PROTOCOL: &str = "osi-live-v2";
+pub const OSI_LIVE_V2_SIGCURVE_PORT: u16 = 47841;
+pub const OSI_LIVE_V2_PIXELGY_PORT: u16 = 47851;
+pub const OSI_LIVE_V2_APPS: [&str; 6] = [
+    "pixelogy",
+    "flowcyto",
+    "pstash",
+    "figsmith",
+    "sigcurve",
+    "openscienceinfra-ios",
+];
+pub const MIN_OSI_HMAC_SECRET_BYTES: usize = 16;
+pub const DEFAULT_OSI_MAX_AGE_MS: i64 = 5 * 60 * 1000;
+pub const DEFAULT_OSI_MAX_FUTURE_SKEW_MS: i64 = 30 * 1000;
+pub const DEFAULT_OSI_REPLAY_CACHE_MAX: usize = 10_000;
 pub const MAX_WS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WS_CLIENTS: usize = 16;
 pub const MAX_PRE_HANDSHAKE_CONNS: usize = 32;
@@ -83,6 +101,682 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     std::hint::black_box(diff) == 0
+}
+
+// ===========================================================================
+// Pure-Rust `osi-live-v2` Loopback Validation, JCS Canonical JSON,
+// HMAC-SHA256 Signing/Verification & Replay Cache (MIT/Apache-2.0, zero GPL)
+// ===========================================================================
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsiLiveV2VerifyError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl OsiLiveV2VerifyError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedOsiLiveV2Envelope {
+    pub envelope: serde_json::Value,
+    pub envelope_id: String,
+    pub source_app: String,
+    pub target_app: String,
+    pub message_type: String,
+    pub nonce: String,
+}
+
+/// Strictly validates that a URL targets ONLY a local loopback endpoint
+/// (`127.0.0.1`, `localhost`, or `[::1]`) over `ws:`, `wss:`, `http:`, or `https:`.
+pub fn is_loopback_osi_url(raw_url: &str) -> bool {
+    if raw_url.is_empty()
+        || raw_url.len() > 2048
+        || raw_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    let Some(scheme_end) = raw_url.find("://") else {
+        return false;
+    };
+    let scheme = raw_url[..scheme_end].to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "ws" | "wss" | "http" | "https") {
+        return false;
+    }
+
+    let after_scheme = &raw_url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+
+    let (raw_host, raw_port) = if authority.starts_with('[') {
+        let Some(close_bracket) = authority.find(']') else {
+            return false;
+        };
+        let host = &authority[..=close_bracket];
+        let rest = &authority[close_bracket + 1..];
+        if rest.is_empty() {
+            (host, None)
+        } else if let Some(port) = rest.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return false;
+        }
+    } else if let Some(colon) = authority.find(':') {
+        if authority[colon + 1..].contains(':') {
+            return false;
+        }
+        (&authority[..colon], Some(&authority[colon + 1..]))
+    } else {
+        (authority, None)
+    };
+
+    let host_lower = raw_host.to_ascii_lowercase();
+    if !matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+
+    if let Some(port_str) = raw_port {
+        if port_str.is_empty()
+            || port_str.len() > 5
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let Ok(port_num) = port_str.parse::<u32>() else {
+            return false;
+        };
+        if !(1..=65535).contains(&port_num) {
+            return false;
+        }
+    }
+
+    url::Url::parse(raw_url).is_ok()
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn format_jcs_f64(f: f64) -> Result<String, OsiLiveV2VerifyError> {
+    if !f.is_finite() {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "RFC 8785 canonical JSON forbids NaN and Infinity.",
+        ));
+    }
+    if f == 0.0 {
+        return Ok("0".to_string());
+    }
+    // Match ECMAScript `JSON.stringify` / RFC 8785: exact integer floats serialize without `.0`.
+    if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+        return Ok(format!("{}", f as i64));
+    }
+    let s = serde_json::to_string(&f).map_err(|e| {
+        OsiLiveV2VerifyError::new("OSI_INVALID_ENVELOPE", format!("Invalid float: {e}"))
+    })?;
+    Ok(s.strip_suffix(".0").unwrap_or(&s).to_string())
+}
+
+/// Deterministic RFC 8785 (JCS) canonical JSON serialization matching Pixelogy & SigCurve TS
+/// `canonicalJson` byte-for-byte (UTF-16 code-unit sorted keys, `-0 -> 0`, integer floats without `.0`).
+pub fn canonical_json_jcs(value: &serde_json::Value) -> Result<String, OsiLiveV2VerifyError> {
+    match value {
+        serde_json::Value::Null => Ok("null".to_string()),
+        serde_json::Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else if let Some(f) = n.as_f64() {
+                format_jcs_f64(f)
+            } else {
+                Err(OsiLiveV2VerifyError::new(
+                    "OSI_INVALID_ENVELOPE",
+                    "Unsupported JSON number representation.",
+                ))
+            }
+        }
+        serde_json::Value::String(s) => serde_json::to_string(s).map_err(|e| {
+            OsiLiveV2VerifyError::new("OSI_INVALID_ENVELOPE", format!("Invalid string: {e}"))
+        }),
+        serde_json::Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_jcs(item)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            let mut out = String::from("{");
+            for (idx, key) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let escaped_key = serde_json::to_string(key).map_err(|e| {
+                    OsiLiveV2VerifyError::new("OSI_INVALID_ENVELOPE", format!("Invalid key: {e}"))
+                })?;
+                out.push_str(&escaped_key);
+                out.push(':');
+                out.push_str(&canonical_json_jcs(&map[*key])?);
+            }
+            out.push('}');
+            Ok(out)
+        }
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp with timezone offset (`Z` or `±HH:MM`) into UTC epoch ms.
+pub fn parse_rfc3339_to_epoch_ms(iso: &str) -> Option<i64> {
+    let bytes = iso.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || !(bytes[10] == b'T' || bytes[10] == b't') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = iso[0..4].parse().ok()?;
+    let month: i64 = iso[5..7].parse().ok()?;
+    let day: i64 = iso[8..10].parse().ok()?;
+    let hour: i64 = iso[11..13].parse().ok()?;
+    let minute: i64 = iso[14..16].parse().ok()?;
+    let second: i64 = iso[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+
+    let mut idx = 19;
+    let mut millis: i64 = 0;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac_len = idx - frac_start;
+        if frac_len == 0 {
+            return None;
+        }
+        let frac_str = &iso[frac_start..idx];
+        let mut scale = 100i64;
+        for ch in frac_str.bytes().take(3) {
+            millis += i64::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+    }
+
+    let tz = &iso[idx..];
+    let offset_secs: i64 = if tz == "Z" || tz == "z" {
+        0
+    } else if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' {
+        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+        let off_h: i64 = tz[1..3].parse().ok()?;
+        let off_m: i64 = tz[4..6].parse().ok()?;
+        if !(0..=23).contains(&off_h) || !(0..=59).contains(&off_m) {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs;
+    secs.checked_mul(1000)?.checked_add(millis)
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn is_valid_osi_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+struct OsiReplayCacheInner {
+    entries: HashMap<String, i64>,
+    order: VecDeque<(String, i64)>,
+}
+
+/// Thread-safe replay-protection nonce cache for `osi-live-v2` envelopes.
+pub struct OsiReplayCache {
+    max_age_ms: i64,
+    max_entries: usize,
+    inner: Mutex<OsiReplayCacheInner>,
+}
+
+impl OsiReplayCache {
+    pub fn new(max_age_ms: i64, max_entries: usize) -> Self {
+        Self {
+            max_age_ms,
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(OsiReplayCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn record(&self, source_app: &str, nonce: &str, now_ms: i64) -> Result<(), OsiLiveV2VerifyError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((front_key, front_exp)) = guard.order.front() {
+            let exp = *front_exp;
+            if exp <= now_ms {
+                let key = front_key.clone();
+                guard.order.pop_front();
+                if guard.entries.get(&key).copied() == Some(exp) {
+                    guard.entries.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
+        guard.entries.retain(|_, exp| *exp > now_ms);
+
+        let key = format!("{source_app}:{nonce}");
+        if let Some(&existing_exp) = guard.entries.get(&key) {
+            if existing_exp > now_ms {
+                return Err(OsiLiveV2VerifyError::new(
+                    "OSI_REPLAY_DETECTED",
+                    format!("Replayed OSI nonce detected for sourceApp=\"{source_app}\"."),
+                ));
+            }
+        }
+
+        while guard.entries.len() >= self.max_entries {
+            if let Some((oldest_key, oldest_exp)) = guard.order.pop_front() {
+                if guard.entries.get(&oldest_key).copied() == Some(oldest_exp) {
+                    guard.entries.remove(&oldest_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let expires_at = now_ms.saturating_add(self.max_age_ms);
+        guard.entries.insert(key.clone(), expires_at);
+        guard.order.push_back((key, expires_at));
+        Ok(())
+    }
+}
+
+impl Default for OsiReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_OSI_MAX_AGE_MS, DEFAULT_OSI_REPLAY_CACHE_MAX)
+    }
+}
+
+pub fn compute_osi_live_v2_hmac_bytes(
+    unsigned_envelope: &serde_json::Value,
+    secret: &[u8],
+) -> Result<[u8; 32], OsiLiveV2VerifyError> {
+    if secret.len() < MIN_OSI_HMAC_SECRET_BYTES {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_WEAK_SECRET",
+            format!(
+                "OSI HMAC secret must be at least {MIN_OSI_HMAC_SECRET_BYTES} bytes; received {} bytes.",
+                secret.len()
+            ),
+        ));
+    }
+    let canonical = canonical_json_jcs(unsigned_envelope)?;
+    let signing_input = format!("{OSI_LIVE_V2_PROTOCOL}\n{canonical}");
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| {
+        OsiLiveV2VerifyError::new("OSI_WEAK_SECRET", "Failed to initialize HMAC-SHA256 key.")
+    })?;
+    mac.update(signing_input.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&tag);
+    Ok(out)
+}
+
+/// Signs an unsigned `osi-live-v2` envelope JSON object with HMAC-SHA256 over its
+/// RFC 8785 canonical JSON representation, returning the complete signed envelope.
+pub fn sign_osi_live_v2_envelope(
+    unsigned_envelope: &serde_json::Value,
+    secret: &[u8],
+) -> Result<serde_json::Value, OsiLiveV2VerifyError> {
+    let Some(obj) = unsigned_envelope.as_object() else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Unsigned envelope must be a JSON object.",
+        ));
+    };
+    let mut clean = obj.clone();
+    clean.remove("hmacAlg");
+    clean.remove("hmacSha256");
+    let clean_val = serde_json::Value::Object(clean.clone());
+    let mac = compute_osi_live_v2_hmac_bytes(&clean_val, secret)?;
+    clean.insert(
+        "hmacAlg".to_string(),
+        serde_json::Value::String("HMAC-SHA256".to_string()),
+    );
+    clean.insert(
+        "hmacSha256".to_string(),
+        serde_json::Value::String(encode_hex_lower(&mac)),
+    );
+    Ok(serde_json::Value::Object(clean))
+}
+
+/// Verifies an inbound `osi-live-v2` signed envelope in pure Rust using constant-time
+/// HMAC-SHA256 comparison, peer allowlist checks, timestamp TTL/skew bounds, and optional
+/// replay-nonce cache (recorded strictly after cryptographic verification succeeds).
+pub fn verify_osi_live_v2_envelope(
+    raw_envelope: &serde_json::Value,
+    secret: &[u8],
+    replay_cache: Option<&OsiReplayCache>,
+    now_ms: i64,
+    expected_target_app: Option<&str>,
+) -> Result<VerifiedOsiLiveV2Envelope, OsiLiveV2VerifyError> {
+    if secret.len() < MIN_OSI_HMAC_SECRET_BYTES {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_WEAK_SECRET",
+            format!(
+                "OSI HMAC secret must be at least {MIN_OSI_HMAC_SECRET_BYTES} bytes; received {} bytes.",
+                secret.len()
+            ),
+        ));
+    }
+
+    let Some(obj) = raw_envelope.as_object() else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "osi-live-v2 envelope must be a JSON object.",
+        ));
+    };
+
+    if obj.get("protocol").and_then(|v| v.as_str()) != Some(OSI_LIVE_V2_PROTOCOL) {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing or unsupported osi-live-v2 protocol field.",
+        ));
+    }
+
+    let Some(envelope_id) = obj
+        .get("envelopeId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "envelopeId must be a non-empty string (<= 128 chars).",
+        ));
+    };
+
+    let Some(source_app) = obj.get("sourceApp").and_then(|v| v.as_str()) else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing sourceApp.",
+        ));
+    };
+    let Some(target_app) = obj.get("targetApp").and_then(|v| v.as_str()) else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing targetApp.",
+        ));
+    };
+    if !OSI_LIVE_V2_APPS.contains(&source_app) || !OSI_LIVE_V2_APPS.contains(&target_app) {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_APP_MISMATCH",
+            "sourceApp or targetApp is not in the OSI peer allowlist.",
+        ));
+    }
+    if source_app == target_app {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_APP_MISMATCH",
+            "sourceApp and targetApp must differ to prevent reflection attacks.",
+        ));
+    }
+    if let Some(expected_target) = expected_target_app {
+        if target_app != expected_target {
+            return Err(OsiLiveV2VerifyError::new(
+                "OSI_APP_MISMATCH",
+                format!("Expected targetApp=\"{expected_target}\", received \"{target_app}\"."),
+            ));
+        }
+    }
+
+    let Some(message_type) = obj
+        .get("messageType")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing messageType.",
+        ));
+    };
+
+    let Some(nonce) = obj
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_osi_nonce(s))
+    else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "nonce must be 16..128 URL-safe alphanumeric/base64url characters.",
+        ));
+    };
+
+    let Some(sent_at_iso) = obj.get("sentAtIso").and_then(|v| v.as_str()) else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing sentAtIso.",
+        ));
+    };
+    let Some(sent_ms) = parse_rfc3339_to_epoch_ms(sent_at_iso) else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            format!("Invalid sentAtIso timestamp \"{sent_at_iso}\"."),
+        ));
+    };
+    if now_ms - sent_ms > DEFAULT_OSI_MAX_AGE_MS {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_EXPIRED_ENVELOPE",
+            "osi-live-v2 envelope exceeded maximum age window.",
+        ));
+    }
+    if sent_ms - now_ms > DEFAULT_OSI_MAX_FUTURE_SKEW_MS {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_FUTURE_TIMESTAMP",
+            "osi-live-v2 envelope timestamp exceeds maximum future clock skew.",
+        ));
+    }
+
+    let Some(payload) = obj.get("payload") else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "Missing payload.",
+        ));
+    };
+    let Some(payload_kind) = payload
+        .as_object()
+        .and_then(|p| p.get("kind"))
+        .and_then(|v| v.as_str())
+    else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "payload must be a JSON object with a string kind.",
+        ));
+    };
+    if payload_kind != message_type {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            format!("messageType \"{message_type}\" does not match payload.kind \"{payload_kind}\"."),
+        ));
+    }
+
+    if obj.get("hmacAlg").and_then(|v| v.as_str()) != Some("HMAC-SHA256") {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "hmacAlg must be \"HMAC-SHA256\".",
+        ));
+    }
+    let Some(provided_mac) = obj
+        .get("hmacSha256")
+        .and_then(|v| v.as_str())
+        .and_then(decode_hex_32)
+    else {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_ENVELOPE",
+            "hmacSha256 must be a 64-character lowercase hex string.",
+        ));
+    };
+
+    let mut unsigned_map = serde_json::Map::new();
+    unsigned_map.insert(
+        "protocol".to_string(),
+        serde_json::Value::String(OSI_LIVE_V2_PROTOCOL.to_string()),
+    );
+    unsigned_map.insert(
+        "envelopeId".to_string(),
+        serde_json::Value::String(envelope_id.to_string()),
+    );
+    unsigned_map.insert(
+        "sourceApp".to_string(),
+        serde_json::Value::String(source_app.to_string()),
+    );
+    unsigned_map.insert(
+        "targetApp".to_string(),
+        serde_json::Value::String(target_app.to_string()),
+    );
+    unsigned_map.insert(
+        "messageType".to_string(),
+        serde_json::Value::String(message_type.to_string()),
+    );
+    unsigned_map.insert(
+        "sentAtIso".to_string(),
+        serde_json::Value::String(sent_at_iso.to_string()),
+    );
+    unsigned_map.insert(
+        "nonce".to_string(),
+        serde_json::Value::String(nonce.to_string()),
+    );
+    if let Some(seq_val) = obj.get("seq") {
+        let Some(seq_u64) = seq_val.as_u64() else {
+            return Err(OsiLiveV2VerifyError::new(
+                "OSI_INVALID_ENVELOPE",
+                "seq must be a non-negative integer.",
+            ));
+        };
+        unsigned_map.insert("seq".to_string(), serde_json::Value::from(seq_u64));
+    }
+    unsigned_map.insert("payload".to_string(), payload.clone());
+
+    let expected_mac =
+        compute_osi_live_v2_hmac_bytes(&serde_json::Value::Object(unsigned_map), secret)?;
+    if !constant_time_eq(&expected_mac, &provided_mac) {
+        return Err(OsiLiveV2VerifyError::new(
+            "OSI_INVALID_SIGNATURE",
+            "HMAC-SHA256 verification failed: envelope was tampered or signed with wrong secret.",
+        ));
+    }
+
+    // Record replay nonce ONLY after cryptographic authentication succeeds.
+    if let Some(cache) = replay_cache {
+        cache.record(source_app, nonce, now_ms)?;
+    }
+
+    Ok(VerifiedOsiLiveV2Envelope {
+        envelope: raw_envelope.clone(),
+        envelope_id: envelope_id.to_string(),
+        source_app: source_app.to_string(),
+        target_app: target_app.to_string(),
+        message_type: message_type.to_string(),
+        nonce: nonce.to_string(),
+    })
 }
 
 /// Resolves `~/.sigcurve/desktop-runtime.json`, failing closed instead of falling back to
@@ -490,6 +1184,7 @@ impl WsBridgeHandle {
         let pre_handshake_cap = MAX_PRE_HANDSHAKE_CONNS.max(max_clients.saturating_mul(2));
         let pre_handshake_semaphore = Arc::new(Semaphore::new(pre_handshake_cap));
         let client_semaphore = Arc::new(Semaphore::new(max_clients));
+        let osi_replay_cache = Arc::new(OsiReplayCache::default());
         let (broadcast_tx, _) = broadcast::channel::<BroadcastEnvelope>(WS_BROADCAST_CAPACITY);
         let (shutdown_tx, mut shutdown_rx) = watch::channel::<bool>(false);
 
@@ -499,6 +1194,7 @@ impl WsBridgeHandle {
         let tx_bg = broadcast_tx.clone();
         let token_bg = Arc::clone(&handoff_token);
         let focus_bg = on_handoff_focus.clone();
+        let replay_bg = Arc::clone(&osi_replay_cache);
 
         tokio::spawn(async move {
             loop {
@@ -534,6 +1230,7 @@ impl WsBridgeHandle {
                         let client_shutdown = shutdown_rx.clone();
                         let client_token = Arc::clone(&token_bg);
                         let client_focus = focus_bg.clone();
+                        let client_replay = Arc::clone(&replay_bg);
                         tokio::spawn(async move {
                             handle_connection(
                                 client_id,
@@ -547,6 +1244,7 @@ impl WsBridgeHandle {
                                 timeouts,
                                 client_token,
                                 client_focus,
+                                client_replay,
                             )
                             .await;
                         });
@@ -698,6 +1396,7 @@ async fn handle_connection(
     timeouts: WsTimeouts,
     handoff_token: Arc<String>,
     on_handoff_focus: Option<HandoffFocusCallback>,
+    osi_replay_cache: Arc<OsiReplayCache>,
 ) {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
@@ -834,6 +1533,78 @@ async fn handle_connection(
                             let raw = txt.to_string();
                             match serde_json::from_str::<serde_json::Value>(&raw) {
                                 Ok(parsed) => {
+                                    // Support direct raw `osi-live-v2` HMAC-SHA256 envelopes as well as
+                                    // wrapped `{"type":"osi_live_v2","envelope":...}` frames alongside
+                                    // legacy `suite_handoff` fallback.
+                                    let is_raw_osi_live_v2 = parsed
+                                        .as_object()
+                                        .map(|obj| {
+                                            obj.get("protocol").and_then(|v| v.as_str())
+                                                == Some(OSI_LIVE_V2_PROTOCOL)
+                                                && !obj.contains_key("type")
+                                        })
+                                        .unwrap_or(false);
+
+                                    if is_raw_osi_live_v2 {
+                                        let verify_res = verify_osi_live_v2_envelope(
+                                            &parsed,
+                                            handoff_token.as_bytes(),
+                                            Some(&osi_replay_cache),
+                                            current_epoch_ms(),
+                                            None,
+                                        );
+                                        match verify_res {
+                                            Ok(verified) => {
+                                                let forwarded = serde_json::json!({
+                                                    "type": "osi_live_v2",
+                                                    "envelope": verified.envelope
+                                                });
+                                                let _ = broadcast_tx.send(BroadcastEnvelope {
+                                                    sender_id: Some(client_id),
+                                                    payload: forwarded.to_string(),
+                                                });
+                                                if let Some(cb) = on_handoff_focus.as_ref() {
+                                                    cb();
+                                                }
+                                                let ok_ack = serde_json::json!({
+                                                    "type": "osi_live_v2_ack",
+                                                    "ok": true,
+                                                    "envelopeId": verified.envelope_id,
+                                                    "messageType": verified.message_type
+                                                });
+                                                let send_res = tokio::time::timeout(
+                                                    timeouts.write,
+                                                    ws_sink.send(Message::Text(
+                                                        ok_ack.to_string().into(),
+                                                    )),
+                                                )
+                                                .await;
+                                                if !matches!(send_res, Ok(Ok(()))) {
+                                                    break;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let reject_ack = serde_json::json!({
+                                                    "type": "osi_live_v2_ack",
+                                                    "ok": false,
+                                                    "error": err.code,
+                                                    "message": err.message
+                                                });
+                                                let send_res = tokio::time::timeout(
+                                                    timeouts.write,
+                                                    ws_sink.send(Message::Text(
+                                                        reject_ack.to_string().into(),
+                                                    )),
+                                                )
+                                                .await;
+                                                if !matches!(send_res, Ok(Ok(()))) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+
                                     // Strictly require a JSON object whose `"type"` field is a
                                     // non-empty JSON string. Rejecting non-string `"type"` values
                                     // (such as `["suite_handoff"]`) prevents type-confusion auth
@@ -867,6 +1638,70 @@ async fn handle_connection(
                                             continue;
                                         }
                                     };
+
+                                    if event_type.eq_ignore_ascii_case("osi_live_v2") {
+                                        let candidate = parsed
+                                            .get("envelope")
+                                            .or_else(|| parsed.get("payload"))
+                                            .unwrap_or(&serde_json::Value::Null);
+                                        let verify_res = verify_osi_live_v2_envelope(
+                                            candidate,
+                                            handoff_token.as_bytes(),
+                                            Some(&osi_replay_cache),
+                                            current_epoch_ms(),
+                                            None,
+                                        );
+                                        match verify_res {
+                                            Ok(verified) => {
+                                                let forwarded = serde_json::json!({
+                                                    "type": "osi_live_v2",
+                                                    "envelope": verified.envelope
+                                                });
+                                                let _ = broadcast_tx.send(BroadcastEnvelope {
+                                                    sender_id: Some(client_id),
+                                                    payload: forwarded.to_string(),
+                                                });
+                                                if let Some(cb) = on_handoff_focus.as_ref() {
+                                                    cb();
+                                                }
+                                                let ok_ack = serde_json::json!({
+                                                    "type": "osi_live_v2_ack",
+                                                    "ok": true,
+                                                    "envelopeId": verified.envelope_id,
+                                                    "messageType": verified.message_type
+                                                });
+                                                let send_res = tokio::time::timeout(
+                                                    timeouts.write,
+                                                    ws_sink.send(Message::Text(
+                                                        ok_ack.to_string().into(),
+                                                    )),
+                                                )
+                                                .await;
+                                                if !matches!(send_res, Ok(Ok(()))) {
+                                                    break;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let reject_ack = serde_json::json!({
+                                                    "type": "osi_live_v2_ack",
+                                                    "ok": false,
+                                                    "error": err.code,
+                                                    "message": err.message
+                                                });
+                                                let send_res = tokio::time::timeout(
+                                                    timeouts.write,
+                                                    ws_sink.send(Message::Text(
+                                                        reject_ack.to_string().into(),
+                                                    )),
+                                                )
+                                                .await;
+                                                if !matches!(send_res, Ok(Ok(()))) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
 
                                     if event_type.eq_ignore_ascii_case("suite_handoff") {
                                         let provided_token =
@@ -1653,5 +2488,320 @@ mod tests {
             assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
             assert!(seen.insert(tok), "CSPRNG handoff token collided");
         }
+    }
+
+    #[test]
+    fn osi_live_v2_loopback_url_validator_and_jcs_hmac_verification() {
+        assert!(is_loopback_osi_url("ws://127.0.0.1:47841"));
+        assert!(is_loopback_osi_url("ws://127.0.0.1:47851"));
+        assert!(is_loopback_osi_url("ws://localhost:47841/osi-live-v2"));
+        assert!(is_loopback_osi_url("ws://[::1]:47851"));
+        assert!(is_loopback_osi_url("https://127.0.0.1:47841"));
+
+        for bad in [
+            "",
+            "ws://192.168.1.10:47841",
+            "ws://evil.example:47841",
+            "ws://0177.0.0.1:47841",
+            "ws://2130706433:47841",
+            "ws://127.1:47841",
+            "ws://localhost.:47841",
+            "ws://[::ffff:127.0.0.1]:47841",
+            "ws://user@127.0.0.1:47841",
+            "ws://127.0.0.1:0",
+            "file:///tmp/test",
+            "ws://127.0.0.1:47841\n",
+        ] {
+            assert!(!is_loopback_osi_url(bad), "URL '{bad}' MUST be rejected");
+        }
+
+        // JCS canonical JSON matches JS `JSON.stringify` (sorted keys + integer floats without `.0`)
+        let sample = serde_json::json!({
+            "z": 1.0,
+            "a": -0.0,
+            "nested": { "b": 2.5, "a": 100.0 }
+        });
+        assert_eq!(
+            canonical_json_jcs(&sample).unwrap(),
+            r#"{"a":0,"nested":{"a":100,"b":2.5},"z":1}"#
+        );
+
+        let secret = b"pixelogy-sigcurve-test-hmac-secret-32b";
+        let now_ms = parse_rfc3339_to_epoch_ms("2027-01-01T12:00:00.000Z").unwrap();
+        let unsigned = serde_json::json!({
+            "protocol": OSI_LIVE_V2_PROTOCOL,
+            "envelopeId": "osi_test_env_1",
+            "sourceApp": "pixelogy",
+            "targetApp": "sigcurve",
+            "messageType": "sigcurve.superplot_sync.v2",
+            "sentAtIso": "2027-01-01T12:00:00.000Z",
+            "nonce": "nonce_abcdef0123456789_xyz",
+            "payload": {
+                "kind": "sigcurve.superplot_sync.v2",
+                "studyId": "study-1",
+                "value": 12.0
+            }
+        });
+        let signed = sign_osi_live_v2_envelope(&unsigned, secret).unwrap();
+        assert_eq!(
+            signed["hmacSha256"],
+            "a2c5fc5705bb35e5d9bd1e89411a9704c7f4254fc562f8a6e18f835e00f8dcad",
+            "Rust HMAC-SHA256 MUST match TypeScript/Pixelogy RFC 8785 digest byte-for-byte"
+        );
+        let cache = OsiReplayCache::default();
+
+        // 1. Tampered payload fails HMAC and MUST NOT poison replay cache
+        let mut tampered = signed.clone();
+        tampered["payload"]["value"] = serde_json::json!(99.0);
+        let err = verify_osi_live_v2_envelope(&tampered, secret, Some(&cache), now_ms, Some("sigcurve"))
+            .unwrap_err();
+        assert_eq!(err.code, "OSI_INVALID_SIGNATURE");
+
+        // 2. Valid envelope passes after failed tampered attempt
+        let ok = verify_osi_live_v2_envelope(&signed, secret, Some(&cache), now_ms, Some("sigcurve"))
+            .unwrap();
+        assert_eq!(ok.envelope_id, "osi_test_env_1");
+        assert_eq!(ok.source_app, "pixelogy");
+        assert_eq!(ok.target_app, "sigcurve");
+
+        // 3. Replaying same signed envelope is blocked
+        let replay_err =
+            verify_osi_live_v2_envelope(&signed, secret, Some(&cache), now_ms + 1_000, Some("sigcurve"))
+                .unwrap_err();
+        assert_eq!(replay_err.code, "OSI_REPLAY_DETECTED");
+
+        // 4. Expired & future timestamps rejected
+        let expired_err = verify_osi_live_v2_envelope(
+            &signed,
+            secret,
+            None,
+            now_ms + DEFAULT_OSI_MAX_AGE_MS + 1_000,
+            Some("sigcurve"),
+        )
+        .unwrap_err();
+        assert_eq!(expired_err.code, "OSI_EXPIRED_ENVELOPE");
+
+        let future_err = verify_osi_live_v2_envelope(
+            &signed,
+            secret,
+            None,
+            now_ms - DEFAULT_OSI_MAX_FUTURE_SKEW_MS - 1_000,
+            Some("sigcurve"),
+        )
+        .unwrap_err();
+        assert_eq!(future_err.code, "OSI_FUTURE_TIMESTAMP");
+
+        // 5. Weak secret rejected
+        let weak_err = verify_osi_live_v2_envelope(&signed, b"short", None, now_ms, None).unwrap_err();
+        assert_eq!(weak_err.code, "OSI_WEAK_SECRET");
+    }
+
+    #[tokio::test]
+    async fn live_ws_bridge_verifies_osi_live_v2_envelopes_blocks_replays_and_keeps_legacy_suite_handoff() {
+        let focus_count = Arc::new(AtomicUsize::new(0));
+        let focus_count_cb = Arc::clone(&focus_count);
+        let token = generate_handoff_token();
+
+        let mut bridge = WsBridgeHandle::start_with_config(
+            0,
+            WsBridgeConfig {
+                max_clients: MAX_WS_CLIENTS,
+                handoff_token: token.clone(),
+                on_handoff_focus: Some(Arc::new(move || {
+                    focus_count_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+                runtime_file_path: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let url = bridge.status().url;
+        let auth_hdr = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+
+        let mut webview_req = format!("{url}/?token={token}").into_client_request().unwrap();
+        webview_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        let (mut webview_ws, _) = connect_async(webview_req).await.unwrap();
+
+        let mut pixelogy_req = url.as_str().into_client_request().unwrap();
+        pixelogy_req.headers_mut().insert("Authorization", auth_hdr);
+        let (mut pixelogy_ws, _) = connect_async(pixelogy_req).await.unwrap();
+
+        // Build current UTC ISO timestamp matching Rust system clock
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let z = now_secs.div_euclid(86_400) + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        let sec_of_day = now_secs.rem_euclid(86_400);
+        let hh = sec_of_day / 3600;
+        let mm = (sec_of_day % 3600) / 60;
+        let ss = sec_of_day % 60;
+        let now_iso = format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.000Z");
+
+        let unsigned_env = serde_json::json!({
+            "protocol": OSI_LIVE_V2_PROTOCOL,
+            "envelopeId": "osi_live_ws_01",
+            "sourceApp": "pixelogy",
+            "targetApp": "sigcurve",
+            "messageType": "sigcurve.dose_response_sync.v2",
+            "sentAtIso": now_iso,
+            "nonce": "ws_nonce_0123456789abcdef_1",
+            "payload": {
+                "kind": "sigcurve.dose_response_sync.v2",
+                "studyId": "cp-plate-01",
+                "compoundId": "cmp-01",
+                "compoundName": "Staurosporine"
+            }
+        });
+        let signed_env = sign_osi_live_v2_envelope(&unsigned_env, token.as_bytes()).unwrap();
+
+        // 1. Tampered envelope MUST be rejected with OSI_INVALID_SIGNATURE and never forwarded
+        let mut tampered_env = signed_env.clone();
+        tampered_env["payload"]["compoundName"] = serde_json::json!("TamperedDrug");
+        pixelogy_ws
+            .send(Message::Text(
+                serde_json::json!({ "type": "osi_live_v2", "envelope": tampered_env })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let bad_ack_raw = tokio::time::timeout(Duration::from_secs(2), pixelogy_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let bad_ack: serde_json::Value =
+            serde_json::from_str(bad_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(bad_ack["type"], "osi_live_v2_ack");
+        assert_eq!(bad_ack["ok"], false);
+        assert_eq!(bad_ack["error"], "OSI_INVALID_SIGNATURE");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 0);
+
+        // 2. Valid wrapped `osi_live_v2` envelope succeeds, focuses window, and forwards to webview
+        pixelogy_ws
+            .send(Message::Text(
+                serde_json::json!({ "type": "osi_live_v2", "envelope": signed_env })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ok_ack_raw = tokio::time::timeout(Duration::from_secs(2), pixelogy_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ok_ack: serde_json::Value =
+            serde_json::from_str(ok_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(ok_ack["type"], "osi_live_v2_ack");
+        assert_eq!(ok_ack["ok"], true);
+        assert_eq!(ok_ack["envelopeId"], "osi_live_ws_01");
+        assert_eq!(ok_ack["messageType"], "sigcurve.dose_response_sync.v2");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 1);
+
+        let fwd_raw = tokio::time::timeout(Duration::from_secs(2), webview_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let fwd_json: serde_json::Value =
+            serde_json::from_str(fwd_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(fwd_json["type"], "osi_live_v2");
+        assert_eq!(fwd_json["envelope"]["envelopeId"], "osi_live_ws_01");
+
+        // 3. Replaying the same envelope MUST fail with OSI_REPLAY_DETECTED
+        pixelogy_ws
+            .send(Message::Text(
+                serde_json::json!({ "type": "osi_live_v2", "envelope": signed_env })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let replay_ack_raw = tokio::time::timeout(Duration::from_secs(2), pixelogy_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let replay_ack: serde_json::Value =
+            serde_json::from_str(replay_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(replay_ack["type"], "osi_live_v2_ack");
+        assert_eq!(replay_ack["ok"], false);
+        assert_eq!(replay_ack["error"], "OSI_REPLAY_DETECTED");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 1);
+
+        // 4. Raw signed `osi-live-v2` envelope (without wrapper `type`) also succeeds with a new nonce
+        let mut raw_unsigned = unsigned_env.clone();
+        raw_unsigned["envelopeId"] = serde_json::json!("osi_live_ws_02");
+        raw_unsigned["nonce"] = serde_json::json!("ws_nonce_0123456789abcdef_2");
+        let raw_signed = sign_osi_live_v2_envelope(&raw_unsigned, token.as_bytes()).unwrap();
+        pixelogy_ws
+            .send(Message::Text(raw_signed.to_string().into()))
+            .await
+            .unwrap();
+        let raw_ack_raw = tokio::time::timeout(Duration::from_secs(2), pixelogy_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let raw_ack: serde_json::Value =
+            serde_json::from_str(raw_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(raw_ack["type"], "osi_live_v2_ack");
+        assert_eq!(raw_ack["ok"], true);
+        assert_eq!(raw_ack["envelopeId"], "osi_live_ws_02");
+        assert_eq!(focus_count.load(Ordering::SeqCst), 2);
+
+        let raw_fwd_raw = tokio::time::timeout(Duration::from_secs(2), webview_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let raw_fwd_json: serde_json::Value =
+            serde_json::from_str(raw_fwd_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(raw_fwd_json["type"], "osi_live_v2");
+        assert_eq!(raw_fwd_json["envelope"]["envelopeId"], "osi_live_ws_02");
+
+        // 5. Legacy `suite_handoff` fallback continues working seamlessly alongside `osi-live-v2`
+        pixelogy_ws
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "suite_handoff",
+                    "token": token,
+                    "payload": {
+                        "protocol": "sigcurve-handoff-v1",
+                        "sourceApp": "FlowCyto",
+                        "handoffId": "legacy-still-works"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let legacy_ack_raw = tokio::time::timeout(Duration::from_secs(2), pixelogy_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let legacy_ack: serde_json::Value =
+            serde_json::from_str(legacy_ack_raw.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(legacy_ack["type"], "suite_handoff_ack");
+        assert_eq!(legacy_ack["ok"], true);
+        assert_eq!(legacy_ack["handoffId"], "legacy-still-works");
+
+        bridge.shutdown();
     }
 }

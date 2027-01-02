@@ -5,6 +5,17 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  assertLoopbackOsiUrl,
+  MIN_OSI_HMAC_SECRET_BYTES,
+  OSI_LIVE_V2_PORTS,
+  OSI_LIVE_V2_PROTOCOL,
+  OsiLiveError,
+  OsiReplayGuard,
+  verifyOsiEnvelope,
+  type OsiSignedEnvelopeV2,
+  type SigCurveOsiLivePayloadV2,
+} from '@sigcurve/stat-data';
+import {
   generateAndSaveMcpHttpToken,
   hasDuplicateHostHeader,
   hasDuplicateOriginHeader,
@@ -17,7 +28,7 @@ import {
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 export const DEFAULT_SIGCURVE_WS_HOST = '127.0.0.1';
-export const DEFAULT_SIGCURVE_WS_PORT = 47841;
+export const DEFAULT_SIGCURVE_WS_PORT = OSI_LIVE_V2_PORTS.sigcurve;
 
 export type WsBridgeEventType =
   | 'workspace:update'
@@ -29,6 +40,10 @@ export type WsBridgeEventType =
   | 'layout:update'
   | 'agent_activity'
   | 'agent_presence'
+  | 'suite_handoff'
+  | 'suite_handoff_ack'
+  | 'osi_live_v2'
+  | 'osi_live_v2_ack'
   | 'ping'
   | 'ack'
   | 'error';
@@ -210,6 +225,12 @@ export interface CanvasWsBridgeOptions {
   insecureNoAuth?: boolean;
   /** Optional custom path to Desktop runtime discovery file (`~/.sigcurve/desktop-runtime.json`) for relay auth verification. */
   desktopRuntimePath?: string;
+  /** Optional explicit HMAC-SHA256 secret for `osi-live-v2` envelopes (defaults to `authToken` when >= 16 bytes). */
+  osiLiveSecret?: string;
+  /** Optional shared replay-nonce guard for `osi-live-v2` envelopes. */
+  osiReplayGuard?: OsiReplayGuard;
+  /** Callback invoked after cryptographic verification of an inbound `osi-live-v2` envelope. */
+  onOsiLiveEnvelope?: (envelope: OsiSignedEnvelopeV2<SigCurveOsiLivePayloadV2>) => void;
   onMessage?: (msg: WsBridgeMessage) => void;
 }
 
@@ -380,6 +401,11 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly allowedOrigins?: readonly string[];
   private readonly authToken?: string;
   private readonly tokenPath?: string;
+  private readonly osiLiveSecret?: string;
+  private readonly osiReplayGuard: OsiReplayGuard;
+  private readonly onOsiLiveEnvelope?: (
+    envelope: OsiSignedEnvelopeV2<SigCurveOsiLivePayloadV2>,
+  ) => void;
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
   private server: http.Server | null = null;
   private clients = new Set<WsClient>();
@@ -398,6 +424,8 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     this.maxClients = options.maxClients ?? 16;
     this.allowedOrigins = options.allowedOrigins;
     this.onMessage = options.onMessage;
+    this.onOsiLiveEnvelope = options.onOsiLiveEnvelope;
+    this.osiReplayGuard = options.osiReplayGuard ?? new OsiReplayGuard();
     if (options.insecureNoAuth) {
       this.authToken = undefined;
     } else if (options.authToken !== undefined) {
@@ -412,6 +440,12 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     } else {
       this.authToken = crypto.randomBytes(32).toString('hex');
     }
+    this.osiLiveSecret =
+      options.osiLiveSecret !== undefined
+        ? options.osiLiveSecret
+        : this.authToken && this.authToken.length >= MIN_OSI_HMAC_SECRET_BYTES
+          ? this.authToken
+          : undefined;
   }
 
   get token(): string | undefined {
@@ -717,13 +751,13 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   }
 
   private handleTextMessage(sender: WsClient, text: string): void {
-    let msg: WsBridgeMessage;
+    let rawObj: Record<string, unknown>;
     try {
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
-        throw new Error('Missing message type');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Expected JSON object');
       }
-      msg = parsed as WsBridgeMessage;
+      rawObj = parsed as Record<string, unknown>;
     } catch {
       this.sendToClient(sender, {
         type: 'error',
@@ -731,6 +765,33 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       });
       return;
     }
+
+    // Handle raw or wrapped `osi-live-v2` HMAC-SHA256 signed envelopes
+    if (rawObj.protocol === OSI_LIVE_V2_PROTOCOL) {
+      void this.handleOsiLiveV2Message(sender, rawObj);
+      return;
+    }
+
+    if (typeof rawObj.type !== 'string' || rawObj.type.trim().length === 0) {
+      this.sendToClient(sender, {
+        type: 'error',
+        payload: { message: 'Invalid JSON bridge message' },
+      });
+      return;
+    }
+
+    if (rawObj.type.trim().toLowerCase() === 'osi_live_v2') {
+      const candidate =
+        rawObj.envelope && typeof rawObj.envelope === 'object'
+          ? rawObj.envelope
+          : rawObj.payload && typeof rawObj.payload === 'object'
+            ? rawObj.payload
+            : rawObj;
+      void this.handleOsiLiveV2Message(sender, candidate);
+      return;
+    }
+
+    const msg = rawObj as unknown as WsBridgeMessage;
 
     if (msg.type === 'ping') {
       this.sendToClient(sender, {
@@ -762,6 +823,65 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       timestamp: new Date().toISOString(),
       payload: { accepted: true, clientsNotified: notified },
     });
+  }
+
+  private async handleOsiLiveV2Message(sender: WsClient, candidate: unknown): Promise<void> {
+    if (!this.osiLiveSecret) {
+      this.sendToClient(sender, {
+        type: 'osi_live_v2_ack',
+        status: 'error',
+        timestamp: new Date().toISOString(),
+        payload: {
+          ok: false,
+          error: 'OSI_WEAK_SECRET',
+          message: 'No osi-live-v2 HMAC secret is configured on this bridge.',
+        },
+      });
+      return;
+    }
+
+    try {
+      const verified = await verifyOsiEnvelope(candidate, this.osiLiveSecret, {
+        replayGuard: this.osiReplayGuard,
+        originUrl: `ws://${formatHostForAuthority(this.host)}:${this.actualPort || this.requestedPort}`,
+      });
+      const forwarded: WsBridgeMessage = {
+        type: 'osi_live_v2',
+        id: verified.envelope.envelopeId,
+        timestamp: verified.envelope.sentAtIso,
+        payload: verified.envelope,
+      };
+      const notified = this.broadcast(forwarded, sender.id);
+      this.onOsiLiveEnvelope?.(verified.envelope);
+      this.onMessage?.(forwarded);
+      this.sendToClient(sender, {
+        type: 'osi_live_v2_ack',
+        event: 'osi_live_v2',
+        status: 'ok',
+        id: verified.envelope.envelopeId,
+        timestamp: new Date().toISOString(),
+        payload: {
+          ok: true,
+          envelopeId: verified.envelope.envelopeId,
+          messageType: verified.envelope.messageType,
+          clientsNotified: notified,
+        },
+      });
+    } catch (err) {
+      const code = err instanceof OsiLiveError ? err.code : 'OSI_INVALID_ENVELOPE';
+      const message = err instanceof Error ? err.message : String(err);
+      this.sendToClient(sender, {
+        type: 'osi_live_v2_ack',
+        event: 'osi_live_v2',
+        status: 'error',
+        timestamp: new Date().toISOString(),
+        payload: {
+          ok: false,
+          error: code,
+          message,
+        },
+      });
+    }
   }
 
   private writeFrameWithBackpressure(client: WsClient, frame: Buffer): boolean {
@@ -971,8 +1091,29 @@ export async function pushWsBridgeEvent(
           } catch {
             continue;
           }
-          if (parsedMsg && parsedMsg.type === 'ack') {
-            done({ ok: true, statusCode: 101, ack: parsedMsg });
+          if (parsedMsg && (parsedMsg.type === 'ack' || parsedMsg.type === 'osi_live_v2_ack')) {
+            const ackOk =
+              parsedMsg.type === 'ack' ||
+              parsedMsg.status === 'ok' ||
+              Boolean(
+                parsedMsg.payload &&
+                  typeof parsedMsg.payload === 'object' &&
+                  (parsedMsg.payload as Record<string, unknown>).ok === true,
+              );
+            done({
+              ok: ackOk,
+              statusCode: 101,
+              ack: parsedMsg,
+              ...(ackOk
+                ? {}
+                : {
+                    error: String(
+                      (parsedMsg.payload as Record<string, unknown> | undefined)?.message ??
+                        (parsedMsg.payload as Record<string, unknown> | undefined)?.error ??
+                        'osi_live_v2 rejected',
+                    ),
+                  }),
+            });
             return;
           }
         }
@@ -1127,4 +1268,41 @@ export async function createWsBridgeOrRelay(
     }
     throw err;
   }
+}
+
+/**
+ * Push a signed `osi-live-v2` envelope to a strict loopback peer WebSocket endpoint
+ * (defaulting to `OSI_LIVE_V2_PORTS[envelope.targetApp]`, e.g., Pixelogy `:47851` or SigCurve `:47841`).
+ */
+export async function pushOsiLiveEnvelopeV2(
+  envelope: OsiSignedEnvelopeV2<SigCurveOsiLivePayloadV2>,
+  options: {
+    host?: string;
+    port?: number;
+    wsUrl?: string;
+    origin?: string;
+    token?: string;
+    timeoutMs?: number;
+  } = {},
+): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
+  const defaultPort = OSI_LIVE_V2_PORTS[envelope.targetApp];
+  const targetUrl =
+    options.wsUrl ??
+    `ws://${formatHostForAuthority(options.host ?? DEFAULT_SIGCURVE_WS_HOST)}:${options.port ?? defaultPort}`;
+  assertLoopbackOsiUrl(targetUrl, { allowedProtocols: ['ws:', 'wss:'], requirePort: true });
+
+  return pushWsBridgeEvent(
+    {
+      type: 'osi_live_v2',
+      id: envelope.envelopeId,
+      timestamp: envelope.sentAtIso,
+      payload: envelope,
+    },
+    {
+      wsUrl: targetUrl,
+      origin: options.origin,
+      token: options.token,
+      timeoutMs: options.timeoutMs,
+    },
+  );
 }

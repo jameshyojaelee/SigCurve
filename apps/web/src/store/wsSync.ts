@@ -7,9 +7,25 @@
  */
 
 import { safeParseWorkspace, SIGCURVE_ENGINE_VERSION, type SigCurveWorkspace } from '@sigcurve/stat-core';
-import { SuiteHandoffPayloadSchema, type SuiteHandoffPayload } from '@sigcurve/stat-data';
+import {
+  assertLoopbackOsiUrl,
+  MIN_OSI_HMAC_SECRET_BYTES,
+  OSI_LIVE_V2_PORTS,
+  OSI_LIVE_V2_PROTOCOL,
+  OsiLiveError,
+  OsiReplayGuard,
+  signOsiEnvelope,
+  SuiteHandoffPayloadSchema,
+  verifyOsiEnvelope,
+  type OsiLiveAppId,
+  type OsiSignedEnvelopeV2,
+  type SigCurveDoseResponseSyncV2,
+  type SigCurveOsiLivePayloadV2,
+  type SigCurveSuperPlotSyncV2,
+  type SuiteHandoffPayload,
+} from '@sigcurve/stat-data';
 
-export const DEFAULT_WS_BRIDGE_URL = 'ws://127.0.0.1:47841';
+export const DEFAULT_WS_BRIDGE_URL = `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.sigcurve}`;
 
 export type WsSyncState = 'disconnected' | 'connecting' | 'connected';
 
@@ -50,6 +66,15 @@ export interface WsSyncCallbacks {
   onStatusChange: (state: WsSyncState) => void;
   onWorkspaceReceived: (workspace: SigCurveWorkspace, source: string) => void;
   onSuiteHandoff?: (payload: SuiteHandoffPayload) => void;
+  onOsiLiveEnvelope?: (envelope: OsiSignedEnvelopeV2<SigCurveOsiLivePayloadV2>) => void;
+  onOsiSuperPlotSync?: (
+    payload: SigCurveSuperPlotSyncV2,
+    envelope: OsiSignedEnvelopeV2<SigCurveSuperPlotSyncV2>,
+  ) => void;
+  onOsiDoseResponseSync?: (
+    payload: SigCurveDoseResponseSyncV2,
+    envelope: OsiSignedEnvelopeV2<SigCurveDoseResponseSyncV2>,
+  ) => void;
   onAgentPresence?: (event: AgentPresenceEvent) => void;
   onAgentActivity?: (event: AgentActivityEvent) => void;
   onSelectNode?: (target: { section?: string; id?: string }) => void;
@@ -59,6 +84,8 @@ export interface WsSyncCallbacks {
 export interface WsSyncOptions {
   autoReconnect?: boolean;
   authToken?: string | null;
+  osiLiveSecret?: string | null;
+  osiReplayGuard?: OsiReplayGuard;
 }
 
 export class SigCurveWsSyncClient {
@@ -69,6 +96,8 @@ export class SigCurveWsSyncClient {
   private hasConnectedOnce = false;
   private autoReconnect: boolean;
   private authToken: string | null;
+  private osiLiveSecret: string | null;
+  private readonly osiReplayGuard: OsiReplayGuard;
   private seq = 0;
 
   constructor(
@@ -76,12 +105,29 @@ export class SigCurveWsSyncClient {
     private readonly callbacks: WsSyncCallbacks,
     options: WsSyncOptions = {},
   ) {
+    assertLoopbackOsiUrl(url, { allowedProtocols: ['ws:', 'wss:'] });
     this.autoReconnect = options.autoReconnect ?? true;
     this.authToken = options.authToken ?? null;
+    this.osiLiveSecret = options.osiLiveSecret ?? null;
+    this.osiReplayGuard = options.osiReplayGuard ?? new OsiReplayGuard();
   }
 
   setAuthToken(token: string | null): void {
     this.authToken = token;
+  }
+
+  setOsiLiveSecret(secret: string | null): void {
+    this.osiLiveSecret = secret;
+  }
+
+  private resolveOsiLiveSecret(): string | null {
+    if (this.osiLiveSecret && this.osiLiveSecret.length >= MIN_OSI_HMAC_SECRET_BYTES) {
+      return this.osiLiveSecret;
+    }
+    if (this.authToken && this.authToken.length >= MIN_OSI_HMAC_SECRET_BYTES) {
+      return this.authToken;
+    }
+    return null;
   }
 
   private buildConnectUrl(): string {
@@ -178,12 +224,28 @@ export class SigCurveWsSyncClient {
       return;
     }
 
+    if (parsed.protocol === OSI_LIVE_V2_PROTOCOL) {
+      void this.handleOsiLiveEnvelope(parsed);
+      return;
+    }
+
     if (typeof parsed.type !== 'string' || parsed.type.length === 0) {
       this.log('in', 'invalid_frame', 'Rejected bridge message with non-string type');
       return;
     }
     const type = parsed.type;
-    if (type === 'ack' || type === 'pong' || type === 'hello') {
+    if (type === 'ack' || type === 'pong' || type === 'hello' || type === 'osi_live_v2_ack') {
+      return;
+    }
+
+    if (type === 'osi_live_v2') {
+      const candidate =
+        parsed.envelope && typeof parsed.envelope === 'object'
+          ? parsed.envelope
+          : parsed.payload && typeof parsed.payload === 'object'
+            ? parsed.payload
+            : parsed;
+      void this.handleOsiLiveEnvelope(candidate);
       return;
     }
 
@@ -309,6 +371,83 @@ export class SigCurveWsSyncClient {
     }
 
     this.log('in', type, `Event: ${type}`);
+  }
+
+  private async handleOsiLiveEnvelope(candidate: unknown): Promise<void> {
+    const secret = this.resolveOsiLiveSecret();
+    if (!secret) {
+      this.log(
+        'in',
+        'osi_live_v2_rejected',
+        'Rejected osi-live-v2 envelope: no HMAC secret configured',
+      );
+      return;
+    }
+
+    try {
+      const verified = await verifyOsiEnvelope(candidate, secret, {
+        replayGuard: this.osiReplayGuard,
+        expectedTargetApp: 'sigcurve',
+        originUrl: this.url,
+      });
+      if (this.disposed) return;
+
+      const { envelope } = verified;
+      this.log(
+        'in',
+        'osi_live_v2',
+        `Verified ${envelope.messageType} from ${envelope.sourceApp} (${envelope.envelopeId})`,
+      );
+      this.callbacks.onOsiLiveEnvelope?.(envelope);
+      if (envelope.payload.kind === 'sigcurve.superplot_sync.v2') {
+        this.callbacks.onOsiSuperPlotSync?.(
+          envelope.payload,
+          envelope as OsiSignedEnvelopeV2<SigCurveSuperPlotSyncV2>,
+        );
+      } else if (envelope.payload.kind === 'sigcurve.dose_response_sync.v2') {
+        this.callbacks.onOsiDoseResponseSync?.(
+          envelope.payload,
+          envelope as OsiSignedEnvelopeV2<SigCurveDoseResponseSyncV2>,
+        );
+      }
+    } catch (err) {
+      const reason =
+        err instanceof OsiLiveError
+          ? `${err.code}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      this.log('in', 'osi_live_v2_rejected', `Rejected osi-live-v2 envelope (${reason})`);
+    }
+  }
+
+  async sendOsiLiveEnvelope<TPayload extends SigCurveOsiLivePayloadV2>(
+    payload: TPayload,
+    options?: { targetApp?: OsiLiveAppId; secret?: string | Uint8Array; seq?: number },
+  ): Promise<OsiSignedEnvelopeV2<TPayload> | null> {
+    const secret = options?.secret ?? this.resolveOsiLiveSecret();
+    if (!secret) {
+      this.log('out', 'osi_live_v2_error', 'Cannot send osi-live-v2 envelope without HMAC secret');
+      return null;
+    }
+    const targetApp = options?.targetApp ?? 'pixelogy';
+    const envelope = await signOsiEnvelope(
+      {
+        sourceApp: 'sigcurve',
+        targetApp,
+        payload,
+        seq: options?.seq,
+      },
+      secret,
+    );
+    const ok = this.send({
+      type: 'osi_live_v2',
+      envelope,
+    });
+    if (ok) {
+      this.log('out', 'osi_live_v2', `Sent ${envelope.messageType} to ${targetApp}`);
+    }
+    return ok ? envelope : null;
   }
 
   send(payload: Record<string, unknown>): boolean {
